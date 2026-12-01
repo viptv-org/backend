@@ -17,7 +17,7 @@ async fn slow_not_found(hits: Arc<AtomicUsize>) -> (tokio::task::JoinHandle<()>,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     (server, address)
 }
 
@@ -103,7 +103,7 @@ async fn selected_not_found_stops_before_enriching_others() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let series_server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let series_server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let not_found_hits = Arc::new(AtomicUsize::new(0));
     let (not_found_server, not_found_address) = slow_not_found(not_found_hits).await;
     let mut app = fixture();

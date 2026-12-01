@@ -29,7 +29,7 @@ async fn clearlogos_follow_validated_redirects_then_normalize_and_cache_the_imag
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let service = Service::new();
     let target = url::Url::parse(&format!("http://{address}/redirect")).unwrap();
     let image = descriptor::Image::clearlogo("tt1234").unwrap();
@@ -94,7 +94,7 @@ async fn fetches_are_bounded_coalesced_cached_and_never_forward_inbound_credenti
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let image = descriptor::Image::parts("episodes", "12/abcdef_w.webp").unwrap();
     let service = Service::new();
     let target = url::Url::parse(&format!("http://{address}/image")).unwrap();
@@ -157,7 +157,7 @@ async fn queued_images_wait_for_a_slot_and_local_deadlines_never_poison_the_cach
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let service = Arc::new(Service::new());
     let target = url::Url::parse(&format!("http://{address}/image")).unwrap();
     let held = service.limit.acquire_many(6).await.unwrap();
@@ -165,7 +165,7 @@ async fn queued_images_wait_for_a_slot_and_local_deadlines_never_poison_the_cach
     let target_copy = target.clone();
     let first = descriptor::Image::parts("posters", "queued_m.webp").unwrap();
     let image_copy = first.clone();
-    let worker = tokio::spawn(async move { queued.fetch(image_copy, Some(target_copy)).await });
+    let worker = crate::test_support::spawn(async move { queued.fetch(image_copy, Some(target_copy)).await });
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(
         !worker.is_finished(),
@@ -215,7 +215,7 @@ async fn gif_artwork_keeps_its_bytes_and_is_served_as_gif() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let service = Service::new();
     for path in ["gif", "legacy"] {
         let image = descriptor::Image::parts("posters", "11/abc_m.gif").unwrap();

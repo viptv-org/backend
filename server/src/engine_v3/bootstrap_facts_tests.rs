@@ -24,7 +24,7 @@ async fn subtitle_bootstrap_fact_requires_enabled_scoped_assignment_and_performs
     ];
     let addon_roots: Vec<String> = addons.iter().map(|(id, _)| format!("/{id}/")).collect();
     let roots = addon_roots.clone();
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().fallback(

@@ -92,7 +92,7 @@ async fn wrong_identity_and_missing_metadata_do_not_poison_cache() {
 async fn cancelled_cold_fetch_does_not_strand_later_requests() {
     let (cache, value) = fixture();
     let started = Arc::new(tokio::sync::Notify::new()); let ready = started.clone();let pending = cache.clone();
-    let task = tokio::spawn(async move { pending.load(URL.into(), move || async move {
+    let task = crate::test_support::spawn(async move { pending.load(URL.into(), move || async move {
         ready.notify_one(); std::future::pending::<Result<Value,String>>().await
     }).await });
     started.notified().await; task.abort();let _ = task.await;

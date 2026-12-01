@@ -11,7 +11,7 @@ async fn typed_next_uses_selected_simkl_metadata_and_honest_airing_without_histo
     let routes=Router::new().route("/tv/20",get(||async{axum::Json(json!({"title":"Actual series","ids":{"simkl":20,"imdb":"tt1234567"}}))})).route("/tv/episodes/20",get(move||{let phase=state.clone();async move{let n=phase.load(Ordering::SeqCst);let mut episodes=vec![json!({"title":"Current","season":1,"episode":2,"aired":true,"ids":{"simkl":30}})];if n!=2{episodes.push(json!({"title":"Next","season":1,"episode":3,"aired":if n==3{Value::Null}else{json!(n==0)},"date":if n==1{json!("2100-01-01")}else{Value::Null},"ids":{"simkl":31}}));}axum::Json(json!(episodes))}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     for (n, expected) in [
         (0, "Next"),
@@ -75,10 +75,10 @@ async fn profile_switch_during_next_metadata_read_never_publishes_a_transition()
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let pending = app.clone();
-    let worker = tokio::spawn(async move {
+    let worker = crate::test_support::spawn(async move {
         request(
             &pending,
             "member-token-1",
@@ -124,7 +124,7 @@ async fn imported_continue_watching_series_gets_the_simkl_episode_still() {
         ])) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let (status, integrations) = request(&app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{integrations}");

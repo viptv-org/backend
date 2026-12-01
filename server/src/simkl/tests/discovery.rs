@@ -16,7 +16,7 @@ async fn fixture_server(delay: Duration) -> (App, tokio::task::JoinHandle<()>, A
     .route("/movies/10",get(||async {axum::Json(json!({"title":"Movie Detail","ids":{"simkl":10}}))}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     (app, task, count)
@@ -210,7 +210,7 @@ async fn addon_discovery_server() -> (App, tokio::task::JoinHandle<()>, std::net
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     {

@@ -53,7 +53,7 @@ pub(crate) async fn owner<T: Send + 'static>(
     lease: ResourceLease,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::task::spawn_blocking(move || {
+    crate::app_state::spawn_blocking(move || {
         let db = app
             .db
             .lock()
@@ -78,7 +78,7 @@ async fn authorized<T: Send + 'static>(
     device_read: bool,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::task::spawn_blocking(move || {
+    crate::app_state::spawn_blocking(move || {
         let db = app
             .db
             .lock()

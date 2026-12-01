@@ -115,7 +115,7 @@ async fn torrent_source_fingerprints_match_private_payload_and_stay_stable_on_re
     app.addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new().route("/stream/movie/:id", get(|| async {
             axum::Json(json!({"streams":[
                 {"infoHash":"A".repeat(40),"fileIdx":2,"name":"Fixture","title":"Same label"},
@@ -171,7 +171,7 @@ async fn addon_torrent_discovery_retains_an_opaque_source_and_requires_gateway_o
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let hash = "1".repeat(40);
     let reflected = hash.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new().route("/stream/movie/:id", get(move || {
             let hash = reflected.clone();
             async move { axum::Json(json!({"streams":[{"infoHash":hash,"fileIdx":2,"name":"Fixture","title":hash}]})) }
@@ -222,7 +222,7 @@ async fn mixed_addon_torrent_sources_validate_private_input_without_losing_http_
     ]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -375,7 +375,7 @@ async fn upstream() -> Upstream {
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener,Router::new()
             .route("/player_api.php",get(move |Query(q):Query<HashMap<String,String>>| {let mode=iptv.load(Ordering::Relaxed);async move {
                 if q["username"]=="good" {return axum::Json(json!({"episodes":{"1":[{"id":2,"season":1,"episode_num":2,"container_extension":"mp4"}]}})).into_response();}
@@ -636,7 +636,7 @@ async fn encrypted_addon_disable_blocks_late_and_cached_source_publication() {
         "http://{}/private-token/manifest.json",
         listener.local_addr().unwrap()
     );
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(listener,Router::new().route("/private-token/manifest.json",get(||async {axum::Json(json!({"id":"fixture","name":"Fixture","resources":["stream"],"types":["movie"]}))}))
             .route("/private-token/stream/movie/:id",get(move || {let entered=entering.clone();let release=releasing.clone();async move {entered.notify_one();release.notified().await;axum::Json(json!({"streams":[{"url":"http://media.invalid/private-stream-token.mp4","name":"Fixture source"}]}))}}))).await.unwrap();
     });

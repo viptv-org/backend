@@ -71,7 +71,7 @@ async fn show(releases: Vec<(u32, u64)>) -> Show {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'Metadata',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"metadata","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
     crate::test_support::encrypt_fixture_sources(&app);
     Show {
@@ -719,7 +719,7 @@ async fn next_episode_of_a_series_simkl_maps_still_comes_from_simkl() {
         ])) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let simkl = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let simkl = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     show.app.simkl = Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
     let app = &show.app;
     app.db.lock().unwrap().execute("INSERT INTO simkl_import_entries(profile_id,remote_id,remote_kind,local_id,local_kind,card,statistics,link_revision) VALUES(1,'simkl:tv:20','series','tt100','series','{}','{}',0)", []).unwrap();

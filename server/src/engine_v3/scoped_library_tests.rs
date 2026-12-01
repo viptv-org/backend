@@ -7,7 +7,7 @@ async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<AtomicBool>) {
     let router=Router::new().route("/a/:addon/meta/:kind/:id",get({let changed=changed.clone();move|Path((addon,kind,id)):Path<(i64,String,String)>|{let changed=changed.clone();async move{let id=id.trim_end_matches(".json");let alias=if id=="shared-drop"&&changed.load(Ordering::SeqCst){None}else if id.starts_with("shared"){Some(if addon==101&&changed.load(Ordering::SeqCst){"tt456"}else{"tt123"})}else{None};axum::Json(json!({"meta":{"id":id,"type":kind,"name":format!("Fixture {addon}"),"imdb_id":alias}}))}}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     for id in [101, 102, 103] {

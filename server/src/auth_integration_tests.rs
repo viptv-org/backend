@@ -2115,7 +2115,7 @@ async fn kids_metadata_fixture() -> (App, tokio::task::JoinHandle<()>) {
     let service = service
         .route("/catalog/:kind/:catalog/:extra", get(metas))
         .route("/catalog/:kind/:catalog", get(metas));
-    let task = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, service).await.unwrap() });
     {
         let db = a.db.lock().unwrap();
         db.execute("INSERT INTO addons(account_id,name,manifest_url,manifest) VALUES(1,'Fixture',?1,?2)",params![format!("http://{address}/manifest.json"),json!({"id":"fixture","name":"Fixture","resources":["meta","catalog"],"types":["movie","series"],"catalogs":[{"id":"top","type":"movie"},{"id":"top-series","type":"series"},{"id":"search","type":"movie","extra":[{"name":"search","isRequired":true}]}]}).to_string()]).unwrap();

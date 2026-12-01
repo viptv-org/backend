@@ -36,7 +36,7 @@ async fn expired_profile_token_refresh_is_coalesced_sealed_and_preserves_link_re
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let revision: i64 = app
         .db
@@ -130,9 +130,9 @@ async fn cancelled_refresh_caller_still_seals_the_replacement_and_never_replays(
     }}})).route("/search/movie",get(||async{axum::Json(json!([{"title":"Movie","ids":{"simkl":10}}]))}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
-    let pending = tokio::spawn({
+    let pending = crate::test_support::spawn({
         let app = app.clone();
         async move {
             request(
@@ -219,9 +219,9 @@ async fn parent_grant_expiry_during_one_use_refresh_seals_replacement_without_re
     }}})).route("/search/:category",get(||async{axum::Json(json!([{"title":"Movie","ids":{"simkl":10}}]))}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
-    let pending = tokio::spawn({
+    let pending = crate::test_support::spawn({
         let app = app.clone();
         async move {
             request(
@@ -318,9 +318,9 @@ async fn consumed_rotation_survives_temporary_viewing_changes_but_never_link_rep
         }}})).route("/search/movie",get({let reads=reads.clone();move||{let reads=reads.clone();async move{reads.fetch_add(1,Ordering::SeqCst);axum::Json(json!([{"title":"Movie","ids":{"simkl":10}}]))}}}));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
-        let pending = tokio::spawn({
+        let pending = crate::test_support::spawn({
             let app = app.clone();
             async move {
                 request(

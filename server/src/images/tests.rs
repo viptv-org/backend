@@ -18,7 +18,7 @@ async fn prepared_clearlogos_are_public_shared_revalidated_and_not_an_arbitrary_
         }
     }));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
-    let server=tokio::spawn(async move { axum::serve(listener,upstream).await.unwrap(); });
+    let server=crate::test_support::spawn(async move { axum::serve(listener,upstream).await.unwrap(); });
     let app=crate::auth_integration_tests::fixture();app.images.deliver_from(url::Url::parse(&format!("http://{address}/")).unwrap());
     let router=crate::router(app);
     let first=router.clone().oneshot(axum::http::Request::builder().uri("/api/images/clearlogo/v1/tt123.png")
@@ -215,7 +215,7 @@ async fn stable_descriptor_urls_revalidate_and_a_replaced_upstream_image_gets_a_
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let app = crate::auth_integration_tests::fixture();
     app.images
         .deliver_from(url::Url::parse(&format!("http://{address}/")).unwrap());

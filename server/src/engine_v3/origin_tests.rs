@@ -15,7 +15,7 @@ async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
       .route("/caption.srt",get(||async{([(header::CONTENT_TYPE,"application/x-subrip")],"1\n00:00:01,000 --> 00:00:02,000\nOrigin fixture\n")}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     for id in [101, 102] {
@@ -431,7 +431,7 @@ async fn delegated_metadata_proof_covers_the_actual_matching_producer_beyond_unr
     let routes=Router::new().route("/a/:addon/meta/:kind/:id",get(|Path((_,kind,id)):Path<(i64,String,String)>|async move{axum::Json(json!({"meta":{"id":id.trim_end_matches(".json"),"type":kind,"name":"Delegated movie","imdb_id":"tt1234567"}}))}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     for id in 1..=34 {

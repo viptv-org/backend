@@ -479,7 +479,7 @@ async fn setup() -> (App, Peer) {
                 _ => Json(remote(&id)).into_response(),
             }
         }}));
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, routes).await.unwrap();
     });
     (
@@ -521,7 +521,7 @@ async fn addon_torrent_playback_forwards_file_selection_and_rechecks_gateway_aff
     app.addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let addon = tokio::spawn(async move {
+    let addon = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new().route("/stream/movie/:id", axum::routing::get(|| async {
             Json(json!({"streams":[{"infoHash":"1".repeat(40),"fileIdx":2,"name":"Fixture","sources":["tracker:https://tracker.example/announce"]},{"infoHash":"1".repeat(40),"fileIdx":3,"name":"Fixture"}]}))
         }))).await.unwrap();
@@ -1704,7 +1704,7 @@ async fn isolated_backend_gateway_real_media_lifecycle() {
         .await
         .unwrap();
     let source_address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(

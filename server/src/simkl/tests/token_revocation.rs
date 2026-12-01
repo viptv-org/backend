@@ -63,11 +63,11 @@ async fn unlink_during_refresh_does_not_restore_sealed_credentials() {
         "http://{}",
         listener.local_addr().unwrap()
     )));
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let request_app = scoped(&app);
     let credential = store::credential(&request_app, 1, Capability::Search).unwrap();
     let pending =
-        tokio::spawn(
+        crate::test_support::spawn(
             async move { crate::simkl::tokens::access(&request_app, 1, &credential).await },
         );
     tokio::time::timeout(Duration::from_secs(3), entered.notified())
