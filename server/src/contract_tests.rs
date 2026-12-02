@@ -889,7 +889,7 @@ async fn next_api_reads_metadata_envelope_then_discovers_actual_iptv_episode() {
     indexed_series(&app);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener,Router::new().fallback(||async {axum::Json(json!({"meta":{"id":"canonical","type":"series","videos":[{"id":"opaque-before","season":2,"episode":3,"released":"2020-01-01T00:00:00Z"},{"id":"opaque-next","season":2,"episode":4,"released":"2020-01-01T00:00:00Z"}]}}))})).await.unwrap();
     });
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(99,'Fixture',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"metadata","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
@@ -927,7 +927,7 @@ async fn next_queue_preserves_resume_only_in_final_seconds() {
     let app = app(Connection::open_in_memory().unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         let routes = Router::new().route(
             "/meta/series/show.json",
             axum::routing::get(|| async {

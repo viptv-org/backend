@@ -32,7 +32,7 @@ async fn external_caption_attach_requires_exact_media_scope_and_an_advertised_ga
             assert!(!headers.contains_key("authorization"));assert!(!headers.contains_key("cookie"));fetched.fetch_add(1,Ordering::SeqCst);
             ([("content-type","application/x-subrip; charset=windows-1252")],b"1\n00:00:01,000 --> 00:00:03,000\nCaf\xe9\n".to_vec())
         }}));
-    let addon = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let addon = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(2,'Caption addon',?1,?2,1)",crate::params![format!("http://{address}/manifest.json"),json!({"id":"caption","name":"Caption addon","version":"1","resources":["subtitles"],"types":["movie"]}).to_string()]).unwrap();
     crate::test_support::encrypt_fixture_sources(&app);
     peer.mode.store(10, Ordering::SeqCst);

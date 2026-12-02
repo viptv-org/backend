@@ -46,7 +46,7 @@ async fn stack() -> (
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     for (id, name, catalog) in [

@@ -8,7 +8,7 @@ async fn stremio_detail_limits_reuse_metadata_and_preserve_defaults_and_terminal
     let router=Router::new().route("/meta/series/large-parent.json",get(move||{let videos=videos.clone();let counter=counter.clone();async move{counter.fetch_add(1,Ordering::SeqCst);axum::Json(json!({"meta":{"id":"large-parent","type":"series","name":"Synthetic large title","videos":videos}}))}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     app.db.lock().unwrap().execute("INSERT INTO addons(name,manifest_url,manifest,account_id) VALUES('Metadata',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"fixture","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();

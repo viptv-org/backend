@@ -17,7 +17,7 @@ async fn profile_switch_while_metadata_is_queued_prevents_upstream_request() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let entry = Arc::new(tokio::sync::Mutex::new(None));
     app.simkl
@@ -27,7 +27,7 @@ async fn profile_switch_while_metadata_is_queued_prevents_upstream_request() {
         .insert("/movies/10?extended=full".into(), entry.clone());
     let guard = entry.lock().await;
     let request_app = app.clone();
-    let pending = tokio::spawn(async move {
+    let pending = crate::test_support::spawn(async move {
         request(
             &request_app,
             "member-token-1",
@@ -91,10 +91,10 @@ async fn profile_switch_during_metadata_prevents_watched_write() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let request_app = app.clone();
-    let pending = tokio::spawn(async move {
+    let pending = crate::test_support::spawn(async move {
         request(
             &request_app,
             "member-token-1",

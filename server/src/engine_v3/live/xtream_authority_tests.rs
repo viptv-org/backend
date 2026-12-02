@@ -7,7 +7,7 @@ async fn private_xtream_cached_guide_revalidates_revision_after_waiting_for_dire
     let gate = app.live_fetch_gates.connection(&connection).unwrap();
     let held = gate.lock().await;
     let reader = app.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         request(
             &reader,
             "member-token-1",
@@ -53,7 +53,7 @@ async fn private_xtream_server_egress_rejects_loopback_before_sending_credential
             StatusCode::OK
         }
     });
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     crate::test_support::send_port_probe(address).await;
     let app = crate::auth_integration_tests::fixture();
     let(status,_)=request(&app,"member-token-1","PUT","/api/profiles/1/source-integrations",json!({"revision":0,"plugin_id":"xtream","configuration":{"server_url":format!("http://{address}"),"username":"private-user","password":"private-secret"}})).await;

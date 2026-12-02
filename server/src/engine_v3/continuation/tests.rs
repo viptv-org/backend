@@ -126,7 +126,7 @@ async fn generic_next_uses_one_large_provider_document_opaque_ids_and_never_adds
     let routes=Router::new().route("/meta/series/opaque-parent.json",axum::routing::get(move||{let count=count.clone();let videos=videos.clone();async move{count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);axum::Json(json!({"meta":{"id":"opaque-parent","type":"series","name":"Actual provider series","videos":videos}}))}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'Metadata',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"metadata","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
     crate::test_support::encrypt_fixture_sources(&app);
     let body = json!({"identity":identity("opaque-child-1238",true),"parent_identity":identity("opaque-parent",false)});

@@ -105,7 +105,7 @@ async fn catalog_cache_and_protocol_without_skip() {
             .route("/catalog/movie/top.json", get(move || { let counter = counter.clone(); async move { counter.fetch_add(1, Ordering::SeqCst); axum::Json(json!({"metas":[{"id":"tt42","type":"movie","name":"Cached"}]})) } }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let addons = test_addons();
     let saved = install(&addons, &format!("http://{address}/manifest.json"))
         .await
@@ -160,7 +160,7 @@ async fn without_a_vault_redirects_to_private_addresses_are_rejected() {
     addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new()
@@ -274,7 +274,7 @@ async fn concurrent_fetches_share_upstream_and_recover_after_cancellation() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/slow", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let addons = test_addons();
     let responses = futures::future::join_all((0..16).map(|_| addons.fetch(&url, 300))).await;
     assert!(responses
@@ -284,7 +284,7 @@ async fn concurrent_fetches_share_upstream_and_recover_after_cancellation() {
     addons.cache.lock().unwrap().clear();
     let owner = addons.clone();
     let pending_url = url.clone();
-    let pending = tokio::spawn(async move { owner.fetch(&pending_url, 300).await });
+    let pending = crate::test_support::spawn(async move { owner.fetch(&pending_url, 300).await });
     tokio::time::timeout(Duration::from_secs(2), async {
         while hits.load(Ordering::SeqCst) < 2 {
             tokio::task::yield_now().await;
@@ -324,7 +324,7 @@ async fn complete_episode_art_does_not_wait_for_slow_secondary_metadata() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let addons = test_addons();
     let manifest = json!({"resources": ["meta"], "types": ["series"]});
     insert(
@@ -383,7 +383,7 @@ async fn assembled_meta_is_cached_so_a_slow_alternate_is_probed_once() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let addons = test_addons();
     let manifest = json!({"resources": ["meta"], "types": ["series"]});
     insert(
@@ -530,7 +530,7 @@ async fn ordered_catalogs_raw_pagination_search_constraints_and_meta() {
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     crate::test_support::send_port_probe(address).await;
     let addons = test_addons();
     let manifest = json!({"resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"custom","type":"movie","extra":[{"name":"skip"},{"name":"search"}]},{"id":"other","type":"movie","extraSupported":["search"]}]});
@@ -890,7 +890,7 @@ async fn discover_fan_out_returns_within_deadline_without_the_slow_addon() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     crate::test_support::send_port_probe(host).await;
     let addons = test_addons();
     let manifest = json!({"resources":["catalog"],"types":["movie"],"catalogs":[{"id":"top","type":"movie","extra":[{"name":"search"}]}]});
@@ -940,7 +940,7 @@ async fn meta_fan_out_falls_back_to_fast_addon_within_deadline() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     crate::test_support::send_port_probe(host).await;
     let addons = test_addons();
     let manifest = json!({"resources":["meta"],"types":["movie"],"idPrefixes":["tt"]});
@@ -985,7 +985,7 @@ async fn discover_reports_failed_addons_alongside_partial_results() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     crate::test_support::send_port_probe(host).await;
     let addons = test_addons();
     let manifest = |name: &str| {
@@ -1032,7 +1032,7 @@ async fn meta_reports_failed_addons_alongside_the_winning_result() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     crate::test_support::send_port_probe(host).await;
     let addons = test_addons();
     let manifest = |name: &str| {

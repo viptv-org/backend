@@ -169,7 +169,7 @@ async fn upstream_metadata_authorization_failure_does_not_expire_viptv_session()
     initial.abort();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             axum::Router::new().fallback(|| async { StatusCode::UNAUTHORIZED }),
@@ -206,7 +206,7 @@ async fn oauth_required_metadata_uses_profile_link_without_populating_public_cac
     initial.abort();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         let routes = axum::Router::new()
             .route(
                 "/movies/10",
@@ -291,7 +291,7 @@ async fn all_search_keeps_anime_subtype_and_ranks_naruto_above_unrelated_movie_o
  .route("/search/movie",get(||async{axum::Json(json!([{ "title":"Naruto OVA 12","endpoint_type":"movies","ids":{"simkl_id":1}},{"title":"Naruto","endpoint_type":"movies","ids":{"simkl_id":2},"ratings":{"imdb":{"rating":4,"votes":3}}}]))}))
  .route("/search/tv",get(||async{axum::Json(json!([{ "title":"Naruto Abridged","endpoint_type":"tv","ids":{"simkl_id":3}}]))}))
  .route("/search/anime",get(||async{axum::Json(json!([{ "title":"Naruto","endpoint_type":"anime","type":"tv","ids":{"simkl_id":4},"ratings":{"imdb":{"rating":8.4,"votes":150000}}},{"title":"Naruto movie","endpoint_type":"anime","type":"movie","ids":{"simkl_id":5}}]))}));
- let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
+ let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();let task=crate::test_support::spawn(async move{axum::serve(listener,router).await.unwrap()});
  app.simkl=Arc::new(Service::fixture(&format!("http://{address}")));
  link(&app).await;
  let (status,body)=request(&app,"member-token-1","GET","/api/discover?type=all&search=Naruto",json!({})).await;
@@ -306,7 +306,7 @@ async fn an_unknown_simkl_title_is_a_json_not_found_rather_than_an_upstream_gate
  .route("/movies/1",get(||async{(StatusCode::NOT_FOUND,axum::Json(json!({"error":"id_not_found"})))}))
  .route("/tv/2",get(||async{(StatusCode::NOT_FOUND,axum::Json(json!({"error":"not_found"})))}))
  .route("/movies/3",get(||async{axum::Json(json!({"error":"id_not_found"}))}));
- let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
+ let task=crate::test_support::spawn(async move{axum::serve(listener,router).await.unwrap()});
  let mut app=fixture();app.simkl=Arc::new(Service::fixture(&format!("http://{address}")));
  for path in ["/api/meta/movie/simkl:movie:1","/api/meta/series/simkl:tv:2","/api/meta/movie/simkl:movie:3"]{
   let (status,body)=request(&app,"member-token-1","GET",path,json!({})).await;

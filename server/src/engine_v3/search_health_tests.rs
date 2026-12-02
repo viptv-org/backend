@@ -30,7 +30,7 @@ async fn locked_stack() -> (App, tokio::task::JoinHandle<()>) {
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     install_search_addon(&app, address, 301, "Locked 301", "locked");
@@ -61,7 +61,7 @@ async fn flaky_stack() -> (App, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     install_search_addon(&app, address, 302, "Flaky 302", "flaky");

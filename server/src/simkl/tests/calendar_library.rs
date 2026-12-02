@@ -51,7 +51,7 @@ async fn addon(app: &mut App, episodes: Vec<(u32, u32, u64)>) -> Served {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'Metadata',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"metadata","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
     crate::test_support::encrypt_fixture_sources(app);
     Served {
@@ -233,7 +233,7 @@ async fn a_simkl_profile_merges_library_and_public_entries_once() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let mut served = addon(&mut app, vec![(2, 3, shared), (2, 4, t + 3 * DAY)]).await;
@@ -351,7 +351,7 @@ async fn a_merged_request_keeps_library_rows_over_public_on_every_type() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let mut served = addon(&mut app, vec![(2, 3, shared), (2, 4, t + 3 * DAY)]).await;
@@ -424,7 +424,7 @@ async fn raw_addon(app: &mut App, episodes: Vec<(u32, u32, String)>) -> Served {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'Metadata',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"metadata","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
     crate::test_support::encrypt_fixture_sources(app);
     Served {

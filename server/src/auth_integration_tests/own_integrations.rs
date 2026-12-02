@@ -14,7 +14,7 @@ fn member_app() -> App {
 async fn source() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/manifest.json", get(|| async { Json(json!({"id":"fixture","name":"Member source","resources":["stream"],"types":["movie"],"behaviorHints":{"configurable":true}})) }))
             .route("/player_api.php", get(|| async { Json(json!({"user_info":{"auth":1,"status":"Active"}})) })))

@@ -75,7 +75,7 @@ async fn fixture() -> (App, tokio::task::JoinHandle<()>) {
         .route("/meta/:kind/:id", meta)
         .route("/catalog/:kind/:catalog/:extra", metas.clone())
         .route("/catalog/:kind/:catalog", metas);
-    let task = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, service).await.unwrap() });
     {
         let db = a.db.lock().unwrap();
         db.execute("INSERT INTO addons(account_id,name,manifest_url,manifest) VALUES(1,'Fixture',?1,?2)",params![format!("http://{address}/manifest.json"),json!({"id":"fixture","name":"Fixture","resources":["meta","catalog"],"types":["movie","series"],"catalogs":[{"id":"top","type":"movie"},{"id":"top-series","type":"series"}]}).to_string()]).unwrap();
@@ -716,7 +716,7 @@ async fn pageable_fixture() -> (App, tokio::task::JoinHandle<()>, Arc<AtomicUsiz
     let service = Router::new()
         .route("/", any(|| async { "ok" }))
         .route("/catalog/:kind/:catalog/:extra", catalog);
-    let task = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, service).await.unwrap() });
     {
         let db = a.db.lock().unwrap();
         db.execute(

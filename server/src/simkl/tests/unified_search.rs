@@ -32,7 +32,7 @@ async fn stack(
         .route("/addon/:owner/meta/:kind/:id",get(|Path((owner,kind,id)):Path<(String,String,String)>|async move{let id=id.trim_end_matches(".json");axum::Json(json!({"meta":{"id":id,"type":kind,"name":format!("Delegated fixture {owner}"),"recommendations":[{"id":"tt456","type":"movie","name":"Related"}],"videos":[{"id":format!("{id}:1:1"),"season":1,"episode":1,"title":"Pilot","released":"2020-01-01T00:00:00Z"},{"id":format!("{id}:1:2"),"season":1,"episode":2,"title":"Second","released":"2020-01-02T00:00:00Z"}]}}))}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
@@ -673,7 +673,7 @@ async fn a_search_row_timeout_retains_completed_rows() {
 #[tokio::test]
 async fn profile_and_policy_changes_suppress_all_inflight_search_rows() {
     for mutation in ["UPDATE auth_sessions SET profile_id=NULL WHERE id='s1'","INSERT INTO kids_profiles(profile_id,enabled,max_age,revision) VALUES(1,1,12,1)","INSERT INTO engine_profile_configuration(profile_id,account_id,revision,value) VALUES(1,1,1,'{}')"] {
-        let(app,task,started,gate)=stack(1).await;let pending=tokio::spawn({let app=app.clone();async move{request(&app,"member-token-1","GET","/api/search?query=Fixture",json!({})).await}});
+        let(app,task,started,gate)=stack(1).await;let pending=crate::test_support::spawn({let app=app.clone();async move{request(&app,"member-token-1","GET","/api/search?query=Fixture",json!({})).await}});
         tokio::time::timeout(Duration::from_secs(2),started.notified()).await.unwrap();app.db.lock().unwrap().execute(mutation,[]).unwrap();gate.add_permits(4);
         let(status,page)=pending.await.unwrap();assert!(matches!(status,StatusCode::UNAUTHORIZED|StatusCode::CONFLICT|StatusCode::FORBIDDEN),"{status} {page}");assert!(page["rows"].is_null());task.abort();
     }
@@ -1254,7 +1254,7 @@ async fn typed_parent_search_discards_inflight_previews_after_parent_grant_is_re
         )
         .unwrap();
     let request_app = app.clone();
-    let pending = tokio::spawn(async move {
+    let pending = crate::test_support::spawn(async move {
         request(
             &request_app,
             "member-token-1",
@@ -1295,7 +1295,7 @@ async fn typed_parent_approval_refuses_late_metadata_after_parent_authority_is_r
         )
         .unwrap();
     let request_app = app.clone();
-    let pending = tokio::spawn(async move {
+    let pending = crate::test_support::spawn(async move {
         request(&request_app,"member-token-1","POST","/api/profiles/1/approvals",json!({"type":"movie","id":"simkl:movie:19","approved":true,"metadata_provider_id":"simkl"})).await
     });
     started.notified().await;
@@ -1910,7 +1910,7 @@ async fn parent_target_requires_current_grant_and_discards_late_target_policy_ch
         )
         .unwrap();
     let pending_app = app.clone();
-    let pending = tokio::spawn(async move {
+    let pending = crate::test_support::spawn(async move {
         request(&pending_app,"member-token-1","POST","/api/profiles/3/approvals",json!({"type":"movie","id":"simkl:movie:19","approved":true,"metadata_provider_id":"simkl"})).await
     });
     started.notified().await;

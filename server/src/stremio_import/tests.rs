@@ -843,7 +843,7 @@ async fn fixture_with(
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, source).await.unwrap();
     });
     let service = Arc::get_mut(&mut app.stremio_import).unwrap();
@@ -1148,7 +1148,7 @@ async fn no_addon_imdb_bitfields_are_verified_beyond_first_sixteen_without_guess
     let received = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -1221,7 +1221,7 @@ async fn metadata_deadline_keeps_fast_verified_results_and_bounds_inflight() {
     let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
     let active_for_route = active.clone();
     let maximum_for_route = maximum.clone();
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener,Router::new()
             .route("/manifest.json",get(||async {Json(json!({"id":"synthetic.meta","name":"Synthetic","types":["series"],"resources":["meta"]}))}))
             .route("/meta/series/:id",get(move |Path(id):Path<String>| {
@@ -1272,7 +1272,7 @@ async fn addon_host(delay: Duration) -> (String, Arc<AtomicUsize>, tokio::task::
     let active = Arc::new(AtomicUsize::new(0));
     let maximum = Arc::new(AtomicUsize::new(0));
     let peak = maximum.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/:name/manifest.json", get(move |Path(name): Path<String>| {
                 let (active, maximum) = (active.clone(), maximum.clone());
@@ -1351,7 +1351,7 @@ async fn addon_metadata_follows_collection_order_not_selection_order() {
         {"id":"opaque-episode-1","season":1,"episode":1},
         {"id":format!("opaque-episode-{third}"),"season":1,"episode":third.parse::<i64>().unwrap()}]}});
     let (good, bad) = (meta("2"), meta("3"));
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/good/manifest.json", get(|| async { Json(json!({"id":"synthetic.good","name":"Good","types":["series"],"resources":["meta"]})) }))
             .route("/bad/manifest.json", get(|| async { Json(json!({"id":"synthetic.bad","name":"Bad","types":["series"],"resources":["meta"]})) }))
@@ -1402,7 +1402,7 @@ async fn selected_metadata_addon_never_replaces_cinemeta_verification() {
     let calls = addon_meta_calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/meta/series/:id", get(|Path(id): Path<String>| async move {
                 let title = id.trim_end_matches(".json").to_owned();
@@ -1449,7 +1449,7 @@ async fn removing_metadata_addon_removes_only_its_rows_and_restores_same_handle(
     f.app.addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/manifest.json", get(|| async { Json(json!({"id":"synthetic.meta","name":"Verified metadata","types":["movie"],"resources":["meta"]})) }))
             .route("/meta/movie/opaque_movie.json", get(|| async { Json(json!({"meta":{"id":"opaque_movie","type":"movie","name":"Synthetic title"}})) })))
@@ -1728,7 +1728,7 @@ async fn selected_addon_applies_encrypted_only_after_confirmation_and_addon_only
         "http://{}/secret-token/manifest.json",
         listener.local_addr().unwrap()
     );
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new().route("/secret-token/manifest.json",get(||async {
         Json(json!({"id":"synthetic.meta","name":"Verified addon","types":["movie","series"],"resources":["meta"]}))
     }))).await.unwrap();
@@ -2388,7 +2388,7 @@ async fn device_session_reviews_and_registers_selected_addons_into_its_own_profi
     );
     let manifest_calls = Arc::new(AtomicUsize::new(0));
     let served = manifest_calls.clone();
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new().route("/secret-token/manifest.json", get(move || {
             served.fetch_add(1, Ordering::SeqCst);
             async { Json(json!({"id":"synthetic.meta","name":"Verified addon","types":["movie","series"],"resources":["meta"]})) }
@@ -2566,7 +2566,7 @@ async fn imported_history_is_visible_in_v3_continue_and_history_and_dedupes_app_
     f.app.addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let addon = tokio::spawn(async move {
+    let addon = crate::test_support::spawn(async move {
         let meta = get(|Path((kind, id)): Path<(String, String)>| async move {
             let id = id.trim_end_matches(".json").to_owned();
             Json(json!({"meta":{"id":id,"type":kind,"name":"Addon title"}}))
@@ -2773,7 +2773,7 @@ async fn source_redirect_oversize_invalid_and_item_limits_fail_closed() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         Arc::get_mut(&mut app.stremio_import).unwrap().endpoint =
             Some(format!("http://{}", listener.local_addr().unwrap()));
-        let task = tokio::spawn(async move {
+        let task = crate::test_support::spawn(async move {
             axum::serve(listener, source).await.unwrap();
         });
         let (s, r) = request(&app, "member-token-1", "POST", PATH, credentials()).await;
@@ -2881,7 +2881,7 @@ async fn upstream_401_is_422_not_viptv_session_expiry() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     Arc::get_mut(&mut app.stremio_import).unwrap().endpoint =
         Some(format!("http://{}", listener.local_addr().unwrap()));
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, source).await.unwrap();
     });
     let (status, body) = request(&app, "member-token-1", "POST", PATH, credentials()).await;
@@ -3203,7 +3203,7 @@ async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_
     f.app.addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/search/id", get(|RawQuery(q): RawQuery| async move {
                 Json(match q.as_deref() {
@@ -3308,7 +3308,7 @@ async fn counted_remap_fixture(delay: Duration) -> (Fixture, Arc<AtomicUsize>, A
     let down = simkl_down.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = tokio::spawn(async move {
+    let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/search/id", get(move || {
                 simkl.fetch_add(1, Ordering::SeqCst);
@@ -3464,7 +3464,7 @@ async fn selected_addon_manifests_and_metadata_are_reused_across_reviews_of_one_
     };
     let router = route("one", counts[0].clone(), counts[1].clone(), meta.clone())
         .merge(route("two", counts[2].clone(), counts[3].clone(), meta));
-    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let upstream = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap(); });
     *f.addon_response.lock().unwrap() = json!({"addons":[
         {"transportUrl":format!("{base}/one/manifest.json"),"manifest":{"id":"synthetic.one","name":"One","resources":["meta"]}},
         {"transportUrl":format!("{base}/two/manifest.json"),"manifest":{"id":"synthetic.two","name":"Two","resources":["meta"]}}]});
@@ -3842,7 +3842,7 @@ async fn imported_continue_watching_opens_cinemeta_metadata_without_a_simkl_link
     let seen = requested.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let addon = tokio::spawn(async move {
+    let addon = crate::test_support::spawn(async move {
         let meta = get(move |Path(id): Path<String>| {
             let seen = seen.clone();
             async move {
@@ -3916,7 +3916,7 @@ async fn imported_continue_watching_entries_carry_the_addon_origin() {
     f.app.simkl = Arc::new(crate::simkl::Service::fixture("http://127.0.0.1:1"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let addon = tokio::spawn(async move {
+    let addon = crate::test_support::spawn(async move {
         let meta = get(|Path(id): Path<String>| async move {
             axum::Json(json!({"meta":{"id":id.trim_end_matches(".json"),"type":"series",
                 "name":"Mushoku Tensei: Jobless Reincarnation",

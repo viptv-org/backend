@@ -67,7 +67,7 @@ async fn queued_lifecycle_configuration_revision_change_prevents_scrobble_egress
     .await;
     let blocked = app.simkl.tracking.workers.acquire_many(4).await.unwrap();
     let scoped = app.clone();
-    let pending = tokio::spawn(async move {
+    let pending = crate::test_support::spawn(async move {
         request(&scoped,"member-token-1","POST","/api/profiles/1/playback-events",json!({"attempt_id":"queued","sequence":1,"identity":media_identity("simkl:movie:10","movie",None),"event":"start","position_millis":0,"duration_millis":100_000})).await
     });
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -172,7 +172,7 @@ async fn provider_authorization_failure_is_not_a_viptv_session_expiry() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let (status,result)=request(&app,"member-token-1","POST","/api/profiles/1/playback-events",json!({"attempt_id":"expired-provider","sequence":1,"identity":media_identity("simkl:movie:10","movie",None),"event":"start","position_millis":0,"duration_millis":100_000})).await;
     assert_eq!(status, StatusCode::OK);

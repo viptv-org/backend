@@ -21,7 +21,7 @@ async fn real_307_keeps_declared_headers_only_on_the_original_recipient() {
     let url = format!("http://{}/media", target.local_addr().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
     let counted = requests.clone();
-    let recipient = tokio::spawn(async move {
+    let recipient = crate::test_support::spawn(async move {
         axum::serve(
             target,
             Router::new().route(
@@ -53,7 +53,7 @@ async fn real_307_keeps_declared_headers_only_on_the_original_recipient() {
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let initial = format!("http://{}/initial", origin.local_addr().unwrap());
     let final_url = url.clone();
-    let owner = tokio::spawn(async move {
+    let owner = crate::test_support::spawn(async move {
         axum::serve(
             origin,
             Router::new()
@@ -116,7 +116,7 @@ async fn revoked_authority_during_probe_never_returns_a_direct_destination() {
     let resume = Arc::new(tokio::sync::Notify::new());
     let start = entered.clone();
     let finish = resume.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -138,7 +138,7 @@ async fn revoked_authority_during_probe_never_returns_a_direct_destination() {
     });
     let revoked = Arc::new(AtomicBool::new(false));
     let state = revoked.clone();
-    let probe = tokio::spawn(async move {
+    let probe = crate::test_support::spawn(async move {
         inspect(&url, &BTreeMap::new(), true, &|| async {
             if state.load(Ordering::SeqCst) {
                 Err(Error::Code("playback_expired"))
@@ -167,7 +167,7 @@ async fn missing_location_and_redirect_loops_select_gateway_instead_of_unchecked
     let base = format!("http://{}", listener.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new()
@@ -236,7 +236,7 @@ async fn authority_revoked_while_waiting_for_probe_capacity_prevents_dns_or_medi
 async fn the_probe_reports_the_full_size_from_a_range_or_a_plain_answer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new()

@@ -63,7 +63,7 @@ async fn paused_import_scopes_equal_numeric_ids_to_the_explicit_title_category()
             .fallback(move|method:axum::http::Method|{let count=count.clone();async move{if !method.is_safe(){count.fetch_add(1,Ordering::SeqCst);}StatusCode::NOT_FOUND}});
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
         assert_eq!(
             request(
