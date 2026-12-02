@@ -5,16 +5,14 @@ const DURATION: u64 = 1_431_063;
 const HOUR: u64 = 3_600_000;
 
 async fn stack() -> (App, tokio::task::JoinHandle<()>, Vec<Value>) {
-    let videos = (1..=21)
-        .map(|episode| json!({"id":format!("{SERIES}:1:{episode}"),"season":1,"episode":episode,"title":format!("Episode {episode}"),"released":"2020-01-01T00:00:00Z"}))
-        .collect::<Vec<_>>();
     let router = Router::new().route(
-        &format!("/meta/series/{SERIES}.json"),
-        get(move || {
-            let videos = videos.clone();
-            async move {
-                axum::Json(json!({"meta":{"id":SERIES,"type":"series","name":"Event time fixture","videos":videos}}))
-            }
+        "/meta/series/:file",
+        get(|Path(file): Path<String>| async move {
+            let id = file.trim_end_matches(".json").to_owned();
+            let videos = (1..=21)
+                .map(|episode| json!({"id":format!("{id}:1:{episode}"),"season":1,"episode":episode,"title":format!("Episode {episode}"),"released":"2020-01-01T00:00:00Z"}))
+                .collect::<Vec<_>>();
+            axum::Json(json!({"meta":{"id":id,"type":"series","name":"Event time fixture","videos":videos}}))
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -24,13 +22,18 @@ async fn stack() -> (App, tokio::task::JoinHandle<()>, Vec<Value>) {
     app.addons.allow_test_loopback = true;
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(101,'Metadata',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"fixture","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
     crate::test_support::encrypt_fixture_sources(&app);
-    let path = format!("/api/meta/series/{SERIES}?provider_id=stremio&addon_id=101");
-    let (status, detail) = request(&app, "member-token-1", "GET", &path, Value::Null).await;
+    let episodes = series(&app, SERIES).await;
+    (app, task, episodes)
+}
+
+async fn series(app: &App, id: &str) -> Vec<Value> {
+    let path = format!("/api/meta/series/{id}?provider_id=stremio&addon_id=101");
+    let (status, detail) = request(app, "member-token-1", "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     let mut episodes = detail["episodes"].as_array().unwrap().clone();
     episodes.sort_by_key(|card| card["identity"]["episode"]["episode"].as_u64().unwrap());
     assert_eq!(episodes.len(), 21);
-    (app, task, episodes)
+    episodes
 }
 
 fn now() -> u64 {
@@ -163,9 +166,9 @@ async fn missing_or_future_event_times_use_server_time() {
         assert!(updated >= before && updated <= now(), "{updated}");
         assert_eq!(record["updated_at_millis"], updated);
     }
-    let past = now() - HOUR;
-    write(&app, &episodes[2], 400_000, past, false).await;
-    assert_eq!(stored(&app, &episodes[2]).0, past);
+    let slow = now() - 10 * 60_000;
+    write(&app, &episodes[2], 400_000, slow, false).await;
+    assert_eq!(stored(&app, &episodes[2]).0, slow);
     task.abort();
 }
 
@@ -181,5 +184,36 @@ async fn a_genuine_rewatch_of_an_older_episode_shows_that_episode() {
     assert_eq!(number(&entry["record"]), 3, "{entry}");
     assert_eq!(entry["status"], "Resume", "{entry}");
     assert_eq!(entry["record"]["position_millis"], 400_000);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_live_write_from_a_device_a_few_minutes_behind_is_kept() {
+    let (app, task, episodes) = stack().await;
+    let card = &episodes[0];
+    write(&app, card, 400_000, now(), false).await;
+    let before = now();
+    write(&app, card, 500_000, now() - 3 * 60_000, false).await;
+    let (updated, record) = stored(&app, card);
+    assert_eq!(record["position_millis"], 500_000);
+    assert!(updated >= before, "{updated}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn any_activity_in_a_series_moves_it_to_the_front() {
+    let (app, task, episodes) = stack().await;
+    let other = series(&app, "tt0000364").await;
+    let start = now() - 30 * HOUR;
+    write(&app, &episodes[19], DURATION, start, true).await;
+    write(&app, &other[0], DURATION, start + HOUR, true).await;
+    write(&app, &episodes[2], DURATION, start + 2 * HOUR, true).await;
+    let (status, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/continue", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{page}");
+    assert_eq!(entries[0]["record"]["parent_identity"]["id"], SERIES, "{page}");
+    assert_eq!(number(&entries[0]["record"]), 20, "{page}");
+    assert_eq!(entries[1]["record"]["parent_identity"]["id"], "tt0000364", "{page}");
     task.abort();
 }

@@ -40,7 +40,7 @@ fn now() -> u64 {
 }
 fn event_time(reported: u64) -> u64 {
     let now = now();
-    if reported > 0 && reported <= now {
+    if reported > 0 && reported.saturating_add(300_000) < now {
         reported
     } else {
         now
@@ -1046,7 +1046,7 @@ pub(crate) fn continuation_db(
     db: &Connection,
     app: &App,
     profile: i64,
-) -> Result<Vec<(Key, ContinuationEntry)>, ApiError> {
+) -> Result<Vec<(Key, u64, ContinuationEntry)>, ApiError> {
     let mut groups: BTreeMap<Key, Vec<Saved<PlaybackRecord>>> = BTreeMap::new();
     for saved in playback_db(db, app, profile)? {
         let key = parent_key(&saved)?.unwrap_or_else(|| saved.key.clone());
@@ -1058,6 +1058,7 @@ pub(crate) fn continuation_db(
         if hidden.contains(&key) {
             continue;
         }
+        let active = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
         let Some(saved) = series_point(records) else {
             continue;
         };
@@ -1095,6 +1096,7 @@ pub(crate) fn continuation_db(
         }
         entries.push((
             key,
+            active,
             ContinuationEntry {
                 card,
                 record,

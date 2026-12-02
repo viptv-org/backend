@@ -1177,7 +1177,7 @@ async fn continue_watching_reads_hidden_queue_once_across_large_rows() {
     let new_keys: Vec<Key> = continuation_db(&db, &owned, 1)
         .unwrap()
         .into_iter()
-        .map(|(k, _)| k)
+        .map(|(k, _, _)| k)
         .collect();
     let new_reads = table_reads(&db, "engine_scoped_queue_hidden", || {
         continuation_db(&db, &owned, 1).unwrap();

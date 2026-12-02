@@ -236,9 +236,9 @@ pub(crate) fn snapshot(
             Err(_) => unkeyed.push((order, entry)),
         }
     }
-    for (key, mut entry) in super::super::scoped_library::continuation_db(&db, app, profile)? {
+    for (key, active, mut entry) in super::super::scoped_library::continuation_db(&db, app, profile)? {
         attribute(&db, &serving, &mut entry.card)?;
-        keep(&mut merged, key, entry.record.updated_at_millis, entry);
+        keep(&mut merged, key, active, entry);
     }
     entries = merged.into_values().chain(unkeyed).collect();
     for (_, entry) in &mut entries {
