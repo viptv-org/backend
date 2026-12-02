@@ -41,6 +41,10 @@ def prepare(name, revision, paths, stage):
         text = library.read_text()
         if text.count(before) != 1:
             raise SystemExit('Unexpected engine dependency; review the manifest transform')
+        native_outputs = 'crate-type = ["lib", "cdylib", "staticlib"]'
+        if text.count(native_outputs) != 1:
+            raise SystemExit('Unexpected core crate types; review the manifest transform')
+        text = text.replace(native_outputs, 'crate-type = ["rlib"]')
         library.write_text(text.replace(before, 'viptv-engine = { path = "../../../engine" }'))
     return {'revision': revision, 'license': ['GPL-2.0-only'] if name == 'core' else ['GPL-2.0-only', 'Apache-2.0'],
             'archive_sha256': hashlib.sha256(data).hexdigest()}

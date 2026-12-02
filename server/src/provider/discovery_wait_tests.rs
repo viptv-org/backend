@@ -47,7 +47,7 @@ async fn long_poll_wakes_for_partial_results_then_returns_terminal_without_waiti
     let (mut app, job) = setup();
     let entered = wait_entered(&mut app);
     let poller = app.clone();
-    let waiting = tokio::spawn(async move {
+    let waiting = crate::test_support::spawn(async move {
         request(
             &poller,
             "member-token-1",
@@ -135,7 +135,7 @@ async fn long_poll_times_out_safely_and_rechecks_profile_authority_while_waiting
     );
     let entered = wait_entered(&mut app);
     let poller = app.clone();
-    let waiting = tokio::spawn(async move {
+    let waiting = crate::test_support::spawn(async move {
         request(
             &poller,
             "member-token-1",

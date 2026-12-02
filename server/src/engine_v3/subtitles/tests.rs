@@ -34,7 +34,7 @@ async fn subtitle_discovery_hides_urls_content_is_session_scoped_and_configurati
                 )
             }),
         );
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     let manifest = json!({"id":"subs","name":"Subtitles","version":"1","resources":["subtitles"],"types":["movie"]});

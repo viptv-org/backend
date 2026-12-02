@@ -67,7 +67,7 @@ async fn source(rows: Value) -> Source {
         .route("/", get(|| async { StatusCode::OK }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     Source {
         base: format!("http://{address}"),
         reads,
@@ -87,7 +87,7 @@ async fn fribb(body: Value) -> Source {
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     Source {
         base: format!("http://{address}"),
         reads: Arc::new(AtomicUsize::new(0)),
@@ -107,7 +107,7 @@ async fn segments_fake(path: &str, body: Value) -> Source {
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     Source {
         base: format!("http://{address}"),
         reads: Arc::new(AtomicUsize::new(0)),
@@ -292,7 +292,7 @@ async fn an_upstream_failure_reports_no_segments_and_backs_off() {
         .route("/", get(|| async { StatusCode::OK }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let service = Service::fixture(Some(&format!("http://{address}")), None, None, None);
     let target = Target {
         season: None,
@@ -713,7 +713,7 @@ async fn animeskip_source(episodes: Value) -> Source {
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     Source {
         base: format!("http://{address}/graphql"),
         reads,

@@ -60,7 +60,7 @@ async fn gateway_http_and_async_failures_share_only_allowlisted_classifications(
         let routes = Router::new().route("/v1/sessions", axum::routing::post(move || async move {
             (StatusCode::from_u16(status).unwrap(), Json(json!({"error":{"code":code,"message":"https://provider.invalid/private-password"}})))
         }));
-        let task = tokio::spawn(async move {
+        let task = crate::test_support::spawn(async move {
             axum::serve(listener, routes).await.unwrap();
         });
         let failure = client
@@ -98,7 +98,7 @@ async fn gateway_http_and_async_failures_share_only_allowlisted_classifications(
         let routes = Router::new().route("/v1/sessions", axum::routing::post(move || async move {
             (StatusCode::from_u16(status).unwrap(), Json(json!({"error":{"code":"untrusted-private-password","message":"connection limit reached"}})))
         }));
-        let task = tokio::spawn(async move {
+        let task = crate::test_support::spawn(async move {
             axum::serve(listener, routes).await.unwrap();
         });
         assert_eq!(
@@ -235,7 +235,7 @@ async fn setup() -> (App, Peer) {
             }
         }
     })).route("/must-not-follow",axum::routing::get(||async{panic!("redirect must not be followed"); #[allow(unreachable_code)] StatusCode::OK}));
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, routes).await.unwrap();
     });
     (

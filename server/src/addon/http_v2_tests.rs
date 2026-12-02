@@ -13,7 +13,7 @@ fn app() -> App {
 async fn upstream() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener,Router::new().route("/:token/manifest.json",get(||async {axum::Json(json!({"id":"fixture","name":"Fixture addon","resources":["stream"],"types":["movie"],"logo":"https://art.example/icon.png"}))}))).await.unwrap();
     });
     (base, task)
@@ -259,7 +259,7 @@ async fn manifest_download_rechecks_session_before_writing() {
         "http://{}/private-token/manifest.json",
         listener.local_addr().unwrap()
     );
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -279,7 +279,7 @@ async fn manifest_download_rechecks_session_before_writing() {
         .unwrap();
     });
     let calling = app.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         request(
             &calling,
             "member-token-1",
@@ -319,7 +319,7 @@ async fn protected_redirects_allow_public_chains_but_reject_private_targets_and_
     let app = app();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new()
@@ -413,7 +413,7 @@ async fn deleting_an_addon_during_reinstall_cannot_resurrect_it() {
         "http://{}/private-token/manifest.json",
         listener.local_addr().unwrap()
     );
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -446,7 +446,7 @@ async fn deleting_an_addon_during_reinstall_cannot_resurrect_it() {
     let id = first["id"].as_i64().unwrap();
     hold.store(true, Ordering::Release);
     let calling = app.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         request(
             &calling,
             "member-token-1",
@@ -497,7 +497,7 @@ async fn protected_cache_never_reuses_legacy_or_another_accounts_response() {
     let called = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/data", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -532,7 +532,7 @@ async fn stalled_installs_do_not_take_viewing_request_slots() {
     let releasing = release.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new()
@@ -558,7 +558,7 @@ async fn stalled_installs_do_not_take_viewing_request_slots() {
     for token in ["one", "two"] {
         let calling = app.clone();
         let url = format!("{base}/{token}/manifest.json");
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::test_support::spawn(async move {
             request(
                 &calling,
                 "member-token-1",
@@ -625,7 +625,7 @@ async fn save_without_keyring_refuses_before_download_or_write() {
         "http://{}/private-token/manifest.json",
         listener.local_addr().unwrap()
     );
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -645,7 +645,7 @@ async fn save_without_keyring_refuses_before_download_or_write() {
         .unwrap();
     });
     let saving = app.clone();
-    let pending = tokio::spawn(async move {
+    let pending = crate::test_support::spawn(async move {
         request(
             &saving,
             "member-token-1",
@@ -690,7 +690,7 @@ async fn logo_upstream() -> (
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
     let origin = base.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         let router = Router::new()
             .route(
                 "/:token/manifest.json",
@@ -841,7 +841,7 @@ impl RevisionUpstream {
         let counted = hits.clone();
         let served = hits.clone();
         let current = revision.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::test_support::spawn(async move {
             let router = Router::new()
                 .route(
                     "/:token/manifest.json",
@@ -942,7 +942,7 @@ async fn configurable_upstream() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let base = format!("http://{address}");
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         let router = Router::new()
             .route(
                 "/:token/manifest.json",

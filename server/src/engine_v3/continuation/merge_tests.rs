@@ -32,7 +32,7 @@ async fn duplicate_with_runtime(scoped_newer: bool, runtime: Option<u64>) -> Dup
         .route("/tv/episodes/20", axum::routing::get(move || { let episodes=episodes.clone(); async move { axum::Json(episodes) } }));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address=listener.local_addr().unwrap();
-    let task=tokio::spawn(async move { axum::serve(listener,routes).await.unwrap(); });
+    let task=crate::test_support::spawn(async move { axum::serve(listener,routes).await.unwrap(); });
     let mut app=fixture();
     app.simkl=Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
     let origin=serde_json::to_string(card.metadata_origin.as_ref().unwrap()).unwrap();

@@ -969,7 +969,7 @@ async fn v2_discovery_uses_three_owned_providers_not_live_default_or_foreign_sou
     let observed = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new().route("/player_api.php",get(move |axum::extract::Query(q):axum::extract::Query<std::collections::HashMap<String,String>>| {
             observed.lock().unwrap().push(q["username"].clone());
             assert_eq!(q["action"],"get_series_info");
@@ -1088,7 +1088,7 @@ async fn v2_discovery_revocation_during_series_fetch_does_not_publish_or_cache()
     let releasing = release.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(

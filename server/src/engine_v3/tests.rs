@@ -45,7 +45,7 @@ async fn detail_rejects_a_provider_response_for_a_different_title() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     let manifest =
@@ -150,7 +150,7 @@ async fn home_catalog_rows_carry_the_selector_their_catalog_requires() {
         ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     let cinemeta = json!({"id":"cinemeta","name":"Cinemeta","version":"1","resources":["catalog"],"types":["movie","series"],
@@ -229,7 +229,7 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     {

@@ -13,7 +13,7 @@ fn app() -> App {
 async fn upstream() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -442,7 +442,7 @@ async fn connection_validation_rechecks_revoked_account_before_persistence() {
     let releasing = release.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
+    let server = crate::test_support::spawn(async move {
         axum::serve(
             listener,
             Router::new().route(
@@ -462,7 +462,7 @@ async fn connection_validation_rechecks_revoked_account_before_persistence() {
         .unwrap();
     });
     let target = app.clone();
-    let creation = tokio::spawn(async move {
+    let creation = crate::test_support::spawn(async move {
         request(
             &target,
             "member-token-1",

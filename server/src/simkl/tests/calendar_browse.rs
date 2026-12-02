@@ -13,7 +13,7 @@ async fn public_calendar_genres_and_scoped_controls_use_v2_data_without_user_tok
     .route("/discover/trending/movies/genre/science-fiction_month_500.json",get(|headers:axum::http::HeaderMap|async move{assert!(!headers.contains_key(header::AUTHORIZATION));axum::Json(json!([{"title":"Filtered movie","ids":{"simkl_id":10}}]))}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let path = "/api/calendar?type=series&start=2026-10-12&end=2026-10-18";
@@ -205,7 +205,7 @@ async fn all_types_search_aggregates_only_selected_metadata_provider_and_rejects
     }}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     link(&app).await;
@@ -288,9 +288,9 @@ async fn a_cold_calendar_does_not_block_genres_and_identical_fetches_coalesce() 
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let service = Arc::new(Service::fixture(&format!("http://{address}")));
-    let first = tokio::spawn({
+    let first = crate::test_support::spawn({
         let service = service.clone();
         async move {
             service
@@ -302,7 +302,7 @@ async fn a_cold_calendar_does_not_block_genres_and_identical_fetches_coalesce() 
     tokio::time::timeout(Duration::from_secs(2), started.notified())
         .await
         .unwrap();
-    let second = tokio::spawn({
+    let second = crate::test_support::spawn({
         let service = service.clone();
         async move {
             service
@@ -348,7 +348,7 @@ async fn every_type_in_one_request_merges_the_cached_calendars_and_pages_them() 
         .route("/calendar/v2/movie_release.json", doc(&reads, json!({"calendar":[{"simkl_id":40,"date":"2026-10-12T04:00:00Z"}],"metadata":{"40":{"title":"Merged movie","ids":{"simkl_id":40}}}})));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let path = "/api/calendar?type=all&start=2026-10-12&end=2026-10-18";
@@ -409,7 +409,7 @@ async fn a_failing_type_leaves_the_others_in_the_merged_page() {
         .route("/calendar/v2/movie_release.json", get(|| async { axum::Json(json!({"calendar":[{"simkl_id":40,"date":"2026-10-12T04:00:00Z"}],"metadata":{"40":{"title":"Merged movie","ids":{"simkl_id":40}}}})) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let path = "/api/calendar?type=all&start=2026-10-12&end=2026-10-18";
@@ -436,7 +436,7 @@ async fn a_merged_page_fails_only_when_no_type_answers() {
         .route("/calendar/v2/movie_release.json", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let (status, _) = request(

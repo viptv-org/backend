@@ -353,7 +353,7 @@ async fn origin_bearing_simkl_save_and_unsave_keep_verified_import_alias_canonic
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let server = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut app = crate::auth_integration_tests::fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let entries = super::super::watchlists::projection::entries(

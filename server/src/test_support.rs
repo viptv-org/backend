@@ -7,6 +7,17 @@ use rusqlite::Connection;
 use serde_json::Value;
 use tower::ServiceExt;
 
+// Erase each test future before Tokio instantiates the scheduler for it.
+#[track_caller]
+pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let future: futures::future::BoxFuture<'static, F::Output> = Box::pin(future);
+    tokio::spawn(future)
+}
+
 pub(crate) fn vault() -> std::sync::Arc<crate::secret_store::Vault> {
     use base64::Engine;
     std::sync::Arc::new(crate::secret_store::Vault::from_json(
@@ -105,38 +116,40 @@ pub(crate) fn app() -> App {
     app_with_db(Connection::open_in_memory().unwrap())
 }
 
-pub(crate) async fn request(
-    app: &App,
-    token: &str,
-    method: &str,
-    path: &str,
+pub(crate) fn request<'a>(
+    app: &'a App,
+    token: &'a str,
+    method: &'a str,
+    path: &'a str,
     body: Value,
-) -> (StatusCode, Value) {
-    let response = router(app.clone())
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(
-                    if body.is_null()
-                        && (method == "GET" || method == "DELETE" || path.ends_with("/heartbeat"))
-                    {
-                        Body::empty()
-                    } else {
-                        Body::from(body.to_string())
-                    },
-                )
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
+) -> futures::future::BoxFuture<'a, (StatusCode, Value)> {
+    Box::pin(async move {
+        let response = router(app.clone())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(
+                        if body.is_null()
+                            && (method == "GET" || method == "DELETE" || path.ends_with("/heartbeat"))
+                        {
+                            Body::empty()
+                        } else {
+                            Body::from(body.to_string())
+                        },
+                    )
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    })
 }
 
 pub(crate) async fn send_port_probe(address: std::net::SocketAddr) {

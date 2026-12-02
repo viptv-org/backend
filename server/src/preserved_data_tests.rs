@@ -15,7 +15,7 @@ async fn database_waiters_do_not_starve_runtime_after_engine_removal() {
     let mut requests = Vec::new();
     for _ in 0..4 {
         let app = app.clone();
-        requests.push(tokio::spawn(async move {
+        requests.push(crate::test_support::spawn(async move {
             request(&app, "member-token-1", "GET", "/api/profiles", Value::Null)
                 .await
                 .0

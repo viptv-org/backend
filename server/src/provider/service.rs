@@ -126,7 +126,7 @@ impl ProviderService {
         work: impl FnOnce(Self) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let service = self.clone();
-        tokio::task::spawn_blocking(move || work(service))
+        crate::app_state::spawn_blocking(move || work(service))
             .await
             .map_err(|_| "Provider database worker stopped".to_string())?
     }

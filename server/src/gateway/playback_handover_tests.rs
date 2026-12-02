@@ -65,7 +65,7 @@ async fn capacity_gateway(capacity: usize) -> (App, Outputs, tokio::task::JoinHa
                     outputs.events.lock().unwrap().push(format!("delete:{id}"));
                     let teardown = outputs.teardown_delay.load(Ordering::SeqCst) as u64;
                     let live = outputs.live.clone();
-                    tokio::spawn(async move {
+                    crate::test_support::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(teardown)).await;
                         live.lock().unwrap().remove(&id);
                     });
@@ -73,7 +73,7 @@ async fn capacity_gateway(capacity: usize) -> (App, Outputs, tokio::task::JoinHa
                 }
             }))
         .route("/v1/sessions/:id/renew", axum::routing::post(|Path(id): Path<String>| async move { Json(remote(&id)) }));
-    let task = tokio::spawn(async move {
+    let task = crate::test_support::spawn(async move {
         axum::serve(listener, routes).await.unwrap();
     });
     gateway(&app, "first", 0);
@@ -131,7 +131,7 @@ async fn a_seek_reopen_waits_for_its_own_release_before_creating_the_next_output
     let releasing = {
         let app = app.clone();
         let first = first.clone();
-        tokio::spawn(async move { stop(&app, "member-token-1", &first).await })
+        crate::test_support::spawn(async move { stop(&app, "member-token-1", &first).await })
     };
     tokio::time::timeout(Duration::from_secs(3), async {
         while outputs.count("deleting:") == 0 {

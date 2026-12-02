@@ -23,7 +23,7 @@ async fn mapping_fixture() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<S
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     crate::test_support::send_port_probe(address).await;
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
