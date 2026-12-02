@@ -64,7 +64,7 @@ fn removal(card: &Value) -> String {
     )
 }
 async fn progress(app: &App, card: &Value, position: u64) -> Value {
-    let mut record = json!({"identity":card["identity"],"metadata_origin":card["metadata_origin"],"parent_identity":card["parent_identity"],"provider_id":card["provider_id"],"title":"UNTRUSTED presentation","poster":null,"landscape":null,"position_millis":position,"duration_millis":100000,"updated_at_millis":1,"completed_at_millis":1,"times_watched":999,"presentation":card});
+    let mut record = json!({"identity":card["identity"],"metadata_origin":card["metadata_origin"],"parent_identity":card["parent_identity"],"provider_id":card["provider_id"],"title":"UNTRUSTED presentation","poster":null,"landscape":null,"position_millis":position,"duration_millis":100000,"updated_at_millis":0,"completed_at_millis":1,"times_watched":999,"presentation":card});
     if card["metadata_origin"].is_null() {
         record.as_object_mut().unwrap().remove("metadata_origin");
     }

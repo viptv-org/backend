@@ -332,6 +332,8 @@ mod episode_page_tests;
 mod episode_progress;
 #[cfg(test)]
 mod episode_progress_tests;
+#[cfg(test)]
+mod progress_event_time_tests;
 
 #[cfg(test)]
 mod discovery_choice_tests;

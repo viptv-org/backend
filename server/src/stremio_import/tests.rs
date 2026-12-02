@@ -2620,7 +2620,7 @@ async fn imported_history_is_visible_in_v3_continue_and_history_and_dedupes_app_
     let record = json!({"record":{"identity":card["identity"],"metadata_origin":card["metadata_origin"],
         "parent_identity":card["parent_identity"],"provider_id":card["provider_id"],"title":"Addon title",
         "poster":null,"landscape":null,"position_millis":30000,"duration_millis":100000,
-        "updated_at_millis":1,"completed_at_millis":null}});
+        "updated_at_millis":0,"completed_at_millis":null}});
     let (status, saved) = request(&f.app, DEVICE, "PUT", "/api/profiles/1/progress", record).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     let scope: String = f.app.db.lock().unwrap().query_row(

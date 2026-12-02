@@ -1,0 +1,185 @@
+use crate::{auth_integration_tests::fixture, test_support::request, *};
+
+const SERIES: &str = "tt0000363";
+const DURATION: u64 = 1_431_063;
+const HOUR: u64 = 3_600_000;
+
+async fn stack() -> (App, tokio::task::JoinHandle<()>, Vec<Value>) {
+    let videos = (1..=21)
+        .map(|episode| json!({"id":format!("{SERIES}:1:{episode}"),"season":1,"episode":episode,"title":format!("Episode {episode}"),"released":"2020-01-01T00:00:00Z"}))
+        .collect::<Vec<_>>();
+    let router = Router::new().route(
+        &format!("/meta/series/{SERIES}.json"),
+        get(move || {
+            let videos = videos.clone();
+            async move {
+                axum::Json(json!({"meta":{"id":SERIES,"type":"series","name":"Event time fixture","videos":videos}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(101,'Metadata',?1,?2,1)",params![format!("http://{address}/manifest.json"),json!({"id":"fixture","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
+    let path = format!("/api/meta/series/{SERIES}?provider_id=stremio&addon_id=101");
+    let (status, detail) = request(&app, "member-token-1", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let mut episodes = detail["episodes"].as_array().unwrap().clone();
+    episodes.sort_by_key(|card| card["identity"]["episode"]["episode"].as_u64().unwrap());
+    assert_eq!(episodes.len(), 21);
+    (app, task, episodes)
+}
+
+fn now() -> u64 {
+    util::now_millis() as u64
+}
+
+async fn write(app: &App, card: &Value, position: u64, at: u64, ended: bool) {
+    let record = json!({"identity":card["identity"],"metadata_origin":card["metadata_origin"],"parent_identity":card["parent_identity"],"provider_id":card["provider_id"],"title":card["title"],"poster":null,"landscape":null,"position_millis":position,"duration_millis":DURATION,"updated_at_millis":at,"completed_at_millis":null,"presentation":card});
+    let (status, body) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress",
+        json!({"record":record,"parent_identity":card["parent_identity"],"ended":ended})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn stored(app: &App, card: &Value) -> (u64, Value) {
+    let (updated, raw): (u64, String) = app.db.lock().unwrap().query_row(
+        "SELECT updated_at_millis,value FROM engine_scoped_records WHERE profile_id=1 AND record_kind='playback' AND identity_id=?1",
+        [card["identity"]["id"].as_str().unwrap()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    (updated, serde_json::from_str(&raw).unwrap())
+}
+
+async fn continuation(app: &App) -> Value {
+    let (status, page) = request(app, "member-token-1", "GET", "/api/profiles/1/continue", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1, "{page}");
+    page["entries"][0].clone()
+}
+
+async fn next_up(app: &App, anchor: &Value) -> Value {
+    let (status, next) = request(app, "member-token-1", "POST", "/api/profiles/1/continue/next",
+        json!({"identity":anchor["identity"],"parent_identity":anchor["parent_identity"]})).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    next
+}
+
+fn number(value: &Value) -> u64 {
+    value["identity"]["episode"]["episode"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn a_replayed_stale_snapshot_never_reopens_a_finished_episode() {
+    let (app, task, episodes) = stack().await;
+    let start = now() - 30 * HOUR;
+    let e16 = &episodes[15];
+    write(&app, e16, 833_467, start, false).await;
+    write(&app, e16, 1_427_772, start + HOUR, false).await;
+    for (offset, card) in episodes[16..20].iter().enumerate() {
+        write(&app, card, DURATION, start + (offset as u64 + 2) * HOUR, true).await;
+    }
+    let (finished_at, finished) = stored(&app, e16);
+    for _ in 0..31 {
+        write(&app, e16, 833_467, start, false).await;
+    }
+    let (updated, record) = stored(&app, e16);
+    assert_eq!(updated, finished_at);
+    assert_eq!(record, finished);
+    assert_eq!(record["position_millis"], 1_427_772);
+    assert_eq!(record["completed_at_millis"], start + HOUR);
+    let entry = continuation(&app).await;
+    assert_eq!(number(&entry["record"]), 20, "{entry}");
+    assert_eq!(entry["status"], "Pending", "{entry}");
+    let next = next_up(&app, &entry["record"]).await;
+    assert_eq!(next["status"], "Next", "{next}");
+    assert_eq!(number(&next["item"]), 21, "{next}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_older_episode_synced_last_does_not_become_the_series_point() {
+    let (app, task, episodes) = stack().await;
+    let start = now() - 30 * HOUR;
+    for (offset, card) in episodes[16..20].iter().enumerate() {
+        write(&app, card, DURATION, start + (offset as u64 + 1) * HOUR, true).await;
+    }
+    write(&app, &episodes[15], DURATION, start, true).await;
+    assert_eq!(stored(&app, &episodes[15]).0, start);
+    let entry = continuation(&app).await;
+    assert_eq!(number(&entry["record"]), 20, "{entry}");
+    assert_eq!(number(&next_up(&app, &entry["record"]).await["item"]), 21);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_completed_rewatch_of_an_older_episode_keeps_the_furthest_point() {
+    let (app, task, episodes) = stack().await;
+    let start = now() - 30 * HOUR;
+    for (offset, card) in episodes[16..20].iter().enumerate() {
+        write(&app, card, DURATION, start + offset as u64 * HOUR, true).await;
+    }
+    write(&app, &episodes[2], DURATION, 0, true).await;
+    let entry = continuation(&app).await;
+    assert_eq!(number(&entry["record"]), 20, "{entry}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_stale_write_never_lowers_progress_or_clears_completion() {
+    let (app, task, episodes) = stack().await;
+    let start = now() - 30 * HOUR;
+    let card = &episodes[4];
+    write(&app, card, DURATION, start + HOUR, true).await;
+    let (updated, finished) = stored(&app, card);
+    write(&app, card, 10_000, start, false).await;
+    write(&app, card, DURATION, start, true).await;
+    assert_eq!(stored(&app, card), (updated, finished));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_late_completion_still_marks_an_unfinished_record_completed() {
+    let (app, task, episodes) = stack().await;
+    let start = now() - 30 * HOUR;
+    let card = &episodes[4];
+    write(&app, card, 400_000, start + HOUR, false).await;
+    write(&app, card, DURATION, start, true).await;
+    let (updated, record) = stored(&app, card);
+    assert_eq!(updated, start + HOUR);
+    assert_eq!(record["position_millis"], 400_000);
+    assert_eq!(record["completed_at_millis"], start);
+    assert_eq!(record["times_watched"], 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn missing_or_future_event_times_use_server_time() {
+    let (app, task, episodes) = stack().await;
+    for (card, at) in [(&episodes[0], 0), (&episodes[1], now() + 24 * HOUR)] {
+        let before = now();
+        write(&app, card, 400_000, at, false).await;
+        let (updated, record) = stored(&app, card);
+        assert!(updated >= before && updated <= now(), "{updated}");
+        assert_eq!(record["updated_at_millis"], updated);
+    }
+    let past = now() - HOUR;
+    write(&app, &episodes[2], 400_000, past, false).await;
+    assert_eq!(stored(&app, &episodes[2]).0, past);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_genuine_rewatch_of_an_older_episode_shows_that_episode() {
+    let (app, task, episodes) = stack().await;
+    let start = now() - 30 * HOUR;
+    for (offset, card) in episodes[..20].iter().enumerate() {
+        write(&app, card, DURATION, start + offset as u64 * 60_000, true).await;
+    }
+    write(&app, &episodes[2], 400_000, 0, false).await;
+    let entry = continuation(&app).await;
+    assert_eq!(number(&entry["record"]), 3, "{entry}");
+    assert_eq!(entry["status"], "Resume", "{entry}");
+    assert_eq!(entry["record"]["position_millis"], 400_000);
+    task.abort();
+}

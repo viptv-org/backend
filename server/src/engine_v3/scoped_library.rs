@@ -38,6 +38,14 @@ fn decode<T: serde::de::DeserializeOwned>(v: &str) -> Result<T, ApiError> {
 fn now() -> u64 {
     util::now_millis().max(0) as u64
 }
+fn event_time(reported: u64) -> u64 {
+    let now = now();
+    if reported > 0 && reported <= now {
+        reported
+    } else {
+        now
+    }
+}
 pub(crate) fn raw_key(card: &Card) -> Result<Key, ApiError> {
     Ok(Key(
         if shared_identity(&card.identity)
@@ -402,9 +410,10 @@ fn store<T: serde::Serialize>(
     card: &Card,
     value: &T,
     added: Option<u64>,
+    updated: u64,
     verified: bool,
 ) -> Result<(), ApiError> {
-    db.execute("INSERT INTO engine_scoped_records VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(profile_id,record_kind,identity_scope,kind,identity_id) DO UPDATE SET lookup_origin=excluded.lookup_origin,lookup_id=excluded.lookup_id,lookup_identity=excluded.lookup_identity,value=excluded.value,updated_at_millis=excluded.updated_at_millis,verified=excluded.verified",params![profile,kind,key.0,key.1,key.2,card.metadata_origin.as_ref().ok_or_else(invalid)?.key().map_err(|_|invalid())?,card.identity.id,encode(&card.identity)?,encode(value)?,added,now(),verified]).map_err(db_error)?;
+    db.execute("INSERT INTO engine_scoped_records VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(profile_id,record_kind,identity_scope,kind,identity_id) DO UPDATE SET lookup_origin=excluded.lookup_origin,lookup_id=excluded.lookup_id,lookup_identity=excluded.lookup_identity,value=excluded.value,updated_at_millis=excluded.updated_at_millis,verified=excluded.verified",params![profile,kind,key.0,key.1,key.2,card.metadata_origin.as_ref().ok_or_else(invalid)?.key().map_err(|_|invalid())?,card.identity.id,encode(&card.identity)?,encode(value)?,added,updated,verified]).map_err(db_error)?;
     if verified {
         remember(db, profile, key, card)?
     }
@@ -488,6 +497,7 @@ pub(crate) fn save_db(
         &c,
         &c,
         added,
+        now(),
         verified || old.is_some_and(|o| o.verified),
     )
 }
@@ -584,9 +594,15 @@ pub(crate) fn record_db(
     } else {
         None
     };
+    let at = event_time(record.updated_at_millis);
+    if let Some(prior) = prior.as_ref().filter(|prior| at < prior.updated) {
+        if ended && prior.value.completed_at_millis.is_none() {
+            db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1,'$.times_watched',CASE WHEN json_type(value,'$.times_watched')='integer' THEN json_extract(value,'$.times_watched')+1 ELSE json_extract(value,'$.times_watched') END) WHERE profile_id=?2 AND record_kind='playback' AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![at,profile,prior.key.0,prior.key.1,prior.key.2]).map_err(db_error)?;
+        }
+        return Ok(());
+    }
     let completed =
         ended || (duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(95));
-    let at = now();
     let mut c = clean(card.clone());
     if !verified {
         if let Some(old) = &old {
@@ -649,6 +665,7 @@ pub(crate) fn record_db(
         &c,
         &stored,
         None,
+        at,
         verified || old.is_some_and(|o| o.verified),
     )
 }
@@ -1030,22 +1047,20 @@ pub(crate) fn continuation_db(
     app: &App,
     profile: i64,
 ) -> Result<Vec<(Key, ContinuationEntry)>, ApiError> {
-    let mut groups: BTreeMap<Key, Saved<PlaybackRecord>> = BTreeMap::new();
+    let mut groups: BTreeMap<Key, Vec<Saved<PlaybackRecord>>> = BTreeMap::new();
     for saved in playback_db(db, app, profile)? {
         let key = parent_key(&saved)?.unwrap_or_else(|| saved.key.clone());
-        if groups
-            .get(&key)
-            .is_none_or(|old| old.updated < saved.updated)
-        {
-            groups.insert(key, saved);
-        }
+        groups.entry(key).or_default().push(saved);
     }
     let hidden = hidden_keys(db, profile)?;
     let mut entries = Vec::new();
-    for (key, saved) in groups {
+    for (key, records) in groups {
         if hidden.contains(&key) {
             continue;
         }
+        let Some(saved) = series_point(records) else {
+            continue;
+        };
         let record = saved.value;
         let mut card = record.card();
         let mut status = if record.can_resume() {
@@ -1090,6 +1105,19 @@ pub(crate) fn continuation_db(
         ));
     }
     Ok(entries)
+}
+
+fn series_point(records: Vec<Saved<PlaybackRecord>>) -> Option<Saved<PlaybackRecord>> {
+    let newest = records.iter().max_by_key(|saved| saved.updated)?;
+    let order = (!newest.value.can_resume())
+        .then(|| newest.value.identity.episode.as_ref().map(|e| e.order.clone()))
+        .flatten();
+    records.into_iter().max_by_key(|saved| {
+        let episode = order.as_ref().and_then(|order| {
+            saved.value.identity.episode.as_ref().filter(|e| &e.order == order)
+        });
+        (episode.map(|e| (e.season_number(), e.episode)), saved.updated)
+    })
 }
 
 #[cfg(test)]
