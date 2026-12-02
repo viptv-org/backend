@@ -966,6 +966,28 @@ async fn heartbeat_buffering_stats_reach_the_lease_log_and_stay_optional() {
         assert!(!line.contains("rebuffer_count"), "{line}");
     }
 
+    let (status, response, line) = heartbeat(json!({"buffering": {
+        "subtitle_renderer": "media3_fallback",
+        "subtitle_failure": "UnsatisfiedLinkError"
+    }}))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(
+        line.contains("subtitle_renderer=\"media3_fallback\" subtitle_failure=\"UnsatisfiedLinkError\""),
+        "{line}"
+    );
+
+    let (status, response, line) = heartbeat(json!({"buffering": {
+        "subtitle_renderer": "https://host/libass",
+        "subtitle_failure": "/sdcard/Some.Movie.ass"
+    }}))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(line.contains("Playback lease state"), "{line}");
+    for secret in ["subtitle_renderer", "subtitle_failure", "Some.Movie", "https://"] {
+        assert!(!line.contains(secret), "leaked {secret} in {line}");
+    }
+
     let oversized = json!({"buffering": {"video_decoder": "x".repeat(4096)}});
     let (status, response, _) = heartbeat(oversized).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

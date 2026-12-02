@@ -12,6 +12,8 @@ pub(super) struct BufferingStats {
     pub video_decoder: Option<String>,
     pub audio_decoder: Option<String>,
     pub dropped_frames: Option<u64>,
+    pub subtitle_renderer: Option<&'static str>,
+    pub subtitle_failure: Option<String>,
 }
 
 impl BufferingStats {
@@ -24,6 +26,8 @@ impl BufferingStats {
         video_decoder: None,
         audio_decoder: None,
         dropped_frames: None,
+        subtitle_renderer: None,
+        subtitle_failure: None,
     };
 }
 
@@ -66,6 +70,8 @@ impl From<&Map<String, Value>> for BufferingStats {
             video_decoder: decoder(stats.get("video_decoder")),
             audio_decoder: decoder(stats.get("audio_decoder")),
             dropped_frames: count("dropped_frames", 10_000_000),
+            subtitle_renderer: subtitle_renderer(stats.get("subtitle_renderer")),
+            subtitle_failure: exception_class(stats.get("subtitle_failure")),
         }
     }
 }
@@ -75,15 +81,29 @@ const MEDIA_EXTENSIONS: [&str; 12] = [
 ];
 
 fn decoder(value: Option<&Value>) -> Option<String> {
+    safe_name(value, |b| matches!(b, b'.' | b'_' | b'-' | b' '))
+}
+
+fn exception_class(value: Option<&Value>) -> Option<String> {
+    safe_name(value, |b| matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn safe_name(value: Option<&Value>, punctuation: impl Fn(u8) -> bool) -> Option<String> {
     let name = value?.as_str()?.trim();
     let lower = name.to_ascii_lowercase();
     let allowed = !name.is_empty()
         && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b' '))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || punctuation(b))
         && !MEDIA_EXTENSIONS.iter().any(|ext| lower.ends_with(ext));
     allowed.then(|| name.to_owned())
+}
+
+fn subtitle_renderer(value: Option<&Value>) -> Option<&'static str> {
+    match value?.as_str()? {
+        "libass" => Some("libass"),
+        "media3_fallback" => Some("media3_fallback"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +129,8 @@ mod tests {
             "video_decoder": "c2.android.hevc.decoder",
             "audio_decoder": "OMX.google.aac.decoder",
             "dropped_frames": 3,
+            "subtitle_renderer": "media3_fallback",
+            "subtitle_failure": "UnsatisfiedLinkError",
             "future_field": "kept out"
         }));
         assert_eq!(
@@ -122,8 +144,11 @@ mod tests {
                 video_decoder: Some("c2.android.hevc.decoder".into()),
                 audio_decoder: Some("OMX.google.aac.decoder".into()),
                 dropped_frames: Some(3),
+                subtitle_renderer: Some("media3_fallback"),
+                subtitle_failure: Some("UnsatisfiedLinkError".into()),
             }
         );
+        assert_eq!(stats(json!({"subtitle_renderer": "libass"})).subtitle_renderer, Some("libass"));
     }
 
     #[test]
@@ -136,12 +161,22 @@ mod tests {
             "source_bitrate_kbps": 2_000_000,
             "video_decoder": "https://host/movie",
             "audio_decoder": "Some.Movie.2024.1080p.mkv",
-            "dropped_frames": null
+            "dropped_frames": null,
+            "subtitle_renderer": "LIBASS",
+            "subtitle_failure": "https://host/Some.Movie.ass"
         }));
         assert_eq!(parsed, BufferingStats::default());
         for name in ["", "a/b", "user:pass@host", "x".repeat(65).as_str(), "trailer.MP4"] {
             assert_eq!(decoder(Some(&json!(name))), None, "{name}");
+            assert_eq!(exception_class(Some(&json!(name))), None, "{name}");
         }
+        for renderer in ["", "ass", "media3", "libass ", "https://host/libass"] {
+            assert_eq!(subtitle_renderer(Some(&json!(renderer))), None, "{renderer}");
+        }
+        for failure in ["Unsatisfied LinkError", "java.io.IOException: /sdcard/sub.ass", "Error@1"] {
+            assert_eq!(exception_class(Some(&json!(failure))), None, "{failure}");
+        }
+        assert_eq!(subtitle_renderer(Some(&json!(1))), None);
     }
 
     #[test]
