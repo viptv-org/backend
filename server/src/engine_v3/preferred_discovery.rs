@@ -153,6 +153,7 @@ pub(crate) async fn attempt(
     app: &App,
     job: &Arc<Job>,
     value: &Value,
+    lookup_id: &str,
     sdk: &[SdkSource],
     addons: &mut Vec<(i64, String, Value)>,
     context: Context,
@@ -295,7 +296,7 @@ pub(crate) async fn attempt(
                     .streams(
                         &url,
                         &value["type"].as_str().unwrap_or("movie"),
-                        value["id"].as_str().unwrap_or(""),
+                        lookup_id,
                     )
                     .await;
                 if !valid_attempt() || begun.elapsed() >= budget {
@@ -470,6 +471,7 @@ mod tests {
             &app,
             &job,
             &json!({"type":"movie","id":"tt123"}),
+            "tt123",
             &[],
             &mut addons,
             context(),
@@ -497,6 +499,7 @@ mod tests {
                 &app,
                 &job,
                 &json!({"type":"movie","id":"tt123"}),
+                "tt123",
                 &[],
                 &mut addons,
                 context(),
@@ -528,6 +531,7 @@ mod tests {
                 &app,
                 &job,
                 &json!({"type":"movie","id":"tt123"}),
+                "tt123",
                 &[],
                 &mut addons,
                 context(),
@@ -549,6 +553,7 @@ mod tests {
             &app,
             &job,
             &json!({"type":"movie","id":"tt123"}),
+            "tt123",
             &[],
             &mut addons,
             context(),
