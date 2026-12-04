@@ -132,6 +132,79 @@ async fn sources_and_subtitles_use_cached_authoritative_ids_and_preserve_canonic
 }
 
 #[tokio::test]
+async fn preferred_addon_discovery_uses_resolved_simkl_source_id() {
+    let (app, task, paths) = mapping_fixture().await;
+    let addon_id: i64 = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT id FROM addons WHERE name='Mapped addon'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for (kind, id, title_id, expected) in [
+        ("movie", "simkl:movie:10", "simkl:movie:10", "tt1234567"),
+        ("series", "simkl:tv:20:2:4", "simkl:tv:20", "tt7654321:2:4"),
+    ] {
+        let (status, _) = request(
+            &app,
+            "member-token-1",
+            "GET",
+            &format!("/api/meta/{kind}/{title_id}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let provider_id = format!("addon:{addon_id}");
+        let body = json!({
+            "type": kind,
+            "id": id,
+            "remembered_source": {"provider_id": provider_id, "provider_name": "Mapped addon", "audio_languages": ["eng"]},
+            "cross_title_source": {"provider_id": provider_id, "provider_name": "Mapped addon", "audio_languages": ["eng"]},
+            "device_max_height": 1080
+        });
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/streams", body).await;
+        assert_eq!(status, StatusCode::OK, "{start}");
+        let job_id = start["id"].as_str().unwrap();
+        let finished = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (_, poll) = request(
+                    &app,
+                    "member-token-1",
+                    "GET",
+                    &format!("/api/streams/{job_id}"),
+                    json!({}),
+                )
+                .await;
+                if poll["done"] == true {
+                    break poll;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let event = finished["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["source"] == format!("addon:{addon_id}"))
+            .unwrap_or_else(|| panic!("preferred add-on event missing: {finished}"));
+        assert_eq!(event["streams"].as_array().unwrap().len(), 1, "{finished}");
+        assert!(paths
+            .lock()
+            .unwrap()
+            .contains(&format!("/addon/stream/{kind}/{expected}.json")));
+    }
+    assert!(!paths
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path.contains("simkl:")));
+    task.abort();
+}
+
+#[tokio::test]
 async fn unresolved_or_mismatched_episode_mapping_returns_explicit_unavailable_without_addon_request(
 ) {
     let (app, task, paths) = mapping_fixture().await;
