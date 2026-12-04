@@ -283,20 +283,24 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
     }
     let headers = req.headers().clone();
     let method = req.method().clone();
+    let operation = crate::gateway::diagnostics::operation(method.as_str(), req.uri().path());
+    let activity_app = app.clone();
     let result = tokio::task::spawn_blocking(move || {
         let from_cookie = bearer(&headers).is_none();
         let t = bearer(&headers)
             .or_else(|| cookie(&headers, "viptv_session"))
             .ok_or_else(unauthorized)?;
         let db = app.db.lock().map_err(|_| unauthorized())?;
-        let row=db.query_row("SELECT a.id,a.role,s.profile_id,s.csrf_hash,s.kind,s.id,s.origin FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.access_hash=?1 AND s.access_expires>?2 AND a.disabled=0",params![hash(t),now()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?))).optional().map_err(crate::db_error)?.ok_or_else(unauthorized)?;
+        let row=db.query_row("SELECT a.id,a.role,s.profile_id,s.csrf_hash,s.kind,s.id,s.origin,s.device_name,v.client,v.last_request FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id LEFT JOIN auth_session_activity v ON v.session_id=s.id WHERE s.access_hash=?1 AND s.access_expires>?2 AND a.disabled=0",params![hash(t),now()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,String>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<i64>>(9)?))).optional().map_err(crate::db_error)?.ok_or_else(unauthorized)?;
         if from_cookie && row.4 != "browser" {
             return Err(unauthorized());
         }
         if from_cookie && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
             csrf_for_session(&db, &headers, &row.5, &row.3)?;
         }
-        Ok(Principal::Account {
+        super::session_activity::request_seen(&db, &row.5, crate::gateway::diagnostics::client(&headers), row.8.as_deref(), row.9);
+        let device = (row.5.clone(), row.7.clone());
+        let principal = Principal::Account {
             account_id: row.0,
             // Only /auth/device/login records a native origin; a device session without one stays a TV.
             role: if row.4 == "device" && row.6.as_deref() != Some("native") {
@@ -306,12 +310,18 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
             },
             profile_id: row.2,
             session_id:Some(row.5),
-        })
+        };
+        Ok((principal, device))
     }).await.unwrap_or_else(|_|Err(unauthorized()));
     match result {
-        Ok(p) => {
+        Ok((p, (session_id, device_name))) => {
+            crate::gateway::diagnostics::device(&session_id, &device_name);
             req.extensions_mut().insert(p);
-            next.run(req).await
+            let response = next.run(req).await;
+            if operation == "progress_write" && response.status().is_success() {
+                super::session_activity::progress_written(activity_app, session_id).await;
+            }
+            response
         }
         Err(e) => auth_error(e),
     }
