@@ -601,6 +601,19 @@ pub(crate) fn record_db(
         }
         return Ok(());
     }
+    if let Some(prior) = prior.as_ref().filter(|_| !ended) {
+        if position == prior.value.position_millis && prior.key == key {
+            return Ok(());
+        }
+        if stale_resume(&prior.value, position, duration) {
+            crate::gateway::diagnostics::stale_resume_ignored(
+                &crate::gateway::diagnostics::record_tag(&prior.key.0, &prior.key.1, &prior.key.2),
+                position,
+                prior.value.position_millis,
+            );
+            return Ok(());
+        }
+    }
     let completed =
         ended || (duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(95));
     let mut c = clean(card.clone());
@@ -668,6 +681,13 @@ pub(crate) fn record_db(
         at,
         verified || old.is_some_and(|o| o.verified),
     )
+}
+fn stale_resume(stored: &PlaybackRecord, position: u64, duration: u64) -> bool {
+    let finished = stored.completed_at_millis.is_some()
+        && stored.duration_millis > 0
+        && stored.position_millis.saturating_mul(100) >= stored.duration_millis.saturating_mul(95);
+    let duration = if duration > 0 { duration } else { stored.duration_millis };
+    finished && position > 180_000 && position.saturating_mul(100) > duration.saturating_mul(5)
 }
 /// A correction rewrites the title's engine record; the returned seconds are what the correction settled on.
 pub(crate) fn correct_db(
