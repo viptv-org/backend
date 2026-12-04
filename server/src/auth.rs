@@ -19,7 +19,7 @@ mod tokens;
 pub use middleware::{authenticate, router, router_with_auth};
 pub use principal::Principal;
 pub use schema::init;
-pub use session_activity::devices_report;
+pub use session_activity::{devices_report, devices_report_read_only};
 pub use tokens::create_owner_offline;
 
 pub(crate) use account_actions::delete_account;

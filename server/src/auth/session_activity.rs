@@ -35,6 +35,16 @@ pub(crate) async fn progress_written(app: App, session_id: String) {
     .await;
 }
 
+pub fn devices_report_read_only(path: &std::path::Path) -> rusqlite::Result<String> {
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.pragma_update(None, "query_only", true)?;
+    devices_report(&db)
+}
+
 pub fn devices_report(db: &Connection) -> rusqlite::Result<String> {
     let mut statement = db.prepare(
         "SELECT s.id,a.username,s.kind,s.device_name,v.client,v.last_request,v.last_progress FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id LEFT JOIN auth_session_activity v ON v.session_id=s.id WHERE s.refresh_expires>?1 ORDER BY COALESCE(v.last_request,0) DESC,s.created_at DESC",
@@ -146,6 +156,26 @@ mod tests {
         let report = devices_report(&app.db.lock().unwrap()).unwrap();
         let row = report.lines().find(|line| line.contains("AFTLAS01")).expect(&report);
         assert!(row.contains("android-tv/0.1.2589+b006f28") && row.contains(&crate::gateway::diagnostics::tag("s1")), "{report}");
+    }
+
+    #[tokio::test]
+    async fn devices_report_reads_a_live_database_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("viptv.sqlite");
+        let app = crate::test_support::app_with_db(Connection::open(&path).unwrap());
+        let server = app.db.lock().unwrap();
+        server.execute("INSERT INTO auth_accounts(id,username,password_hash,role,recovery_hash,created_at) VALUES(1,'qa','unused','owner','unused',0)", []).unwrap();
+        server.execute("INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,kind,device_name,access_expires,refresh_expires,created_at) VALUES('tv',1,'a','r','c','device','VIPTV · AFTLAS01',?1,?1,0)", [now() + 3600]).unwrap();
+        request_seen(&server, "tv", Some("android-tv/0.1.2589+b006f28".into()), None, None);
+        server.execute_batch("BEGIN IMMEDIATE; UPDATE auth_accounts SET name='held';").unwrap();
+        let report = devices_report_read_only(&path).unwrap();
+        let row = report.lines().find(|line| line.contains("AFTLAS01")).expect(&report);
+        assert!(row.contains("android-tv/0.1.2589+b006f28") && row.contains(&crate::gateway::diagnostics::tag("tv")), "{report}");
+        server.execute_batch("COMMIT;").unwrap();
+        let empty = dir.path().join("empty.sqlite");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(devices_report_read_only(&empty).is_err());
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
     }
 
     #[tokio::test]

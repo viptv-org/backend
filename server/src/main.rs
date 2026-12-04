@@ -11,6 +11,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let database = std::env::var("VIPTV_DATABASE").unwrap_or_else(|_| "data/viptv.sqlite".into());
+    if std::env::args().nth(1).as_deref() == Some("devices") {
+        print!("{}", viptv_server::auth::devices_report_read_only(std::path::Path::new(&database))?);
+        return Ok(());
+    }
     if let Some(parent) = std::path::Path::new(&database).parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
@@ -57,11 +61,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|error| format!("admin creation failed: {}", error.1))?
         };
         println!("Owner created. Store this one-time recovery code securely: {recovery}");
-        return Ok(());
-    }
-    if args.first().is_some_and(|argument| argument == "devices") {
-        let database = app.db.lock().map_err(|_| "Database lock failed")?;
-        print!("{}", viptv_server::auth::devices_report(&database)?);
         return Ok(());
     }
     if !args.is_empty() {
