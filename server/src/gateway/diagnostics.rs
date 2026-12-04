@@ -33,11 +33,6 @@ pub(crate) fn record_key(scope: &str, kind: &str, id: &str) {
     let _ = RECORD.try_with(|record| *record.borrow_mut() = record_tag(scope, kind, id));
 }
 
-pub(crate) fn stale_resume_ignored(record_tag: &str, position_ms: u64, stored_position_ms: u64) {
-    let trace = TRACE.try_with(Clone::clone).unwrap_or_default();
-    tracing::info!(operation="stale_resume_ignored",%trace,record_tag,position_ms,stored_position_ms,"Stale resume on a finished record ignored");
-}
-
 pub(crate) fn resume(reason: &'static str, position_seconds: f64, record_tag: &str, lookup_tag: &str) {
     let trace = TRACE.try_with(Clone::clone).unwrap_or_default();
     tracing::info!(operation="playback_start",%trace,resume_reason=reason,resume_position_seconds=position_seconds,record_tag,lookup_tag,"Playback resume resolved");

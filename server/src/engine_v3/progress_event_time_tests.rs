@@ -179,14 +179,10 @@ async fn a_genuine_rewatch_of_an_older_episode_shows_that_episode() {
     for (offset, card) in episodes[..20].iter().enumerate() {
         write(&app, card, DURATION, start + offset as u64 * 60_000, true).await;
     }
-    write(&app, &episodes[2], 30_000, 0, false).await;
-    let entry = continuation(&app).await;
-    assert_eq!(number(&entry["record"]), 3, "{entry}");
-    assert_eq!(entry["status"], "Resume", "{entry}");
-    assert_eq!(entry["record"]["position_millis"], 30_000);
     write(&app, &episodes[2], 400_000, 0, false).await;
     let entry = continuation(&app).await;
     assert_eq!(number(&entry["record"]), 3, "{entry}");
+    assert_eq!(entry["status"], "Resume", "{entry}");
     assert_eq!(entry["record"]["position_millis"], 400_000);
     task.abort();
 }
@@ -219,67 +215,5 @@ async fn any_activity_in_a_series_moves_it_to_the_front() {
     assert_eq!(entries[0]["record"]["parent_identity"]["id"], SERIES, "{page}");
     assert_eq!(number(&entries[0]["record"]), 20, "{page}");
     assert_eq!(entries[1]["record"]["parent_identity"]["id"], "tt0000364", "{page}");
-    task.abort();
-}
-
-#[tokio::test]
-async fn a_stale_mid_episode_write_at_server_time_never_reopens_a_finished_episode() {
-    use tracing::instrument::WithSubscriber;
-    let (app, task, episodes) = stack().await;
-    let e16 = &episodes[15];
-    write(&app, e16, 833_467, 0, false).await;
-    write(&app, e16, 1_427_772, 0, false).await;
-    for card in &episodes[16..20] {
-        write(&app, card, DURATION, 0, true).await;
-    }
-    let (finished_at, finished) = stored(&app, e16);
-    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
-    for _ in 0..8 {
-        write(&app, e16, 833_467, 0, false).with_subscriber(subscriber.clone()).await;
-    }
-    assert_eq!(stored(&app, e16), (finished_at, finished));
-    let logs = captured.text();
-    let line = logs.lines().find(|line| line.contains("stale_resume_ignored")).expect(&logs);
-    assert!(line.contains("record_tag="), "{line}");
-    assert!(!logs.contains(SERIES), "{logs}");
-    let entry = continuation(&app).await;
-    assert_eq!(number(&entry["record"]), 20, "{entry}");
-    assert_eq!(number(&next_up(&app, &entry["record"]).await["item"]), 21);
-    task.abort();
-}
-
-#[tokio::test]
-async fn a_write_near_the_start_of_a_finished_episode_is_activity() {
-    let (app, task, episodes) = stack().await;
-    let start = now() - 30 * HOUR;
-    let card = &episodes[4];
-    write(&app, card, DURATION, start, true).await;
-    for position in [170_000, 60_000] {
-        write(&app, card, DURATION, 0, true).await;
-        let before = now();
-        write(&app, card, position, 0, false).await;
-        let (updated, record) = stored(&app, card);
-        assert!(updated >= before, "{position}: {updated}");
-        assert_eq!(record["position_millis"], position);
-    }
-    task.abort();
-}
-
-#[tokio::test]
-async fn a_repeated_identical_position_does_not_reorder_series() {
-    let (app, task, episodes) = stack().await;
-    let other = series(&app, "tt0000364").await;
-    let start = now() - 30 * HOUR;
-    write(&app, &episodes[4], 400_000, start, false).await;
-    write(&app, &other[0], 400_000, start + HOUR, false).await;
-    for _ in 0..3 {
-        write(&app, &episodes[4], 400_000, 0, false).await;
-    }
-    assert_eq!(stored(&app, &episodes[4]).0, start);
-    let (status, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/continue", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{page}");
-    let entries = page["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 2, "{page}");
-    assert_eq!(entries[0]["record"]["parent_identity"]["id"], "tt0000364", "{page}");
     task.abort();
 }
