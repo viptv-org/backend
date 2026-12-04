@@ -66,7 +66,7 @@ pub(crate) async fn options() -> Response {
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS"),
             (
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                "accept, range, content-type, x-viptv-image-delivery",
+                "accept, range, content-type, x-viptv-image-delivery, x-viptv-client",
             ),
             (header::ACCESS_CONTROL_MAX_AGE, "86400"),
         ],

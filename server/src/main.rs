@@ -59,6 +59,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Owner created. Store this one-time recovery code securely: {recovery}");
         return Ok(());
     }
+    if args.first().is_some_and(|argument| argument == "devices") {
+        let database = app.db.lock().map_err(|_| "Database lock failed")?;
+        print!("{}", viptv_server::auth::devices_report(&database)?);
+        return Ok(());
+    }
     if !args.is_empty() {
         return Err("unknown command".into());
     }

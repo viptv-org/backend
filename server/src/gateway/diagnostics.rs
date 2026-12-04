@@ -15,6 +15,28 @@ tokio::task_local! {
     static STORAGE: Cell<&'static str>;
     static PROGRESS: Cell<(u64, u64, bool)>;
     static RECORD: RefCell<String>;
+    static DEVICE: RefCell<(String, String)>;
+}
+
+const CLIENT_PLATFORMS: [&str; 7] = [
+    "android-phone",
+    "android-tv",
+    "desktop-linux",
+    "desktop-macos",
+    "desktop-windows",
+    "ios",
+    "web",
+];
+
+pub(crate) fn client(headers: &axum::http::HeaderMap) -> Option<String> {
+    let (platform, version) = headers.get("x-viptv-client")?.to_str().ok()?.split_once('/')?;
+    let version_valid = (1..=40).contains(&version.len())
+        && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-'));
+    (CLIENT_PLATFORMS.contains(&platform) && version_valid).then(|| format!("{platform}/{version}"))
+}
+
+pub(crate) fn device(session_id: &str, name: &str) {
+    let _ = DEVICE.try_with(|device| *device.borrow_mut() = (tag(session_id), name.to_owned()));
 }
 
 pub(crate) fn storage(kind: &'static str) {
@@ -103,6 +125,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
     let session = tag_after(request.uri().path(), "playback");
     let profile = tag_after(request.uri().path(), "profiles");
     let method = request.method().as_str().to_owned();
+    let client = client(request.headers()).unwrap_or_default();
     let trace = format!(
         "{}-{}",
         crate::util::now(),
@@ -114,7 +137,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
     STAGES
         .scope(
             RefCell::new(Vec::new()),
-            STORAGE.scope(Cell::new(""), PROGRESS.scope(Cell::new((0, 0, false)), RECORD.scope(RefCell::new(String::new()), async move {
+            STORAGE.scope(Cell::new(""), PROGRESS.scope(Cell::new((0, 0, false)), RECORD.scope(RefCell::new(String::new()), DEVICE.scope(RefCell::new(Default::default()), async move {
                 let response = TRACE
                     .scope(
                         trace,
@@ -122,6 +145,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                             let response = next.run(request).await;
                             let status = response.status().as_u16();
                             let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let (device_tag, device) = DEVICE.with(|device| device.borrow().clone());
                             let slowest = STAGES.with(|stages| {
                                 stages
                                     .borrow()
@@ -131,21 +155,21 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                             });
                             if status >= 400 {
                                 match slowest {
-                                    Some((stage, stage_ms)) => tracing::warn!(operation=op,trace=%event_trace,session_tag=%session,status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, "API request failed"),
-                                    None => tracing::warn!(operation=op,trace=%event_trace,session_tag=%session,status, elapsed_ms, "API request failed"),
+                                    Some((stage, stage_ms)) => tracing::warn!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, "API request failed"),
+                                    None => tracing::warn!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, "API request failed"),
                                 }
                             } else if op == "progress_write" {
                                 let storage = STORAGE.with(Cell::get);
                                 let (position_ms, duration_ms, ended) = PROGRESS.with(Cell::get);
                                 let record_tag = RECORD.with(|record| record.borrow().clone());
-                                tracing::info!(operation=op,trace=%event_trace,profile_tag=%profile,%method,storage,position_ms,duration_ms,ended,%record_tag,status,elapsed_ms,"API request completed");
+                                tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),profile_tag=%profile,%method,storage,position_ms,duration_ms,ended,%record_tag,status,elapsed_ms,"API request completed");
                             } else if op == "library_write" {
                                 let storage = STORAGE.with(Cell::get);
-                                tracing::info!(operation=op,trace=%event_trace,profile_tag=%profile,%method,storage,status,elapsed_ms,"API request completed");
+                                tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),profile_tag=%profile,%method,storage,status,elapsed_ms,"API request completed");
                             } else if op != "api_other" {
                                 match slowest {
-                                    Some((stage, stage_ms)) => tracing::info!(operation=op,trace=%event_trace,session_tag=%session,status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, "API request completed"),
-                                    None => tracing::info!(operation=op,trace=%event_trace,session_tag=%session,status, elapsed_ms, "API request completed"),
+                                    Some((stage, stage_ms)) => tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, "API request completed"),
+                                    None => tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, "API request completed"),
                                 }
                             }
                             response
@@ -154,7 +178,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                     )
                     .await;
                 response
-            }))),
+            })))),
         )
         .await
 }
@@ -264,6 +288,23 @@ mod tests {
             assert!(logs.contains(fact), "missing {fact} in {logs}");
         }
         assert!(!logs.contains("tt-private-title"));
+    }
+    #[test]
+    fn client_header_accepts_only_known_platforms_and_short_versions() {
+        let header = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-viptv-client", axum::http::HeaderValue::from_str(value).unwrap());
+            client(&headers)
+        };
+        for valid in ["android-tv/0.1.2589+b006f28", "android-phone/1.0", "desktop-macos/2.3.4-rc.1", "ios/9", "web/0.1.0+abc"] {
+            assert_eq!(header(valid).as_deref(), Some(valid));
+        }
+        let long = format!("web/{}", "1".repeat(41));
+        for invalid in ["android-tv", "tv/1.0", "android-tv/", "android-tv/1.0 extra", "android-tv/1.0/2", "web/1_0", "Web/1.0", "desktop-beos/1", long.as_str()] {
+            assert_eq!(header(invalid), None, "{invalid}");
+        }
+        assert_eq!(header(&format!("web/{}", "1".repeat(40))).map(|value| value.len()), Some(44));
+        assert_eq!(client(&axum::http::HeaderMap::new()), None);
     }
     #[test]
     fn diagnostic_fields_do_not_include_paths_queries_or_credentials() {

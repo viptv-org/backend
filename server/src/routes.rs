@@ -19,6 +19,7 @@ fn packaged_tv_cors() -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             HeaderName::from_static("x-csrf-token"),
+            HeaderName::from_static("x-viptv-client"),
         ])
         .expose_headers([header::DATE, header::RETRY_AFTER])
         .max_age(Duration::from_secs(600))

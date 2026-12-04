@@ -9,6 +9,7 @@ mod middleware;
 mod principal;
 mod profiles_actions;
 mod schema;
+mod session_activity;
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
@@ -18,6 +19,7 @@ mod tokens;
 pub use middleware::{authenticate, router, router_with_auth};
 pub use principal::Principal;
 pub use schema::init;
+pub use session_activity::devices_report;
 pub use tokens::create_owner_offline;
 
 pub(crate) use account_actions::delete_account;
