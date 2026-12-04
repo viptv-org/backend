@@ -320,7 +320,7 @@ pub(crate) async fn start_streams(
     let preferred_enabled = preferred_context.is_some() && only_provider.is_none() && !only_addons;
     #[cfg(feature = "vsources-runtime")]
     let preferred = match preferred_context {
-        Some(context) if preferred_enabled => crate::engine_v3::preferred_discovery::attempt(&a,&job,&v,&sdk_sources,&mut sources,context).await,
+        Some(context) if preferred_enabled => crate::engine_v3::preferred_discovery::attempt(&a,&job,&v,&lookup_id,&sdk_sources,&mut sources,context).await,
         _ => crate::engine_v3::preferred_discovery::Attempt::default(),
     };
     #[cfg(feature = "vsources-runtime")]
