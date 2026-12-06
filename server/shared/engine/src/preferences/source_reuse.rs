@@ -60,8 +60,8 @@ pub fn reusable_source_context(
     preferences: &ProfilePreferences,
     context: &RankingContext,
 ) -> Result<ReusableSources, Error> {
-    match preferred_source_memory(title, across_titles, preferences)? {
-        Some(memory) => reusable_sources(rows, &memory, preferences, context),
+    match title.or(across_titles) {
+        Some(memory) => reusable_sources(rows, memory, preferences, context),
         None => Ok(ReusableSources::default()),
     }
 }
@@ -86,6 +86,9 @@ pub fn reusable_sources(
     if !preferences.remembered_source_reuse {
         return Ok(ReusableSources::default());
     }
+    let raw_memory_unmarked =
+        source_audio_languages(&serde_json::json!({"audio_languages":memory.audio_languages}))
+            .is_empty();
     let Some(effective) = preferred_source_memory(Some(memory), None, preferences)? else {
         return Ok(ReusableSources::default());
     };
@@ -96,20 +99,6 @@ pub fn reusable_sources(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    let eligible = rows
-        .iter()
-        .filter(|row| !row.id.is_empty() && !fails_hard_filter(row, &context.device))
-        .filter(|row| {
-            languages.is_empty() || {
-                let audio = source_audio_languages(
-                    &serde_json::json!({"audio_languages":row.audio_languages}),
-                );
-                audio
-                    .iter()
-                    .any(|a| languages.iter().any(|b| same_language(a, b)))
-            }
-        })
-        .collect::<Vec<_>>();
     let preferred = |row: &SourceCandidate| {
         row.provider_id == memory.provider_id
             && memory.source_id.as_deref().is_none_or(|wanted| {
@@ -126,6 +115,28 @@ pub fn reusable_sources(
                         .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
                 }))
     };
+    let eligible = rows
+        .iter()
+        .filter(|row| !row.id.is_empty() && !fails_hard_filter(row, &context.device))
+        .filter(|row| {
+            languages.is_empty() || {
+                let audio = source_audio_languages(
+                    &serde_json::json!({"audio_languages":row.audio_languages}),
+                );
+                if audio.is_empty() {
+                    // When the user explicitly chose an unmarked/multi-audio
+                    // supplier (e.g. VidLink), allow that same preferred
+                    // supplier to reuse its unmarked streams even when a
+                    // profile preferred audio language is configured.
+                    raw_memory_unmarked && preferred(row)
+                } else {
+                    audio
+                        .iter()
+                        .any(|a| languages.iter().any(|b| same_language(a, b)))
+                }
+            }
+        })
+        .collect::<Vec<_>>();
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     for tier in 0..3 {
