@@ -281,6 +281,17 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
     if public(path, req.method()) {
         return next.run(req).await;
     }
+    if let Some(raw) = crate::gateway::playback::cast::credential(req.headers()) {
+        let Some(access) = crate::gateway::playback::cast::access(&app, raw) else {
+            return auth_error(unauthorized());
+        };
+        if !access.allows(req.method(), path) {
+            return auth_error(forbidden());
+        }
+        req.extensions_mut().insert(access.lease.principal.clone());
+        req.extensions_mut().insert(access);
+        return next.run(req).await;
+    }
     let headers = req.headers().clone();
     let method = req.method().clone();
     let operation = crate::gateway::diagnostics::operation(method.as_str(), req.uri().path());

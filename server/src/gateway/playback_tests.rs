@@ -2170,6 +2170,8 @@ mod grant_refresh_tests;
 mod handover_tests;
 #[path = "playback_failure_tests.rs"]
 mod failure_tests;
+#[path = "playback_cast_tests.rs"]
+mod cast_tests;
 
 #[tokio::test]
 async fn next_episode_action_follows_the_profile_preference() {

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VIPTV</title>
+<link rel="stylesheet" href="receiver.css">
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<script src="receiver.js" defer></script>
+</head>
+<body>
+<cast-media-player id="player"></cast-media-player>
+<section id="ready" class="screen">
+  <div class="mark">VIPTV</div>
+  <p id="ready-line" class="screen-line">Ready to cast</p>
+</section>
+<section id="opening" class="screen" hidden>
+  <div class="opening-art">
+    <div class="art-layer art-dim"><img class="art-logo" alt=""><span class="art-title"></span></div>
+    <div id="opening-fill" class="art-layer art-fill"><img class="art-logo" alt=""><span class="art-title"></span></div>
+  </div>
+  <p id="opening-line" class="screen-line"></p>
+</section>
+<div id="toast" class="toast" hidden>
+  <div id="toast-avatar" class="avatar"></div>
+  <div class="toast-text">
+    <p id="toast-title" class="toast-title"></p>
+    <p id="toast-detail" class="toast-detail"></p>
+  </div>
+</div>
+<div id="channel-line" class="channel-line" hidden>
+  <img id="channel-logo" class="channel-logo" alt="">
+  <div>
+    <p id="channel-name" class="channel-name"></p>
+    <p id="channel-programme" class="channel-programme"></p>
+  </div>
+</div>
+<div id="live-badge" class="live-badge" hidden><span class="live-dot"></span>LIVE</div>
+</body>
+</html>

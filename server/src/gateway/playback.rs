@@ -48,6 +48,9 @@ pub(crate) mod failures;
 pub(crate) mod rate;
 #[path = "playback_downloads.rs"]
 pub(crate) mod downloads;
+#[path = "playback_cast.rs"]
+pub(crate) mod cast;
+pub(crate) use cast::CastAccess;
 pub(crate) use captions::attach as attach_subtitle;
 pub(crate) use subtitle_sync::{start as start_subtitle_sync, get as get_subtitle_sync, policy as subtitle_sync_policy, stop as stop_subtitle_sync};
 pub(crate) use playback_segments::{by_title as segments_by_title, segments as skip_segments};
@@ -135,19 +138,32 @@ pub(crate) enum Platform {
     Webos,
     Roku,
     Vizio,
+    CastReceiver,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Facts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<cast::ClientKind>,
+    #[serde(default = "cast::default_platform")]
     platform: Platform,
     #[serde(default)]
     can_play_direct: bool,
     #[serde(default)]
     supports_required_audio_index: bool,
+    #[serde(default)]
     max_width: u32,
+    #[serde(default)]
     max_height: u32,
+    #[serde(default)]
     video_codecs: Vec<String>,
     audio_codecs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    containers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    video: Vec<cast::VideoFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    text_formats: Vec<String>,
     #[serde(
         default,
         deserialize_with = "native_capability",
@@ -359,6 +375,7 @@ struct Entry {
     cancel_signal: tokio::sync::Notify,
     subtitle_sync_gate: tokio::sync::Mutex<()>,
     output: handover::Output,
+    cast_token: Option<String>,
     state: Mutex<StateData>,
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
 }
@@ -367,6 +384,7 @@ pub(crate) struct Registry {
     request_gate: Mutex<()>,
     negotiated: Mutex<HashSet<(String, String)>>,
     runtime_negotiated: Mutex<HashSet<(String, String)>>,
+    casts: Mutex<HashMap<[u8; 32], String>>,
 }
 impl Registry {
     #[cfg(test)]
@@ -395,6 +413,7 @@ impl Registry {
             request_gate: Mutex::new(()),
             negotiated: Mutex::new(HashSet::new()),
             runtime_negotiated: Mutex::new(HashSet::new()),
+            casts: Mutex::new(HashMap::new()),
         });
         let weak = Arc::downgrade(&registry);
         tokio::spawn(async move {
@@ -482,6 +501,7 @@ impl Registry {
                     let state = entry.state.lock().unwrap();
                     holds_lease(state.status) || state.touched.elapsed() < Duration::from_secs(300)
                 });
+                cast::forget_stale(&registry);
                 drop(registry);
                 stream::iter(releases)
                     .for_each_concurrent(4, |remote| async move {
@@ -898,7 +918,10 @@ fn core_request(request: &Start) -> Result<viptv_core::dto::PlaybackV2Request, E
     serde_json::to_value(request)
         .and_then(|mut v| {
             if let Some(fields) = v.as_object_mut() { fields.remove("resume"); fields.remove("replace_source"); fields.remove("prepare"); fields.remove("purpose"); }
-            if let Some(fields) = v["client"].as_object_mut() { fields.remove("supports_required_audio_index"); }
+            if let Some(fields) = v["client"].as_object_mut() {
+                fields.remove("supports_required_audio_index");
+                cast::core_facts(fields);
+            }
             serde_json::from_value(camel(v))
         })
         .map_err(|_| Error::Code("invalid_playback_request"))
@@ -1519,6 +1542,7 @@ async fn start_mode(
     let mut request: Start =
         serde_json::from_slice(&bytes).map_err(|_| Error::Code("invalid_playback_request"))?;
     request.decoder_start = decoder_start;
+    let casting = cast::normalize(&mut request)?;
     if request.position == 0.0 {
         request.position = 0.0;
     }
@@ -1550,7 +1574,7 @@ async fn start_mode(
         &request_identity,
     )? {
         inspect_entry(&app, &entry).await?;
-        return Ok((StatusCode::OK, Json(response(&entry))));
+        return Ok((StatusCode::OK, Json(cast::admission(&entry, response(&entry)))));
     }
     let input = source(&app, &lease, request.stream_id.clone()).await?;
     viewing::replace(&app, &lease, &input, &mut request).await?;
@@ -1613,7 +1637,7 @@ async fn start_mode(
             &hash,
             &request_identity,
         )? {
-            return Ok((StatusCode::OK, Json(response(&entry))));
+            return Ok((StatusCode::OK, Json(cast::admission(&entry, response(&entry)))));
         }
         let mut entries = app.gateway_playbacks.entries.lock().unwrap();
         if let Some(entry) = entries.values().find(|entry| {
@@ -1624,7 +1648,7 @@ async fn start_mode(
             if entry.request_hash != hash {
                 return Err(Error::Code("playback_conflict"));
             }
-            return Ok((StatusCode::OK, Json(response(entry))));
+            return Ok((StatusCode::OK, Json(cast::admission(entry, response(entry)))));
         }
         if entries.len() >= 4096 {
             return Err(Error::Code("playback_capacity"));
@@ -1696,7 +1720,7 @@ async fn start_mode(
         };
         let entry = Arc::new(Entry {
             live: input.live,
-            caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos),
+            caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos | Platform::CastReceiver),
             next_episode_button,
             id: id.clone(),
             scope,
@@ -1711,6 +1735,7 @@ async fn start_mode(
             cancel_signal: tokio::sync::Notify::new(),
             subtitle_sync_gate: tokio::sync::Mutex::new(()),
             output: handover::Output::new(),
+            cast_token: casting.then(|| cast::issue(&app.gateway_playbacks, &id)),
             state: Mutex::new(StateData {
                 retained_subtitles: vec![],
                 subtitle_sync: None,
@@ -1747,11 +1772,11 @@ async fn start_mode(
     };
     if request.prepare {
         tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), direct, position_seconds = request.position, "Playback delivery prepared");
-        return Ok((StatusCode::CREATED, Json(response(&entry))));
+        return Ok((StatusCode::CREATED, Json(cast::admission(&entry, response(&entry)))));
     }
     tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), direct, position_seconds = request.position, "Playback admission accepted");
     schedule_preparation(app, entry.clone(), input, request, direct, native_candidate);
-    Ok((StatusCode::ACCEPTED, Json(response(&entry))))
+    Ok((StatusCode::ACCEPTED, Json(cast::admission(&entry, response(&entry)))))
 }
 fn schedule_preparation(
     app: App,
@@ -1932,6 +1957,9 @@ async fn prepare(
             input["trackers"] = json!(source.trackers);
         }
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off},"position_seconds":request.position});
+        if let Some(receiver) = cast::receiver(&request.client) {
+            body["output"]["receiver"] = receiver;
+        }
         if request.audio_track.is_none() {
             if let Some(index) = source.required_audio_index {
                 body["output"]["required_audio_index"] = json!(index);

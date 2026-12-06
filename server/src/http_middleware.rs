@@ -66,6 +66,16 @@ pub(crate) async fn json_errors(req: Request, next: Next) -> Response {
     }
     response
 }
+fn cast_lease(app: &App, cast: crate::gateway::playback::CastAccess) -> Result<ResourceLease, ApiError> {
+    let db = app.db.lock().unwrap();
+    let lease = ResourceLease {
+        policy_revision: kids::revision(&db, &cast.lease.principal)?,
+        principal: cast.lease.principal,
+        session_id: cast.lease.session_id,
+    };
+    lease.validate(&db)?;
+    Ok(lease)
+}
 fn capture_lease(
     app: &App,
     token: Option<&str>,
@@ -111,9 +121,13 @@ pub(crate) async fn authorize_resources(
         });
     let worker_app = app.clone();
     let worker_principal = principal.clone();
+    let cast = req.extensions().get::<crate::gateway::playback::CastAccess>().cloned();
     let lease =
-        match blocking(move || capture_lease(&worker_app, credential.as_deref(), worker_principal))
-            .await
+        match blocking(move || match cast {
+            Some(cast) => cast_lease(&worker_app, cast),
+            None => capture_lease(&worker_app, credential.as_deref(), worker_principal),
+        })
+        .await
         {
             Ok(lease) => lease,
             Err(error) => return error.into_response(),

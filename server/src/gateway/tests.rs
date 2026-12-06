@@ -162,6 +162,7 @@ fn every_gateway_control_failure_code_keeps_its_own_human_classification() {
         ("output_capacity", "gateway_capacity", StatusCode::SERVICE_UNAVAILABLE),
         ("session_capacity", "gateway_capacity", StatusCode::SERVICE_UNAVAILABLE),
         ("torrent_cache_capacity", "gateway_capacity", StatusCode::SERVICE_UNAVAILABLE),
+        ("encoder_capacity", "gateway_encoder_capacity", StatusCode::SERVICE_UNAVAILABLE),
         ("source_connection_limit", "provider_connection_limit", StatusCode::TOO_MANY_REQUESTS),
         ("source_preparation_failed", "source_unavailable", StatusCode::BAD_GATEWAY),
         ("source_unavailable", "source_unavailable", StatusCode::BAD_GATEWAY),

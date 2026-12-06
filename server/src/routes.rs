@@ -375,6 +375,16 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
     let mut r = Router::new()
         .route("/api/images/clearlogo/v1/:id", get(images::clearlogo).options(images::options))
         .route(
+            "/api/cast/artwork/:id/:slot",
+            get(gateway::playback::cast::artwork),
+        )
+        .route(
+            "/cast/receiver",
+            get(|| async { axum::response::Redirect::permanent(gateway::playback::cast::RECEIVER_PATH) }),
+        )
+        .route("/cast/receiver/", get(cast_receiver::index))
+        .route("/cast/receiver/:asset", get(cast_receiver::asset))
+        .route(
             "/api/images/simkl/:folder/*asset",
             get(images::get).options(images::options),
         )
