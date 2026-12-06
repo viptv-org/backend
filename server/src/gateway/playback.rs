@@ -918,7 +918,10 @@ fn core_request(request: &Start) -> Result<viptv_core::dto::PlaybackV2Request, E
     serde_json::to_value(request)
         .and_then(|mut v| {
             if let Some(fields) = v.as_object_mut() { fields.remove("resume"); fields.remove("replace_source"); fields.remove("prepare"); fields.remove("purpose"); }
-            if let Some(fields) = v["client"].as_object_mut() { fields.remove("supports_required_audio_index"); }
+            if let Some(fields) = v["client"].as_object_mut() {
+                fields.remove("supports_required_audio_index");
+                cast::core_facts(fields);
+            }
             serde_json::from_value(camel(v))
         })
         .map_err(|_| Error::Code("invalid_playback_request"))
@@ -1954,6 +1957,9 @@ async fn prepare(
             input["trackers"] = json!(source.trackers);
         }
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off},"position_seconds":request.position});
+        if let Some(receiver) = cast::receiver(&request.client) {
+            body["output"]["receiver"] = receiver;
+        }
         if request.audio_track.is_none() {
             if let Some(index) = source.required_audio_index {
                 body["output"]["required_audio_index"] = json!(index);

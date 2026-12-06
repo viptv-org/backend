@@ -21,6 +21,8 @@ services:
       VIPTV_BIND: "0.0.0.0:8080"
       VIPTV_DATABASE: /data/viptv.sqlite
       VIPTV_TV_DIST: /app/tv
+      # Google Cast receiver App ID from the Cast SDK Developer Console; unset hides casting.
+      VIPTV_CAST_APP_ID: "${VIPTV_CAST_APP_ID:-}"
       # Optional bare mapping: an absent keyring is omitted, never an empty JSON
       # value. Configured host/project values pass through without public defaults.
       VIPTV_SECRETS_KEYRING:

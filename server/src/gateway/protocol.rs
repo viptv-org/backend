@@ -12,6 +12,7 @@ pub(crate) fn failure_code(code: Option<&str>) -> Option<&'static str> {
         | "output_capacity"
         | "session_capacity"
         | "torrent_cache_capacity" => "gateway_capacity",
+        "encoder_capacity" => "gateway_encoder_capacity",
         "input_cleanup_pending" => "gateway_cleanup_pending",
         "processing_failed" => "gateway_processing_failed",
         "not_ready" => "gateway_not_ready",

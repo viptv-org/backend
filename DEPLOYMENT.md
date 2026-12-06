@@ -17,6 +17,13 @@ blindly reapply removed public media/GPU/WARP overlays to this candidate.
 Provision and securely retain VIPTV_SECRETS_KEYRING separately from backups.
 No default key material or shared application credential is shipped.
 
+Google Cast: the backend serves the Custom Web Receiver at
+`https://<VIPTV_AUTH_ORIGIN>/cast/receiver/`. Register that URL in the Cast SDK
+Developer Console, set the resulting App ID as `VIPTV_CAST_APP_ID` (bootstrap
+exposes it under `cast.app_id`; unset, clients hide casting), and add the same
+public origin to the playback gateway's `MEDIA_ORIGINS` so the receiver can
+fetch `/media/` playlists and segments.
+
 Fresh owner creation is an explicit offline operation. Existing accounts,
 profiles and histories must not be reseeded or replaced.
 

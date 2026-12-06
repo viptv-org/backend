@@ -11,7 +11,7 @@ pub(crate) const RECEIVER_PATH: &str = "/cast/receiver/";
 const ARTWORK_WINDOW: u64 = 6 * 3600;
 const ARTWORK_BYTES: usize = 4 * 1024 * 1024;
 const VIDEO_CODECS: [&str; 4] = ["h264", "hevc", "vp9", "av1"];
-const AUDIO_CODECS: [&str; 6] = ["aac", "mp3", "opus", "flac", "ac3", "eac3"];
+const AUDIO_CODECS: [&str; 3] = ["aac", "ac3", "eac3"];
 const CONTAINERS: [&str; 4] = ["hls_fmp4", "hls_ts", "mp4", "dash"];
 const TEXT_FORMATS: [&str; 4] = ["webvtt", "ttml", "cea608", "cea708"];
 const HDR: [&str; 3] = ["hdr10", "hlg", "dolby_vision"];
@@ -70,15 +70,11 @@ pub(super) fn normalize(request: &mut Start) -> Result<bool, Error> {
     {
         return Err(invalid());
     }
-    let mut video = Vec::new();
-    for codec in VIDEO_CODECS {
-        let decodes = client.video.iter().any(|fact| {
-            fact.codec == codec && (codec != "hevc" || fact.ten_bit)
-        });
-        if decodes {
-            video.push(codec.to_owned());
-        }
-    }
+    let video: Vec<String> = VIDEO_CODECS
+        .iter()
+        .filter(|codec| client.video.iter().any(|fact| fact.codec == **codec))
+        .map(|codec| (*codec).to_owned())
+        .collect();
     if video.first().map(String::as_str) != Some("h264") {
         return Err(Error::Code("delivery_unsupported"));
     }
@@ -93,7 +89,6 @@ pub(super) fn normalize(request: &mut Start) -> Result<bool, Error> {
     let height = client
         .video
         .iter()
-        .filter(|fact| video.contains(&fact.codec))
         .map(|fact| fact.max_height)
         .max()
         .unwrap_or(1080);
@@ -105,6 +100,24 @@ pub(super) fn normalize(request: &mut Start) -> Result<bool, Error> {
     client.supports_required_audio_index = false;
     request.force_gateway = true;
     Ok(true)
+}
+
+pub(super) fn receiver(client: &Facts) -> Option<Value> {
+    if client.kind != Some(ClientKind::CastReceiver) {
+        return None;
+    }
+    let ten_bit = client.video.iter().any(|fact| fact.codec != "h264" && fact.ten_bit);
+    let hdr = ten_bit && client.video.iter().any(|fact| fact.ten_bit && !fact.hdr.is_empty());
+    Some(json!({"ten_bit":ten_bit,"hdr":hdr}))
+}
+
+pub(super) fn core_facts(fields: &mut serde_json::Map<String, Value>) {
+    for field in ["kind", "containers", "video", "text_formats"] {
+        fields.remove(field);
+    }
+    if fields.get("platform").and_then(Value::as_str) == Some("cast_receiver") {
+        fields.insert("platform".into(), json!("web"));
+    }
 }
 
 pub(super) fn issue(registry: &Registry, playback_id: &str) -> String {
@@ -352,11 +365,64 @@ async fn fetch_image(app: &App, url: &str) -> Option<(Vec<u8>, String)> {
 }
 
 pub(crate) fn bootstrap() -> Value {
-    let app_id = std::env::var("VIPTV_CAST_APP_ID")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| {
-            (1..=32).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric())
-        });
+    configuration(std::env::var("VIPTV_CAST_APP_ID").ok())
+}
+
+fn configuration(app_id: Option<String>) -> Value {
+    let app_id = app_id.map(|value| value.trim().to_owned()).filter(|value| {
+        (1..=32).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric())
+    });
     json!({"app_id":app_id,"receiver_path":RECEIVER_PATH,"namespace":NAMESPACE})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viptv_engine::identity::MediaIdentity;
+
+    fn identity(id: &str) -> MediaIdentity {
+        serde_json::from_value(json!({"id":id,"kind":"movie","ids":[],"episode":null,"edition":null})).unwrap()
+    }
+
+    fn access(live: bool, title: Option<&str>, media_id: Option<&str>) -> CastAccess {
+        CastAccess {
+            playback_id: "lease-a".into(),
+            lease: ResourceLease {
+                policy_revision: 0,
+                principal: crate::auth::Principal::Account { account_id: 1, role: "owner".into(), profile_id: Some(1), session_id: Some("s1".into()) },
+                session_id: Some("s1".into()),
+            },
+            profile: Some(1),
+            live,
+            title: title.map(identity),
+            media_id: media_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn progress_is_limited_to_the_cast_title_and_profile() {
+        let movie = access(false, Some("tt1"), None);
+        assert!(movie.allows_progress(1, &identity("tt1")));
+        assert!(!movie.allows_progress(1, &identity("tt2")));
+        assert!(!movie.allows_progress(2, &identity("tt1")));
+        assert!(access(false, None, Some("legacy:1")).allows_progress(1, &identity("legacy:1")));
+        assert!(!access(false, None, None).allows_progress(1, &identity("")));
+        assert!(!access(true, Some("tt1"), None).allows_progress(1, &identity("tt1")));
+        assert!(movie.allows(&Method::PUT, "/profiles/1/progress"));
+        assert!(!movie.allows(&Method::PUT, "/profiles/2/progress"));
+        assert!(!access(true, None, None).allows(&Method::PUT, "/profiles/1/progress"));
+        assert!(movie.allows(&Method::POST, "/playback/lease-a/heartbeat"));
+        assert!(movie.allows(&Method::DELETE, "/playback/lease-a"));
+        assert!(!movie.allows(&Method::GET, "/playback/lease-a"));
+        assert!(!movie.allows(&Method::POST, "/playback/lease-b/first-frame"));
+    }
+
+    #[test]
+    fn the_app_id_is_configuration_and_never_a_default() {
+        assert_eq!(configuration(None)["app_id"], Value::Null);
+        assert_eq!(configuration(Some(" ".into()))["app_id"], Value::Null);
+        assert_eq!(configuration(Some("A1B2/C3".into()))["app_id"], Value::Null);
+        assert_eq!(configuration(Some(" 1A2B3C4D ".into()))["app_id"], "1A2B3C4D");
+        assert_eq!(configuration(None)["receiver_path"], "/cast/receiver/");
+    }
 }

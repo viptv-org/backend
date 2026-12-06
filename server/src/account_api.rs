@@ -244,6 +244,7 @@ pub(crate) fn details(code: &str) -> (StatusCode, &'static str) {
             "source_route_migration_required" => (StatusCode::CONFLICT, "This source still uses a retired routing configuration. Update its connection before playing."),
             "provider_connection_limit" => (StatusCode::TOO_MANY_REQUESTS, "This IPTV provider has reached its connection limit. Stop another stream or choose another provider."),
             "gateway_capacity" | "playback_capacity" => (StatusCode::SERVICE_UNAVAILABLE, "Playback capacity is currently full. Stop another stream or try again shortly."),
+            "gateway_encoder_capacity" => (StatusCode::SERVICE_UNAVAILABLE, "This source can't play on this device right now. Choose another source or play it here."),
             "gateway_cleanup_pending" => (StatusCode::CONFLICT, "The previous stream is still being closed. Try again shortly."),
             "gateway_startup_timeout" => (StatusCode::GATEWAY_TIMEOUT, "The gateway took too long to prepare this source. Try again or choose another source."),
             "source_unavailable" => (StatusCode::BAD_GATEWAY, "The source could not be reached or inspected. Try another source."),
