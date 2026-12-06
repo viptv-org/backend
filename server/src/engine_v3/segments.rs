@@ -8,7 +8,7 @@ const ANIMESKIP_BASE: &str = "https://api.anime-skip.com/graphql";
 pub(crate) const ANIMESKIP_CLIENT_ID: &str = "ZGfO0sMF3eCwLYf8yMSCJjlynwNGRXWE";
 const THEINTRODB_BASE: &str = "https://api.theintrodb.org/v4";
 const SKIPDB_BASE: &str = "https://skipdb.tv";
-const ANIMESKIP_SHOWS_QUERY: &str = "query Shows($serviceId: String!) { findShowsByExternalId(service: ANILIST, serviceId: $serviceId) { id deletedAt } }";
+const ANIMESKIP_SHOWS_QUERY: &str = "query Shows($serviceId: String!) { findShowsByExternalId(service: ANILIST, serviceId: $serviceId) { id deletedAt externalLinks { service url } } }";
 const ANIMESKIP_EPISODES_QUERY: &str = "query Episodes($showId: ID!) { findEpisodesByShowId(showId: $showId) { season number absoluteNumber deletedAt timestamps { at type { name } } } }";
 const RELEASE_NAMESPACES: [&str; 4] = ["mal", "kitsu", "anilist", "anidb"];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -301,7 +301,7 @@ impl Service {
             Fetched::None => return (None, NO_DATA),
             Fetched::Failed => return (None, BACKOFF),
         };
-        let Some(show) = animeskip_show(&shows) else {
+        let Some(show) = animeskip_show_for(&shows, Some(anilist)) else {
             return (None, NO_DATA);
         };
         let episodes = match self
@@ -475,10 +475,49 @@ pub(crate) fn parse_skipdb(document: &Value) -> Vec<Segment> {
 }
 
 pub(crate) fn animeskip_show(document: &Value) -> Option<String> {
-    document["data"]["findShowsByExternalId"]
-        .as_array()?
+    animeskip_show_for(document, None)
+}
+
+pub(crate) fn animeskip_show_for(document: &Value, anilist: Option<u64>) -> Option<String> {
+    let shows = document["data"]["findShowsByExternalId"].as_array()?;
+    let live: Vec<&Value> = shows
         .iter()
-        .find(|show| show["deletedAt"].is_null())
+        .filter(|show| show["deletedAt"].is_null())
+        .collect();
+    if let Some(target_id) = anilist {
+        let has_links = live
+            .iter()
+            .any(|show| show["externalLinks"].as_array().is_some());
+        if has_links {
+            let suffix = format!("/anime/{target_id}");
+            return live
+                .into_iter()
+                .find(|show| {
+                    show["externalLinks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|link| {
+                            let is_anilist = link["service"]
+                                .as_str()
+                                .is_none_or(|service| service.eq_ignore_ascii_case("ANILIST"));
+                            is_anilist
+                                && link["url"].as_str().is_some_and(|url| {
+                                    url.split_once(&suffix).is_some_and(|(_, tail)| {
+                                        tail.is_empty()
+                                            || tail.starts_with('/')
+                                            || tail.starts_with('?')
+                                            || tail.starts_with('#')
+                                    })
+                                })
+                        })
+                })
+                .and_then(|show| show["id"].as_str())
+                .map(str::to_owned);
+        }
+    }
+    live.into_iter()
+        .next()
         .and_then(|show| show["id"].as_str())
         .map(str::to_owned)
 }
@@ -699,6 +738,7 @@ async fn crosswalk(
         let ids: Vec<ExternalId> = [
             ("mal", Some(entry.mal.to_string())),
             ("anilist", entry.anilist.map(|value| value.to_string())),
+            ("simkl", entry.simkl.map(|value| value.to_string())),
             ("tvdb", entry.tvdb.map(|value| value.to_string())),
             ("tmdb", entry.tmdb.map(|value| value.to_string())),
             ("imdb", entry.imdb.clone()),
@@ -718,7 +758,9 @@ async fn crosswalk(
             episode: None,
             edition: None,
         };
-        let anime = super::anime_show::resolve(&app, &release).await?;
+        let Some(anime) = super::anime_show::resolve(&app, &release).await else {
+            continue;
+        };
         if !same_show(show, &anime.identity().ids) {
             continue;
         }

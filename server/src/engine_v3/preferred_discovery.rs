@@ -196,10 +196,10 @@ pub(crate) async fn attempt(
                 else {
                     return;
                 };
-                outcome
-                    .sdk_excluded
-                    .insert(source.clone(), vec![supplier.clone()]);
                 if exclude_only {
+                    outcome
+                        .sdk_excluded
+                        .insert(source.clone(), vec![supplier.clone()]);
                     return;
                 }
                 let base = source_integrations::authorization(app, job, source, *proof, *revision);
@@ -211,8 +211,9 @@ pub(crate) async fn attempt(
                     }
                 }
                 let _fence = Fence(active.clone());
+                let auth_base = base.clone();
                 let authorize: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                    active.load(Ordering::Acquire) && begun.elapsed() < budget && base()
+                    active.load(Ordering::Acquire) && begun.elapsed() < budget && auth_base()
                 });
                 let Some(card) = source_integrations::canonical_card(
                     app,
@@ -236,10 +237,12 @@ pub(crate) async fn attempt(
                 tracing::info!(elapsed_ms = begun.elapsed().as_millis() as u64, "Preferred source metadata verified");
                 let mut selected = context.clone();
                 selected.memory.source_id = Some(supplier.clone());
+                let published_any = Arc::new(AtomicBool::new(false));
+                let deferred = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let _ = viptv_engine::vsources_runtime::resolve_preferred_progressive(
                     config.clone(),
                     media,
-                    supplier,
+                    supplier.clone(),
                     context.memory.audio_languages.first().cloned(),
                     metadata,
                     authorize.clone(),
@@ -249,27 +252,37 @@ pub(crate) async fn attempt(
                             return;
                         }
                         tracing::info!(elapsed_ms = begun.elapsed().as_millis() as u64, streams = streams.len(), "Preferred supplier batch received");
-                        let usable = streams
-                            .into_iter()
-                            .filter(|stream| {
-                                let candidate = viptv_engine::vsources_runtime::candidate(
-                                    "preferred".into(),
-                                    source,
-                                    stream,
-                                );
-                                preferences::reusable_source_context(
-                                    &[candidate],
-                                    Some(&selected.memory),
-                                    None,
-                                    &selected.preferences,
-                                    &selected.ranking,
-                                )
-                                .is_ok_and(|result| result.ready && result.preferred)
-                            })
-                            .collect::<Vec<_>>();
+                        let mut usable = Vec::new();
+                        let mut rest = Vec::new();
+                        for stream in streams {
+                            let candidate = viptv_engine::vsources_runtime::candidate(
+                                "preferred".into(),
+                                source,
+                                &stream,
+                            );
+                            let matches = preferences::reusable_source_context(
+                                &[candidate],
+                                Some(&selected.memory),
+                                None,
+                                &selected.preferences,
+                                &selected.ranking,
+                            )
+                            .is_ok_and(|result| result.ready && result.preferred);
+                            if matches {
+                                usable.push(stream);
+                            } else {
+                                rest.push(stream);
+                            }
+                        }
+                        if !rest.is_empty() {
+                            if let Ok(mut guard) = deferred.lock() {
+                                guard.extend(rest);
+                            }
+                        }
                         if usable.is_empty() {
                             return;
                         }
+                        published_any.store(true, Ordering::Release);
                         source_integrations::publish_batch(
                             app, job, source, *proof, &authorize, usable,
                         );
@@ -282,6 +295,23 @@ pub(crate) async fn attempt(
                     },
                 )
                 .await;
+                if !ready_flag.load(Ordering::Acquire) {
+                    let drained = deferred
+                        .lock()
+                        .map(|mut guard| std::mem::take(&mut *guard))
+                        .unwrap_or_default();
+                    if !drained.is_empty() {
+                        published_any.store(true, Ordering::Release);
+                        source_integrations::publish_batch(
+                            app, job, source, *proof, &base, drained,
+                        );
+                    }
+                }
+                if published_any.load(Ordering::Acquire) {
+                    outcome
+                        .sdk_excluded
+                        .insert(source.clone(), vec![supplier]);
+                }
             } else if let Some(index) = addons
                 .iter()
                 .position(|(id, ..)| format!("addon:{id}") == context.memory.provider_id)
