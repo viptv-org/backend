@@ -1602,7 +1602,7 @@ async fn start_mode(
     if input.live && request.position != 0.0 {
         return Err(Error::Code("invalid_playback_request"));
     }
-    let direct = direct_eligible(&input, &request);
+    let mut direct = direct_eligible(&input, &request);
     let native_candidate = native_candidate(&app, &lease, &input, &request);
     if input.requires_torrent_gateway
         && request
@@ -1617,13 +1617,16 @@ async fn start_mode(
     if !native_candidate && input.info_hash.is_some() && !input.url.starts_with("magnet:") {
         return Err(Error::Code("source_format_unsupported"));
     }
-    if !direct && !native_candidate {
+    if (!direct || input.live) && !native_candidate {
         let db = app.db.lock().unwrap();
         lease.validate(&db)?;
-        if registry::list(&db, account(&lease))?
+        let gateway_enabled = registry::list(&db, account(&lease))?
             .iter()
-            .all(|gateway| !gateway.enabled)
-        {
+            .any(|gateway| gateway.enabled);
+        if input.live && gateway_enabled {
+            direct = false;
+        }
+        if !direct && !gateway_enabled {
             return Err(Error::Code("gateway_required"));
         }
     }

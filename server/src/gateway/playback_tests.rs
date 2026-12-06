@@ -86,9 +86,11 @@ async fn live_source_fixture(app: &App) -> String {
 
 #[tokio::test]
 async fn ready_live_admission_records_exact_profile_history_once_for_both_deliveries() {
-    for platform in ["android", "roku"] {
+    for (platform, delivery) in [("android", "direct"), ("roku", "gateway")] {
         let (app, _peer) = setup().await;
-        gateway(&app, "first", 1);
+        if delivery == "gateway" {
+            gateway(&app, "first", 1);
+        }
         let source = live_source_fixture(&app).await;
         let input = body(&source, "live-history", platform);
         let (status, start) = request(
@@ -101,7 +103,9 @@ async fn ready_live_admission_records_exact_profile_history_once_for_both_delive
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{start}");
         let id = start["id"].as_str().unwrap();
-        assert_eq!(settled(&app, id).await["status"], "ready");
+        let ready = settled(&app, id).await;
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["delivery"]["kind"], delivery);
         let saved = || {
             app.db
                 .lock()
@@ -198,6 +202,24 @@ async fn ready_live_admission_records_exact_profile_history_once_for_both_delive
                 .unwrap(),
             "{\"fixture\":true}"
         );
+    }
+}
+
+#[tokio::test]
+async fn gateway_served_live_admission_never_probes_the_upstream_directly() {
+    for (platform, force_gateway) in [("android", false), ("desktop", false), ("android", true)] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        let source = live_source_fixture(&app).await;
+        let mut input = body(&source, "live-no-probe", platform);
+        input["force_gateway"] = json!(force_gateway);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        assert_eq!(ready["delivery"]["kind"], "gateway");
+        assert_eq!(peer.inputs.lock().unwrap()[0]["live"], true);
+        assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0, "{platform} {force_gateway}");
     }
 }
 
@@ -2344,7 +2366,6 @@ async fn prepared_delivery_admits_a_second_stream_without_a_viewer_until_it_repl
 async fn prepared_delivery_holds_no_provider_slot_so_promotion_replaces_the_playing_stream_without_a_second_connection(
 ) {
     let (app, _peer) = setup().await;
-    gateway(&app, "first", 1);
     let stream = live_source_fixture(&app).await;
     let (status, admission) = request(
         &app,
@@ -2396,7 +2417,6 @@ async fn prepared_delivery_holds_no_provider_slot_so_promotion_replaces_the_play
 #[tokio::test]
 async fn promotion_without_releasing_the_playing_stream_fails_closed_on_the_provider_limit() {
     let (app, _peer) = setup().await;
-    gateway(&app, "first", 1);
     let stream = live_source_fixture(&app).await;
     let (status, admission) = request(
         &app,
