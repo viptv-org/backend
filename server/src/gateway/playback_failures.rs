@@ -49,6 +49,7 @@ struct Report {
     position_ms: Option<u64>,
     first_frame: bool,
     playback_id: Option<String>,
+    detail: Option<String>,
 }
 
 fn bounded(value: &str, max: usize, extra: &[char]) -> bool {
@@ -70,7 +71,10 @@ fn parse(body: &[u8]) -> Option<Report> {
         && report
             .playback_id
             .as_deref()
-            .map_or(true, |id| bounded(id, 128, &['_', '.', '-', ':']));
+            .map_or(true, |id| bounded(id, 128, &['_', '.', '-', ':']))
+        && report.detail.as_deref().map_or(true, |detail| {
+            bounded(detail, 160, &['_', '.', ':', '/', '=', ';', ',', '-']) && !detail.contains("//")
+        });
     valid.then_some(report)
 }
 
@@ -116,6 +120,7 @@ pub(crate) async fn report(
         status = report.status,
         position_ms = report.position_ms,
         first_frame = report.first_frame,
+        detail = report.detail.as_deref(),
         "Playback failure reported"
     );
     Ok(StatusCode::NO_CONTENT.into_response())

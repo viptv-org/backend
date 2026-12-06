@@ -68,6 +68,25 @@ async fn every_cause_is_logged_once_with_its_bounded_fields() {
 }
 
 #[tokio::test]
+async fn a_bounded_detail_reaches_the_log() {
+    let app = fixture();
+    for detail in [
+        "renderer=MediaCodecVideoRenderer;format=video/avc;codecs=avc1.64001f;size=1920x1080;cause=MediaCodecDecoderException".to_owned(),
+        "cause=PlaylistStuckException".to_owned(),
+        "a".repeat(160),
+    ] {
+        let (status, line) = report(
+            &app,
+            "member-token-1",
+            json!({"cause":"renderer","operation":"ERROR_CODE_DECODING_FAILED","first_frame":false,"detail":detail}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{detail}");
+        assert!(line.contains(&format!("detail=\"{detail}\"")), "{line}");
+    }
+}
+
+#[tokio::test]
 async fn invalid_reports_are_rejected_without_a_log_line() {
     let app = fixture();
     let long = "a".repeat(65);
@@ -88,6 +107,13 @@ async fn invalid_reports_are_rejected_without_a_log_line() {
         json!({"cause":"stall","first_frame":true,"playback_id":"a".repeat(129)}).to_string(),
         json!({"cause":"stall","first_frame":true,"playback_id":"../x"}).to_string(),
         json!({"cause":"stall","first_frame":true,"playback_id":oversized}).to_string(),
+        json!({"cause":"renderer","first_frame":true,"detail":"a".repeat(161)}).to_string(),
+        json!({"cause":"renderer","first_frame":true,"detail":""}).to_string(),
+        json!({"cause":"renderer","first_frame":true,"detail":"cause=Http?token=x&a=b"}).to_string(),
+        json!({"cause":"renderer","first_frame":true,"detail":"https://host/live/1.m3u8"}).to_string(),
+        json!({"cause":"renderer","first_frame":true,"detail":"user@host"}).to_string(),
+        json!({"cause":"renderer","first_frame":true,"detail":"cause=Error message"}).to_string(),
+        json!({"cause":"renderer","first_frame":true,"detail":"cause=\"x\""}).to_string(),
         r#"{"cause":"stall","cause":"renderer","first_frame":true}"#.into(),
         "[]".into(),
         String::new(),
@@ -149,4 +175,29 @@ async fn reports_beyond_the_session_rate_are_dropped_silently() {
     let (status, line) = report(&app, SECOND_SESSION, body).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!line.is_empty(), "another session keeps its own allowance");
+}
+
+#[tokio::test]
+async fn failed_api_requests_log_the_route_template_not_the_path() {
+    let app = fixture();
+    let (subscriber, logs) = crate::test_support::capture_logs(tracing::Level::WARN);
+    let response = crate::router(app)
+        .oneshot(
+            Request::builder()
+                .uri("/api/subtitles/channel/private-channel-id?metadata_provider_id=private-query")
+                .header("authorization", "Bearer member-token-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let logs = logs.text();
+    let line = logs.lines().find(|line| line.contains("API request failed")).expect(&logs);
+    assert!(line.contains("operation=\"api_other\""), "{line}");
+    assert!(line.contains("route=\"/api/subtitles/:kind/:id\""), "{line}");
+    for private in ["private-channel-id", "private-query", "channel/"] {
+        assert!(!logs.contains(private), "{logs}");
+    }
 }
