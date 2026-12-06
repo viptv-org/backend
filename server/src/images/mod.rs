@@ -25,6 +25,14 @@ pub(crate) async fn clearlogo(
     respond(app.images.load(image).await?, &headers,
         "public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800".into())
 }
+pub(crate) struct Proxied(descriptor::Image);
+pub(crate) fn descriptor_for(href: &str) -> Option<Proxied> {
+    descriptor::Image::href(href).map(Proxied)
+}
+pub(crate) async fn bytes(app: &App, image: Proxied) -> Option<(Vec<u8>, String)> {
+    let asset = app.images.load(image.0).await.ok()?;
+    Some((asset.bytes.to_vec(), asset.content_type.to_owned()))
+}
 fn respond(asset: cache::Asset, headers: &axum::http::HeaderMap, policy: String) -> Result<Response, ApiError> {
     let mut response = if matches_etag(&headers, &asset.etag) {
         StatusCode::NOT_MODIFIED.into_response()

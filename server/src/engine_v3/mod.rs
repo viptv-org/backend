@@ -286,6 +286,7 @@ pub(crate) async fn bootstrap(
     let mut value=json!({"contract_version":3,"identity":identity,"capabilities":capabilities,"integrations":integrations,"home":initial.as_ref().map(|home| &home.snapshot),"profile_management":management,"library":bootstrap_library,"preferences":bootstrap_preferences,"library_import":import,"library_membership":membership,"continuation":continuation,"subtitle_availability":subtitle_availability,"playback_capabilities":{"required_audio_index":true},"revisions":revisions});
     value["preferred_source_discovery_supported"] = json!(cfg!(feature = "vsources-runtime"));
     value["clearlogo_image_supported"] = json!(true);
+    value["cast"] = crate::gateway::playback::cast::bootstrap();
     value["navigation"] = navigation;
     if let Some(membership)=membership.as_ref(){
         let show_ratings = bootstrap_preferences

@@ -1,0 +1,174 @@
+:root {
+  --bg: #0b0b0c;
+  --surface-2: #212124;
+  --surface-3: #2a2a2e;
+  --text-primary: #f4f2ee;
+  --text-secondary: #b6b4af;
+  --accent: #f5c542;
+  --live: #ff5a4e;
+  --display: "Bricolage Grotesque", "Bricolage Grotesque Variable", "Helvetica Neue", sans-serif;
+  --ui: "Onest", system-ui, sans-serif;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body {
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text-primary);
+  font-family: var(--ui);
+}
+[hidden] { display: none !important; }
+cast-media-player {
+  position: absolute;
+  inset: 0;
+  --background-color: var(--bg);
+  --splash-image: none;
+  --logo-image: none;
+  --watermark-image: none;
+  --progress-color: var(--accent);
+}
+.screen {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 32px;
+  background: var(--bg);
+}
+.mark {
+  font-family: var(--display);
+  font-size: 120px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+.screen-line {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-secondary);
+  text-align: center;
+  max-width: 1200px;
+}
+.opening-art {
+  position: relative;
+  width: 720px;
+  height: 280px;
+}
+.art-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.art-dim { opacity: 0.25; }
+.art-fill {
+  clip-path: inset(0 calc(100% - var(--fill, 0%)) 0 0);
+  transition: clip-path 600ms ease-out;
+}
+.art-logo {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.art-title {
+  font-family: var(--display);
+  font-size: 72px;
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  text-align: center;
+}
+.toast {
+  position: absolute;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  max-width: 960px;
+  padding: 24px;
+  border-radius: 20px;
+  background: var(--surface-3);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+.avatar {
+  flex: none;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: #c24e6b center / cover no-repeat;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--display);
+  font-size: 30px;
+  font-weight: 800;
+}
+.toast-text { min-width: 0; }
+.toast-title, .channel-name {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.toast-detail, .channel-programme {
+  font-size: 22px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.channel-line {
+  position: absolute;
+  left: 96px;
+  bottom: 96px;
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  max-width: 1100px;
+  padding: 24px 32px 24px 24px;
+  border-radius: 20px;
+  background: rgba(11, 11, 12, 0.85);
+}
+.channel-logo {
+  flex: none;
+  width: 120px;
+  height: 80px;
+  object-fit: contain;
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.channel-line > div { min-width: 0; }
+.live-badge {
+  position: absolute;
+  top: 48px;
+  right: 96px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  background: rgba(11, 11, 12, 0.72);
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 1.08px;
+  line-height: 1;
+}
+.live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--live);
+}
+@media (prefers-reduced-motion: reduce) {
+  .art-fill { transition: none; }
+}

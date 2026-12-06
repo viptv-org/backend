@@ -22,6 +22,7 @@ mod stremio_import;
 pub mod util;
 
 mod app_state;
+mod cast_receiver;
 mod handlers_catalog;
 mod handlers_media;
 mod handlers_profiles;

@@ -13,9 +13,13 @@ pub(crate) struct Progress {
 pub(crate) async fn progress(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
+    cast: Option<Extension<crate::gateway::playback::CastAccess>>,
     Path(profile): Path<i64>,
     axum::Json(q): axum::Json<Progress>,
 ) -> ApiResult {
+    if cast.is_some_and(|Extension(cast)| !cast.allows_progress(profile, &q.record.identity)) {
+        return Err(crate::auth::forbidden());
+    }
     if q.record.position_millis > 1_000_000_000_000 || q.record.duration_millis > 1_000_000_000_000
     {
         return Err("Invalid playback position".into());
