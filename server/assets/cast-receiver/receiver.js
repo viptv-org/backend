@@ -353,6 +353,23 @@ function started(lease) {
   send({ type: "state", playback_id: lease.id, state: "playing" });
 }
 
+function leaseTitle(lease) {
+  return lease.live ? channelTitle(lease.channel) : text(lease.card.title);
+}
+
+function playbackState(lease) {
+  if (!lease) return { type: "state", state: "idle" };
+  const profileId = Number.isSafeInteger(lease.profile.id) ? lease.profile.id : lease.progress && lease.progress.profile_id;
+  return {
+    type: "state",
+    playback_id: lease.id,
+    state: lease.started ? "playing" : "opening",
+    profile_id: Number.isSafeInteger(profileId) ? profileId : null,
+    profile_name: text(lease.profile.name, 40),
+    title: leaseTitle(lease),
+  };
+}
+
 function finish(lease, ended) {
   if (!lease) return;
   if (ended) reportProgress(lease, true);
@@ -382,6 +399,7 @@ function start() {
     if (message.type === "hello" || message.type === "get_facts") {
       send({ type: "facts", facts: facts() }, event.senderId);
     }
+    if (message.type === "hello") send(playbackState(receiver.lease), event.senderId);
     if (message.type === "release" && receiver.lease && message.playback_id === receiver.lease.id) {
       player.stop();
     }
