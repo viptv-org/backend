@@ -29,3 +29,21 @@ pub(crate) async fn asset(Path(asset): Path<String>) -> Response {
         _ => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn receiver_answers_hello_with_the_playback_it_holds() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cast_receiver_hello.test.cjs");
+        let output = std::process::Command::new("node")
+            .arg(script)
+            .output()
+            .expect("node runs the receiver script test");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
