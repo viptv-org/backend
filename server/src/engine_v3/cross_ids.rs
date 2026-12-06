@@ -93,6 +93,7 @@ impl CrossIds {
 pub(crate) struct AnimeEntry {
     pub(crate) mal: u64,
     pub(crate) anilist: Option<u64>,
+    pub(crate) simkl: Option<u64>,
     pub(crate) tvdb: Option<u64>,
     pub(crate) tmdb: Option<u64>,
     pub(crate) imdb: Option<String>,
@@ -105,6 +106,7 @@ struct Entry {
     mal: Option<u64>,
     anilist: Option<u64>,
     anidb: Option<u64>,
+    simkl: Option<u64>,
     tvdb: Option<u64>,
     tmdb: Option<u64>,
     imdb: Option<String>,
@@ -122,6 +124,7 @@ impl Entry {
             ("mal", raw.mal_id),
             ("anilist", raw.anilist_id),
             ("kitsu", raw.kitsu_id),
+            ("simkl", raw.simkl_id),
             ("tvdb", raw.tvdb_id),
             ("tmdb", tmdb),
         ] {
@@ -140,6 +143,7 @@ impl Entry {
             mal: raw.mal_id,
             anilist: raw.anilist_id,
             anidb: raw.anidb_id,
+            simkl: raw.simkl_id,
             tvdb: raw.tvdb_id,
             tmdb,
             imdb,
@@ -159,6 +163,7 @@ struct RawEntry {
     mal_id: Option<u64>,
     anilist_id: Option<u64>,
     kitsu_id: Option<u64>,
+    simkl_id: Option<u64>,
     tvdb_id: Option<u64>,
     themoviedb_id: Option<RawTmdb>,
     imdb_id: Vec<String>,
@@ -224,6 +229,7 @@ impl Mapping {
                 Some(AnimeEntry {
                     mal: entry.mal?,
                     anilist: entry.anilist,
+                    simkl: entry.simkl,
                     tvdb: entry.tvdb,
                     tmdb: entry.tmdb,
                     imdb: entry.imdb.clone(),

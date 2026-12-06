@@ -812,6 +812,14 @@ async fn resolve_with(
         }
     }
     if simkl.is_none() && simkl_identity.is_none() {
+        if let Some(id) = id_of(&identity, "simkl").and_then(|value| value.parse::<u64>().ok()) {
+            if let Some(record) = simkl_record(app, id).await {
+                provider_identity::merge(&mut identity, &record);
+                simkl = Some(id);
+            }
+        }
+    }
+    if simkl.is_none() && simkl_identity.is_none() {
         let found = simkl_lookup(app, &identity).await;
         if let Some((id, record)) = found {
             provider_identity::merge(&mut identity, &record);
