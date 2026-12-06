@@ -11,6 +11,8 @@ pub(crate) struct Probe {
     slots: tokio::sync::Semaphore,
     #[cfg(test)]
     pub fixture_stub: bool,
+    #[cfg(test)]
+    pub resolves: std::sync::atomic::AtomicUsize,
 }
 impl Default for Probe {
     fn default() -> Self {
@@ -18,6 +20,8 @@ impl Default for Probe {
             slots: tokio::sync::Semaphore::new(32),
             #[cfg(test)]
             fixture_stub: false,
+            #[cfg(test)]
+            resolves: Default::default(),
         }
     }
 }
@@ -40,6 +44,8 @@ impl Probe {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<(), Error>>,
     {
+        #[cfg(test)]
+        self.resolves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         check().await?;
         #[cfg(test)]
         if self.fixture_stub {
