@@ -184,7 +184,7 @@ async fn failed_api_requests_log_the_route_template_not_the_path() {
     let response = crate::router(app)
         .oneshot(
             Request::builder()
-                .uri("/api/subtitles/channel/private-channel-id?metadata_provider_id=private-query")
+                .uri("/api/subtitles/movie/private-media-id%01?metadata_provider_id=private-query")
                 .header("authorization", "Bearer member-token-1")
                 .body(Body::empty())
                 .unwrap(),
@@ -197,7 +197,7 @@ async fn failed_api_requests_log_the_route_template_not_the_path() {
     let line = logs.lines().find(|line| line.contains("API request failed")).expect(&logs);
     assert!(line.contains("operation=\"api_other\""), "{line}");
     assert!(line.contains("route=\"/api/subtitles/:kind/:id\""), "{line}");
-    for private in ["private-channel-id", "private-query", "channel/"] {
+    for private in ["private-media-id", "private-query", "movie/"] {
         assert!(!logs.contains(private), "{logs}");
     }
 }

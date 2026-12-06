@@ -107,3 +107,18 @@ async fn subtitle_discovery_hides_urls_content_is_session_scoped_and_configurati
     assert!(disabled["candidates"].as_array().unwrap().is_empty());
     server.abort();
 }
+
+#[tokio::test]
+async fn kinds_without_subtitles_return_an_empty_snapshot() {
+    let app = fixture();
+    for path in ["/api/subtitles/channel/live:42", "/api/subtitles/tv/iptv-7", "/api/subtitles/anime/x"] {
+        let (status, found) = request(&app, "member-token-1", "GET", path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{path} {found}");
+        assert_eq!(found["candidates"], json!([]), "{path}");
+        assert_eq!(found["providers"], json!([]), "{path}");
+        assert_eq!(found["complete"], true, "{path}");
+        assert_eq!(found["scope"]["profile_id"], "1", "{path} {found}");
+    }
+    let (status, _) = request(&app, "member-token-2", "GET", "/api/subtitles/channel/live:42", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
