@@ -54,13 +54,12 @@ cast-media-player {
   max-width: 1200px;
 }
 .opening-art {
-  position: relative;
-  width: 720px;
-  height: 280px;
+  display: grid;
+  max-width: 1200px;
 }
 .art-layer {
-  position: absolute;
-  inset: 0;
+  grid-area: 1 / 1;
+  height: 280px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -71,7 +70,7 @@ cast-media-player {
   transition: clip-path 600ms ease-out;
 }
 .art-logo {
-  max-width: 100%;
+  max-width: 720px;
   max-height: 100%;
   object-fit: contain;
 }
