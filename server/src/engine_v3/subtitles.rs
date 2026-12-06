@@ -32,11 +32,7 @@ pub(crate) async fn discover(
     Path((kind, id)): Path<(String, String)>,
     Query(query): Query<SubtitleQuery>,
 ) -> ApiResult {
-    if id.is_empty()
-        || id.len() > 512
-        || id.chars().any(char::is_control)
-        || !["movie", "series"].contains(&kind.as_str())
-    {
+    if id.is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
         return Err("Invalid subtitle request".into());
     }
     let extras = SubtitleExtras {
@@ -61,6 +57,17 @@ pub(crate) async fn discover(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         app.require_profile(&db, profile)?;
+        if !["movie", "series"].contains(&kind.as_str()) {
+            return Ok(axum::Json(
+                serde_json::to_value(SubtitleSnapshot {
+                    scope: scope(&lease, profile, revision),
+                    candidates: vec![],
+                    providers: vec![],
+                    complete: true,
+                })
+                .map_err(|_| ApiError::from("Subtitles unavailable"))?,
+            ));
+        }
         if query.metadata_origin.is_none() {
             kids::require_item(&db, &app.identity(), &kind, &id)?;
         }

@@ -366,6 +366,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             app.clone(),
             auth::authenticate,
         ))
+        .route_layer(middleware::from_fn(gateway::diagnostics::matched_route))
         .layer(middleware::from_fn(json_errors))
         .layer(middleware::map_response(private_api_response))
         .layer(middleware::from_fn(gateway::playback::control_deadline))

@@ -16,6 +16,7 @@ tokio::task_local! {
     static PROGRESS: Cell<(u64, u64, bool)>;
     static RECORD: RefCell<String>;
     static DEVICE: RefCell<(String, String)>;
+    static ROUTE: RefCell<String>;
 }
 
 const CLIENT_PLATFORMS: [&str; 7] = [
@@ -37,6 +38,13 @@ pub(crate) fn client(headers: &axum::http::HeaderMap) -> Option<String> {
 
 pub(crate) fn device(session_id: &str, name: &str) {
     let _ = DEVICE.try_with(|device| *device.borrow_mut() = (tag(session_id), name.to_owned()));
+}
+
+pub(crate) async fn matched_route(request: Request, next: Next) -> Response {
+    if let Some(path) = request.extensions().get::<axum::extract::MatchedPath>() {
+        let _ = ROUTE.try_with(|route| *route.borrow_mut() = path.as_str().to_owned());
+    }
+    next.run(request).await
 }
 
 pub(crate) fn storage(kind: &'static str) {
@@ -134,7 +142,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
     let event_trace = trace.clone();
     let started = Instant::now();
     let span = tracing::info_span!("playback_api", %trace, operation = op, session_tag = %session, %method);
-    STAGES
+    ROUTE.scope(RefCell::new(String::new()), STAGES
         .scope(
             RefCell::new(Vec::new()),
             STORAGE.scope(Cell::new(""), PROGRESS.scope(Cell::new((0, 0, false)), RECORD.scope(RefCell::new(String::new()), DEVICE.scope(RefCell::new(Default::default()), async move {
@@ -154,9 +162,10 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                                     .map(|(stage, took)| (*stage, took.as_millis() as u64))
                             });
                             if status >= 400 {
+                                let route = ROUTE.with(|route| route.borrow().clone());
                                 match slowest {
-                                    Some((stage, stage_ms)) => tracing::warn!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, "API request failed"),
-                                    None => tracing::warn!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, "API request failed"),
+                                    Some((stage, stage_ms)) => tracing::warn!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,route=route.as_str(),status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, "API request failed"),
+                                    None => tracing::warn!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,route=route.as_str(),status, elapsed_ms, "API request failed"),
                                 }
                             } else if op == "progress_write" {
                                 let storage = STORAGE.with(Cell::get);
@@ -179,7 +188,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                     .await;
                 response
             })))),
-        )
+        ))
         .await
 }
 
