@@ -508,3 +508,482 @@ async fn a_library_anime_is_bucketed_as_anime_whatever_its_id_source() {
     ids.sort();
     assert_eq!(ids, ["tmdb:500", "tt100"], "{series}");
 }
+
+#[tokio::test]
+async fn month_and_from_to_query_params_support_full_months_and_validate_windows() {
+    let mut app = fixture();
+    let _served = raw_addon(
+        &mut app,
+        vec![
+            (1, 1, "2024-01-31T23:00:00Z".into()),
+            (1, 2, "2024-02-01T10:00:00Z".into()),
+            (1, 3, "2024-02-29T20:00:00Z".into()),
+            (1, 4, "2024-03-01T01:00:00Z".into()),
+            (1, 5, "2024-03-10T12:00:00Z".into()),
+        ],
+    )
+    .await;
+    save_series(&app, "tt100");
+
+    let (status, feb) = calendar(&app, "?month=2024-02").await;
+    assert_eq!(status, StatusCode::OK, "{feb}");
+    assert_eq!(coordinates(&feb), vec![(1, 2), (1, 3)]);
+    let entry = &feb["entries"][0];
+    assert_eq!(entry["item_id"], "tt100");
+    assert_eq!(entry["media_type"], "series");
+    assert_eq!(entry["title"], "Fixture Show");
+    assert_eq!(entry["poster"], "https://img.invalid/poster.jpg");
+    assert_eq!(entry["video_id"], "tt100:1:2");
+    assert_eq!(entry["released"], entry["date"]);
+    assert_eq!(entry["released"], "2024-02-01T10:00:00Z");
+    assert_eq!(entry["watched"], false);
+
+    let (status, range) = calendar(&app, "?from=2024-02-01&to=2024-03-10").await;
+    assert_eq!(status, StatusCode::OK, "{range}");
+    assert_eq!(coordinates(&range), vec![(1, 2), (1, 3), (1, 4), (1, 5)]);
+
+    for bad in [
+        "?month=2026-13",
+        "?month=2026-00",
+        "?month=2026-1",
+        "?month=2024-02&from=2024-02-01",
+        "?start=2024-02-01&from=2024-02-01",
+        "?end=2024-02-10&to=2024-02-10",
+        "?from=2026-01-01&to=2026-03-01",
+    ] {
+        let (status, body) = calendar(&app, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn calendar_videos_ids_batches_by_options_limit_and_falls_back_to_meta_videos() {
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    let batch_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let meta_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let cinemeta_batches = batch_requests.clone();
+    let cinemeta_metas = meta_requests.clone();
+    let cinemeta_routes = Router::new()
+        .route(
+            "/catalog/series/calendar-videos/:extra",
+            get(move |Path(extra): Path<String>| {
+                let cinemeta_batches = cinemeta_batches.clone();
+                async move {
+                    let raw = extra.trim_end_matches(".json").to_owned();
+                    cinemeta_batches.lock().unwrap().push(raw.clone());
+                    let ids: Vec<&str> = raw
+                        .strip_prefix("calendarVideosIds=")
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let metas: Vec<Value> = ids
+                        .into_iter()
+                        .map(|id| match id {
+                            "tt100" => json!({
+                                "id": "tt100",
+                                "type": "series",
+                                "name": "Alpha Show",
+                                "poster": "https://img.invalid/alpha.jpg",
+                                "videos": [
+                                    {"id": "tt100:1:2", "title": "Alpha Ep 2", "season": 1, "episode": 2, "released": "2026-10-05T18:00:00Z", "thumbnail": "https://img.invalid/alpha-ep2.jpg"}
+                                ]
+                            }),
+                            "tt200" => json!({
+                                "id": "tt200",
+                                "type": "series",
+                                "name": "Beta Show",
+                                "poster": "https://img.invalid/beta.jpg",
+                                "videos": [
+                                    {"id": "tt200:2:1", "name": "Beta Premiere", "season": 2, "episode": 1, "released": "2026-10-12T20:00:00Z"}
+                                ]
+                            }),
+                            _ => Value::Null,
+                        })
+                        .collect();
+                    axum::Json(json!({"metasDetailed": metas}))
+                }
+            }),
+        )
+        .route(
+            "/meta/series/:file",
+            get(move |Path(file): Path<String>| {
+                let cinemeta_metas = cinemeta_metas.clone();
+                async move {
+                    let id = file.trim_end_matches(".json").to_owned();
+                    cinemeta_metas.lock().unwrap().push(format!("series/{id}"));
+                    axum::Json(json!({
+                        "meta": {
+                            "id": id,
+                            "type": "series",
+                            "name": "Gamma Fallback",
+                            "poster": "https://img.invalid/gamma.jpg",
+                            "videos": [
+                                {"id": format!("{id}:1:4"), "title": "Gamma Ep 4", "season": 1, "episode": 4, "released": "2026-10-15T15:00:00Z"}
+                            ]
+                        }
+                    }))
+                }
+            }),
+        );
+    let cinemeta_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cinemeta_addr = cinemeta_listener.local_addr().unwrap();
+    let cinemeta_task = crate::test_support::spawn(async move {
+        axum::serve(cinemeta_listener, cinemeta_routes)
+            .await
+            .unwrap()
+    });
+
+    let anime_metas = meta_requests.clone();
+    let anime_routes = Router::new().route(
+        "/meta/:kind/:file",
+        get(move |Path((kind, file)): Path<(String, String)>| {
+            let anime_metas = anime_metas.clone();
+            async move {
+                let id = file.trim_end_matches(".json").to_owned();
+                anime_metas.lock().unwrap().push(format!("{kind}/{id}"));
+                let (name, released, ep) = if id == "kitsu:40" {
+                    ("Kitsu Library Anime", "2026-10-08T14:00:00Z", 7)
+                } else {
+                    ("Continue Watching Anime", "2026-10-20T16:00:00Z", 3)
+                };
+                axum::Json(json!({
+                    "meta": {
+                        "id": id,
+                        "type": kind,
+                        "name": name,
+                        "poster": "https://img.invalid/anime.jpg",
+                        "videos": [
+                            {"id": format!("{id}:{ep}"), "title": format!("Anime Ep {ep}"), "season": 1, "episode": ep, "released": released}
+                        ]
+                    }
+                }))
+            }
+        }),
+    );
+    let anime_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anime_addr = anime_listener.local_addr().unwrap();
+    let anime_task =
+        crate::test_support::spawn(async move { axum::serve(anime_listener, anime_routes).await.unwrap() });
+    let _served = Served {
+        calls: Arc::new(AtomicUsize::new(0)),
+        tasks: vec![cinemeta_task, anime_task],
+    };
+
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'CalendarAddOn',?1,?2,1)",
+            params![
+                format!("http://{cinemeta_addr}/manifest.json"),
+                json!({
+                    "id": "calendar-addon",
+                    "name": "CalendarAddOn",
+                    "version": "1",
+                    "resources": ["catalog", "meta"],
+                    "types": ["series"],
+                    "idPrefixes": ["tt"],
+                    "catalogs": [{
+                        "id": "calendar-videos",
+                        "type": "series",
+                        "name": "Calendar videos",
+                        "extra": [{"name": "calendarVideosIds", "isRequired": true, "optionsLimit": 2}]
+                    }]
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(2,'AnimeMeta',?1,?2,1)",
+            params![
+                format!("http://{anime_addr}/manifest.json"),
+                json!({
+                    "id": "anime-meta",
+                    "name": "AnimeMeta",
+                    "version": "1",
+                    "resources": ["meta"],
+                    "types": ["anime", "anime.series"],
+                    "idPrefixes": ["kitsu:"]
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        for (id, added) in [("tt100", 300), ("tt200", 200), ("tt300", 100)] {
+            db.execute(
+                "INSERT INTO favorites(profile_id,type,id,name,poster,added_at_millis) VALUES(1,'series',?1,?1,NULL,?2)",
+                params![id, added],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO favorites(profile_id,type,id,name,poster,added_at_millis) VALUES(1,'anime','kitsu:40','Kitsu Library Anime',NULL,50)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,'kitsu:50:2','anime.series','Continue Watching Anime',NULL,600,1400,1700000000,'{\"series_id\":\"kitsu:50\",\"season\":1,\"episode\":2}','kitsu:50')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,'tt400:1:1','series','Hidden Show',NULL,600,1400,1700000000,'{\"series_id\":\"tt400\"}','tt400')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO queue_hidden(profile_id,type,title_id) VALUES(1,'series','tt400')",
+            [],
+        )
+        .unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+
+    let (status, page) = calendar(&app, "?month=2026-10").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["sources"], json!(["library"]));
+    let entries = page["entries"].as_array().unwrap();
+    let summary: Vec<(&str, &str, &str, u64, u64)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["item_id"].as_str().unwrap(),
+                e["media_type"].as_str().unwrap(),
+                e["video_id"].as_str().unwrap(),
+                e["season"].as_u64().unwrap(),
+                e["episode"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("tt100", "series", "tt100:1:2", 1, 2),
+            ("kitsu:40", "anime", "kitsu:40:7", 1, 7),
+            ("tt200", "series", "tt200:2:1", 2, 1),
+            ("tt300", "series", "tt300:1:4", 1, 4),
+            ("kitsu:50", "anime.series", "kitsu:50:3", 1, 3),
+        ],
+        "{page}"
+    );
+    assert_eq!(entries[0]["title"], "Alpha Show");
+    assert_eq!(entries[0]["poster"], "https://img.invalid/alpha.jpg");
+    assert_eq!(entries[0]["episode_title"], "Alpha Ep 2");
+    assert_eq!(entries[0]["released"], "2026-10-05T18:00:00Z");
+    assert_eq!(entries[0]["date"], "2026-10-05T18:00:00Z");
+    assert_eq!(entries[0]["watched"], false);
+    assert_eq!(
+        entries[0]["episode_card"]["landscape"],
+        "https://img.invalid/alpha-ep2.jpg"
+    );
+
+    let batches = batch_requests.lock().unwrap().clone();
+    assert_eq!(
+        batches,
+        vec![
+            "calendarVideosIds=tt100,tt200",
+            "calendarVideosIds=tt300",
+        ],
+        "series IDs must be chunked by optionsLimit=2 and exclude non-tt/hidden items"
+    );
+    let mut metas = meta_requests.lock().unwrap().clone();
+    metas.sort();
+    assert_eq!(
+        metas,
+        vec![
+            "anime.series/kitsu:50",
+            "anime/kitsu:40",
+            "series/tt300",
+        ],
+        "covered calendarVideosIds series must not trigger /meta/ fallback requests"
+    );
+}
+
+#[tokio::test]
+async fn continue_watching_and_flattened_calendar_catalogs_enable_calendar_availability() {
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    let routes = Router::new().route(
+        "/catalog/anime/anime-calendar/:extra",
+        get(|| async {
+            axum::Json(json!({
+                "metas": [{
+                    "id": "kitsu:77:4",
+                    "series_id": "kitsu:77",
+                    "type": "anime",
+                    "title": "Episode Four",
+                    "season": 1,
+                    "episode": 4,
+                    "released": "2026-11-11T12:00:00Z"
+                }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let _served = Served {
+        calls: Arc::new(AtomicUsize::new(0)),
+        tasks: vec![task],
+    };
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'AnimeCal',?1,?2,1)",
+            params![
+                format!("http://{address}/manifest.json"),
+                json!({
+                    "id": "anime-cal",
+                    "name": "AnimeCal",
+                    "version": "1",
+                    "resources": ["catalog"],
+                    "types": ["anime"],
+                    "catalogs": [{
+                        "id": "anime-calendar",
+                        "type": "anime",
+                        "extra": [{"name": "calendarVideosIds", "isRequired": true}]
+                    }]
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
+
+    assert_eq!(
+        calendar(&app, "?month=2026-11").await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(!navigation(&app).await.contains(&"calendar".to_owned()));
+
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,'kitsu:77:3','anime','Flat Anime','https://img.invalid/flat.jpg',500,1400,1700000000,'{\"series_id\":\"kitsu:77\",\"season\":1,\"episode\":3}','kitsu:77')",
+            [],
+        )
+        .unwrap();
+
+    assert!(navigation(&app).await.contains(&"calendar".to_owned()));
+    let (_, controls) =
+        request(&app, "member-token-1", "GET", "/api/discovery-controls", json!({})).await;
+    assert_eq!(controls["calendar"]["availability"], "Available");
+
+    let (status, page) = calendar(&app, "?month=2026-11").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{page}");
+    assert_eq!(entries[0]["item_id"], "kitsu:77");
+    assert_eq!(entries[0]["media_type"], "anime");
+    assert_eq!(entries[0]["title"], "Flat Anime");
+    assert_eq!(entries[0]["poster"], "https://img.invalid/flat.jpg");
+    assert_eq!(entries[0]["video_id"], "kitsu:77:4");
+    assert_eq!(entries[0]["episode_title"], "Episode Four");
+    assert_eq!(entries[0]["released"], "2026-11-11T12:00:00Z");
+}
+
+#[tokio::test]
+async fn calendar_entries_resolve_watched_status_from_legacy_and_scoped_playback() {
+    let mut app = fixture();
+    let _served = raw_addon(
+        &mut app,
+        vec![
+            (1, 1, "2026-10-02T12:00:00Z".into()),
+            (1, 2, "2026-10-03T12:00:00Z".into()),
+            (1, 3, "2026-10-04T12:00:00Z".into()),
+            (1, 4, "2026-10-05T12:00:00Z".into()),
+        ],
+    )
+    .await;
+    save_series(&app, "tt100");
+
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,'tt100:1:1','series','Fixture Show',NULL,1400,1430,1700000100,'{\"series_id\":\"tt100\",\"season\":1,\"episode\":1}','tt100')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,'tt100:1:3','series','Fixture Show',NULL,500,1430,1700000200,'{\"series_id\":\"tt100\",\"season\":1,\"episode\":3}','tt100')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (status, detail) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/meta/series/tt100?provider_id=stremio&addon_id=1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let ep2 = detail["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["identity"]["episode"]["episode"] == 2)
+        .unwrap()
+        .clone();
+    let record = json!({
+        "identity": ep2["identity"],
+        "metadata_origin": ep2["metadata_origin"],
+        "parent_identity": ep2["parent_identity"],
+        "provider_id": ep2["provider_id"],
+        "title": ep2["title"],
+        "poster": null,
+        "landscape": null,
+        "position_millis": 100_000,
+        "duration_millis": 100_000,
+        "updated_at_millis": 0,
+        "presentation": ep2
+    });
+    let (status, body) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/progress",
+        json!({"record": record, "parent_identity": ep2["parent_identity"], "ended": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, page) = calendar(&app, "?month=2026-10").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let watched_flags: Vec<(u64, bool)> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["episode"].as_u64().unwrap(), e["watched"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        watched_flags,
+        vec![(1, true), (2, true), (3, false), (4, false)],
+        "{page}"
+    );
+
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE progress SET position=300, updated_at=1700000900 WHERE profile_id=1 AND id='tt100:1:1'",
+            [],
+        )
+        .unwrap();
+    let (status, after_resume) = calendar(&app, "?month=2026-10").await;
+    assert_eq!(status, StatusCode::OK, "{after_resume}");
+    let ep1 = after_resume["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["episode"] == 1)
+        .unwrap();
+    assert_eq!(ep1["watched"], false, "resuming episode 1 must clear watched");
+}
