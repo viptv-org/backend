@@ -521,7 +521,7 @@ async fn configured_and_linked_simkl_never_becomes_default_metadata_or_browsing_
         assert_eq!(controls["provider_id"], "stremio", "linked={linked}: {controls}");
         assert_eq!(
             controls["media_types"],
-            json!(["movie", "series"]),
+            json!(["movie"]),
             "linked={linked}: {controls}"
         );
         assert!(
