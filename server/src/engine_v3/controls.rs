@@ -20,6 +20,19 @@ pub(super) fn valid_catalog_type(kind: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
+fn catalog_browsable(catalog: &Value) -> bool {
+    viptv_provider::extras::catalog_extras(catalog)
+        .into_iter()
+        .filter(|extra| extra.required && extra.name != "skip")
+        .all(|extra| {
+            extra.options_limit != Some(0)
+                && if extra.name == "search" {
+                    extra.default.is_some()
+                } else {
+                    extra.default.is_some() || !extra.options.is_empty()
+                }
+        })
+}
 fn type_label(kind: &str) -> String {
     match kind.to_ascii_lowercase().as_str() {
         "movie" => "Movies".into(),
@@ -127,7 +140,7 @@ pub(crate) async fn get(
         }
     }
     for catalog in &scoped_catalogs {
-        if catalog["id"].as_str().is_none_or(str::is_empty) {
+        if catalog["id"].as_str().is_none_or(str::is_empty) || !catalog_browsable(catalog) {
             continue;
         }
         if let Some(kind) = catalog["type"].as_str() {
@@ -225,6 +238,7 @@ pub(crate) async fn get(
         for (catalog, title) in scoped_catalogs.into_iter().zip(titles) {
             if catalog["type"].as_str() != Some(kind)
                 || catalog["id"].as_str().is_none_or(str::is_empty)
+                || !catalog_browsable(catalog)
             {
                 continue;
             }

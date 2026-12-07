@@ -63,7 +63,7 @@ pub fn parse_manifest(raw: &str) -> Result<Manifest, Error> {
         .as_array()
         .into_iter()
         .flatten()
-        .take(64)
+        .take(256)
         .filter_map(|c| {
             let kind = bounded_exact_text(&c["type"], 64)?;
             let id = bounded_exact_text(&c["id"], 128)?;

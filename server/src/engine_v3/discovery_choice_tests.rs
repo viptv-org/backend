@@ -415,3 +415,209 @@ async fn anime_only_addon_defaults_discovery_controls_without_hardcoding_movie_o
     assert_eq!(movie_probe["media_types"], json!(["anime"]));
     assert_eq!(movie_probe["catalogs"], json!([]));
 }
+
+#[tokio::test]
+async fn discovery_controls_filter_non_browsable_catalogs_while_search_keeps_search_only_catalogs() {
+    use axum::routing::get;
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let paths = seen.clone();
+    let mock = Router::new()
+        .route("/", axum::routing::any(|| async { "ok" }))
+        .route(
+            "/catalog/movie/search.movie/:extras",
+            get({
+                let paths = paths.clone();
+                move |axum::extract::Path(extras): axum::extract::Path<String>| {
+                    let paths = paths.clone();
+                    async move {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push(format!("/catalog/movie/search.movie/{extras}"));
+                        axum::Json(json!({
+                            "metas": [
+                                {"id": "tt0133093", "type": "movie", "name": "Frieren: The Movie"}
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/catalog/anime.series/search.anime_series/:extras",
+            get({
+                let paths = paths.clone();
+                move |axum::extract::Path(extras): axum::extract::Path<String>| {
+                    let paths = paths.clone();
+                    async move {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push(format!("/catalog/anime.series/search.anime_series/{extras}"));
+                        axum::Json(json!({
+                            "metas": [
+                                {"id": "mal:52991", "type": "anime", "name": "Frieren"}
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .fallback(get(|| async { axum::Json(json!({"metas": []})) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    crate::test_support::send_port_probe(address).await;
+
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    let manifest = json!({
+        "id": "aiometadata.full",
+        "name": "AIOMetadata",
+        "resources": ["catalog", "meta"],
+        "types": ["movie", "series", "anime", "anime.series", "anime.movie", "collection"],
+        "catalogs": [
+            {"id": "tmdb.top", "name": "Popular Movies", "type": "movie", "extra": [{"name": "genre", "options": ["Action", "Drama"]}, {"name": "skip"}]},
+            {"id": "tmdb.trending", "name": "Trending Series", "type": "series", "extra": [{"name": "skip"}]},
+            {"id": "mal.airing", "name": "Airing", "type": "anime", "extra": [{"name": "skip"}]},
+            {"id": "mal.genres", "name": "Anime by Genre", "type": "anime", "extra": [{"name": "genre", "isRequired": true, "options": ["Action", "Fantasy"]}, {"name": "skip"}]},
+            {"id": "mal.season", "name": "Seasonal Anime", "type": "anime", "extra": [{"name": "genre", "isRequired": true, "default": "Spring 2026"}, {"name": "skip"}]},
+            {"id": "search.movie", "name": "Movie Search", "type": "movie", "extra": [{"name": "search", "isRequired": true}]},
+            {"id": "search.series", "name": "Series Search", "type": "series", "extra": [{"name": "search", "isRequired": true}]},
+            {"id": "search.anime_series", "name": "Anime Series Search", "type": "anime.series", "extra": [{"name": "search", "isRequired": true}]},
+            {"id": "search.anime_movie", "name": "Anime Movie Search", "type": "anime.movie", "extra": [{"name": "search", "isRequired": true}]},
+            {"id": "search.tvdb.collections.search", "name": "Collections Search", "type": "collection", "extra": [{"name": "search", "isRequired": true}]},
+            {"id": "calendar-videos", "name": "Calendar", "type": "series", "extra": [{"name": "calendarVideosIds", "isRequired": true}]},
+            {"id": "aiom.similar", "name": "Similar Movies", "type": "movie", "extra": [{"name": "similar", "isRequired": true}]},
+            {"id": "aiom.similar.series", "name": "Similar Series", "type": "series", "extra": [{"name": "similar", "isRequired": true}]},
+            {"id": "aiom.zero_limit", "name": "Zero Limit", "type": "movie", "extra": [{"name": "genre", "isRequired": true, "options": ["Action"], "optionsLimit": 0}]},
+            {"id": "aiom.search_with_options", "name": "Search With Options", "type": "movie", "extra": [{"name": "search", "isRequired": true, "options": ["Action"]}]}
+        ]
+    });
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'AIOMetadata',?1,?2,1)",
+            params![format!("http://{address}/manifest.json"), manifest.to_string()],
+        )
+        .unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, body) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/integrations",
+        json!({
+            "revision": 0,
+            "browsing_plugin": "stremio",
+            "assignments": [
+                {"connection_id": "addon:1", "enabled": ["Metadata", "Discovery", "Search"]}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, controls) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{controls}");
+    assert_eq!(controls["media_types"], json!(["movie", "series", "anime"]));
+
+    let (status, anime_controls) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls?type=anime",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{anime_controls}");
+    let anime_ids = anime_controls["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(anime_ids, vec!["mal.airing", "mal.genres", "mal.season"]);
+
+    let (status, movie_controls) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls?type=movie",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{movie_controls}");
+    let movie_ids = movie_controls["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(movie_ids, vec!["tmdb.top"]);
+
+    let (status, series_controls) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls?type=series",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{series_controls}");
+    let series_ids = series_controls["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(series_ids, vec!["tmdb.trending"]);
+
+    let (status, search_page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/search?query=Frieren",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{search_page}");
+    let rows = search_page["rows"].as_array().unwrap();
+    let movie_row = rows
+        .iter()
+        .find(|row| row["id"] == "addon:1:movie:search.movie")
+        .unwrap_or_else(|| panic!("movie search-only row missing: {search_page}"));
+    assert_eq!(movie_row["state"], "Ready");
+    assert_eq!(movie_row["cards"][0]["title"], "Frieren: The Movie");
+
+    let anime_series_row = rows
+        .iter()
+        .find(|row| row["id"] == "addon:1:anime.series:search.anime_series")
+        .unwrap_or_else(|| panic!("anime.series search-only row missing: {search_page}"));
+    assert_eq!(anime_series_row["state"], "Ready");
+    assert_eq!(anime_series_row["cards"][0]["title"], "Frieren");
+
+    let recorded = seen.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|p| p.starts_with("/catalog/movie/search.movie/")),
+        "expected movie search-only catalog request, saw {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|p| p.starts_with("/catalog/anime.series/search.anime_series/")),
+        "expected anime.series search-only catalog request, saw {recorded:?}"
+    );
+
+    server.abort();
+}
