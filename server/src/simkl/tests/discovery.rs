@@ -23,8 +23,37 @@ async fn fixture_server(delay: Duration) -> (App, tokio::task::JoinHandle<()>, A
 }
 
 #[tokio::test]
-async fn configured_default_routes_home_discovery_search_and_detail_without_user_token() {
+async fn explicit_simkl_selection_routes_home_discovery_search_and_detail_without_user_token() {
     let (app, task, count) = fixture_server(Duration::from_millis(10)).await;
+    let (_, initial_config) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/integrations",
+        json!({}),
+    )
+    .await;
+    assert_eq!(initial_config["configuration"]["browsing_plugin"], "stremio");
+    let (status, default_home) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/home",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{default_home}");
+    assert_eq!(
+        default_home["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["provider_id"] == "simkl")
+            .count(),
+        0
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    select_simkl(&app).await;
     let (status, bootstrap) = request(
         &app,
         "member-token-1",
@@ -125,7 +154,7 @@ async fn configured_default_routes_home_discovery_search_and_detail_without_user
         "member-token-1",
         "PUT",
         "/api/profiles/1/integrations",
-        json!({"revision":0,"browsing_plugin":"stremio","assignments":assignments}),
+        json!({"revision":1,"browsing_plugin":"stremio","assignments":assignments}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -165,6 +194,7 @@ async fn configured_default_routes_home_discovery_search_and_detail_without_user
 #[tokio::test]
 async fn slow_simkl_home_returns_visible_failed_rows_within_assembly_budget() {
     let (app, task, _) = fixture_server(Duration::from_secs(5)).await;
+    select_simkl(&app).await;
     let start = Instant::now();
     let (status, body) = request(
         &app,
@@ -245,6 +275,7 @@ fn home_row_ids(body: &Value) -> Vec<&str> {
 async fn simkl_home_and_controls_keep_enabled_addon_catalogs() {
     let (mut app, task, address) = addon_discovery_server().await;
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let (status, body) = request(&app, "member-token-1", "GET", "/api/bootstrap", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let ids = home_row_ids(&body);
@@ -282,6 +313,7 @@ async fn simkl_home_and_controls_keep_enabled_addon_catalogs() {
 async fn disabling_an_addons_discovery_drops_its_rows_but_keeps_the_rest() {
     let (mut app, task, address) = addon_discovery_server().await;
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let (_, config) = request(
         &app,
         "member-token-1",
@@ -356,5 +388,197 @@ async fn no_simkl_connection_keeps_stremio_only_catalogs() {
         .filter_map(|catalog| catalog["addon_id"].as_i64())
         .collect();
     assert_eq!(addons, vec![1, 2]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn configured_and_linked_simkl_never_becomes_default_metadata_or_browsing_provider() {
+    let simkl_calls = Arc::new(AtomicUsize::new(0));
+    let simkl_counter = simkl_calls.clone();
+    let router = Router::new()
+        .route("/", axum::routing::any(|| async { "ok" }))
+        .route(
+            "/oauth2/token",
+            post(|| async {
+                axum::Json(json!({
+                    "access_token": "fixture-private-token",
+                    "refresh_token": "fixture-refresh-token",
+                    "token_type": "Bearer",
+                    "expires_in": 604800,
+                    "scope": "media:read media:write"
+                }))
+            }),
+        )
+        .route(
+            "/discover/trending/today_100.json",
+            get({
+                let calls = simkl_counter.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({
+                            "movies": [{"title": "Simkl Movie", "ids": {"simkl_id": 10}}],
+                            "tv": [{"title": "Simkl TV", "ids": {"simkl_id": 20}}],
+                            "anime": [{"title": "Simkl Anime", "ids": {"simkl_id": 30}}]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/catalog/movie/top.json",
+            get(|| async {
+                axum::Json(json!({
+                    "metas": [{"id": "tt1111111", "type": "movie", "name": "Cinemeta Film"}]
+                }))
+            }),
+        )
+        .route(
+            "/catalog/movie/top/:extra",
+            get(|| async {
+                axum::Json(json!({
+                    "metas": [{"id": "tt1111111", "type": "movie", "name": "Cinemeta Film"}]
+                }))
+            }),
+        )
+        .route(
+            "/meta/movie/tt1111111.json",
+            get(|| async {
+                axum::Json(json!({
+                    "meta": {
+                        "id": "tt1111111",
+                        "type": "movie",
+                        "name": "Cinemeta Film",
+                        "description": "Cinemeta detail"
+                    }
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    {
+        let db = app.db.lock().unwrap();
+        let manifest = json!({
+            "id": "com.linvo.cinemeta",
+            "name": "Cinemeta",
+            "resources": ["catalog", "meta"],
+            "types": ["movie", "series"],
+            "catalogs": [
+                {"id": "top", "type": "movie", "name": "Popular movies", "extra": [{"name": "search"}, {"name": "skip"}]}
+            ]
+        });
+        db.execute(
+            "INSERT INTO addons(id,account_id,name,manifest_url,manifest) VALUES(1,1,'Cinemeta',?1,?2)",
+            rusqlite::params![format!("http://{address}/manifest.json"), manifest.to_string()],
+        )
+        .unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    crate::test_support::send_port_probe(address).await;
+
+    for linked in [false, true] {
+        if linked {
+            link(&app).await;
+        }
+        let (status, config) = request(
+            &app,
+            "member-token-1",
+            "GET",
+            "/api/profiles/1/integrations",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "linked={linked}: {config}");
+        assert_eq!(
+            config["configuration"]["browsing_plugin"], "stremio",
+            "linked={linked}: {config}"
+        );
+
+        let (status, bootstrap) =
+            request(&app, "member-token-1", "GET", "/api/bootstrap", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "linked={linked}: {bootstrap}");
+        let ids = home_row_ids(&bootstrap);
+        assert!(ids.contains(&"addon:1:movie:top"), "linked={linked}: {ids:?}");
+        assert!(
+            !ids.iter().any(|id| id.starts_with("simkl:")),
+            "linked={linked}: {ids:?}"
+        );
+
+        let (status, controls) = request(
+            &app,
+            "member-token-1",
+            "GET",
+            "/api/discovery-controls?type=movie",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "linked={linked}: {controls}");
+        assert_eq!(controls["provider_id"], "stremio", "linked={linked}: {controls}");
+        assert_eq!(
+            controls["media_types"],
+            json!(["movie", "series"]),
+            "linked={linked}: {controls}"
+        );
+        assert!(
+            !controls["catalogs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == "simkl-trending"),
+            "linked={linked}: {controls}"
+        );
+
+        let (status, discover) = request(
+            &app,
+            "member-token-1",
+            "GET",
+            "/api/discover?type=movie",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "linked={linked}: {discover}");
+        assert_eq!(discover["cards"][0]["title"], "Cinemeta Film");
+        assert_eq!(discover["cards"][0]["metadata_origin"]["provider_id"], "stremio");
+        assert_eq!(discover["cards"][0]["metadata_origin"]["connection_id"], "addon:1");
+
+        let (status, meta) = request(
+            &app,
+            "member-token-1",
+            "GET",
+            "/api/meta/movie/tt1111111",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "linked={linked}: {meta}");
+        assert_eq!(meta["item"]["description"], "Cinemeta detail");
+        assert_eq!(meta["item"]["metadata_origin"]["provider_id"], "stremio");
+        assert_eq!(meta["item"]["metadata_origin"]["connection_id"], "addon:1");
+
+        let (status, _) =
+            request(&app, "member-token-1", "GET", "/api/calendar", json!({})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    assert_eq!(
+        simkl_calls.load(Ordering::SeqCst),
+        0,
+        "Simkl trending must not be requested when browsing defaults to Cinemeta"
+    );
+
+    let (status, toggled) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/addon-activation",
+        json!({"connection_id": "addon:1", "enabled": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{toggled}");
+    assert_eq!(toggled["configuration"]["browsing_plugin"], "stremio");
     task.abort();
 }

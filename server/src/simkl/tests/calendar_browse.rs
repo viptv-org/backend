@@ -16,6 +16,7 @@ async fn public_calendar_genres_and_scoped_controls_use_v2_data_without_user_tok
     let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let path = "/api/calendar?type=series&start=2026-10-12&end=2026-10-18";
     let (status, page) = request(&app, "member-token-1", "GET", path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -164,6 +165,13 @@ async fn calendar_configuration_date_window_and_session_revocation_are_not_empty
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture("http://127.0.0.1:9"));
     assert_eq!(
+        request(&app, "member-token-1", "GET", "/api/calendar", json!({}))
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    select_simkl(&app).await;
+    assert_eq!(
         request(
             &app,
             "member-token-1",
@@ -209,6 +217,7 @@ async fn all_types_search_aggregates_only_selected_metadata_provider_and_rejects
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     link(&app).await;
+    select_simkl(&app).await;
     let (status, page) = request(
         &app,
         "member-token-1",
@@ -351,6 +360,7 @@ async fn every_type_in_one_request_merges_the_cached_calendars_and_pages_them() 
     let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let path = "/api/calendar?type=all&start=2026-10-12&end=2026-10-18";
     let (status, page) = request(&app, "member-token-1", "GET", path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -412,6 +422,7 @@ async fn a_failing_type_leaves_the_others_in_the_merged_page() {
     let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let path = "/api/calendar?type=all&start=2026-10-12&end=2026-10-18";
     let (status, page) = request(&app, "member-token-1", "GET", path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -439,6 +450,7 @@ async fn a_merged_page_fails_only_when_no_type_answers() {
     let task = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let (status, _) = request(
         &app,
         "member-token-1",

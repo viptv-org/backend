@@ -126,6 +126,7 @@ async fn imported_continue_watching_series_gets_the_simkl_episode_still() {
     let address = listener.local_addr().unwrap();
     let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let (status, integrations) = request(&app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{integrations}");
     assert_eq!(integrations["configuration"]["browsing_plugin"], "simkl");
