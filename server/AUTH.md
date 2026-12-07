@@ -51,11 +51,11 @@ or approval from the viewing hostname is still forbidden.
 3. A signed-in browser uses `POST /device/lookup {user_code}`, then confirms `POST /device/approve {user_code}` or denies with `POST /device/deny {user_code}`. Approval always binds to the current account; no target account or profile subset is accepted.
 4. The TV polls `POST /device/token {device_code}`. Pending returns `authorization_pending`; approved one-time exchange returns a device access token and rotating refresh token. Exchange succeeds when the account has zero profiles.
 5. The device can list, select, create, edit and delete profiles owned by its account, and change playback preferences for its selected profile. The primary profile cannot be deleted. Deleting a selected secondary profile clears that selection while retaining the device pairing; other viewers remain unaffected. A restricted kids session needs a current parent PIN grant before every profile mutation, including creation. PIN setup and other household configuration need the owner; kids policy management stays with the household's account sessions. Leaving a selected kids profile requires parent PIN authority; signing out and revoking the device's own grant do not, because they end only the caller's session. It cannot manage accounts, providers, addons, matches, or other server settings—even when paired by the owner.
-6. `POST /device/refresh {refresh_token}` rotates the device credential family. `GET /devices` and `DELETE /devices/:id` let the current account list and revoke its TVs. A paired device revokes the grant it is presenting with `POST /device/revoke-own {session_id?}` (its own grant when no ID is named; the legacy `POST /auth/device/revoke` accepts the same body); it can never revoke a sibling session of the account.
+6. `POST /device/refresh {refresh_token}` rotates the device credential family. `GET /devices` and `DELETE /devices/:id` let the current account list and revoke its TVs. Any session revokes the grant it is presenting with `POST /device/revoke-own {session_id?}` (its own grant when no ID is named; the legacy `POST /auth/device/revoke` accepts the same body); revoking another session needs the owner.
 
-## Native account sessions
+## Device sessions
 
-`POST /auth/device/login {username,password,device_name}` issues a bearer device credential, but records the session as a native sign-in: it acts as the account's own session, so the owner and member rules above apply exactly as they do to a browser session. A native owner can read `GET /account/devices` and change the household PIN; a native member reads devices and gets `403 owner_required` for household writes. A native session's refresh token lives 30 days and rotation renews it, the same window as a browser session's; only a paired TV's grant is permanent and ends at revocation. A session created by the pairing flow (`POST /device/token`) stays a TV and keeps `403 account_session_required` on those routes. Sessions stored before the server recorded the origin have none and stay TV-limited; sign in again to gain the capability. `GET /auth/me` reports `capabilities.manage_account`, true only for the owner's browser or native sign-in session and false for a member and for a paired TV.
+`POST /auth/device/login {username,password,device_name}` and the pairing flow (`POST /device/token`) both issue a bearer device credential that acts as the account's own session: the owner and member rules above apply exactly as they do to a browser session. A device session's role is the account's role. A native sign-in's refresh token lives 30 days and rotation renews it, the same window as a browser session's; a paired grant is permanent and ends at revocation. `GET /auth/me` reports `capabilities.manage_account`, true for any owner session and false for a member.
 
 ## Session caps
 
@@ -72,8 +72,7 @@ add-ons, IPTV connections and their sealed secrets, device pairings, sessions an
 onboarding state. The typed `username` must equal the account's username and
 `password` must verify; anything else is `400 account_delete_rejected` with no
 row changed. When the account has a household PIN, `pin` must verify too:
-`400 parent_pin_incorrect`. A paired device is refused with
-`403 account_session_required` and the route shares the auth rate limit
+`400 parent_pin_incorrect`. The route shares the auth rate limit
 (`429 rate_limited` with `Retry-After`). Success returns `204` and expires both
 browser cookies.
 
@@ -93,9 +92,9 @@ These writes belong to the server's owner and need an owner account session:
 - `PUT/DELETE /profiles/:id/source-integrations` — the profile's source wiring, which the account owns.
 - `DELETE /account/devices`, `DELETE /account/devices/:id`, `DELETE /auth/sessions`, `DELETE /devices/:id` for another session — signing other devices out.
 
-A member account session gets `403 owner_required`; a paired TV gets `403 account_session_required`. Reads stay with any account session and list what that session's own `account_id` owns: `GET /addons`, `GET /iptv/connections`, `GET /iptv/matches`, `GET /iptv/live-default`, `GET /gateways`, `GET /parent/status`, `GET /account/devices` and `GET /auth/sessions`. A member may also `POST /gateways/:id/check` a gateway shared with its account, which answers that gateway's capacity without changing it. A paired device may still revoke the grant it is presenting with `POST /device/revoke-own`. Pairing, profile routes and parental policy stay open to any account session, so a member keeps its own profiles, limits and devices; only the household configuration is closed to it.
+A member session gets `403 owner_required`. Reads stay with any session and list what that session's own `account_id` owns: `GET /addons`, `GET /iptv/connections`, `GET /iptv/matches`, `GET /iptv/live-default`, `GET /gateways`, `GET /parent/status`, `GET /account/devices` and `GET /auth/sessions`. A member may also `POST /gateways/:id/check` a gateway shared with its account, which answers that gateway's capacity without changing it. Pairing, profile routes and parental policy stay open to any account session, so a member keeps its own profiles, limits and devices; only the household configuration is closed to it.
 
-The credential routes stay self-service: `POST /auth/password`, `POST /auth/recovery-codes` and `DELETE /auth/account` act on the signed-in account for an owner or a member, whether the session came from a browser or a native sign-in, and refuse a paired TV with `403 account_session_required`. A member leaves the server by deleting its own account, and `409 last_owner` only refuses an owner while other accounts remain.
+The credential routes stay self-service: `POST /auth/password`, `POST /auth/recovery-codes` and `DELETE /auth/account` act on the signed-in account for an owner or a member, from a browser, native sign-in or paired session. A member leaves the server by deleting its own account, and `409 last_owner` only refuses an owner while other accounts remain.
 
 ## Authorization and operations
 

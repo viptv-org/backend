@@ -313,12 +313,7 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
         let device = (row.5.clone(), row.7.clone());
         let principal = Principal::Account {
             account_id: row.0,
-            // Only /auth/device/login records a native origin; a device session without one stays a TV.
-            role: if row.4 == "device" && row.6.as_deref() != Some("native") {
-                "device".into()
-            } else {
-                row.1
-            },
+            role: row.1,
             profile_id: row.2,
             session_id:Some(row.5),
         };

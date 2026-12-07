@@ -504,7 +504,7 @@ fn authorize(db: &Connection, app: &App, profile: i64) -> Result<(), Error> {
 }
 async fn check(app: &App, profile: i64) -> Result<(), Error> {
     let worker = app.clone();
-    account_api::profile_import(app.clone(), app.request_lease(), move |db, _| {
+    account_api::run(app.clone(), app.request_lease(), move |db, _| {
         authorize(db, &worker, profile)
     })
     .await
@@ -633,7 +633,7 @@ pub(crate) async fn preview(
     let background_inputs = inspect_addons.then(|| (pending_metadata.clone(), items.clone()));
     let worker = app.clone();
     let id = reservation.id.clone();
-    let result = account_api::profile_import(app.clone(), app.request_lease(), move |db, _| {
+    let result = account_api::run(app.clone(), app.request_lease(), move |db, _| {
         authorize(db, &worker, profile)?;
         let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Deferred).map_err(|_| STORAGE)?;
         let snapshot = snapshot(&tx, profile)?;
@@ -815,7 +815,7 @@ pub(crate) async fn review(
     metadata.extend(extra);
     metadata.extend(remapped.meta.clone());
     let worker = app.clone();
-    account_api::profile_import(app.clone(), app.request_lease(), move |db, _| {
+    account_api::run(app.clone(), app.request_lease(), move |db, _| {
         authorize(db, &worker, profile)?;
         let mut slots = worker.stremio_import.pending.lock().map_err(|_| STORAGE)?;
         let slot = slots.get_mut(&id).filter(|s| s.belongs(&worker, profile)).ok_or("stremio_preview_not_found")?;
@@ -917,7 +917,7 @@ pub(crate) async fn cancel(
 ) -> Result<Json<Value>, Error> {
     let app = app.with_lease(lease);
     let worker = app.clone();
-    account_api::profile_import(app.clone(), app.request_lease(), move |db, _| {
+    account_api::run(app.clone(), app.request_lease(), move |db, _| {
         authorize(db, &worker, profile)?;
         let mut slots = worker.stremio_import.pending.lock().map_err(|_| STORAGE)?;
         let slot = slots
@@ -955,7 +955,7 @@ pub(crate) async fn apply(
         return Err("stremio_confirmation_required".into());
     }
     let worker = app.clone();
-    let applied = account_api::profile_import(app.clone(), app.request_lease(), move |db, _| {
+    let applied = account_api::run(app.clone(), app.request_lease(), move |db, _| {
         authorize(db, &worker, profile)?;
         let mut slots = worker.stremio_import.pending.lock().map_err(|_| STORAGE)?;
         let slot = slots

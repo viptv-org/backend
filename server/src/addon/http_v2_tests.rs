@@ -153,16 +153,6 @@ async fn account_management_is_encrypted_paged_redacted_and_preserves_identity()
             .0,
         StatusCode::OK
     );
-    let (status, error) = request(
-        &app,
-        "member-token-1",
-        "POST",
-        ROOT,
-        json!({"manifest_url":url}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
     app.db
         .lock()
         .unwrap()
@@ -171,19 +161,12 @@ async fn account_management_is_encrypted_paged_redacted_and_preserves_identity()
             [],
         )
         .unwrap();
-    let (status, error) = request(&app, "member-token-1", "GET", ROOT, Value::Null).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "profile_required");
-    let (status, error) = request(
-        &app,
-        "member-token-1",
-        "POST",
-        ROOT,
-        json!({"manifest_url":url}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
+    assert_eq!(
+        request(&app, "member-token-1", "GET", ROOT, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
     app.db
         .lock()
         .unwrap()

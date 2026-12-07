@@ -119,8 +119,8 @@ password against the existing server/login, rechecks authorization and compares
 the prior ciphertext before replacement. It clears detail caches but preserves
 catalog IDs and mappings. Changing the server/login identity requires adding a
 separate connection, avoiding silent reuse of unrelated stream IDs. Legacy rows
-must complete reviewed encryption before v2 mutation. Account sessions, not
-paired devices, perform these management operations; parent restrictions remain.
+must complete reviewed encryption before v2 mutation. Any account session, paired
+devices included, performs these management operations; parent restrictions remain.
 
 Login checks and scoped/encrypted Xtream API fetches accept public HTTP and HTTPS.
 They validate and pin all DNS answers on each request, reject private/reserved
@@ -186,8 +186,7 @@ routed, not an alternate refresh engine. Production migration and client
 handoff/deployment remain separate gates.
 
 Each handler revalidates the captured account session before querying or writing.
-Selected kids profiles require parent authorization; paired TV/device sessions
-cannot manage account connections. Operator accounts still see only their own
+Selected kids profiles require parent authorization. Operator accounts still see only their own
 assigned providers. Viewing-catalog APIs will use their own playback/profile
 authorization rather than treating these management routes as TV browse routes.
 

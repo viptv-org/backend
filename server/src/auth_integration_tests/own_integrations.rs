@@ -44,7 +44,7 @@ async fn capability_is_explicit_account_scoped_and_parent_effective() {
     let tv = secondary_session(&app, "member-tv", 2, "device");
     let native = native_session(&app, "member-phone", 2);
     app.db.lock().unwrap().execute("UPDATE auth_sessions SET profile_id=2 WHERE account_id=2", []).unwrap();
-    for (token, integrations, admin) in [("member-token-1",true,true),("member-token-2",true,false),(native.as_str(),true,false),(tv.as_str(),false,false)] {
+    for (token, integrations, admin) in [("member-token-1",true,true),("member-token-2",true,false),(native.as_str(),true,false),(tv.as_str(),true,false)] {
         let (status, me) = request(&app, token, "GET", "/api/auth/me", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{me}");
         assert_eq!(me["capabilities"]["manage_integrations"], integrations, "{token} {me}");
@@ -62,7 +62,7 @@ async fn capability_is_explicit_account_scoped_and_parent_effective() {
 }
 
 #[tokio::test]
-async fn member_addon_crud_rechecks_ownership_device_and_parent_authority() {
+async fn member_addon_crud_rechecks_ownership_and_parent_authority() {
     let app = member_app();
     let (base, upstream) = source().await;
     let (status, addon) = request(&app,"member-token-2","POST","/api/addons",json!({"manifest_url":format!("{base}/manifest.json")})).await;
@@ -75,10 +75,9 @@ async fn member_addon_crud_rechecks_ownership_device_and_parent_authority() {
         assert_eq!(request(&app,"member-token-1",method,url,json!({"enabled":false})).await.0, StatusCode::NOT_FOUND, "cross-account {method}");
     }
     let tv = secondary_session(&app,"addon-tv",2,"device");
-    for (method, url, body) in [("POST","/api/addons",json!({"manifest_url":format!("{base}/manifest.json")})),("PATCH",path.as_str(),json!({"enabled":false})),("DELETE",path.as_str(),Value::Null),("POST",link.as_str(),Value::Null)] {
-        let (status,error) = request(&app,&tv,method,url,body).await;
-        assert_eq!(status,StatusCode::FORBIDDEN,"{error}");
-        assert_eq!(error["error_code"],"account_session_required");
+    for (method, url, body) in [("GET","/api/addons",Value::Null),("PATCH",path.as_str(),json!({"enabled":true})),("POST",link.as_str(),Value::Null)] {
+        let (status,reply) = request(&app,&tv,method,url,body).await;
+        assert_eq!(status,StatusCode::OK,"paired {method} {url}: {reply}");
     }
     parent(&app,false);
     assert_eq!(request(&app,"member-token-2","PATCH",&path,json!({"enabled":false})).await.0,StatusCode::FORBIDDEN);
@@ -127,7 +126,6 @@ async fn member_iptv_configuration_refresh_and_defaults_stay_account_scoped() {
     let path = format!("/api/iptv/connections/{id}");
     let vod = format!("vod:{id}:fixture");
     app.db.lock().unwrap().execute("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,extension) VALUES(?1,?2,'fixture','movie','Fixture','fixture','mp4')",params![vod,id]).unwrap();
-    let tv = secondary_session(&app,"iptv-tv",2,"device");
     for (method,url,body,member_status) in [
         ("PATCH",path.clone(),json!({"enabled":true}),StatusCode::OK),
         ("PUT",format!("{path}/credentials"),json!({"password":"replacement"}),StatusCode::OK),
@@ -137,9 +135,6 @@ async fn member_iptv_configuration_refresh_and_defaults_stay_account_scoped() {
         ("PUT","/api/iptv/matches".into(),json!({"vod_id":vod,"metadata_id":"tmdb:1","type":"movie"}),StatusCode::OK),
     ] {
         assert_eq!(request(&app,"member-token-1",method,&url,body.clone()).await.0,StatusCode::NOT_FOUND,"cross-account {method} {url}");
-        let (status,error) = request(&app,&tv,method,&url,body.clone()).await;
-        assert_eq!(status,StatusCode::FORBIDDEN,"{error}");
-        assert_eq!(error["error_code"],"account_session_required");
         parent(&app,false);
         assert_eq!(request(&app,"member-token-2",method,&url,body.clone()).await.0,StatusCode::FORBIDDEN,"locked {method} {url}");
         parent(&app,true);
@@ -179,4 +174,33 @@ async fn paired_profile_activation_remains_separate_from_account_integration_man
     parent(&app,false);
     assert_eq!(request(&app,&tv,"PUT",path,body).await.0,StatusCode::FORBIDDEN);
     assert!(app.db.lock().unwrap().query_row("SELECT enabled FROM addons WHERE id=101",[],|r|r.get::<_,bool>(0)).unwrap());
+}
+
+#[tokio::test]
+async fn paired_session_lists_creates_updates_and_deletes_xtream_connections() {
+    let app = member_app();
+    let (base, upstream) = source().await;
+    let tv = secondary_session(&app,"xtream-tv",2,"device");
+    app.db.lock().unwrap().execute("UPDATE auth_sessions SET profile_id=2 WHERE id='xtream-tv'",[]).unwrap();
+    let (status,listed) = request(&app,&tv,"GET","/api/iptv/connections?limit=200",Value::Null).await;
+    assert_eq!(status,StatusCode::OK,"{listed}");
+    assert_eq!(listed["items"],json!([]));
+    let (status,created) = request(&app,&tv,"POST","/api/iptv/connections",json!({"name":"Phone IPTV","url":base,"username":"fixture","password":"fixture-password"})).await;
+    assert_eq!(status,StatusCode::OK,"{created}");
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("/api/iptv/connections/{id}");
+    let (status,listed) = request(&app,&tv,"GET","/api/iptv/connections?limit=200",Value::Null).await;
+    assert_eq!(status,StatusCode::OK,"{listed}");
+    assert_eq!(listed["items"][0]["name"],"Phone IPTV");
+    assert!(!listed.to_string().contains("fixture-password"));
+    let (status,updated) = request(&app,&tv,"PATCH",&path,json!({"name":"Renamed"})).await;
+    assert_eq!(status,StatusCode::OK,"{updated}");
+    assert_eq!(updated["name"],"Renamed");
+    assert_eq!(request(&app,&tv,"PUT",&format!("{path}/credentials"),json!({"password":"replacement"})).await.0,StatusCode::OK);
+    assert_eq!(request(&app,"member-token-1","DELETE",&path,Value::Null).await.0,StatusCode::NOT_FOUND);
+    assert_eq!(request(&app,&tv,"DELETE",&path,Value::Null).await.0,StatusCode::OK);
+    parent(&app,false);
+    let (status,error) = request(&app,&tv,"POST","/api/iptv/connections",json!({"name":"Locked","url":base,"username":"fixture","password":"fixture-password"})).await;
+    assert_eq!(status,StatusCode::FORBIDDEN,"{error}");
+    upstream.abort();
 }

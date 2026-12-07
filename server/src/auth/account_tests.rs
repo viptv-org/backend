@@ -648,23 +648,12 @@ async fn deleting_an_account_removes_every_owned_row_and_keeps_other_accounts() 
 }
 
 #[tokio::test]
-async fn device_sessions_and_unverified_cookie_writes_cannot_delete_an_account() {
+async fn unverified_cookie_writes_cannot_delete_an_account() {
     let mut a = app();
     configure_vault(&mut a);
     let token = account(&a, 1, "member1", "member");
     seed(&a, 1);
-    let device = "device-access-token";
-    a.db.lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,kind,device_name,access_expires,refresh_expires,created_at) VALUES('device-session',1,?1,'device-refresh','device-csrf','device','Living room TV',?2,?2,0)",
-            params![hash(device), now() + 3600],
-        )
-        .unwrap();
     let body = json!({"username":"member1","password":PASSWORD,"pin":PIN});
-    let (status, _, text) = delete(&a, device, body.clone()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(code(&text), "account_session_required");
     let cookie = format!("viptv_session={token}");
     let (status, _, _) = send(
         &a,

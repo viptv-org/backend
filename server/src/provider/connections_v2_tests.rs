@@ -360,7 +360,7 @@ async fn rejected_checks_never_store_credentials_or_echo_upstream_diagnostics() 
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::OK
     );
     server.abort();
 }

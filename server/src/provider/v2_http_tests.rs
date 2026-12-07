@@ -507,7 +507,7 @@ async fn match_edits_and_defaults_are_account_owned_not_owner_role_global() {
 }
 
 #[tokio::test]
-async fn locked_kids_and_paired_devices_cannot_manage_account_sources() {
+async fn locked_kids_cannot_manage_account_sources_while_paired_devices_can() {
     let app = seeded();
     app.db
         .lock()
@@ -540,7 +540,7 @@ async fn locked_kids_and_paired_devices_cannot_manage_account_sources() {
             [],
         )
         .unwrap();
-    let (status, error) = request(
+    let (status, data) = request(
         &app,
         "member-token-1",
         "GET",
@@ -548,8 +548,7 @@ async fn locked_kids_and_paired_devices_cannot_manage_account_sources() {
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
+    assert_eq!(status, StatusCode::OK, "{data}");
 }
 
 #[tokio::test]

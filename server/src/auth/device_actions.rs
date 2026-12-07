@@ -12,7 +12,6 @@ pub(crate) fn dispatch_devices(
     match path {
         "/auth/device/deny" => {
             let principal = p.as_ref().ok_or_else(unauthorized)?;
-            principal.require_account_session()?;
             let code = pairing_code(v)?;
             let owner_account = db
                 .query_row(
@@ -119,9 +118,7 @@ pub(crate) fn dispatch_devices(
             ))
         }
         "/auth/device/lookup" => {
-            p.as_ref()
-                .ok_or_else(unauthorized)?
-                .require_account_session()?;
+            p.as_ref().ok_or_else(unauthorized)?;
             let code = pairing_code(v)?;
             let row = db.query_row(
                 "SELECT device_name,expires,account_id IS NOT NULL FROM auth_pairings WHERE code_hash=?1 AND expires>?2 AND denied=0",
@@ -135,7 +132,6 @@ pub(crate) fn dispatch_devices(
         }
         "/auth/device/approve" => {
             let principal = p.as_ref().ok_or_else(unauthorized)?;
-            principal.require_account_session()?;
             if v.get("account_id").is_some() || v.get("profile_ids").is_some() {
                 return Err("Pairing scope is determined by the signed-in account".into());
             }
@@ -186,17 +182,12 @@ pub(crate) fn dispatch_devices(
         "/auth/device/revoke" | "/auth/device/revoke-own" | "/auth/device/revoke-admin" => {
             let principal = p.as_ref().ok_or_else(unauthorized)?;
             let own = principal.session_id();
-            let device_principal = principal.is_device();
-            if !device_principal {
-                principal.require_account_owner()?;
-            }
             let target = match v.get("session_id") {
                 Some(_) => field(v, "session_id", 100)?,
-                None if device_principal => own.ok_or_else(unauthorized)?,
-                None => return Err("Missing session_id".into()),
+                None => own.ok_or_else(unauthorized)?,
             };
-            if device_principal && own != Some(target) {
-                return Err(forbidden());
+            if own != Some(target) {
+                principal.require_account_owner()?;
             }
             let owner = db
                 .query_row(

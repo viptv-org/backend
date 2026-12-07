@@ -46,7 +46,23 @@ pub(crate) async fn run<T: Send + 'static>(
     lease: ResourceLease,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    authorized(app, lease, false, action).await
+    crate::app_state::spawn_blocking(move || {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| Error::Code("provider_storage_unavailable"))?;
+        lease.validate(&db)?;
+        kids::require_parent(&db, &lease.principal)?;
+        action(
+            &db,
+            lease
+                .principal
+                .account_id()
+                .ok_or_else(auth::unauthorized)?,
+        )
+    })
+    .await
+    .map_err(|_| Error::Code("provider_storage_unavailable"))?
 }
 pub(crate) async fn owner<T: Send + 'static>(
     app: App,
@@ -72,76 +88,6 @@ pub(crate) async fn owner<T: Send + 'static>(
     .await
     .map_err(|_| Error::Code("provider_storage_unavailable"))?
 }
-async fn authorized<T: Send + 'static>(
-    app: App,
-    lease: ResourceLease,
-    device_read: bool,
-    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
-    crate::app_state::spawn_blocking(move || {
-        let db = app
-            .db
-            .lock()
-            .map_err(|_| Error::Code("provider_storage_unavailable"))?;
-        lease.validate(&db)?;
-        if device_session(&lease) {
-            if !device_read {
-                return Err(Error::Code("account_session_required"));
-            }
-            if matches!(
-                &lease.principal,
-                auth::Principal::Account {
-                    profile_id: None,
-                    ..
-                }
-            ) {
-                return Err(Error::Auth(ApiError(
-                    StatusCode::FORBIDDEN,
-                    crate::app_state::MSG_PROFILE_REQUIRED.into(),
-                )));
-            }
-        }
-        kids::require_parent(&db, &lease.principal)?;
-        action(
-            &db,
-            lease
-                .principal
-                .account_id()
-                .ok_or_else(auth::unauthorized)?,
-        )
-    })
-    .await
-    .map_err(|_| Error::Code("provider_storage_unavailable"))?
-}
-
-pub(crate) async fn shared<T: Send + 'static>(
-    app: App,
-    lease: ResourceLease,
-    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
-    authorized(app, lease, true, action).await
-}
-
-pub(crate) async fn profile_import<T: Send + 'static>(
-    app: App,
-    lease: ResourceLease,
-    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
-    authorized(app, lease, true, action).await
-}
-
-fn device_session(lease: &ResourceLease) -> bool {
-    matches!(&lease.principal, auth::Principal::Account { role, .. } if role == "device")
-}
-
-pub(crate) async fn view(
-    app: App,
-    lease: ResourceLease,
-    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<Value, Error> + Send + 'static,
-) -> Result<Json<Value>, Error> {
-    authorized(app, lease, true, action).await.map(Json)
-}
-
 pub(crate) async fn work(
     app: App,
     lease: ResourceLease,

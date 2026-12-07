@@ -3,7 +3,6 @@ use axum::{extract::OriginalUri, http::HeaderMap, Json};
 
 pub(crate) fn account_capabilities(db: &Connection, principal: &Principal) -> Value {
     let integrations = matches!(principal, Principal::Account { role, .. } if matches!(role.as_str(), "owner" | "member"))
-        && principal.require_account_session().is_ok()
         && crate::kids::require_parent(db, principal).is_ok();
     json!({
         "create_profiles": true,
@@ -78,9 +77,6 @@ pub(crate) async fn info(
     let mut args = json!({});
     let canonical = canonical(path, &mut args)?;
     let path = canonical.as_str();
-    if matches!(&p,Principal::Account{role,..} if role=="device") && path != "/auth/me" {
-        return Err(forbidden());
-    }
     if path != "/auth/me" {crate::kids::require_parent(&db,&p)?;}
     let v = match path {
         "/auth/setup" => {
@@ -103,9 +99,7 @@ pub(crate) async fn info(
                 |row| Ok(json!({"id":account_id.to_string(),"username":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,"role":row.get::<_,String>(2)?})),
             ).map_err(crate::db_error)?;
             let profiles = list_profiles(&db, *account_id)?;
-            let csrf_token = if role != "device" {
-                p.session_id().map(|session_id| issue_csrf(&db, session_id)).transpose()?
-            } else { None };
+            let csrf_token = p.session_id().map(|session_id| issue_csrf(&db, session_id)).transpose()?;
             let presentation_required = profiles.is_empty() || profiles.iter().any(|profile| profile["setup_complete"] != true);
             json!({
                 "account_id":account_id.to_string(),

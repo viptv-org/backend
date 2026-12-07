@@ -176,10 +176,13 @@ pub(crate) fn dispatch(
     dispatch_prepared(db, path, p, h, v, &prepared)
 }
 
-fn ends_only_the_callers_session(path: &str, principal: &Principal) -> bool {
+fn ends_only_the_callers_session(path: &str, principal: &Principal, v: &Value) -> bool {
     match path {
         "/auth/logout" | "/auth/device/revoke-own" => true,
-        "/auth/device/revoke" => principal.is_device(),
+        "/auth/device/revoke" => v
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_none_or(|target| principal.session_id() == Some(target)),
         _ => false,
     }
 }
@@ -191,33 +194,14 @@ pub(crate) fn dispatch_prepared(
     v: &Value,
     prepared: &PreparedAuth,
 ) -> Result<(Value, Option<(String, String)>), ApiError> {
-    // The credential and session routes stay listed so a TV reaches their account_session_required reply.
-    if matches!(p,Some(Principal::Account{ref role,..}) if role=="device")
-        && !matches!(
-            path,
-            "/auth/profile"
-                | "/auth/logout"
-                | "/auth/device/lookup"
-                | "/auth/device/approve"
-                | "/auth/device/deny"
-                | "/auth/device/revoke"
-                | "/auth/device/revoke-own"
-                | "/auth/password"
-                | "/auth/recovery-codes"
-                | "/auth/sessions"
-        )
-    {
-        return Err(forbidden());
-    }
     if let Some(ref principal) = p {
-        if path != "/auth/profile" && !ends_only_the_callers_session(path, principal) {
+        if path != "/auth/profile" && !ends_only_the_callers_session(path, principal, v) {
             crate::kids::require_parent(db, principal)?;
         }
     }
     match path {
         "/auth/password" => {
             let principal = p.as_ref().ok_or_else(unauthorized)?;
-            principal.require_account_session()?;
             let Principal::Account {
                 account_id,
                 profile_id,
@@ -271,7 +255,6 @@ pub(crate) fn dispatch_prepared(
         }
         "/auth/recovery-codes" => {
             let principal = p.as_ref().ok_or_else(unauthorized)?;
-            principal.require_account_session()?;
             let account_id = principal.account_id().ok_or_else(forbidden)?;
             let recovery = token();
             db.execute(
