@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/viptv-org/core",
-  "revision": "37a4d118e0fc30d2c8c2f46a3eeb25ea66da1922",
+  "revision": "b0124773575b116fff2b7c462acbfe1dd9ae87fc",
   "path": "crates/viptv-engine",
   "manifest_transform": "viptv-provider path ../../provider",
-  "archive_sha256": "6d0e19197cde76fac4e97e7e0b6a82925adb677183ba5a7164a6c714e7764cd1",
+  "archive_sha256": "0d3b241e9f3fc839ecdcf648a0182c1815d4d41b6610f01cc6b27af0f48c6451",
   "files": {
     "Cargo.toml": "d5e9426a6c1f172936b2f5783a6a4d2ce9ab2de11f9fa187e8d36947bb64d6d0",
     "src/capabilities.rs": "79905a097058b43742381c916958c0d88a2ff878d55139d08c2b94e40baa3656",
@@ -46,8 +46,8 @@
     "src/store/profiles.rs": "687ba4e699c76ab0dd9d91006ad8aa54eaf09e3d9872dfb0a34eb033191d2119",
     "src/store/scoped_library.rs": "5a8696cfcfbf44ebd97fa6ef8cd0f4860fe947b6f471feea62a8ecfcec640046",
     "src/store.rs": "a2cb0eaacd649c5b60e07f1f901f978c4f95250590a0b8128a3c7987601f1355",
-    "src/stremio/browse.rs": "bedf83a00740f9a2ed81908d1488f30de41a5b90fda7c60440e059779bb52627",
-    "src/stremio/manifest.rs": "447633f5106c2bfec9ebf8031bb83e81218ed721cba84d9a3ca609e33ff539b2",
+    "src/stremio/browse.rs": "36fd85002b5478634d5c754651caa7827e755228c9c2619e20d2427e782a0c61",
+    "src/stremio/manifest.rs": "efeb9d6ab2a21304ac328752b39a7ca2bba9ce1c72e70970ae974d532438c762",
     "src/stremio/media.rs": "09e30abc975082801742e756eb12bfaea04a5733bb64a4f4ef6704036b89c2d7",
     "src/stremio/release_facts.rs": "a9283d668e18434b32e7ef1eb50ce1d5d431792dfcff421eb4c334f41e4f4886",
     "src/stremio/source_metadata.rs": "897b43acd2ed3febe0a16d37a36015635502cded2186fc3e635e915635eb9deb",
@@ -55,7 +55,7 @@
     "src/stremio/subtitle_encoding.rs": "29db716fe3e105cc3400e7d2b977c1e880796f6953281740c215819845bb8a72",
     "src/stremio/subtitle_text.rs": "b8d3ab746a4e13503c228ac823eb77ca784552582e02e8a5b8f2d6dcc0098d09",
     "src/stremio/subtitles.rs": "119104e45ea99f66743712004b5cc4d66d2f32cdb8c8da3d21d30668c9e3e2f2",
-    "src/stremio.rs": "0486b37177a75d2d8acb5acd8a6f311b3a76b0955b1584e08ba37b21a98d9f1f",
+    "src/stremio.rs": "aef178f8f3a6ed9420880fe3550f3d026b0e6a62e96efe56f2377fa45d28f7a7",
     "src/subtitle_sync.rs": "d76bca8b4c460e7c3ab15495c262faa0c461bae06fdff94ccd2840998a8987ac",
     "src/vsources_runtime.rs": "d1baf2403743e1ef99405e31dbb28c6238c9a1a3b530e73c40fb04ba8853f124"
   }

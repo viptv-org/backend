@@ -1,7 +1,10 @@
 //! Bounded Stremio manifest and media projections shared by native and server hosts.
 mod manifest;
 mod browse;
-pub use browse::{ExtraValues, CatalogQuery,catalog_controls,discovery_urls,catalog_page,catalog_pageable,discovery_plan};
+pub use browse::{
+    CatalogQuery, ExtraValues, catalog_controls, catalog_extras, catalog_page, catalog_pageable,
+    discovery_plan, discovery_urls,
+};
 mod media;
 mod streams;
 mod source_metadata;

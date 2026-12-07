@@ -4,15 +4,13 @@ use crate::{
     query::{Choice, ControlKind, QueryControl},
 };
 use serde_json::Value;
-use viptv_provider::{
-    discover::{DiscoveryRequest, plan_discovery},
-    extras::catalog_extras,
-};
+use viptv_provider::discover::{DiscoveryRequest, plan_discovery};
 
 pub use viptv_provider::discover::{
     DiscoveryPlan as CatalogPlan, DiscoveryRequest as CatalogQuery,
 };
 pub use viptv_provider::discovery_values::ExtraValues;
+pub use viptv_provider::extras::catalog_extras;
 pub fn discovery_plan(
     manifest_url: &str,
     manifest: &Value,
