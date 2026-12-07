@@ -1648,8 +1648,11 @@ async fn a_kids_session_signs_out_and_revokes_its_own_grant_but_stays_out_of_pro
             "{token} still needs the PIN to change the kids policy"
         );
     }
-    let (sibling_status, sibling) = request(&a, "kids-tv", "POST", "/api/auth/device/revoke", json!({"session_id":"kids-legacy-session"})).await;
-    assert_eq!(sibling_status, StatusCode::FORBIDDEN, "a kids device still cannot revoke a sibling session: {sibling}");
+    for path in ["/api/auth/device/revoke", "/api/device/revoke-own"] {
+        let (sibling_status, sibling) = request(&a, "kids-tv", "POST", path, json!({"session_id":"kids-legacy-session"})).await;
+        assert_eq!(sibling_status, StatusCode::FORBIDDEN, "a kids device still cannot revoke a sibling session via {path}: {sibling}");
+        assert_eq!(sibling["error_code"], "parent_required", "{path}: {sibling}");
+    }
     for (token, path) in [
         ("kids-tv", "/api/device/revoke-own"),
         ("kids-legacy", "/api/auth/device/revoke"),

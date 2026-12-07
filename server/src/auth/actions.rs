@@ -178,8 +178,8 @@ pub(crate) fn dispatch(
 
 fn ends_only_the_callers_session(path: &str, principal: &Principal, v: &Value) -> bool {
     match path {
-        "/auth/logout" | "/auth/device/revoke-own" => true,
-        "/auth/device/revoke" => v
+        "/auth/logout" => true,
+        "/auth/device/revoke" | "/auth/device/revoke-own" => v
             .get("session_id")
             .and_then(Value::as_str)
             .is_none_or(|target| principal.session_id() == Some(target)),
