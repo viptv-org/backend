@@ -286,7 +286,7 @@ fn prepare(
             }
             let Some(kind) = catalog["type"]
                 .as_str()
-                .filter(|kind| matches!(*kind, "movie" | "series"))
+                .filter(|kind| super::controls::valid_catalog_type(kind))
             else {
                 continue;
             };

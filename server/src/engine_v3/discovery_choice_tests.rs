@@ -98,3 +98,320 @@ async fn discovery_catalogs_carry_the_home_row_title_computed_over_every_type() 
     assert_eq!(status,StatusCode::OK,"{controls}");
     assert_eq!(controls["catalogs"][0]["title"],"Popular Series");
 }
+
+#[tokio::test]
+async fn dynamic_addon_catalog_types_expose_anime_and_custom_types_without_search_control() {
+    use axum::routing::get;
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let paths = seen.clone();
+    let mock = Router::new()
+        .route("/", axum::routing::any(|| async { "ok" }))
+        .route(
+            "/catalog/anime/aiometadata.anime.trending.json",
+            get({
+                let paths = paths.clone();
+                move || {
+                    let paths = paths.clone();
+                    async move {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push("/catalog/anime/aiometadata.anime.trending.json".into());
+                        axum::Json(json!({
+                            "metas": [
+                                {"id": "mal:52991", "type": "anime", "name": "Frieren"}
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/catalog/anime/aiometadata.anime.trending/:extras",
+            get({
+                let paths = paths.clone();
+                move |axum::extract::Path(extras): axum::extract::Path<String>| {
+                    let paths = paths.clone();
+                    async move {
+                        paths.lock().unwrap().push(format!(
+                            "/catalog/anime/aiometadata.anime.trending/{extras}"
+                        ));
+                        axum::Json(json!({
+                            "metas": [
+                                {"id": "mal:52991", "type": "anime", "name": "Frieren"}
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/catalog/movie/aiometadata.movie.popular/:extras",
+            get(|| async { axum::Json(json!({"metas": []})) }),
+        )
+        .route(
+            "/catalog/documentary/aiometadata.docs.json",
+            get({
+                let paths = paths.clone();
+                move || {
+                    let paths = paths.clone();
+                    async move {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push("/catalog/documentary/aiometadata.docs.json".into());
+                        axum::Json(json!({
+                            "metas": [
+                                {"id": "tt9990001", "type": "movie", "name": "Planet Doc"}
+                            ]
+                        }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    crate::test_support::send_port_probe(address).await;
+
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    let manifest = json!({
+        "id": "aiometadata.fixture",
+        "name": "AIOMetadata",
+        "resources": ["catalog", "meta"],
+        "types": ["movie", "series", "anime", "documentary"],
+        "catalogs": [
+            {"id": "aiometadata.movie.popular", "name": "Popular Movies", "type": "movie", "extra": [{"name": "search"}, {"name": "genre", "options": ["Action"]}]},
+            {"id": "aiometadata.anime.trending", "name": "Trending Anime", "type": "anime", "extra": [{"name": "search"}, {"name": "genre", "options": ["Fantasy", "Drama"]}, {"name": "skip"}]},
+            {"id": "aiometadata.docs", "name": "Featured", "type": "documentary"}
+        ]
+    });
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'AIOMetadata',?1,?2,1)",
+            params![format!("http://{address}/manifest.json"), manifest.to_string()],
+        )
+        .unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, body) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/integrations",
+        json!({
+            "revision": 0,
+            "browsing_plugin": "stremio",
+            "assignments": [
+                {"connection_id": "addon:1", "enabled": ["Metadata", "Discovery", "Search"]}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, controls) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls?type=anime",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{controls}");
+    assert_eq!(controls["media_types"], json!(["movie", "anime", "documentary"]));
+    assert_eq!(controls["filters"]["availability"], "Available");
+    assert_eq!(controls["search"]["availability"], "Available");
+
+    let top_controls = controls["controls"].as_array().unwrap();
+    assert!(
+        top_controls.iter().all(|c| c["id"] != "search"),
+        "Discover controls must not emit a search control: {controls}"
+    );
+    let type_control = top_controls
+        .iter()
+        .find(|c| c["id"] == "type")
+        .expect("type control present");
+    assert_eq!(
+        type_control["choices"],
+        json!([
+            {"value": "movie", "label": "Movies"},
+            {"value": "anime", "label": "Anime"},
+            {"value": "documentary", "label": "Documentary"}
+        ])
+    );
+
+    let catalogs = controls["catalogs"].as_array().unwrap();
+    assert_eq!(catalogs.len(), 1, "{controls}");
+    assert_eq!(catalogs[0]["id"], "aiometadata.anime.trending");
+    assert_eq!(catalogs[0]["type"], "anime");
+    assert_eq!(catalogs[0]["addon_id"], 1);
+    assert!(
+        catalogs[0]["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != "search"),
+        "Catalog controls must keep search separate from Discover facets: {controls}"
+    );
+    assert!(
+        catalogs[0]["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "genre"),
+        "Non-search catalog facets remain present: {controls}"
+    );
+
+    let (status, page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discover?type=anime&addon_id=1&catalog=aiometadata.anime.trending",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["cards"][0]["identity"]["id"], "mal:52991");
+    assert_eq!(page["cards"][0]["identity"]["kind"], "anime");
+    assert_eq!(page["cards"][0]["title"], "Frieren");
+    assert_eq!(page["cards"][0]["view"]["metadata_parts"][0], "Anime");
+
+    let (status, doc_controls) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls?type=documentary",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc_controls}");
+    assert_eq!(doc_controls["catalogs"][0]["id"], "aiometadata.docs");
+    assert_eq!(doc_controls["catalogs"][0]["type"], "documentary");
+
+    let (status, doc_page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discover?type=documentary",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc_page}");
+    assert_eq!(doc_page["cards"][0]["title"], "Planet Doc");
+
+    let (status, search_page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/search?query=Frieren",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{search_page}");
+    let anime_row = search_page["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "addon:1:anime:aiometadata.anime.trending")
+        .unwrap_or_else(|| panic!("anime search row missing: {search_page}"));
+    assert_eq!(anime_row["state"], "Ready");
+    assert_eq!(anime_row["cards"][0]["title"], "Frieren");
+
+    let (status, all_search) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discover?type=all&search=Frieren",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all_search}");
+    assert!(
+        all_search["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|card| card["identity"]["id"] == "mal:52991" && card["identity"]["kind"] == "anime"),
+        "all-types discover search must include dynamic addon types: {all_search}"
+    );
+
+    let (status, bad) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls?type=bad/type",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn anime_only_addon_defaults_discovery_controls_without_hardcoding_movie_or_series() {
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    let manifest = json!({
+        "id": "anime.only",
+        "name": "Anime Addon",
+        "resources": ["catalog"],
+        "types": ["anime"],
+        "catalogs": [
+            {"id": "seasonal", "name": "Seasonal", "type": "anime"}
+        ]
+    });
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'Anime Addon','http://127.0.0.1:1/manifest.json',?1,1)",
+            params![manifest.to_string()],
+        )
+        .unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, body) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/integrations",
+        json!({
+            "revision": 0,
+            "browsing_plugin": "stremio",
+            "assignments": [
+                {"connection_id": "addon:1", "enabled": ["Discovery"]}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, controls) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{controls}");
+    assert_eq!(controls["media_types"], json!(["anime"]));
+    assert_eq!(controls["catalogs"].as_array().unwrap().len(), 1);
+    assert_eq!(controls["catalogs"][0]["id"], "seasonal");
+    assert_eq!(controls["catalogs"][0]["type"], "anime");
+
+    let (status, movie_probe) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discovery-controls?type=movie",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{movie_probe}");
+    assert_eq!(movie_probe["media_types"], json!(["anime"]));
+    assert_eq!(movie_probe["catalogs"], json!([]));
+}
