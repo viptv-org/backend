@@ -638,12 +638,32 @@ async fn imported_titles_without_release_facts_use_their_my_list_backdrop() {
     assert_eq!(entries[1]["card"]["landscape"], "https://img.invalid/tt200/backdrop.jpg");
 }
 
+async fn select_simkl(app: &App) {
+    let (status, integrations) =
+        request(app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{integrations}");
+    let (status, saved) = request(
+        app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/integrations",
+        json!({
+            "revision": integrations["configuration"]["scope"]["revision"],
+            "browsing_plugin": "simkl",
+            "assignments": integrations["configuration"]["assignments"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+}
+
 #[tokio::test]
 async fn an_imported_series_simkl_cannot_map_still_gets_release_facts_on_a_simkl_profile() {
     let start = now();
     let mut show = show(vec![(1, start - 30 * DAY), (2, start - DAY)]).await;
     show.app.simkl = Arc::new(crate::simkl::Service::fixture("http://127.0.0.1:9"));
     let app = &show.app;
+    select_simkl(app).await;
     let (status, integrations) =
         request(app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{integrations}");
@@ -663,6 +683,7 @@ async fn a_series_simkl_maps_backs_off_while_simkl_fails_instead_of_using_the_ad
     let mut show = show(vec![(1, start - 30 * DAY), (2, start - DAY)]).await;
     show.app.simkl = Arc::new(crate::simkl::Service::fixture("http://127.0.0.1:9"));
     let app = &show.app;
+    select_simkl(app).await;
     import(app, "tt100", start - 10 * DAY);
     app.db.lock().unwrap().execute("INSERT INTO simkl_import_entries(profile_id,remote_id,remote_kind,local_id,local_kind,card,statistics,link_revision) VALUES(1,'simkl:tv:20','series','tt100','series','{}','{}',0)", []).unwrap();
     request(app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
@@ -694,6 +715,7 @@ async fn next_episode_of_an_imported_series_simkl_cannot_map_comes_from_the_add_
     let mut show = show(vec![(1, start - 30 * DAY), (2, start - DAY)]).await;
     show.app.simkl = Arc::new(crate::simkl::Service::fixture("http://127.0.0.1:9"));
     let app = &show.app;
+    select_simkl(app).await;
     let (status, integrations) =
         request(app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{integrations}");
@@ -722,6 +744,7 @@ async fn next_episode_of_a_series_simkl_maps_still_comes_from_simkl() {
     let simkl = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     show.app.simkl = Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
     let app = &show.app;
+    select_simkl(app).await;
     app.db.lock().unwrap().execute("INSERT INTO simkl_import_entries(profile_id,remote_id,remote_kind,local_id,local_kind,card,statistics,link_revision) VALUES(1,'simkl:tv:20','series','tt100','series','{}','{}',0)", []).unwrap();
     watch(app, episode(1), Some(series()), true, start - 10 * DAY).await;
     let resolved = next(app, 1).await;
@@ -880,6 +903,7 @@ async fn an_entry_simkl_identifies_carries_the_simkl_origin() {
     let mut show = show(vec![(1, start - 30 * DAY), (2, start - DAY)]).await;
     show.app.simkl = Arc::new(crate::simkl::Service::fixture("http://127.0.0.1:9"));
     let app = &show.app;
+    select_simkl(app).await;
     {
         let db = app.db.lock().unwrap();
         db.execute_batch(

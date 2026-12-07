@@ -119,6 +119,31 @@ async fn link(app: &App) -> String {
     state
 }
 
+async fn select_simkl(app: &App) {
+    let (status, config) = request(
+        app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/integrations",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    let (status, saved) = request(
+        app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/integrations",
+        json!({
+            "revision": config["configuration"]["scope"]["revision"],
+            "browsing_plugin": "simkl",
+            "assignments": config["configuration"]["assignments"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+}
+
 mod metadata;
 mod meta_not_found;
 mod oauth;

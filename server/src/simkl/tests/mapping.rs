@@ -38,6 +38,7 @@ async fn mapping_fixture() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<S
 async fn sources_and_subtitles_use_cached_authoritative_ids_and_preserve_canonical_playback_identity(
 ) {
     let (app, task, paths) = mapping_fixture().await;
+    select_simkl(&app).await;
     for (kind, id, expected) in [
         ("movie", "simkl:movie:10", "tt1234567"),
         ("series", "simkl:tv:20:2:4", "tt7654321:2:4"),
@@ -134,6 +135,7 @@ async fn sources_and_subtitles_use_cached_authoritative_ids_and_preserve_canonic
 #[tokio::test]
 async fn preferred_addon_discovery_uses_resolved_simkl_source_id() {
     let (app, task, paths) = mapping_fixture().await;
+    select_simkl(&app).await;
     let addon_id: i64 = app
         .db
         .lock()

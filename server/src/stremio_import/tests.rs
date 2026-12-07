@@ -3871,7 +3871,7 @@ async fn imported_continue_watching_opens_cinemeta_metadata_without_a_simkl_link
     crate::test_support::encrypt_fixture_sources(&f.app);
     let (status, integration) = request(&f.app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{integration}");
-    assert_eq!(integration["configuration"]["browsing_plugin"], "simkl", "{integration}");
+    assert_eq!(integration["configuration"]["browsing_plugin"], "stremio", "{integration}");
     assert_eq!(f.app.db.lock().unwrap().query_row(
         "SELECT COUNT(*) FROM simkl_links WHERE profile_id=1 AND credential IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0,
         "the fixture profile has no Simkl link");

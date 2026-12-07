@@ -294,6 +294,7 @@ async fn all_search_keeps_anime_subtype_and_ranks_naruto_above_unrelated_movie_o
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();let task=crate::test_support::spawn(async move{axum::serve(listener,router).await.unwrap()});
  app.simkl=Arc::new(Service::fixture(&format!("http://{address}")));
  link(&app).await;
+ select_simkl(&app).await;
  let (status,body)=request(&app,"member-token-1","GET","/api/discover?type=all&search=Naruto",json!({})).await;
  assert_eq!(status,StatusCode::OK,"{body}");assert_eq!(body["cards"].as_array().unwrap().len(),5);assert_eq!(body["cards"][0]["identity"]["id"],"simkl:anime:4");assert_eq!(body["cards"][0]["category"],"anime");assert_eq!(body["cards"][0]["identity"]["kind"],"series");
  task.abort();
@@ -308,6 +309,7 @@ async fn an_unknown_simkl_title_is_a_json_not_found_rather_than_an_upstream_gate
  .route("/movies/3",get(||async{axum::Json(json!({"error":"id_not_found"}))}));
  let task=crate::test_support::spawn(async move{axum::serve(listener,router).await.unwrap()});
  let mut app=fixture();app.simkl=Arc::new(Service::fixture(&format!("http://{address}")));
+ select_simkl(&app).await;
  for path in ["/api/meta/movie/simkl:movie:1","/api/meta/series/simkl:tv:2","/api/meta/movie/simkl:movie:3"]{
   let (status,body)=request(&app,"member-token-1","GET",path,json!({})).await;
   assert_eq!(status,StatusCode::NOT_FOUND,"{path}: {body}");

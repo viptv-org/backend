@@ -140,12 +140,7 @@ fn read_inner(
             avatar_id: None,
             avatar_style: None,
             avatar_choice: None,
-            browsing_plugin: if connections.iter().any(|c| c.plugin_id == "simkl") {
-                "simkl"
-            } else {
-                "stremio"
-            }
-            .into(),
+            browsing_plugin: "stremio".into(),
             assignments: connections
                 .iter()
                 .map(|c| ProfileAssignment {

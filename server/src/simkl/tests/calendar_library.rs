@@ -238,6 +238,7 @@ async fn a_simkl_profile_merges_library_and_public_entries_once() {
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let mut served = addon(&mut app, vec![(2, 3, shared), (2, 4, t + 3 * DAY)]).await;
     served.tasks.push(task);
+    select_simkl(&app).await;
 
     assert!(navigation(&app).await.contains(&"calendar".to_owned()));
     let (status, public) = calendar(&app, "").await;
@@ -356,6 +357,7 @@ async fn a_merged_request_keeps_library_rows_over_public_on_every_type() {
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
     let mut served = addon(&mut app, vec![(2, 3, shared), (2, 4, t + 3 * DAY)]).await;
     served.tasks.push(task);
+    select_simkl(&app).await;
     save_series(&app, "tt1234567");
 
     let (status, page) = calendar(&app, "?type=all").await;

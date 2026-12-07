@@ -407,6 +407,7 @@ async fn unlinked_profile_advertises_no_simkl_search_and_linking_restores_it_wit
 async fn browse_search_uses_the_addon_search_until_simkl_is_linked() {
     let (app, task, _, _) = stack(0).await;
     assert_eq!(simkl_connection(&app).await["revision"], 0);
+    select_simkl(&app).await;
     let (status, bootstrap) = request(
         &app,
         "member-token-1",
@@ -468,6 +469,21 @@ async fn browse_search_uses_the_addon_search_until_simkl_is_linked() {
 async fn browse_search_without_a_search_provider_is_a_typed_unavailable() {
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture("http://127.0.0.1:9"));
+    let (status, body) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/discover?type=movie&search=Fixture",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error_code"], "search_unavailable", "{body}");
+    assert_eq!(
+        body["error"], "Search is not configured for this profile",
+        "{body}"
+    );
+    select_simkl(&app).await;
     for query in [
         "/api/discover?type=movie&search=Fixture",
         "/api/discover?type=movie&catalog=simkl-trending&search=Fixture",

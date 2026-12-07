@@ -29,6 +29,7 @@ async fn simkl_detail_limits_keep_one_episode_read_and_exact_large_title_cursors
     let server = crate::test_support::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = fixture();
     app.simkl = Arc::new(Service::fixture(&format!("http://{address}")));
+    select_simkl(&app).await;
     let base = "/api/meta/series/simkl:anime:42";
     let (status, first) = request(&app, "member-token-1", "GET", base, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{first}");

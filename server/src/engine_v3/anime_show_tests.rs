@@ -689,7 +689,7 @@ async fn details_from_anime_kitsu_lists_the_tvdb_shows_seasons() {
 #[tokio::test]
 async fn details_from_simkl_lists_the_show_seasons() {
     let (app, task) = stack().await;
-    let body = detail(&app, "/api/meta/series/simkl:anime:5000").await;
+    let body = detail(&app, "/api/meta/series/simkl:anime:5000?provider_id=simkl").await;
     assert_eq!(body["item"]["identity"]["id"], "simkl:anime:5000");
     assert_eq!(body["item"]["title"], "Attack on Titan");
     assert_eq!(seasons(&body), vec![0, 1, 2, 3, 4]);
@@ -704,7 +704,7 @@ async fn details_from_simkl_lists_the_show_seasons() {
 #[tokio::test]
 async fn a_simkl_detail_with_a_conflicting_tmdb_id_pages_without_rejecting_its_own_item() {
     let (app, task) = stack().await;
-    let first = detail(&app, "/api/meta/series/simkl:anime:6000").await;
+    let first = detail(&app, "/api/meta/series/simkl:anime:6000?provider_id=simkl").await;
     let ids = first["item"]["identity"]["ids"].as_array().unwrap();
     let tmdb = ids
         .iter()
