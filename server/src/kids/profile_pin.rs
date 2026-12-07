@@ -101,7 +101,6 @@ pub(crate) fn leave_gate(app: &App, p: &auth::Principal, value: &Value) -> Resul
     record(&db, *current, 0, 0)
 }
 fn owns(db: &Connection, p: &auth::Principal, profile: i64) -> Result<(), ApiError> {
-    p.require_account_session()?;
     let account = p.account_id().ok_or_else(auth::unauthorized)?;
     let owned: bool = db
         .query_row(

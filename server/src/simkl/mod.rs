@@ -75,10 +75,6 @@ fn require_edit(app: &App, lease: &ResourceLease, profile: i64) -> Result<(), Ap
         .lock()
         .map_err(|_| ApiError::from("Database unavailable"))?;
     app.require_profile(&db, profile)?;
-    let auth::Principal::Account { role, .. } = &lease.principal;
-    if role == "device" {
-        return Err(auth::forbidden());
-    }
     kids::require_parent(&db, &lease.principal)
 }
 

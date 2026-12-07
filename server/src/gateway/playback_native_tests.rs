@@ -16,12 +16,6 @@ async fn default_native_admission_supports_phone_and_tv_with_two_grants_per_sess
                     .unwrap();
             }
             let source = torrent(&app, Some(0));
-            if paired {
-                for owner in app.resource_owners.lock().unwrap().values_mut() {
-                    let auth::Principal::Account { role, .. } = &mut owner.lease.principal;
-                    *role = "device".into();
-                }
-            }
             let input = |id: &str| {
                 let mut input = body(&source, id);
                 input["client"]["platform"] = json!(platform);

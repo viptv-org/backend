@@ -174,7 +174,7 @@ async fn http_middleware_rejects_unauthenticated_and_cookie_csrf() {
             )
             .await
             .unwrap();
-        assert_eq!(out.status(), StatusCode::FORBIDDEN, "device {path}");
+        assert_eq!(out.status(), StatusCode::OK, "device {path}");
     }
     for expected in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
         let out = router
@@ -488,27 +488,25 @@ fn password_change_verifies_current_password_and_keeps_sessions_signed_in() {
     .is_ok());
 }
 #[test]
-fn device_session_cannot_change_the_account_password() {
+fn paired_session_changes_the_account_password_like_a_sign_in() {
     let db = db();
     claim(&db);
     let grant = session(&db, 1, Some(1), "device", "Living room TV").unwrap().0;
     let principal = Principal::Account {
         account_id: 1,
-        role: "device".into(),
+        role: "owner".into(),
         profile_id: Some(1),
         session_id: Some(grant["session_id"].as_str().unwrap().to_owned()),
     };
-    let error = dispatch(
+    let changed = dispatch(
         &db,
         "/auth/password",
         Some(principal),
         &headers(),
         &json!({"current_password":"a-long-owner-password","new_password":"a-device-chosen-long-password"}),
         SESSION_TOKEN,
-    )
-    .unwrap_err();
-    assert_eq!(error.0, StatusCode::FORBIDDEN);
-    assert_eq!(error.1, MSG_ACCOUNT_SESSION_REQUIRED);
+    );
+    assert!(changed.is_ok(), "{changed:?}");
     assert!(dispatch(
         &db,
         "/auth/login",
@@ -517,7 +515,7 @@ fn device_session_cannot_change_the_account_password() {
         &json!({"username":"owner","password":"a-device-chosen-long-password"}),
         SESSION_TOKEN
     )
-    .is_err());
+    .is_ok());
 }
 #[test]
 fn native_sign_in_records_its_origin_and_keeps_the_account_role() {
@@ -549,30 +547,30 @@ fn native_sign_in_records_its_origin_and_keeps_the_account_role() {
         session_id: Some(sid.clone()),
     };
     assert!(native.validate_scope(&db).is_ok());
-    let as_tv = Principal::Account {
+    let as_member = Principal::Account {
         account_id: 1,
-        role: "device".into(),
+        role: "member".into(),
         profile_id: None,
         session_id: Some(sid),
     };
-    assert!(as_tv.validate_scope(&db).is_err());
+    assert!(as_member.validate_scope(&db).is_err());
     let tv = session(&db, 1, None, "device", "Living room TV").unwrap().0;
     let tv_sid = tv["session_id"].as_str().unwrap().to_owned();
     assert_eq!(origin(&tv_sid).as_deref(), Some("tv"));
     let paired = Principal::Account {
         account_id: 1,
-        role: "device".into(),
+        role: "owner".into(),
         profile_id: None,
         session_id: Some(tv_sid.clone()),
     };
     assert!(paired.validate_scope(&db).is_ok());
-    let promoted = Principal::Account {
+    let demoted = Principal::Account {
         account_id: 1,
-        role: "owner".into(),
+        role: "device".into(),
         profile_id: None,
         session_id: Some(tv_sid),
     };
-    assert!(promoted.validate_scope(&db).is_err());
+    assert!(demoted.validate_scope(&db).is_err());
 }
 #[test]
 fn native_sign_in_sessions_expire_with_the_browser_window_while_paired_tvs_keep_the_permanent_grant() {
@@ -779,15 +777,9 @@ fn refresh_replay_revokes_only_its_family_and_devices_are_not_admins() {
     .is_err());
 }
 #[test]
-fn paired_tv_cannot_look_up_approve_or_deny_codes_but_an_account_session_can() {
+fn an_account_session_looks_up_approves_and_denies_codes() {
     let db = db();
     claim(&db);
-    let paired_tv = || Principal::Account {
-        account_id: 1,
-        role: "device".into(),
-        profile_id: Some(1),
-        session_id: None,
-    };
     let account_session = || Principal::Account {
         account_id: 1,
         role: "owner".into(),
@@ -800,27 +792,6 @@ fn paired_tv_cannot_look_up_approve_or_deny_codes_but_an_account_session_can() {
             .0
     };
     let code = new_code(&db);
-    for path in [
-        "/auth/device/lookup",
-        "/auth/device/approve",
-        "/auth/device/deny",
-    ] {
-        let error = dispatch(
-            &db,
-            path,
-            Some(paired_tv()),
-            &headers(),
-            &json!({"user_code":code["user_code"]}),
-            SESSION_TOKEN,
-        )
-        .unwrap_err();
-        assert_eq!(error.0, StatusCode::FORBIDDEN, "{path}");
-        assert_eq!(
-            error.api_error_code(),
-            Some(CODE_ACCOUNT_SESSION_REQUIRED),
-            "{path}"
-        );
-    }
     let pending = dispatch(&db, "/auth/device/token", None, &HeaderMap::new(), &json!({"device_code":code["device_code"]}), SESSION_TOKEN).unwrap_err();
     assert_eq!(pending.1, MSG_AUTHORIZATION_PENDING);
     let looked = dispatch(&db, "/auth/device/lookup", Some(account_session()), &headers(), &json!({"user_code":code["user_code"]}), SESSION_TOKEN)
@@ -836,9 +807,6 @@ fn paired_tv_cannot_look_up_approve_or_deny_codes_but_an_account_session_can() {
     let other = new_code(&db);
     dispatch(&db, "/auth/device/deny", Some(account_session()), &headers(), &json!({"user_code":other["user_code"]}), SESSION_TOKEN).unwrap();
     assert!(dispatch(&db, "/auth/device/lookup", Some(account_session()), &headers(), &json!({"user_code":other["user_code"]}), SESSION_TOKEN).is_err());
-    for path in ["/auth/accounts", "/auth/device/revoke-admin", "/auth/devices-own"] {
-        assert!(dispatch(&db, path, Some(paired_tv()), &headers(), &json!({}), SESSION_TOKEN).is_err(), "{path}");
-    }
 }
 #[test]
 fn configured_https_origin_is_pinned_without_forwarded_host_trust() {
@@ -913,28 +881,18 @@ fn origins_cookie_flags_and_public_allowlist() {
     assert!(!public("/auth/login/extra", &Method::POST));
 }
 #[test]
-fn household_writes_need_the_owner_account_session() {
+fn household_writes_need_the_owner() {
     let member = Principal::Account {
         account_id: 2,
         role: "member".into(),
         profile_id: None,
         session_id: Some("member".into()),
     };
-    let device = Principal::Account {
-        account_id: 1,
-        role: "device".into(),
-        profile_id: Some(1),
-        session_id: Some("tv".into()),
-    };
     owner().require_account_owner().unwrap();
     let error = member.require_account_owner().unwrap_err();
     assert_eq!(error.0, StatusCode::FORBIDDEN);
     assert_eq!(error.api_error_code(), Some("owner_required"));
     assert_eq!(error.1, crate::app_state::MSG_ACCOUNT_OWNER_REQUIRED);
-    assert_eq!(
-        device.require_account_owner().unwrap_err().api_error_code(),
-        Some("account_session_required")
-    );
 }
 #[test]
 fn owner_management_does_not_bypass_profile_grants() {

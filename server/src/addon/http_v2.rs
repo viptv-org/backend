@@ -113,7 +113,7 @@ pub(crate) async fn logo(
         .0
         .v
         .filter(|v| !v.is_empty());
-    let (account, current) = account_api::shared(app, lease, move |db, account| {
+    let (account, current) = account_api::run(app, lease, move |db, account| {
         let (_, manifest) = manifest(db, vault.as_deref(), account, id)?;
         let source = manifest.ok().and_then(|m| super::logo::source(&m, fixture));
         Ok((account, source.map(|url| (super::logo::revision(id, &url), url))))
@@ -211,7 +211,7 @@ pub(crate) async fn list(
     }
     let vault = app.secret_vault.clone();
     let fixture = app.addons.fixture_transport();
-    account_api::view(app, lease, move |db, account| {
+    account_api::work(app, lease, move |db, account| {
         let after = if let Some(cursor) = q.cursor {
             if cursor.len() > 256 {
                 return Err(Error::Code("invalid_cursor"));

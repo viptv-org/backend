@@ -559,27 +559,15 @@ async fn an_account_at_the_cap_with_only_stale_device_grants_can_sign_in() {
         .unwrap());
 }
 
-/// The remedy `AUTH.md` promises and the issue found unreachable: a paired TV
-/// revokes its own grant without a browser, under either device-facing route
-/// spelling, and can never revoke a sibling's.
+/// The remedy `AUTH.md` promises: any paired device revokes its own grant
+/// without a browser, under either device-facing route spelling; revoking
+/// another session on the account needs the owner and never crosses accounts.
 #[tokio::test]
-async fn a_paired_device_revokes_its_own_grant_and_never_a_sibling() {
+async fn a_paired_device_revokes_its_own_grant_and_only_an_owner_revokes_a_sibling() {
     let (app, _root) = owner_application();
-    let mut browser = Browser::default();
-    assert_eq!(
-        browser_request(
-            &app,
-            &mut browser,
-            "POST",
-            "/api/auth/login",
-            json!({"username":"owner","password":"secure-owner-password"})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let first = pair_device(&app, &mut browser, "Owner Roku").await;
-    let second = pair_device(&app, &mut browser, "Bedroom Roku").await;
+    let mut member = register(&app, "member.revoke").await;
+    let first = pair_device(&app, &mut member, "Member Roku").await;
+    let second = pair_device(&app, &mut member, "Bedroom Roku").await;
     let first_access = first["access_token"].as_str().unwrap();
     let first_id = first["session_id"].as_str().unwrap();
     let second_access = second["access_token"].as_str().unwrap();
@@ -626,7 +614,7 @@ async fn a_paired_device_revokes_its_own_grant_and_never_a_sibling() {
             .0,
         StatusCode::OK
     );
-    let third = pair_device(&app, &mut browser, "Kitchen Roku").await;
+    let third = pair_device(&app, &mut member, "Kitchen Roku").await;
     assert_eq!(
         bearer_request(
             &app,
@@ -638,6 +626,81 @@ async fn a_paired_device_revokes_its_own_grant_and_never_a_sibling() {
         .await
         .0,
         StatusCode::OK
+    );
+
+    // An owner's paired device carries the account's owner permissions, so it
+    // can revoke a sibling on its own account, while still never crossing accounts.
+    let mut owner = Browser::default();
+    assert_eq!(
+        browser_request(
+            &app,
+            &mut owner,
+            "POST",
+            "/api/auth/login",
+            json!({"username":"owner","password":"secure-owner-password"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let owner_first = pair_device(&app, &mut owner, "Owner Roku").await;
+    let owner_second = pair_device(&app, &mut owner, "Owner Bedroom Roku").await;
+    let owner_first_access = owner_first["access_token"].as_str().unwrap();
+    let owner_first_id = owner_first["session_id"].as_str().unwrap();
+    let owner_second_access = owner_second["access_token"].as_str().unwrap();
+    assert_eq!(
+        bearer_request(
+            &app,
+            owner_second_access,
+            "POST",
+            "/api/device/revoke-own",
+            json!({"session_id":first_id})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        bearer_request(&app, first_access, "GET", "/api/profiles", Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer_request(
+            &app,
+            owner_second_access,
+            "POST",
+            "/api/device/revoke-own",
+            json!({"session_id":owner_first_id})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer_request(&app, owner_first_access, "GET", "/api/profiles", Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        bearer_request(
+            &app,
+            owner_second_access,
+            "POST",
+            "/api/device/revoke-own",
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer_request(&app, owner_second_access, "GET", "/api/profiles", Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
     );
 }
 

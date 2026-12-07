@@ -166,7 +166,7 @@ async fn unconfigured_service_advertises_no_simkl_and_cannot_authorize() {
 }
 
 #[tokio::test]
-async fn paired_device_cannot_initiate_simkl_oauth() {
+async fn paired_device_initiates_simkl_oauth() {
     let (app, task, _) = server().await;
     app.db
         .lock()
@@ -183,7 +183,7 @@ async fn paired_device_cannot_initiate_simkl_oauth() {
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::OK
     );
     task.abort();
 }

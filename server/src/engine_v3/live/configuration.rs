@@ -230,9 +230,6 @@ pub(crate) async fn remove(
         ));
     }
     let (kind, id) = connection.split_once(':').ok_or_else(auth::forbidden)?;
-    if kind == "iptv" && matches!(&lease.principal, auth::Principal::Account { role, .. } if role == "device") {
-        return Err(auth::forbidden());
-    }
     let id = id.parse::<i64>().map_err(|_| auth::forbidden())?;
     let changed=if kind=="xtream"{tx.execute("DELETE FROM engine_xtream_connections WHERE id=?1 AND account_id=?2 AND profile_id=?3",params![id,account,profile])}else if kind=="m3u"{tx.execute("DELETE FROM engine_m3u_connections WHERE id=?1 AND account_id=?2 AND profile_id=?3",params![id,account,profile])}else if kind=="iptv"{tx.execute("DELETE FROM providers WHERE id=?1 AND EXISTS(SELECT 1 FROM provider_ownership WHERE provider_id=?1 AND account_id=?2)",params![id,account])}else{return Err(auth::forbidden());}.map_err(db_error)?;
     if changed != 1 {

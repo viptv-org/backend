@@ -370,9 +370,8 @@ async fn grant_recipient_pages_require_operator_and_own_registration() {
             "DELETE FROM kids_profiles; UPDATE auth_sessions SET kind='device' WHERE account_id=1;",
         )
         .unwrap();
-    let (status, error) = request(&app, "member-token-1", "GET", &root, Value::Null).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
+    let (status, data) = request(&app, "member-token-1", "GET", &root, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
 }
 
 #[tokio::test]
@@ -467,9 +466,8 @@ async fn saved_gateway_checks_expose_scoped_capacity_and_revalidate_revoked_gran
             [],
         )
         .unwrap();
-    let (status, error) = request(&app, "member-token-1", "POST", &path, Value::Null).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
+    let (_, reply) = request(&app, "member-token-1", "POST", &path, Value::Null).await;
+    assert_ne!(reply["error_code"], "account_session_required", "{reply}");
 }
 
 #[tokio::test]

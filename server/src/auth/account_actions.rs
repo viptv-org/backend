@@ -161,12 +161,6 @@ pub(crate) async fn delete_account(
     let Some(Extension(principal)) = p else {
         return auth_error(unauthorized());
     };
-    if matches!(&principal, Principal::Account { role, .. } if role == "device") {
-        return auth_error(ApiError(
-            StatusCode::FORBIDDEN,
-            MSG_ACCOUNT_SESSION_REQUIRED.into(),
-        ));
-    }
     let Some(account) = principal.account_id() else {
         return auth_error(unauthorized());
     };

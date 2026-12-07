@@ -73,7 +73,7 @@ async fn account_devices_list_the_calling_session_first_then_most_recent() {
 }
 
 #[tokio::test]
-async fn native_account_sessions_list_devices_while_paired_tvs_stay_limited() {
+async fn native_and_paired_sessions_both_list_the_account_devices() {
     let app = fixture();
     session_with_origin(&app, "paired-tv", 1, "device", Some("tv"));
     session_with_origin(&app, "own-phone", 1, "device", Some("native"));
@@ -84,9 +84,13 @@ async fn native_account_sessions_list_devices_while_paired_tvs_stay_limited() {
         .iter()
         .any(|device| device["id"] == "own-phone" && device["current"] == true));
     assert!(devices.iter().any(|device| device["id"] == "paired-tv"));
-    let (status, error) = request(&app, "paired-tv", "GET", "/api/account/devices", Value::Null).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
+    let (status, data) = request(&app, "paired-tv", "GET", "/api/account/devices", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert!(data["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|device| device["id"] == "paired-tv" && device["current"] == true));
 }
 
 #[tokio::test]
@@ -127,7 +131,7 @@ async fn account_devices_include_both_kinds_and_preserve_family_scope() {
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::OK
     );
     assert_eq!(
         request(

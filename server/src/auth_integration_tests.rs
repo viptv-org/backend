@@ -309,7 +309,7 @@ async fn public_pairing_qr_guesses_use_a_global_rate_limit() {
 }
 
 #[tokio::test]
-async fn a_paired_tv_cannot_approve_codes_but_a_native_account_session_can() {
+async fn paired_and_native_sessions_both_approve_codes() {
     let a = fixture();
     {
         let db = a.db.lock().unwrap();
@@ -334,19 +334,16 @@ async fn a_paired_tv_cannot_approve_codes_but_a_native_account_session_can() {
     let before = device_sessions(&a);
     let (_, code) = request(&a, "", "POST", "/api/auth/device/code", json!({"device_name":"Living room TV"})).await;
     let user_code = code["user_code"].clone();
-    for path in ["/api/device/lookup", "/api/auth/device/lookup", "/api/device/approve", "/api/auth/device/approve"] {
-        let (status, error) = request(&a, "paired-tv-token", "POST", path, json!({"user_code":user_code})).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {error}");
-        assert_eq!(error["error_code"], "account_session_required", "{path}");
-    }
     let (status, pending) = request(&a, "", "POST", "/api/auth/device/token", json!({"device_code":code["device_code"]})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{pending}");
     assert_eq!(pending["error_code"], "authorization_pending");
     assert_eq!(device_sessions(&a), before);
-    let (status, looked) = request(&a, "native-token", "POST", "/api/device/lookup", json!({"user_code":user_code})).await;
-    assert_eq!(status, StatusCode::OK, "{looked}");
-    assert_eq!(looked["device"]["device_name"], "Living room TV");
-    let (status, approved) = request(&a, "native-token", "POST", "/api/auth/device/approve", json!({"user_code":user_code})).await;
+    for (token, path) in [("paired-tv-token", "/api/device/lookup"), ("native-token", "/api/auth/device/lookup")] {
+        let (status, looked) = request(&a, token, "POST", path, json!({"user_code":user_code})).await;
+        assert_eq!(status, StatusCode::OK, "{token} {path}: {looked}");
+        assert_eq!(looked["device"]["device_name"], "Living room TV");
+    }
+    let (status, approved) = request(&a, "paired-tv-token", "POST", "/api/auth/device/approve", json!({"user_code":user_code})).await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     let (status, grant) = request(&a, "", "POST", "/api/auth/device/token", json!({"device_code":code["device_code"]})).await;
     assert_eq!(status, StatusCode::OK, "{grant}");
@@ -698,7 +695,7 @@ async fn profile_scope_is_frozen_into_resource_ownership_and_revocation_is_immed
     }
 }
 #[tokio::test]
-async fn owner_paired_device_has_no_administration_privileges() {
+async fn owner_paired_device_stays_inside_its_profile_grants() {
     let a = fixture();
     {
         let db = a.db.lock().unwrap();
@@ -1651,8 +1648,11 @@ async fn a_kids_session_signs_out_and_revokes_its_own_grant_but_stays_out_of_pro
             "{token} still needs the PIN to change the kids policy"
         );
     }
-    let (sibling_status, sibling) = request(&a, "kids-tv", "POST", "/api/auth/device/revoke", json!({"session_id":"kids-legacy-session"})).await;
-    assert_eq!(sibling_status, StatusCode::FORBIDDEN, "a kids device still cannot revoke a sibling session: {sibling}");
+    for path in ["/api/auth/device/revoke", "/api/device/revoke-own"] {
+        let (sibling_status, sibling) = request(&a, "kids-tv", "POST", path, json!({"session_id":"kids-legacy-session"})).await;
+        assert_eq!(sibling_status, StatusCode::FORBIDDEN, "a kids device still cannot revoke a sibling session via {path}: {sibling}");
+        assert_eq!(sibling["error_code"], "parent_required", "{path}: {sibling}");
+    }
     for (token, path) in [
         ("kids-tv", "/api/device/revoke-own"),
         ("kids-legacy", "/api/auth/device/revoke"),
@@ -3011,7 +3011,7 @@ async fn parent_approval_cap_is_idempotent_and_legacy_overflow_remains_revocable
 }
 
 #[tokio::test]
-async fn device_profile_management_preserves_pairing_and_household_boundaries() {
+async fn device_profile_management_preserves_household_boundaries() {
     let a = fixture();
     a.db.lock()
         .unwrap()
@@ -3076,19 +3076,7 @@ async fn device_profile_management_preserves_pairing_and_household_boundaries() 
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        request(
-            &a,
-            "member-token-1",
-            "PUT",
-            "/api/parent/pin",
-            json!({"pin":"7248"})
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
+        StatusCode::OK
     );
     let (_, edited) = request(
         &a,
@@ -3170,7 +3158,7 @@ async fn device_profile_management_preserves_pairing_and_household_boundaries() 
     let (status, me) = request(&a, "member-token-1", "GET", "/api/auth/me", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert!(me["profile_id"].is_null());
-    assert_eq!(me["role"], "device");
+    assert_eq!(me["role"], "owner");
     assert_eq!(
         request(
             &a,
@@ -3606,7 +3594,6 @@ struct Guarded {
     path: String,
     body: Value,
     owner: Option<StatusCode>,
-    tv: &'static str,
     member: &'static str,
 }
 impl Guarded {
@@ -3616,12 +3603,8 @@ impl Guarded {
             path: path.into(),
             body,
             owner,
-            tv: "account_session_required",
             member: "owner_required",
         }
-    }
-    fn tv_code(self, code: &'static str) -> Self {
-        Self { tv: code, ..self }
     }
     fn member_code(self, code: &'static str) -> Self {
         Self { member: code, ..self }
@@ -3631,7 +3614,6 @@ impl Guarded {
 #[tokio::test]
 async fn household_administration_stays_owner_only_and_integrations_stay_account_scoped() {
     let a = fixture();
-    let tv = secondary_session(&a, "tv-one", 1, "device");
     secondary_session(&a, "second-browser", 1, "browser");
     secondary_session(&a, "second-tv", 1, "device");
     {
@@ -3664,12 +3646,9 @@ async fn household_administration_stays_owner_only_and_integrations_stay_account
         Guarded::new("PUT", "/api/profiles/1/source-integrations", json!({"revision":0,"plugin_id":"vsources","configuration":{"tmdb_api_key":"fixture-write-only-key"}}), None).member_code("profile_required"),
         Guarded::new("DELETE", "/api/profiles/1/source-integrations/addon:1?revision=0", Value::Null, None).member_code("profile_required"),
         Guarded::new("DELETE", "/api/account/devices/second-browser", Value::Null, Some(StatusCode::OK)),
-        Guarded::new("DELETE", "/api/devices/second-tv", Value::Null, Some(StatusCode::OK)).tv_code("forbidden"),
+        Guarded::new("DELETE", "/api/devices/second-tv", Value::Null, Some(StatusCode::OK)),
     ];
     for call in calls {
-        let (status, error) = request(&a, &tv, call.method, &call.path, call.body.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{} {} tv", call.method, call.path);
-        assert_eq!(error["error_code"], call.tv, "{} {} tv", call.method, call.path);
         let (status, error) = request(&a, "member-token-2", call.method, &call.path, call.body.clone()).await;
         assert_eq!(error["error_code"], call.member, "{} {} member {status}", call.method, call.path);
         if call.member == "owner_required" {
@@ -3714,17 +3693,14 @@ async fn signing_out_other_sessions_needs_the_owner() {
     let a = fixture();
     secondary_session(&a, "second-browser", 1, "browser");
     let tv = secondary_session(&a, "tv-one", 1, "device");
-    for (token, code) in [
-        (tv.as_str(), "account_session_required"),
-        ("member-token-2", "owner_required"),
-    ] {
+    for (token, code) in [("member-token-2", "owner_required")] {
         let (status, error) = request(&a, token, "DELETE", "/api/auth/sessions", Value::Null).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
         assert_eq!(error["error_code"], code, "{token}");
     }
     assert_eq!(a.db.lock().unwrap().query_row("SELECT count(*) FROM auth_sessions WHERE id='second-browser'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(
-        request(&a, "member-token-1", "DELETE", "/api/auth/sessions", Value::Null)
+        request(&a, &tv, "DELETE", "/api/auth/sessions", Value::Null)
             .await
             .0,
         StatusCode::OK
@@ -3734,10 +3710,7 @@ async fn signing_out_other_sessions_needs_the_owner() {
     let b = fixture();
     secondary_session(&b, "second-browser", 1, "browser");
     let tv = secondary_session(&b, "tv-one", 1, "device");
-    for (token, code) in [
-        (tv.as_str(), "account_session_required"),
-        ("member-token-2", "owner_required"),
-    ] {
+    for (token, code) in [("member-token-2", "owner_required")] {
         for path in ["/api/account/devices", "/api/account/devices/second-browser"] {
             let (status, error) = request(&b, token, "DELETE", path, Value::Null).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{token} {path}");
@@ -3746,7 +3719,7 @@ async fn signing_out_other_sessions_needs_the_owner() {
     }
     assert_eq!(b.db.lock().unwrap().query_row("SELECT count(*) FROM auth_sessions WHERE id='second-browser'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(
-        request(&b, "member-token-1", "DELETE", "/api/account/devices/second-browser", Value::Null)
+        request(&b, &tv, "DELETE", "/api/account/devices/second-browser", Value::Null)
             .await
             .0,
         StatusCode::OK
@@ -3754,31 +3727,25 @@ async fn signing_out_other_sessions_needs_the_owner() {
 }
 
 #[tokio::test]
-async fn account_credentials_are_self_service_for_account_sessions() {
+async fn account_credentials_are_self_service_for_account_and_paired_sessions() {
     let a = fixture();
     let tv = secondary_session(&a, "tv-one", 1, "device");
     let password = json!({"current_password":"wrong-password","new_password":"twelve-characters"});
-    for path in ["/api/auth/password", "/api/auth/recovery-codes"] {
-        let (status, error) = request(&a, &tv, "POST", path, password.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-        assert_eq!(error["error_code"], "account_session_required", "{path}");
+    for token in [tv.as_str(), "member-token-2"] {
+        let (status, error) = request(&a, token, "POST", "/api/auth/password", password.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{token}");
+        assert_eq!(error["error_code"], "password_incorrect", "{token}");
+        let (status, codes) = request(&a, token, "POST", "/api/auth/recovery-codes", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{token}");
+        assert_eq!(codes["recovery_codes"].as_array().unwrap().len(), 1, "{token}");
+        let (status, error) = request(&a, token, "DELETE", "/api/auth/account", json!({"username":"member1","password":"wrong-password"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{token}");
+        assert_eq!(error["error_code"], "account_delete_rejected", "{token}");
     }
-    let (status, error) = request(&a, "member-token-2", "POST", "/api/auth/password", password).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error["error_code"], "password_incorrect");
-    let (status, codes) = request(&a, "member-token-2", "POST", "/api/auth/recovery-codes", json!({})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(codes["recovery_codes"].as_array().unwrap().len(), 1);
-    let (status, error) = request(&a, &tv, "DELETE", "/api/auth/account", json!({"username":"member1","password":"wrong-password"})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
-    let (status, error) = request(&a, "member-token-2", "DELETE", "/api/auth/account", json!({"username":"member1","password":"wrong-password"})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error["error_code"], "account_delete_rejected");
 }
 
 #[tokio::test]
-async fn native_account_sessions_manage_devices_and_the_household_pin_by_role() {
+async fn native_and_paired_sessions_manage_devices_and_the_household_pin_by_role() {
     let a = fixture();
     let native_owner = native_session(&a, "native-owner", 1);
     let native_member = native_session(&a, "native-member", 2);
@@ -3789,12 +3756,9 @@ async fn native_account_sessions_manage_devices_and_the_household_pin_by_role() 
         (native_member.as_str(), "2"),
         ("member-token-1", "1"),
         ("member-token-2", "2"),
+        (tv.as_str(), "1"),
+        (legacy.as_str(), "1"),
     ];
-    for token in [tv.as_str(), legacy.as_str()] {
-        let (status, error) = request(&a, token, "GET", "/api/account/devices", Value::Null).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
-        assert_eq!(error["error_code"], "account_session_required", "{token}");
-    }
     for (token, account) in account_devices {
         let (status, devices) = request(&a, token, "GET", "/api/account/devices", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{token} {devices}");
@@ -3809,12 +3773,7 @@ async fn native_account_sessions_manage_devices_and_the_household_pin_by_role() 
         );
     }
     let pin = json!({"pin":"7248","current_pin":"7248"});
-    for token in [tv.as_str(), legacy.as_str()] {
-        let (status, error) = request(&a, token, "PUT", "/api/parent/pin", pin.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
-        assert_eq!(error["error_code"], "account_session_required", "{token}");
-    }
-    for token in [native_owner.as_str(), "member-token-1"] {
+    for token in [native_owner.as_str(), "member-token-1", tv.as_str(), legacy.as_str()] {
         let (status, reply) = request(&a, token, "PUT", "/api/parent/pin", pin.clone()).await;
         assert_eq!(status, StatusCode::OK, "{token} {reply}");
         assert_eq!(reply["pin_configured"], true, "{token}");
@@ -3825,8 +3784,8 @@ async fn native_account_sessions_manage_devices_and_the_household_pin_by_role() 
         assert_eq!(reply["error_code"], "owner_required", "{token}");
     }
     for (token, expected) in [
-        (tv.as_str(), false),
-        (legacy.as_str(), false),
+        (tv.as_str(), true),
+        (legacy.as_str(), true),
         (native_owner.as_str(), true),
         (native_member.as_str(), false),
         ("member-token-1", true),
@@ -3836,9 +3795,8 @@ async fn native_account_sessions_manage_devices_and_the_household_pin_by_role() 
         assert_eq!(status, StatusCode::OK, "{token} {me}");
         assert_eq!(me["capabilities"]["manage_account"], expected, "{token} {me}");
     }
-    let (status, error) = request(&a, &tv, "PATCH", "/api/addons/10", json!({"enabled":false})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "account_session_required");
+    let (_, reply) = request(&a, &tv, "PATCH", "/api/addons/10", json!({"enabled":false})).await;
+    assert_ne!(reply["error_code"], "account_session_required", "{reply}");
     let (status, error) = request(&a, &native_member, "PATCH", "/api/addons/10", json!({"enabled":false})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error["error_code"], "addon_not_found");
@@ -3848,7 +3806,7 @@ async fn native_account_sessions_manage_devices_and_the_household_pin_by_role() 
 async fn bootstrap_projects_manage_account_matching_auth_me() {
     let a = fixture();
     let tv = secondary_session(&a, "paired-tv", 1, "device");
-    for (token, expected) in [("member-token-1", true), (tv.as_str(), false)] {
+    for (token, expected) in [("member-token-1", true), (tv.as_str(), true)] {
         let (status, me) = request(&a, token, "GET", "/api/auth/me", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{token} {me}");
         let (status, bootstrap) = request(&a, token, "GET", "/api/bootstrap", Value::Null).await;

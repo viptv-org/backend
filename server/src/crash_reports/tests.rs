@@ -294,7 +294,7 @@ async fn unauthenticated_callers_get_401() {
 }
 
 #[tokio::test]
-async fn restricted_profiles_and_paired_devices_cannot_read_but_can_upload() {
+async fn restricted_profiles_cannot_read_while_paired_devices_read_and_upload() {
     let app = fixture();
     let (_, created) = upload(&app, OWNER, report("Pixel")).await;
     let id = created["id"].as_str().unwrap().to_owned();
@@ -309,14 +309,9 @@ async fn restricted_profiles_and_paired_devices_cannot_read_but_can_upload() {
     let (status, data) = upload(&app, "tv-token", report("Living room TV")).await;
     assert_eq!(status, StatusCode::CREATED, "{data}");
     let path = format!("/api/crash-reports/{id}");
-    for (method, path) in [
-        ("GET", "/api/crash-reports".to_owned()),
-        ("GET", path.clone()),
-        ("DELETE", path.clone()),
-    ] {
-        let (status, error) = request(&app, "tv-token", method, &path, Value::Null).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
-        assert_eq!(error["error_code"], "account_session_required");
+    for path in ["/api/crash-reports".to_owned(), path.clone()] {
+        let (status, data) = request(&app, "tv-token", "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}: {data}");
     }
     app.db
         .lock()
