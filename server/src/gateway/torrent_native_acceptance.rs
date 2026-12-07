@@ -41,11 +41,12 @@ async fn actual_backend_android_native_server() {
     }
     app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,enabled,manifest,account_id) VALUES(1,'Owned episodes','https://fixture.invalid/manifest.json',1,'{}',1)", []).unwrap();
     crate::test_support::encrypt_fixture_sources(&app);
+    let role: String = app.db.lock().unwrap().query_row("SELECT role FROM auth_accounts WHERE id=1", [], |r| r.get(0)).unwrap();
     let lease = ResourceLease {
         policy_revision: 0,
         principal: auth::Principal::Account {
             account_id: 1,
-            role: "device".into(),
+            role,
             profile_id: Some(1),
             session_id: Some("s1".into()),
         },
