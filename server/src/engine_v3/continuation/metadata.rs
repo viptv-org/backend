@@ -80,10 +80,22 @@ pub(super) async fn document(
         )?;
         (host, "stremio".to_owned(), revision)
     };
+    let query_kind = if parent.kind.is_empty() {
+        "series"
+    } else {
+        parent.kind.as_str()
+    };
     if fresh {
-        let _ = host.addons.forget_meta("series", &parent.id).await;
+        let _ = host.addons.forget_meta(query_kind, &parent.id).await;
     }
-    let (raw, issuer) = host.addons.meta_with_origin("series", &parent.id).await?;
+    let (raw, issuer, resolved_kind) = match host.addons.meta_with_origin(query_kind, &parent.id).await {
+        Ok((raw, issuer)) => (raw, issuer, query_kind),
+        Err(_) if query_kind != "series" => {
+            let (raw, issuer) = host.addons.meta_with_origin("series", &parent.id).await?;
+            (raw, issuer, "series")
+        }
+        Err(error) => return Err(error.into()),
+    };
     configuration::validate_revision(app, profile, revision)?;
     let origin = if origin == "stremio" {
         format!("addon:{issuer}")
@@ -98,9 +110,15 @@ pub(super) async fn document(
     if meta["id"].as_str() != Some(&parent.id) {
         return Err("Metadata returned a different parent".into());
     }
-    let mut detail =
-        viptv_engine::stremio::detail_page(&raw.to_string(), &origin, "series", &parent.id, 0, 1)
-            .map_err(|_| ApiError::from("Parent metadata unavailable"))?;
+    let mut detail = viptv_engine::stremio::detail_page(
+        &raw.to_string(),
+        &origin,
+        resolved_kind,
+        &parent.id,
+        0,
+        1,
+    )
+    .map_err(|_| ApiError::from("Parent metadata unavailable"))?;
     let mut cards = viptv_engine::stremio::episode_cards(meta, &origin, &detail.item)
         .map_err(|_| ApiError::from("Episode metadata unavailable"))?;
     let scope = match metadata_origin {

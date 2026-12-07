@@ -10,6 +10,60 @@ pub(crate) struct AddonFailure {
     error_code: &'static str,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CalendarCatalog {
+    pub(crate) addon_id: i64,
+    pub(crate) manifest_url: String,
+    pub(crate) catalog_id: String,
+    pub(crate) kind: String,
+    pub(crate) id_prefixes: Option<Vec<String>>,
+    pub(crate) options_limit: usize,
+}
+
+impl CalendarCatalog {
+    pub(crate) fn accepts_id(&self, id: &str) -> bool {
+        self.id_prefixes
+            .as_ref()
+            .is_none_or(|prefixes| prefixes.iter().any(|prefix| id.starts_with(prefix)))
+    }
+
+    pub(crate) fn batch_url(&self, ids: &[&str]) -> Result<String, String> {
+        let encoded = ids
+            .iter()
+            .map(|id| url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(",");
+        viptv_provider::discover::addon_extra_endpoint(
+            &self.manifest_url,
+            &self.kind,
+            &self.catalog_id,
+            &format!("calendarVideosIds={encoded}"),
+        )
+    }
+}
+
+fn non_empty_prefixes(value: &Value) -> Option<Vec<String>> {
+    let prefixes = value
+        .as_array()?
+        .iter()
+        .filter_map(|prefix| prefix.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect::<Vec<_>>();
+    (!prefixes.is_empty()).then_some(prefixes)
+}
+
+fn catalog_id_prefixes(manifest: &Value, catalog: &Value) -> Option<Vec<String>> {
+    non_empty_prefixes(&catalog["idPrefixes"])
+        .or_else(|| {
+            manifest["resources"].as_array().and_then(|resources| {
+                resources
+                    .iter()
+                    .find(|resource| resource["name"] == "catalog")
+                    .and_then(|resource| non_empty_prefixes(&resource["idPrefixes"]))
+            })
+        })
+        .or_else(|| non_empty_prefixes(&manifest["idPrefixes"]))
+}
+
 pub(crate) fn addon_failures_value(failures: &[AddonFailure]) -> Value {
     Value::Array(
         failures
@@ -568,6 +622,49 @@ impl Addons {
             cache.insert(result_key, (expiry, primary.clone(), issuer));
         }
         Ok((primary, issuer, failures))
+    }
+    pub(crate) async fn calendar_catalogs(&self) -> Result<Vec<CalendarCatalog>, String> {
+        let mut catalogs = Vec::new();
+        for (addon_id, manifest_url, manifest) in self.async_entries().await? {
+            for catalog in manifest["catalogs"].as_array().into_iter().flatten().take(256) {
+                let Some(catalog_id) = bounded_exact_text(&catalog["id"], 256) else {
+                    continue;
+                };
+                let Some(kind) = bounded_exact_text(&catalog["type"], 64) else {
+                    continue;
+                };
+                let extras = catalog_extras(catalog);
+                let Some(calendar_extra) = extras
+                    .iter()
+                    .find(|extra| extra.name == "calendarVideosIds")
+                else {
+                    continue;
+                };
+                if extras
+                    .iter()
+                    .any(|extra| extra.name != "calendarVideosIds" && extra.required)
+                {
+                    continue;
+                }
+                let options_limit = calendar_extra
+                    .options_limit
+                    .filter(|&limit| limit > 0)
+                    .unwrap_or(100)
+                    .min(100);
+                catalogs.push(CalendarCatalog {
+                    addon_id,
+                    manifest_url: manifest_url.clone(),
+                    catalog_id,
+                    kind,
+                    id_prefixes: catalog_id_prefixes(&manifest, catalog),
+                    options_limit,
+                });
+            }
+        }
+        Ok(catalogs)
+    }
+    pub(crate) async fn fetch_calendar_catalog(&self, url: &str) -> Result<Value, String> {
+        self.fetch(url, 1800).await
     }
     pub async fn streams(&self, u: &str, kind: &str, id: &str) -> Result<Vec<Value>, String> {
         let endpoint = Self::endpoint(u, &["stream", kind, &format!("{id}.json")])?;

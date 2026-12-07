@@ -3,20 +3,23 @@ use chrono::{DateTime, NaiveDate};
 use serde::Serialize;
 use viptv_engine::presentation::Card;
 
+const MAX_WINDOW_DAYS: i64 = 45;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CalendarQuery {
-    #[serde(rename = "type", default = "default_kind")]
-    kind: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    month: Option<String>,
     start: Option<String>,
     end: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
     #[serde(default)]
     skip: usize,
     limit: Option<usize>,
 }
-fn default_kind() -> String {
-    "series".into()
-}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct Entry {
     id: String,
@@ -28,8 +31,38 @@ pub(crate) struct Entry {
     source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     episode_card: Option<Card>,
+    item_id: String,
+    media_type: String,
+    title: String,
+    poster: Option<String>,
+    video_id: Option<String>,
+    released: String,
+    watched: bool,
     #[serde(skip)]
     keys: Vec<String>,
+}
+
+fn parse_month(raw: &str) -> Result<(NaiveDate, NaiveDate), ApiError> {
+    if raw.len() != 7 || raw.as_bytes()[4] != b'-' {
+        return Err("Invalid calendar date".into());
+    }
+    let year: i32 = raw[..4]
+        .parse()
+        .map_err(|_| ApiError::from("Invalid calendar date"))?;
+    let month: u32 = raw[5..]
+        .parse()
+        .map_err(|_| ApiError::from("Invalid calendar date"))?;
+    let start = NaiveDate::from_ymd_opt(year, month, 1)
+        .ok_or_else(|| ApiError::from("Invalid calendar date"))?;
+    let (next_year, next_month) = if month == 12 {
+        (year.checked_add(1).ok_or("Invalid calendar date")?, 1)
+    } else {
+        (year, month + 1)
+    };
+    let end = NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|d| d.pred_opt())
+        .ok_or_else(|| ApiError::from("Invalid calendar date"))?;
+    Ok((start, end))
 }
 
 pub(crate) async fn get(
@@ -62,7 +95,12 @@ pub(crate) async fn get(
             "Calendar is unavailable for this browsing integration".into(),
         ));
     }
-    let categories: &[(&str, &str)] = match q.kind.as_str() {
+    let kind = match q.kind.as_deref() {
+        Some(kind) => kind,
+        None if q.month.is_some() || q.from.is_some() || q.to.is_some() => "all",
+        None => "series",
+    };
+    let categories: &[(&str, &str)] = match kind {
         "movie" => &[("movie", "movie_release")],
         "series" => &[("tv", "tv")],
         "anime" => &[("anime", "anime")],
@@ -80,9 +118,23 @@ pub(crate) async fn get(
             _ => Err("Invalid calendar date".into()),
         }
     };
-    let start = date(q.start.as_deref(), today - chrono::Duration::days(3))?;
-    let end = date(q.end.as_deref(), today + chrono::Duration::days(3))?;
-    if end < start || (end - start).num_days() > 33 || q.skip > 10_000 {
+    if (q.start.is_some() && q.from.is_some()) || (q.end.is_some() && q.to.is_some()) {
+        return Err("Invalid calendar window".into());
+    }
+    let start_raw = q.from.as_deref().or(q.start.as_deref());
+    let end_raw = q.to.as_deref().or(q.end.as_deref());
+    let (start, end) = if let Some(month) = q.month.as_deref() {
+        if start_raw.is_some() || end_raw.is_some() {
+            return Err("Invalid calendar window".into());
+        }
+        parse_month(month)?
+    } else {
+        (
+            date(start_raw, today - chrono::Duration::days(3))?,
+            date(end_raw, today + chrono::Duration::days(3))?,
+        )
+    };
+    if end < start || (end - start).num_days() > MAX_WINDOW_DAYS || q.skip > 10_000 {
         return Err("Invalid calendar window".into());
     }
     let limit = q.limit.unwrap_or(100);
@@ -93,7 +145,7 @@ pub(crate) async fn get(
     let mut pending = false;
     let mut library_answered = false;
     if library_series && categories.iter().any(|(category, _)| *category != "movie") {
-        match your_shows::episodes(&app, &lease, profile, public).await {
+        match your_shows::episodes(&app, &lease, profile, public, start, end).await {
             Ok(found) => {
                 library_answered = true;
                 pending = found.pending;
@@ -127,7 +179,9 @@ pub(crate) async fn get(
         let (matching, own): (Vec<&Entry>, Vec<&Entry>) = if *category == "movie" {
             (Vec::new(), Vec::new())
         } else {
-            library.iter().partition(|entry| is_anime(&entry.card) == (*category == "anime"))
+            library
+                .iter()
+                .partition(|entry| is_anime(&entry.card) == (*category == "anime"))
         };
         let shown = matching.len();
         let mut found: Vec<Entry> = matching.into_iter().cloned().collect();
@@ -171,15 +225,26 @@ pub(crate) async fn get(
     }
     entries.sort_by(|a, b| a.date.cmp(&b.date).then(a.id.cmp(&b.id)));
     let total = entries.len();
-    let entries: Vec<_> = entries.into_iter().skip(q.skip).take(limit).collect();
+    let mut entries: Vec<_> = entries.into_iter().skip(q.skip).take(limit).collect();
     let next = q.skip + entries.len();
     crate::engine_v3::configuration::validate_revision(&app, profile, configuration.scope.revision)?;
-    lease.validate(
-        &*app
+    {
+        let db = app
             .db
             .lock()
-            .map_err(|_| ApiError::from("Database unavailable"))?,
-    )?;
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        lease.validate(&db)?;
+        let watched = crate::engine_v3::watched::CalendarWatched::load(&db, profile)?;
+        for entry in &mut entries {
+            entry.watched = watched.is_watched(
+                &entry.card,
+                entry.episode_card.as_ref(),
+                &entry.keys,
+                entry.season,
+                entry.episode,
+            );
+        }
+    }
     let mut page = json!({"entries":entries,"next_cursor":(next<total).then(||next.to_string()),"complete":next>=total,"sources":sources});
     if pending {
         page["refresh_after_millis"] = json!(your_shows::PARTIAL_TTL.as_millis() as u64);
@@ -218,17 +283,33 @@ fn stable_id(value: impl Serialize) -> Result<String, ApiError> {
         .collect())
 }
 
+fn is_anime_kind(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("anime") || kind.to_ascii_lowercase().starts_with("anime.")
+}
+
 fn is_anime(card: &Card) -> bool {
-    card.category.as_deref() == Some("anime")
+    card.category.as_deref().is_some_and(is_anime_kind)
+        || is_anime_kind(&card.identity.kind)
         || card.identity.id.starts_with("simkl:anime:")
         || ["mal:", "kitsu:", "anilist:", "anidb:"]
             .iter()
             .any(|prefix| card.identity.id.starts_with(prefix))
         || card.metadata.as_ref().is_some_and(|metadata| {
-            metadata.genres.iter().any(|genre| {
-                genre.eq_ignore_ascii_case("anime")
-            })
+            metadata
+                .genres
+                .iter()
+                .any(|genre| genre.eq_ignore_ascii_case("anime"))
         })
+}
+
+fn library_media_type(card: &Card) -> String {
+    if card.identity.kind != "series" {
+        card.identity.kind.clone()
+    } else if is_anime(card) {
+        "anime".into()
+    } else {
+        "series".into()
+    }
 }
 
 fn library_entry(
@@ -259,6 +340,7 @@ fn library_entry(
         && title.len() <= 512
         && !title.chars().any(char::is_control))
     .then(|| title.to_owned());
+    let released = date.clone();
     Ok(Some(Entry {
         id: stable_id((
             "library",
@@ -266,6 +348,13 @@ fn library_entry(
             &found.episode.identity.id,
             &date,
         ))?,
+        item_id: found.series.identity.id.clone(),
+        media_type: library_media_type(&found.series),
+        title: found.series.title.clone(),
+        poster: found.series.poster.clone(),
+        video_id: Some(found.episode.identity.id.clone()),
+        released,
+        watched: false,
         card: found.series.clone(),
         date,
         episode_title,
@@ -279,7 +368,10 @@ fn library_entry(
 
 fn same_episode(library: &Entry, public: &Entry) -> bool {
     library.keys.iter().any(|key| public.keys.contains(key))
-        && match (library.season.zip(library.episode), public.season.zip(public.episode)) {
+        && match (
+            library.season.zip(library.episode),
+            public.season.zip(public.episode),
+        ) {
             (Some(a), Some(b)) => a == b,
             _ => library.date.get(..10) == public.date.get(..10),
         }
@@ -312,6 +404,10 @@ async fn public_entries(
         .as_object()
         .filter(|v| v.len() <= 10_000)
         .ok_or("Simkl calendar was invalid")?;
+    let media_type = match category {
+        "tv" => "series",
+        other => other,
+    };
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut permitted = std::collections::HashMap::new();
@@ -375,6 +471,13 @@ async fn public_entries(
         let keys = crate::engine_v3::continuation::calendar::identity_keys([&card]);
         entries.push(Entry {
             id: stable,
+            item_id: card.identity.id.clone(),
+            media_type: media_type.to_owned(),
+            title: card.title.clone(),
+            poster: card.poster.clone(),
+            video_id: None,
+            released: date.clone(),
+            watched: false,
             card,
             date,
             episode_title,
@@ -400,13 +503,21 @@ mod tests {
         season: Option<u32>,
         episode: Option<u32>,
     ) -> Entry {
+        let card = viptv_engine::simkl::card(
+            &serde_json::json!({"title":"Shared title","ids":{"simkl_id":20}}),
+            "tv",
+        )
+        .unwrap();
         Entry {
             id: id.into(),
-            card: viptv_engine::simkl::card(
-                &serde_json::json!({"title":"Shared title","ids":{"simkl_id":20}}),
-                "tv",
-            )
-            .unwrap(),
+            item_id: card.identity.id.clone(),
+            media_type: "series".into(),
+            title: card.title.clone(),
+            poster: card.poster.clone(),
+            video_id: None,
+            released: date.into(),
+            watched: false,
+            card,
             date: date.into(),
             episode_title: None,
             season,
