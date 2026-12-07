@@ -124,7 +124,7 @@ async fn private_xtream_updates_one_encrypted_connection_and_preserves_metadata_
 }
 
 #[tokio::test]
-async fn paired_profile_removal_cannot_delete_a_legacy_account_shared_provider() {
+async fn paired_profile_removal_deletes_a_legacy_account_provider_like_a_sign_in() {
     let app = fixture();
     app.db
         .lock()
@@ -141,12 +141,11 @@ async fn paired_profile_removal_cannot_delete_a_legacy_account_shared_provider()
         &app,
         "member-token-1",
         "DELETE",
-        "/api/profiles/1/source-integrations/iptv:10?revision=1",
+        "/api/profiles/1/source-integrations/iptv:10?revision=0",
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error_code"], "account_session_required");
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         app.db
             .lock()
@@ -156,6 +155,6 @@ async fn paired_profile_removal_cannot_delete_a_legacy_account_shared_provider()
                 0
             ))
             .unwrap(),
-        1
+        0
     );
 }
