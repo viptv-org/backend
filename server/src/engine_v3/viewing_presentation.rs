@@ -5,7 +5,15 @@ pub(crate) fn card_view(card: &Card, saved: bool, show_ratings: bool) -> Value {
     let mut metadata = vec![match card.identity.kind.as_str() {
         "movie" => "Movie".to_owned(),
         "series" => "Series".to_owned(),
-        _ => "Live".to_owned(),
+        "live" => "Live".to_owned(),
+        other => {
+            let label = super::home_titles::title_case(other);
+            if label.is_empty() {
+                "Live".to_owned()
+            } else {
+                label
+            }
+        }
     }];
     let mut compact = Vec::new();
     if let Some(meta) = &card.metadata {

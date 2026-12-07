@@ -56,24 +56,28 @@ async fn discover_cards(
             profile,
             viptv_engine::capabilities::Capability::Search,
         )?;
-        let mut kinds = std::collections::BTreeSet::new();
+        let mut kinds = Vec::new();
         for catalog in selected.addons.catalogs()?.as_array().into_iter().flatten() {
-            if catalog["supports_search"] != true {
+            if catalog["supports_search"] != true
+                || catalog["id"].as_str().is_none_or(str::is_empty)
+            {
                 continue;
             }
             if let Some(kind) = catalog["type"]
                 .as_str()
-                .filter(|kind| matches!(*kind, "movie" | "series"))
+                .filter(|kind| super::controls::valid_catalog_type(kind))
             {
-                kinds.insert(kind.to_owned());
+                if !kinds.iter().any(|existing| existing == kind) {
+                    kinds.push(kind.to_owned());
+                }
             }
         }
-        kinds.into_iter().collect()
+        kinds
     };
     if kinds.is_empty() {
         return Err(search_unavailable(simkl, simkl_linked(&connections)));
     }
-    let tasks = kinds.into_iter().take(3).map(|kind| {
+    let tasks = kinds.into_iter().take(16).map(|kind| {
         let mut query = q.clone();
         query.kind = kind;
         discover_one(State(app.clone()), Extension(lease.clone()), Query(query))
@@ -137,10 +141,13 @@ async fn discover_one(
     let scoped = app.with_lease(lease.clone());
     let (configuration, connections) = configuration::read(&scoped, &lease, profile)?;
     let simkl = configuration.browsing_plugin == "simkl";
+    let simkl_kind = matches!(q.kind.as_str(), "movie" | "series" | "anime");
     let simkl_selected = q.addon_id.is_none()
-        && q.catalog
-            .as_deref()
-            .is_none_or(|catalog| catalog == "simkl-trending" || catalog == "trending");
+        && match q.catalog.as_deref() {
+            Some("simkl-trending" | "trending") => true,
+            Some(_) => false,
+            None => simkl_kind,
+        };
     let simkl_search = simkl_selected
         && simkl
         && q.is_search()

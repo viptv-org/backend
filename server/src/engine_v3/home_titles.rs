@@ -64,7 +64,7 @@ fn words_of(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
-fn title_case(kind: &str) -> String {
+pub(super) fn title_case(kind: &str) -> String {
     kind.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(|word| {

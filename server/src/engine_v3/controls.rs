@@ -1,7 +1,7 @@
 use super::*;
 use viptv_engine::{
     capabilities::{Availability, Capability},
-    query::{Choice, ControlKind, QueryControl},
+    query::Choice,
     registry::Registry,
 };
 #[derive(Deserialize, Default)]
@@ -13,16 +13,26 @@ pub(crate) struct ControlsQuery {
 fn state(availability: Availability, message: Option<&str>) -> Value {
     json!({"availability":availability,"message":message})
 }
-fn text(id: &str, label: &str, required: bool) -> QueryControl {
-    QueryControl {
-        id: id.into(),
-        label: label.into(),
-        kind: ControlKind::Text,
-        required,
-        choices: vec![],
-        minimum: None,
-        maximum: None,
-        maximum_selections: None,
+pub(super) fn valid_catalog_type(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+fn type_label(kind: &str) -> String {
+    match kind.to_ascii_lowercase().as_str() {
+        "movie" => "Movies".into(),
+        "series" => "TV Shows".into(),
+        "tv" => "TV".into(),
+        _ => {
+            let titled = super::home_titles::title_case(kind);
+            if titled.is_empty() {
+                kind.to_owned()
+            } else {
+                titled
+            }
+        }
     }
 }
 pub(crate) async fn get(
@@ -59,35 +69,6 @@ pub(crate) async fn get(
             )
         }
     };
-    let is_simkl = configuration.browsing_plugin == "simkl";
-    let kinds = if is_simkl {
-        vec!["movie", "series", "anime"]
-    } else {
-        vec!["movie", "series"]
-    };
-    let kind = q.kind.unwrap_or_else(|| "movie".into());
-    if !kinds.contains(&kind.as_str()) {
-        return Err("Invalid discovery type".into());
-    }
-    let mut controls = vec![crate::simkl::browse::choice(
-        "type",
-        "Type",
-        kinds
-            .iter()
-            .map(|kind| Choice {
-                value: (*kind).into(),
-                label: match *kind {
-                    "movie" => "Movies",
-                    "series" => "TV Shows",
-                    _ => "Anime",
-                }
-                .into(),
-            })
-            .collect(),
-    )];
-    if !search.is_empty() {
-        controls.push(text("search", "Search", false));
-    }
     let (restricted, library_series) = {
         let db = app
             .db
@@ -99,22 +80,91 @@ pub(crate) async fn get(
             super::continuation::calendar::has_series_db(&db, profile)?,
         )
     };
-    let mut catalogs = Vec::new();
     let mut filter_state = state(
         Availability::Unsupported,
         Some("No discovery filters are configured"),
     );
     if restricted {
+        let restricted_kinds = ["movie", "series"];
+        let kind = q.kind.unwrap_or_else(|| "movie".into());
+        if !restricted_kinds.contains(&kind.as_str()) {
+            return Err("Invalid discovery type".into());
+        }
+        let controls = vec![crate::simkl::browse::choice(
+            "type",
+            "Type",
+            restricted_kinds
+                .iter()
+                .map(|kind| Choice {
+                    value: (*kind).into(),
+                    label: type_label(kind),
+                })
+                .collect(),
+        )];
         return Ok(axum::Json(
-            json!({"provider_id":"library","media_types":["movie","series"],"controls":controls.into_iter().take(2).collect::<Vec<_>>(),"catalogs":[],"discovery":available(true),"search":available(true),"filters":filter_state,"calendar":state(Availability::Unsupported,Some("Calendar requires approved library observations"))}),
+            json!({"provider_id":"library","media_types":restricted_kinds,"controls":controls,"catalogs":[],"discovery":available(true),"search":available(true),"filters":filter_state,"calendar":state(Availability::Unsupported,Some("Calendar requires approved library observations"))}),
         ));
     }
-    if is_simkl && !discovery.is_empty() {
-        let category = if kind == "series" {
-            "tv"
-        } else {
-            kind.as_str()
-        };
+    let is_simkl = configuration.browsing_plugin == "simkl";
+    let simkl_discovery = is_simkl && !discovery.is_empty();
+    let (scoped, _) =
+        configuration::apply(app.clone(), &lease, profile, Capability::Discovery)?;
+    let scoped_catalogs_value = scoped.addons.catalogs()?;
+    let scoped_catalogs = scoped_catalogs_value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let mut kinds: Vec<String> = Vec::new();
+    let mut push_kind = |kind: &str| {
+        if valid_catalog_type(kind) && !kinds.iter().any(|existing| existing == kind) {
+            kinds.push(kind.to_owned());
+        }
+    };
+    if simkl_discovery {
+        for kind in ["movie", "series", "anime"] {
+            push_kind(kind);
+        }
+    }
+    for catalog in &scoped_catalogs {
+        if catalog["id"].as_str().is_none_or(str::is_empty) {
+            continue;
+        }
+        if let Some(kind) = catalog["type"].as_str() {
+            push_kind(kind);
+        }
+    }
+    let selected_kind = match q.kind {
+        Some(requested) => {
+            if !valid_catalog_type(&requested) {
+                return Err("Invalid discovery type".into());
+            }
+            Some(requested)
+        }
+        None => kinds.first().cloned(),
+    };
+    let mut controls = Vec::new();
+    if !kinds.is_empty() {
+        controls.push(crate::simkl::browse::choice(
+            "type",
+            "Type",
+            kinds
+                .iter()
+                .map(|kind| Choice {
+                    value: kind.clone(),
+                    label: type_label(kind),
+                })
+                .collect(),
+        ));
+    }
+    let mut catalogs = Vec::new();
+    let simkl_handled = simkl_discovery
+        && selected_kind
+            .as_deref()
+            .is_some_and(|kind| matches!(kind, "movie" | "series" | "anime"));
+    if simkl_handled {
+        let kind = selected_kind.as_deref().expect("simkl kind checked");
+        let category = if kind == "series" { "tv" } else { kind };
         let mut catalog_controls = Vec::new();
         match tokio::time::timeout(
             Duration::from_secs(4),
@@ -147,7 +197,7 @@ pub(crate) async fn get(
         catalogs.push(json!({
             "id":"simkl-trending",
             "name":"Simkl Trending",
-            "title":match kind.as_str() {
+            "title":match kind {
                 "movie" => "Simkl Trending Movies",
                 "series" => "Simkl Trending TV Shows",
                 _ => "Simkl Trending Anime",
@@ -160,15 +210,6 @@ pub(crate) async fn get(
             "controls":catalog_controls,
         }));
     }
-    let (scoped, _) =
-        configuration::apply(app.clone(), &lease, profile, Capability::Discovery)?;
-    let scoped_catalogs = scoped.addons.catalogs()?;
-    let scoped_catalogs = scoped_catalogs
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(100)
-        .collect::<Vec<_>>();
     let titles = super::home_titles::catalog_row_titles(
         &scoped_catalogs
             .iter()
@@ -179,15 +220,26 @@ pub(crate) async fn get(
             })
             .collect::<Vec<_>>(),
     );
-    for (catalog, title) in scoped_catalogs.into_iter().zip(titles) {
-        if catalog["type"] != kind {
-            continue;
+    if let Some(kind) = selected_kind.as_deref() {
+        let mut added = 0usize;
+        for (catalog, title) in scoped_catalogs.into_iter().zip(titles) {
+            if catalog["type"].as_str() != Some(kind)
+                || catalog["id"].as_str().is_none_or(str::is_empty)
+            {
+                continue;
+            }
+            if added >= 100 {
+                break;
+            }
+            added += 1;
+            let options = viptv_engine::stremio::catalog_controls(catalog)
+                .into_iter()
+                .filter(|c| c.id != "search")
+                .collect::<Vec<_>>();
+            catalogs.push(json!({"id":catalog["id"],"name":catalog["name"],"title":title,"type":catalog["type"],"addon_id":catalog["addon_id"],"connection_name":catalog["addon_name"],"connection_id":catalog["addon_id"].as_i64().map(|id|format!("addon:{id}")),"supports_search":catalog["supports_search"],"supports_skip":catalog["supports_skip"],"controls":options}));
         }
-        let options = viptv_engine::stremio::catalog_controls(catalog)
-            .into_iter().filter(|c| c.id != "search").collect::<Vec<_>>();
-        catalogs.push(json!({"id":catalog["id"],"name":catalog["name"],"title":title,"type":catalog["type"],"addon_id":catalog["addon_id"],"connection_name":catalog["addon_name"],"connection_id":catalog["addon_id"].as_i64().map(|id|format!("addon:{id}")),"supports_search":catalog["supports_search"],"supports_skip":catalog["supports_skip"],"controls":options}));
     }
-    if !is_simkl && !catalogs.is_empty() {
+    if !simkl_handled && !catalogs.is_empty() {
         filter_state = state(Availability::Available, None);
     }
     configuration::validate_revision(&app, profile, configuration.scope.revision)?;
