@@ -52,7 +52,7 @@ async fn receiver_facts_plan_gateway_output_for_the_device_and_never_direct() {
             json!(["h264"]),
             json!(["aac"]),
             1080,
-            json!({"ten_bit":false,"hdr":false}),
+            json!({"ten_bit":false,"hdr":false,"video":[{"codec":"h264","max_height":1080,"ten_bit":false,"hdr":false}]}),
         ),
         (
             json!([{"codec":"h264","max_height":1080},{"codec":"hevc","max_height":1080}]),
@@ -60,7 +60,7 @@ async fn receiver_facts_plan_gateway_output_for_the_device_and_never_direct() {
             json!(["h264","hevc"]),
             json!(["aac"]),
             1080,
-            json!({"ten_bit":false,"hdr":false}),
+            json!({"ten_bit":false,"hdr":false,"video":[{"codec":"h264","max_height":1080,"ten_bit":false,"hdr":false},{"codec":"hevc","max_height":1080,"ten_bit":false,"hdr":false}]}),
         ),
         (
             json!([{"codec":"h264","max_height":1080},{"codec":"hevc","max_height":2160,"ten_bit":true,"hdr":["hdr10"]}]),
@@ -68,7 +68,7 @@ async fn receiver_facts_plan_gateway_output_for_the_device_and_never_direct() {
             json!(["h264","hevc"]),
             json!(["aac","ac3","eac3"]),
             2160,
-            json!({"ten_bit":true,"hdr":true}),
+            json!({"ten_bit":true,"hdr":true,"video":[{"codec":"h264","max_height":1080,"ten_bit":false,"hdr":false},{"codec":"hevc","max_height":2160,"ten_bit":true,"hdr":true,"hdr_formats":["hdr10"]}]}),
         ),
     ];
     for (index, (video, audio, planned_video, planned_audio, height, receiver)) in devices.into_iter().enumerate() {
@@ -248,4 +248,309 @@ async fn receiver_is_served_with_the_server_and_bootstrap_names_it() {
     assert_eq!(bootstrap["cast"]["receiver_path"], "/cast/receiver/");
     assert_eq!(bootstrap["cast"]["namespace"], playback::cast::NAMESPACE);
     assert!(bootstrap["cast"].as_object().unwrap().contains_key("app_id"));
+}
+
+#[tokio::test]
+async fn unified_capabilities_forward_full_receiver_for_all_non_cast_platforms() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = source(&app);
+    let video = json!([
+        {"codec":"h264","max_width":1920,"max_height":1080,"max_level":41},
+        {"codec":"hevc","max_width":3840,"max_height":2160,"max_level":153,"ten_bit":true,"hdr":["hdr10","hlg"]}
+    ]);
+    let expected_receiver = json!({
+        "ten_bit": true,
+        "hdr": true,
+        "video": [
+            {"codec":"h264","max_width":1920,"max_height":1080,"max_level":41,"ten_bit":false,"hdr":false},
+            {"codec":"hevc","max_width":3840,"max_height":2160,"max_level":153,"ten_bit":true,"hdr":true,"hdr_formats":["hdr10","hlg"]}
+        ]
+    });
+    for platform in ["roku", "webos", "tizen", "vizio", "android", "android_tv", "ios", "desktop", "web"] {
+        let start = admit(
+            &app,
+            json!({
+                "request_id": format!("unified-{platform}"),
+                "stream_id": source,
+                "force_gateway": true,
+                "client": {
+                    "platform": platform,
+                    "can_play_direct": false,
+                    "containers": ["hls_fmp4", "hls_ts"],
+                    "video": video,
+                    "audio_codecs": ["aac", "ac3", "eac3"],
+                    "text_formats": ["webvtt"]
+                },
+                "position": 0
+            }),
+        )
+        .await;
+        assert!(start.get("cast_token").is_none(), "{platform}: {start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{platform}: {ready}");
+        assert_eq!(ready["delivery"]["kind"], "gateway", "{platform}: {ready}");
+        let output = peer.outputs.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(output["protocol"], "hls", "{platform}");
+        assert_eq!(output["video_codecs"], json!(["h264", "hevc"]), "{platform}");
+        assert_eq!(output["audio_codecs"], json!(["aac", "ac3", "eac3"]), "{platform}");
+        assert_eq!(output["max_width"], 3840, "{platform}");
+        assert_eq!(output["max_height"], 2160, "{platform}");
+        assert_eq!(output["receiver"], expected_receiver, "{platform}");
+    }
+
+    // Without hls_fmp4 in containers, output.receiver is omitted even when video facts are present.
+    let ts_only = admit(
+        &app,
+        json!({
+            "request_id": "unified-ts-only",
+            "stream_id": source,
+            "force_gateway": true,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": false,
+                "containers": ["hls_ts"],
+                "video": [{"codec":"h264","max_height":1080}],
+                "audio_codecs": ["aac"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, ts_only["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    let output = peer.outputs.lock().unwrap().last().cloned().unwrap();
+    assert!(output.get("receiver").is_none(), "{output}");
+    assert_eq!(output["max_width"], 1920);
+    assert_eq!(output["max_height"], 1080);
+
+    // Legacy clients without structured capabilities remain unchanged and omit output.receiver.
+    let legacy = admit(
+        &app,
+        json!({
+            "request_id": "legacy-roku",
+            "stream_id": source,
+            "force_gateway": true,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": false,
+                "max_width": 1920,
+                "max_height": 1080,
+                "video_codecs": ["h264"],
+                "audio_codecs": ["aac"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, legacy["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert!(peer.outputs.lock().unwrap().last().unwrap().get("receiver").is_none());
+}
+
+#[tokio::test]
+async fn unified_capabilities_preserve_direct_playback_on_android_and_desktop() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = source(&app);
+    for platform in ["android", "desktop"] {
+        let start = admit(
+            &app,
+            json!({
+                "request_id": format!("direct-{platform}"),
+                "stream_id": source,
+                "client": {
+                    "platform": platform,
+                    "can_play_direct": true,
+                    "supports_required_audio_index": true,
+                    "containers": ["hls_fmp4", "mp4"],
+                    "video": [
+                        {"codec":"h264","max_width":1920,"max_height":1080},
+                        {"codec":"hevc","max_width":3840,"max_height":2160,"max_level":153,"ten_bit":true,"hdr":["hdr10","dolby_vision"]}
+                    ],
+                    "audio_codecs": ["aac", "ac3", "eac3"]
+                },
+                "position": 0
+            }),
+        )
+        .await;
+        assert!(start.get("cast_token").is_none(), "{platform}: {start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{platform}: {ready}");
+        assert_eq!(ready["delivery"]["kind"], "direct", "{platform}: {ready}");
+    }
+    assert!(peer.outputs.lock().unwrap().is_empty());
+
+    // With force_gateway + native_mp4 capability, protocol is native_mp4 and receiver is still forwarded.
+    peer.mode.store(9, Ordering::SeqCst);
+    let native_mp4 = admit(
+        &app,
+        json!({
+            "request_id": "native-mp4-receiver",
+            "stream_id": source,
+            "force_gateway": true,
+            "client": {
+                "platform": "desktop",
+                "can_play_direct": true,
+                "max_width": 2560,
+                "max_height": 1440,
+                "video_codecs": ["h264"],
+                "containers": ["hls_fmp4", "mp4"],
+                "video": [
+                    {"codec":"h264","max_width":1920,"max_height":1080,"max_level":41},
+                    {"codec":"hevc","max_width":2560,"max_height":1440,"max_level":150,"ten_bit":true,"hdr":["hdr10"]}
+                ],
+                "audio_codecs": ["aac", "ac3"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, native_mp4["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    let output = peer.outputs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(output["protocol"], "native_mp4");
+    assert_eq!(output["video_codecs"], json!(["h264", "hevc"]));
+    assert_eq!(output["max_width"], 2560);
+    assert_eq!(output["max_height"], 1440);
+    assert_eq!(
+        output["receiver"],
+        json!({
+            "ten_bit": true,
+            "hdr": true,
+            "video": [
+                {"codec":"h264","max_width":1920,"max_height":1080,"max_level":41,"ten_bit":false,"hdr":false},
+                {"codec":"hevc","max_width":2560,"max_height":1440,"max_level":150,"ten_bit":true,"hdr":true,"hdr_formats":["hdr10"]}
+            ]
+        })
+    );
+}
+
+#[tokio::test]
+async fn unified_capabilities_reject_invalid_video_and_hdr_facts() {
+    let (app, _peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = source(&app);
+    let invalid_cases = [
+        (
+            "hdr-without-ten-bit",
+            json!({
+                "platform": "roku",
+                "containers": ["hls_fmp4"],
+                "video": [{"codec":"hevc","max_height":2160,"ten_bit":false,"hdr":["hdr10"]}],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "cast-hdr-without-ten-bit",
+            json!({
+                "kind": "cast_receiver",
+                "containers": ["hls_fmp4"],
+                "video": [{"codec":"h264","max_height":1080},{"codec":"hevc","max_height":2160,"hdr":["hlg"]}],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "max-level-too-low",
+            json!({
+                "platform": "tizen",
+                "containers": ["hls_fmp4"],
+                "video": [{"codec":"h264","max_height":1080,"max_level":9}],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "max-level-too-high",
+            json!({
+                "platform": "webos",
+                "containers": ["hls_fmp4"],
+                "video": [{"codec":"hevc","max_height":2160,"max_level":256}],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "max-width-too-small",
+            json!({
+                "platform": "vizio",
+                "containers": ["hls_fmp4"],
+                "video": [{"codec":"h264","max_width":1,"max_height":1080}],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "max-height-out-of-range",
+            json!({
+                "platform": "web",
+                "containers": ["hls_fmp4"],
+                "video": [{"codec":"h264","max_height":143}],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "duplicate-video-codecs",
+            json!({
+                "platform": "android",
+                "containers": ["hls_fmp4"],
+                "video": [
+                    {"codec":"h264","max_height":1080},
+                    {"codec":"h264","max_height":2160}
+                ],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "duplicate-hdr-formats",
+            json!({
+                "platform": "android_tv",
+                "containers": ["hls_fmp4"],
+                "video": [
+                    {"codec":"hevc","max_height":2160,"ten_bit":true,"hdr":["hdr10","hdr10"]}
+                ],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "unknown-hdr-format",
+            json!({
+                "platform": "desktop",
+                "containers": ["hls_fmp4"],
+                "video": [
+                    {"codec":"hevc","max_height":2160,"ten_bit":true,"hdr":["hdr10plus"]}
+                ],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "unknown-video-codec",
+            json!({
+                "platform": "ios",
+                "containers": ["hls_fmp4"],
+                "video": [{"codec":"mpeg2","max_height":1080}],
+                "audio_codecs": ["aac"]
+            }),
+        ),
+        (
+            "text-formats-without-video",
+            json!({
+                "platform": "roku",
+                "max_width": 1920,
+                "max_height": 1080,
+                "video_codecs": ["h264"],
+                "audio_codecs": ["aac"],
+                "text_formats": ["webvtt"]
+            }),
+        ),
+    ];
+    for (id, client) in invalid_cases {
+        let (status, error) = request(
+            &app,
+            "member-token-1",
+            "POST",
+            "/api/playback",
+            json!({"request_id": id, "stream_id": source, "client": client, "position": 0}),
+        )
+        .await;
+        assert!(status.is_client_error(), "{id}: {error}");
+        assert_eq!(error["error_code"], "invalid_playback_request", "{id}: {error}");
+    }
 }
