@@ -40,12 +40,7 @@ pub(crate) async fn attach(
             )
             .into());
         }
-        state.remote.clone().ok_or_else(|| {
-            ApiError(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "External subtitles require a gateway viewer".into(),
-            )
-        })?
+        state.remote.clone()
     };
     let media = entry
         .proof
@@ -67,6 +62,37 @@ pub(crate) async fn attach(
     )
     .await?;
     validate_entry(&app, &entry).await?;
+    let Some(remote) = remote else {
+        app.subtitle_selections.retain_content(
+            &input.subtitle_id,
+            &lease,
+            caption.content_vtt.clone(),
+        )?;
+        {
+            let mut state = entry.state.lock().unwrap();
+            if entry.cancelled.load(Ordering::Acquire) || state.status != "ready" {
+                return Err(Error::Code("playback_expired"));
+            }
+            if !state.retained_subtitles.contains(&input.subtitle_id) {
+                if state.retained_subtitles.len() >= 8 {
+                    return Err(ApiError(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Playback subtitle selection limit reached".into(),
+                    )
+                    .into());
+                }
+                state.retained_subtitles.push(input.subtitle_id);
+            }
+        }
+        return Ok(Json(json!({
+            "format": "vtt",
+            "language": caption.language,
+            "label": caption.label,
+            "timeline_offset_seconds": 0.0,
+            "canonical_vtt": caption.content_vtt.as_ref(),
+            "subtitle_hash": format!("{:x}", Sha256::digest(caption.content_vtt.as_bytes()))
+        })));
+    };
     let body = json!({"content_vtt":caption.content_vtt.as_ref()});
     let value = remote
         .client

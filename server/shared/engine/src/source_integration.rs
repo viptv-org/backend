@@ -34,6 +34,11 @@ pub struct SourceIntegrationSchema {
     /// the list copy is "TMDB key saved · 8 providers" without exposing values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_provider_count: Option<u32>,
+    /// The saved provider IDs when configured so settings UI can show which
+    /// providers are currently enabled (provider IDs are public catalog slugs,
+    /// never secrets).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_providers: Vec<String>,
 }
 /// The provider-selection budget: the engine resolves with bounded concurrency
 /// and a total deadline, so a bigger fleet mostly lengthens the tail. The schema
@@ -63,6 +68,7 @@ pub fn vsources_schema(configured: bool, connection_id: Option<String>) -> Sourc
         provider_choices: provider_choices(),
         maximum_providers: MAX_PROVIDERS,
         saved_provider_count: None,
+        saved_providers: vec![],
     }
 }
 /// Never serialize this into a public response or include it in diagnostics.
@@ -171,5 +177,6 @@ pub fn live_schema(
         provider_choices: vec![],
         maximum_providers: 0,
         saved_provider_count: None,
+        saved_providers: vec![],
     }
 }

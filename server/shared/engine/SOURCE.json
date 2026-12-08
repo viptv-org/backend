@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/viptv-org/core",
-  "revision": "577d20d3db83e65b6b074718fae28d88ad814f36",
+  "revision": "4a69a1a9d1a9fe73ef08950b57dab6b16b5fe570",
   "path": "crates/viptv-engine",
   "manifest_transform": "viptv-provider path ../../provider",
-  "archive_sha256": "7230fabcd4c7e66f10a6bb27b386e2a3e2359699076d0f6a3469dc49bee18df4",
+  "archive_sha256": "d63012aa4a3434b25a175a00a839692245b9aad3f7b3dfa8d37e98f2713074d4",
   "files": {
     "Cargo.toml": "d5e9426a6c1f172936b2f5783a6a4d2ce9ab2de11f9fa187e8d36947bb64d6d0",
     "src/capabilities.rs": "79905a097058b43742381c916958c0d88a2ff878d55139d08c2b94e40baa3656",
@@ -34,7 +34,7 @@
     "src/simkl/description.rs": "0b84694f8ed7da61777050d899c44fd7f59da145d4efe09f5ea9e99abb3b5b58",
     "src/simkl/mapping.rs": "9bae774397ec1bbb3ce189bbc71b524286fbc8600ca3473ed7430a34bbde9e51",
     "src/simkl.rs": "7ba9547173d862e3b5a7c275a3e7a525cb431239f629a1b100e6c2ebd2782727",
-    "src/source_integration.rs": "2bc5db62f37bacae0d2fc1c60a08045fdc09e488e79c8344fbce0f882a7a21c3",
+    "src/source_integration.rs": "0d7e29a2edcf9f8da17274c27b72502bdf5c4b53ae610c5b0d88b28a09b511ee",
     "src/store/catalog.rs": "48455eee4ddb19d9c9895427de7dc0a93c59404257eae63652fc571bb38c5337",
     "src/store/connections.rs": "88d8fd4b69250f446e84b93bf4323debf57924d72788afb2d8ea891473711c21",
     "src/store/library.rs": "2eb67b356d0783477569ae368b2d6d52cbe0d2a6dee35563d3899fa3111df77f",
