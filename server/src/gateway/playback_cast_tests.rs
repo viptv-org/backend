@@ -554,3 +554,143 @@ async fn unified_capabilities_reject_invalid_video_and_hdr_facts() {
         assert_eq!(error["error_code"], "invalid_playback_request", "{id}: {error}");
     }
 }
+
+fn register_fixture_source(app: &App, stream: Value) -> String {
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR IGNORE INTO addons(id,name,manifest_url,enabled,manifest,account_id) VALUES(1,'Fixture','https://addon.fixture.invalid/manifest.json',1,'{}',1)",
+            [],
+        )
+        .unwrap();
+    crate::test_support::encrypt_fixture_sources(app);
+    let scoped = app.clone().with_lease(lease());
+    let (sources, error) = scoped.register("addon:1", vec![stream], "movie");
+    assert!(error.is_none(), "{error:?}");
+    sources[0]["id"].as_str().unwrap().into()
+}
+
+#[tokio::test]
+async fn roku_direct_plays_clean_https_and_falls_back_to_gateway_with_receiver_otherwise() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+
+    let video = json!([
+        {"codec":"h264","max_width":1920,"max_height":1080,"max_level":41},
+        {"codec":"hevc","max_width":3840,"max_height":2160,"max_level":153,"ten_bit":true,"hdr":["hdr10","hlg"]}
+    ]);
+    let expected_receiver = json!({
+        "ten_bit": true,
+        "hdr": true,
+        "video": [
+            {"codec":"h264","max_width":1920,"max_height":1080,"max_level":41,"ten_bit":false,"hdr":false},
+            {"codec":"hevc","max_width":3840,"max_height":2160,"max_level":153,"ten_bit":true,"hdr":true,"hdr_formats":["hdr10","hlg"]}
+        ]
+    });
+    let roku_client = || {
+        json!({
+            "platform": "roku",
+            "can_play_direct": true,
+            "containers": ["hls_fmp4", "mp4"],
+            "video": video,
+            "audio_codecs": ["aac", "ac3", "eac3"],
+            "text_formats": ["webvtt"]
+        })
+    };
+
+    // 1. Clean HTTPS source with no custom headers plays directly on Roku without invoking gateway.
+    let https_source = register_fixture_source(
+        &app,
+        json!({"url":"https://source.fixture.invalid/clean-4k.mp4","name":"Clean HTTPS"}),
+    );
+    let direct_start = admit(
+        &app,
+        json!({
+            "request_id": "roku-direct-https",
+            "stream_id": https_source,
+            "client": roku_client(),
+            "position": 0
+        }),
+    )
+    .await;
+    assert!(direct_start.get("cast_token").is_none(), "{direct_start}");
+    let direct_ready = settled(&app, direct_start["id"].as_str().unwrap()).await;
+    assert_eq!(direct_ready["status"], "ready", "{direct_ready}");
+    assert_eq!(direct_ready["delivery"]["kind"], "direct", "{direct_ready}");
+    assert_eq!(
+        direct_ready["delivery"]["url"],
+        "https://source.fixture.invalid/clean-4k.mp4"
+    );
+    assert!(peer.outputs.lock().unwrap().is_empty());
+
+    // 2. Vizio remains excluded from direct play even on the same clean HTTPS source.
+    let mut vizio_client = roku_client();
+    vizio_client["platform"] = json!("vizio");
+    let vizio_start = admit(
+        &app,
+        json!({
+            "request_id": "vizio-https-gateway",
+            "stream_id": https_source,
+            "client": vizio_client,
+            "position": 0
+        }),
+    )
+    .await;
+    let vizio_ready = settled(&app, vizio_start["id"].as_str().unwrap()).await;
+    assert_eq!(vizio_ready["status"], "ready", "{vizio_ready}");
+    assert_eq!(vizio_ready["delivery"]["kind"], "gateway", "{vizio_ready}");
+    let output = peer.outputs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(output["receiver"], expected_receiver);
+
+    // 3. Roku falls back to gateway with output.receiver on plain HTTP, custom headers, raw torrent, and force_gateway.
+    let http_source = register_fixture_source(
+        &app,
+        json!({"url":"http://source.fixture.invalid/plain-http.mp4","name":"Plain HTTP"}),
+    );
+    let header_secret = "roku-gateway-header-secret";
+    let headers_source = register_fixture_source(
+        &app,
+        json!({
+            "url": "https://source.fixture.invalid/with-headers.mp4",
+            "name": "HTTPS With Headers",
+            "behaviorHints": {"proxyHeaders": {"request": {"Authorization": format!("Bearer {header_secret}")}}}
+        }),
+    );
+    let torrent_source = register_fixture_source(
+        &app,
+        json!({"url":"magnet:?xt=urn:btih:1111111111111111111111111111111111111111","name":"Raw Torrent"}),
+    );
+
+    for (req_id, stream_id, force_gateway) in [
+        ("roku-http-fallback", http_source.as_str(), false),
+        ("roku-headers-fallback", headers_source.as_str(), false),
+        ("roku-torrent-fallback", torrent_source.as_str(), false),
+        ("roku-force-gateway", https_source.as_str(), true),
+    ] {
+        let before = peer.outputs.lock().unwrap().len();
+        let start = admit(
+            &app,
+            json!({
+                "request_id": req_id,
+                "stream_id": stream_id,
+                "force_gateway": force_gateway,
+                "client": roku_client(),
+                "position": 0
+            }),
+        )
+        .await;
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{req_id}: {ready}");
+        assert_eq!(ready["delivery"]["kind"], "gateway", "{req_id}: {ready}");
+        assert!(
+            !ready.to_string().contains(header_secret),
+            "{req_id}: secret header leaked in response"
+        );
+        let outputs = peer.outputs.lock().unwrap();
+        assert_eq!(outputs.len(), before + 1, "{req_id}");
+        let output = outputs.last().unwrap();
+        assert_eq!(output["protocol"], "hls", "{req_id}");
+        assert_eq!(output["receiver"], expected_receiver, "{req_id}");
+    }
+}

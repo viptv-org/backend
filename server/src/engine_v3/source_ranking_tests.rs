@@ -89,9 +89,11 @@ async fn cards_carry_release_facts_and_ranking_reads_them_back(){
  assert!(!cards.iter().any(|card|card.to_string().contains(hash)));
  let ids=cards.iter().map(|card|card["id"].clone()).collect::<Vec<_>>();
  let ranked=rank_names(&app,&ids,None).await;
- assert_eq!(ranked,["Debrid\n4k","Torrentio\n4k DV | HDR10+ | HDR","Debrid\n4k","Torrentio\n1080p"]);
+ assert_eq!(ranked,["Debrid\n4k","Debrid\n4k","Torrentio\n4k DV | HDR10+ | HDR","Torrentio\n1080p"]);
  let(_,body)=request(&app,"member-token-1","POST","/api/profiles/1/source-ranking",json!({"ids":ids})).await;
- assert_eq!(body["streams"][0]["release_type"],"web_dl");assert_eq!(body["streams"][2]["release_type"],"remux");
+ assert_eq!(body["streams"][0]["release_type"],"web_dl");assert_eq!(body["streams"][0]["delivery"],"direct");
+ assert_eq!(body["streams"][1]["release_type"],"remux");assert_eq!(body["streams"][1]["delivery"],"direct");
+ assert_eq!(body["streams"][2]["delivery"],"torrent");
 }
 
 #[tokio::test]
@@ -284,4 +286,134 @@ async fn provider_affinity_ranks_that_providers_rows_first_and_is_validated() {
         assert_eq!(status,StatusCode::BAD_REQUEST,"{invalid} {body}");
         assert!(body.to_string().contains("Invalid source selection"),"{body}");
     }
+}
+
+#[tokio::test]
+async fn direct_http_beats_raw_torrent_at_matched_language_4k_and_hdr() {
+    let app = fixture();
+    let owned = app.clone().with_lease(ResourceLease {
+        policy_revision: 0,
+        principal: auth::Principal::Account {
+            account_id: 1,
+            role: "owner".into(),
+            profile_id: Some(1),
+            session_id: Some("s1".into()),
+        },
+        session_id: Some("s1".into()),
+    });
+    for addon in ["sources-torrent", "sources-debrid"] {
+        let db = app.db.lock().unwrap();
+        crate::addon::credentials_v2::store_checked(
+            &db,
+            app.secret_vault.as_ref().unwrap(),
+            1,
+            &format!("https://{addon}.example/manifest.json"),
+            &json!({"id":addon,"name":addon,"version":"1","resources":["stream"],"types":["movie"]}),
+            &None,
+        )
+        .unwrap();
+    }
+    let connections = owned
+        .addons
+        .engine_connections(1)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.capabilities.contains(&viptv_engine::capabilities::Capability::Sources))
+        .collect::<Vec<_>>();
+    assert_eq!(connections.len(), 2);
+
+    let (torrent_cards, error) = owned.register(
+        &connections[0].id,
+        vec![json!({
+            "infoHash": "2223456789abcdef0123456789abcdef01234567",
+            "name": "Torrent 4K HDR BluRay",
+            "title": "Movie.2024.2160p.BluRay.HDR10.HEVC-GRP\n👤 500 💾 18 GB\n🇬🇧",
+            "audio_languages": ["en"]
+        })],
+        "movie",
+    );
+    assert!(error.is_none(), "{error:?}");
+    let (direct_cards, error) = owned.register(
+        &connections[1].id,
+        vec![
+            json!({
+                "url": "https://media.example/direct-4k-hdr-remux.mkv",
+                "name": "Direct 4K HDR Remux",
+                "title": "Movie.2024.2160p.BluRay.REMUX.HDR10.HEVC-GRP\n🇬🇧",
+                "audio_languages": ["en"]
+            }),
+            json!({
+                "url": "https://media.example/direct-4k-sdr-bluray.mkv",
+                "name": "Direct 4K SDR BluRay",
+                "title": "Movie.2024.2160p.BluRay.x265-GRP\n🇬🇧",
+                "audio_languages": ["en"]
+            }),
+        ],
+        "movie",
+    );
+    assert!(error.is_none(), "{error:?}");
+
+    let job = Arc::new(Job {
+        metadata_proof: None,
+        source_slots: std::sync::atomic::AtomicUsize::new(0),
+        cancelled: std::sync::atomic::AtomicBool::new(false),
+        configuration_revision: None,
+        media_id: None,
+        exact_vod: None,
+        kind: "movie".into(),
+        created: Instant::now(),
+        state: Mutex::new(JobState {
+            events: vec![
+                json!({"seq":1,"source":connections[0].id,"streams":torrent_cards}),
+                json!({"seq":2,"source":connections[1].id,"streams":direct_cards}),
+            ],
+            pending: 0,
+        }),
+        notify: Notify::new(),
+    });
+    app.jobs.lock().unwrap().insert("rank-job".into(), job);
+
+    let (_, defaults) = request(&app, "member-token-1", "GET", "/api/profiles/1/preferences", Value::Null).await;
+    let mut prefs = defaults["preferences"].clone();
+    prefs["preferred_audio_language"] = json!("en");
+    prefs["hdr_preference"] = json!("prefer");
+    assert_eq!(
+        request(
+            &app,
+            "member-token-1",
+            "PUT",
+            "/api/profiles/1/preferences",
+            json!({"revision": defaults["revision"], "preferences": prefs}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let ids = vec![
+        torrent_cards[0]["id"].clone(),
+        direct_cards[1]["id"].clone(),
+        direct_cards[0]["id"].clone(),
+    ];
+    let (status, ranked) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/profiles/1/source-ranking",
+        json!({"ids": ids, "provider_affinity": connections[0].id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ranked}");
+    let names = ranked["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["Direct 4K HDR Remux", "Torrent 4K HDR BluRay", "Direct 4K SDR BluRay"]
+    );
+    assert_eq!(ranked["best_match_id"], direct_cards[0]["id"]);
+    assert_eq!(ranked["best_match_fully_matches"], json!(true));
 }
