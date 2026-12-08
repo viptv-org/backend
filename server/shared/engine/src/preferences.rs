@@ -661,9 +661,9 @@ pub fn rank_sources(
                 -i64::from(candidate.quality_height.unwrap_or(0))
             },
             hdr,
+            torrent,
             !affinity_provider,
             release,
-            torrent,
             seeders,
         )
     });
@@ -719,4 +719,50 @@ fn best_match_fully_matches(
     };
     let delivered = candidate.delivery.as_deref() != Some("torrent");
     quality && language && hdr && delivered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stremio::SourceCandidate;
+
+    fn candidate(id: &str, provider_id: &str, delivery: &str, release_type: &str) -> SourceCandidate {
+        SourceCandidate {
+            id: id.into(),
+            provider_id: provider_id.into(),
+            label: id.into(),
+            quality_height: Some(2160),
+            audio_languages: vec!["en".into()],
+            dynamic_range: vec!["hdr10".into()],
+            delivery: Some(delivery.into()),
+            release_type: Some(release_type.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn direct_http_beats_raw_torrent_at_matched_language_4k_and_hdr() {
+        let mut torrent = candidate("raw-torrent", "addon:torrent", "torrent", "bluray");
+        torrent.seeders = Some(500);
+        let direct = candidate("direct-http", "addon:debrid", "direct", "remux");
+        let mut direct_sdr = candidate("direct-sdr", "addon:debrid", "direct", "bluray");
+        direct_sdr.dynamic_range.clear();
+
+        let mut rows = vec![torrent, direct_sdr, direct];
+        let preferences = ProfilePreferences {
+            preferred_audio_language: Some("en".into()),
+            hdr_preference: HdrPreference::Prefer,
+            ..Default::default()
+        };
+        let context = RankingContext {
+            provider_affinity: Some("addon:torrent".into()),
+            ..Default::default()
+        };
+
+        let ranking = rank_sources(&mut rows, &preferences, &context);
+        let ids: Vec<&str> = rows.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["direct-http", "raw-torrent", "direct-sdr"]);
+        assert_eq!(ranking.best_match_id.as_deref(), Some("direct-http"));
+        assert!(ranking.best_match_fully_matches);
+    }
 }

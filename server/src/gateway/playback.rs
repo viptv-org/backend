@@ -1507,9 +1507,11 @@ fn validate(request: &Start) -> Result<(), Error> {
 fn direct_eligible(source: &Source, request: &Start) -> bool {
     !source.requires_torrent_gateway
         && request.client.can_play_direct
-        && !matches!(request.client.platform, Platform::Roku | Platform::Vizio)
-        && (!matches!(request.client.platform, Platform::Web | Platform::Webos)
-            || (source.url.starts_with("https://") && source.headers.is_empty()))
+        && !matches!(request.client.platform, Platform::Vizio)
+        && (!matches!(
+            request.client.platform,
+            Platform::Web | Platform::Webos | Platform::Roku
+        ) || (source.url.starts_with("https://") && source.headers.is_empty()))
         && (source.required_audio_index.is_none() || request.client.supports_required_audio_index)
         && !request.force_gateway
         && request.conversion == Conversion::Auto
