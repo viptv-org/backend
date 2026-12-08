@@ -563,7 +563,18 @@ fn gateway_current(db: &Connection, lease: &ResourceLease, id: &str, revision: i
 }
 fn validate_source(db: &Connection, proof: &Proof) -> Result<(), Error> {
     proof.lease.validate(db)?;
-    if let Some((profile,expected))=proof.profile_revision{let revision:u64=db.query_row("SELECT revision FROM engine_profile_configuration WHERE profile_id=?1",[profile],|r|r.get(0)).optional().map_err(|_|Error::Code("provider_storage_unavailable"))?.unwrap_or(0);if revision!=expected{return Err(Error::Code("source_configuration_changed"));}}
+    let profile_revision_changed = proof.profile_revision.is_some_and(|(profile, expected)| {
+        db.query_row(
+            "SELECT revision FROM engine_profile_configuration WHERE profile_id=?1",
+            [profile],
+            |r| r.get::<_, u64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+            != expected
+    });
     if let Some(metadata)=&proof.metadata_proof {metadata.validate(db,&proof.lease)?;}
     else if let Some(media) = proof.media_id.as_deref().or_else(|| proof.exact_vod.as_ref().map(|exact| exact.title.as_str())) {
         crate::kids::require_item(db, &proof.lease.principal, &proof.kind, media)?;
@@ -583,7 +594,34 @@ fn validate_source(db: &Connection, proof: &Proof) -> Result<(), Error> {
         _=>return Err(Error::Code("source_not_found")),
     }.map_err(|_|Error::Code("provider_storage_unavailable"))?;
     if !allowed {
-        return Err(Error::Code("source_not_found"));
+        return Err(Error::Code(if profile_revision_changed {
+            "source_configuration_changed"
+        } else {
+            "source_not_found"
+        }));
+    }
+    if let Some((profile, _)) = proof.profile_revision {
+        if profile_revision_changed && matches!(kind, "addon" | "vsources" | "m3u" | "xtream") {
+            let still_assigned = db
+                .query_row(
+                    "SELECT value FROM engine_profile_configuration WHERE profile_id=?1",
+                    [profile],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|_| Error::Code("provider_storage_unavailable"))?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|cfg| cfg["assignments"].as_array().cloned())
+                .is_none_or(|assignments| {
+                    assignments.iter().any(|entry| {
+                        entry["connection_id"].as_str() == Some(proof.producer.as_str())
+                            && entry["enabled"].as_bool() != Some(false)
+                    })
+                });
+            if !still_assigned {
+                return Err(Error::Code("source_configuration_changed"));
+            }
+        }
     }
     if let Some(channel) = &proof.live_channel_id {
         let exists: bool = db
@@ -1906,7 +1944,7 @@ async fn prepare(
                 .map_err(ApiError::from)?;
             *entry.permit.lock().unwrap() = Some(permit);
         }
-        let mut delivery = json!({"kind":"direct","url":destination.url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","preferences":{"audio_language":request.preferred_audio_language,"subtitle_language":request.preferred_subtitle_language,"subtitles_enabled":request.preferred_subtitle_language.is_some()}});
+        let mut delivery = json!({"kind":"direct","url":destination.url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":request.preferred_audio_language,"subtitle_language":request.preferred_subtitle_language,"subtitles_enabled":request.preferred_subtitle_language.is_some()}});
         if let Some(index) = source.required_audio_index { delivery["required_audio_index"] = json!(index); }
         delivery
     } else {
