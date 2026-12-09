@@ -114,6 +114,20 @@ pub struct SourceCandidate {
     pub binge_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debrid_cached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_web_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_codecs: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video_ten_bit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_https: Option<bool>,
 }
 impl SourceCandidate {
     /// Copy normalized release facts onto this candidate.
@@ -126,6 +140,12 @@ impl SourceCandidate {
         self.audio_flags = facts.audio_flags;
         self.seeders = facts.seeders;
         self.binge_group = facts.binge_group;
+        self.debrid_cached = facts.debrid_cached;
+        self.container = facts.container.or(self.container);
+        self.not_web_ready = facts.not_web_ready;
+        self.audio_codecs = facts.audio_codecs;
+        self.video_ten_bit = facts.video_ten_bit;
+        self.size_bytes = facts.size_bytes.or(self.size_bytes);
         self
     }
 }

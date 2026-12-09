@@ -50,13 +50,13 @@ async fn live_channels_and_real_guide_timestamps_remain_profile_assigned_and_sou
     assert_eq!(sources["action"]["card"]["identity"]["id"], "opaque-live");
     assert_eq!(sources["action"]["card"]["title"], "News channel");
     assert_eq!(sources["action"]["resume"], false);
-    assert_eq!(sources["action"]["source_selection"], "ask");
+    assert_eq!(sources["action"]["source_selection"], "best");
     let (_, settings) = request(&app,"member-token-1","GET","/api/profiles/1/preferences",Value::Null).await;
     let mut preferences = settings["preferences"].clone();
-    preferences["source_selection"] = json!("best");
+    preferences["source_selection"] = json!("ask");
     assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/preferences",json!({"revision":0,"preferences":preferences})).await.0,StatusCode::OK);
     let (_, selected) = request(&app,"member-token-1","POST","/api/profiles/1/live/opaque-live/sources",Value::Null).await;
-    assert_eq!(selected["action"]["source_selection"], "best");
+    assert_eq!(selected["action"]["source_selection"], "ask");
     assert_eq!(
         request(
             &app,
@@ -218,7 +218,7 @@ async fn m3u_configuration_and_live_grants_keep_credentials_private_and_missing_
     assert_eq!(status, StatusCode::OK);
     assert_eq!(source["live"], true);
     assert_eq!(source["action"]["card"]["identity"], page["channels"][0]["card"]["identity"]);
-    assert_eq!(source["action"]["source_selection"], "ask");
+    assert_eq!(source["action"]["source_selection"], "best");
     assert!(source["action"]["card"]["landscape"].is_null());
     assert!(!source.to_string().contains("https://"));
     assert_eq!(

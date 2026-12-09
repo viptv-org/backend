@@ -117,7 +117,7 @@ pub fn reusable_sources(
     };
     let eligible = rows
         .iter()
-        .filter(|row| !row.id.is_empty() && !fails_hard_filter(row, &context.device))
+        .filter(|row| !row.id.is_empty() && !super::fails_hard_filter_in_context(row, context))
         .filter(|row| {
             languages.is_empty() || {
                 let audio = source_audio_languages(

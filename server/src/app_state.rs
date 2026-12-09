@@ -339,6 +339,38 @@ pub(crate) struct JobState {
     pub(crate) events: Vec<Value>,
     pub(crate) pending: usize,
 }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamMediaFacts {
+    pub(crate) video_codec: Option<String>,
+    pub(crate) video_ten_bit: bool,
+    pub(crate) dv_only: bool,
+    pub(crate) audio_codecs: Vec<String>,
+}
+impl StreamMediaFacts {
+    pub(crate) fn from_card(card: &Value) -> Self {
+        let video_codec = card["video_codec"].as_str().map(str::to_owned);
+        let video_ten_bit = card["video_ten_bit"].as_bool().unwrap_or(false);
+        let has_dv = card["dynamic_range"]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("dv")));
+        let dv_only = has_dv && !matches!(card["dv_base_layer"].as_str(), Some("hdr10" | "sdr"));
+        let audio_codecs = card["audio_codecs"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            video_codec,
+            video_ten_bit,
+            dv_only,
+            audio_codecs,
+        }
+    }
+}
 pub(crate) struct StreamEntry {
     pub(crate) metadata_proof: Option<engine_v3::origins::MetadataProof>,
     pub(crate) profile_revision: Option<(i64, u64)>,
@@ -357,6 +389,7 @@ pub(crate) struct StreamEntry {
     pub(crate) requires_torrent_gateway: bool,
     pub(crate) headers: HashMap<String, String>,
     pub(crate) required_audio_index: Option<u32>,
+    pub(crate) media_facts: StreamMediaFacts,
     pub(crate) created: Instant,
     pub(crate) upstream_deadline: Option<Instant>,
 }
