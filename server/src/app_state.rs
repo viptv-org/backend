@@ -345,6 +345,7 @@ pub(crate) struct StreamMediaFacts {
     pub(crate) video_ten_bit: bool,
     pub(crate) dv_only: bool,
     pub(crate) audio_codecs: Vec<String>,
+    pub(crate) container: Option<String>,
 }
 impl StreamMediaFacts {
     pub(crate) fn from_card(card: &Value) -> Self {
@@ -363,11 +364,17 @@ impl StreamMediaFacts {
                     .collect()
             })
             .unwrap_or_default();
+        let container = card["container"]
+            .as_str()
+            .or_else(|| card["source_container"].as_str())
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
         Self {
             video_codec,
             video_ten_bit,
             dv_only,
             audio_codecs,
+            container,
         }
     }
 }

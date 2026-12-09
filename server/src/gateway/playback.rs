@@ -1981,6 +1981,8 @@ async fn prepare(
     } else {
         None
     };
+    let mut resolved_gateway_url: Option<String> = None;
+    let mut sniffed_non_mp4 = false;
     if let Some(dest) = &destination {
         if matches!(
             dest.container,
@@ -1992,6 +1994,13 @@ async fn prepare(
                 Platform::Desktop | Platform::Android | Platform::AndroidTv
             ) || request.client.containers.iter().any(|c| c == "mkv");
             if !mkv_ok {
+                if source.headers.is_empty()
+                    && dest.headers.is_empty()
+                    && dest.url.starts_with("https://")
+                {
+                    resolved_gateway_url = Some(dest.url.clone());
+                }
+                sniffed_non_mp4 = true;
                 destination = None;
             }
         }
@@ -2029,9 +2038,10 @@ async fn prepare(
         {
             return Err(Error::Code("delivery_unsupported"));
         }
+        let gateway_url = resolved_gateway_url.as_deref().unwrap_or(&source.url);
         let client_frame_ack = request.decoder_start
             && source.requires_torrent_gateway
-            && !url::Url::parse(&source.url)
+            && !url::Url::parse(gateway_url)
                 .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".rar"));
         let (target, viewer_lease) = choose(
             app.clone(),
@@ -2043,11 +2053,17 @@ async fn prepare(
         .await?;
         validate_entry(&app, &entry).await?;
         let requires_audio = source.required_audio_index.is_some() && request.audio_track.is_none();
+        let known_non_mp4 = sniffed_non_mp4
+            || matches!(
+                source.media_facts.container.as_deref(),
+                Some("mkv" | "avi" | "webm" | "ts" | "m2ts" | "hls")
+            );
         let native_mp4_candidate = ((matches!(
             request.client.platform,
             Platform::Android | Platform::AndroidTv | Platform::Desktop
         ) && request.client.can_play_direct)
             || request.client.containers.iter().any(|c| c == "mp4"))
+            && !known_non_mp4
             && source.required_audio_index.is_none()
             && request.conversion == Conversion::Auto
             && !source.live
@@ -2075,7 +2091,7 @@ async fn prepare(
                 client: app.gateway_client.clone(),
             });
         }
-        let mut input = json!({"url":source.url,"headers":source.headers,"live":source.live});
+        let mut input = json!({"url":gateway_url,"headers":source.headers,"live":source.live});
         if let Some(file_index) = source.file_index {
             input["file_index"] = json!(file_index);
         }
