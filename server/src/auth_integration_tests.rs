@@ -1306,7 +1306,7 @@ async fn playback_preferences_are_scoped_validated_and_share_autoplay_setting() 
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(defaults["preferences"]["subtitles_enabled"], true);
-    assert_eq!(defaults["preferences"]["source_selection"], "ask");
+    assert_eq!(defaults["preferences"]["source_selection"], "best");
     assert_eq!(defaults["revision"], 0);
     assert_eq!(
         request(

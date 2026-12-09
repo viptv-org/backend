@@ -237,6 +237,7 @@ struct Source {
     requires_torrent_gateway: bool,
     headers: BTreeMap<String, String>,
     required_audio_index: Option<u32>,
+    media_facts: crate::app_state::StreamMediaFacts,
     live: bool,
     provider_id: Option<i64>,
     identity: [u8; 32],
@@ -656,6 +657,7 @@ async fn source(app: &App, lease: &ResourceLease, id: String) -> Result<Source, 
             requires_torrent_gateway,
             headers,
             required_audio_index,
+            media_facts,
             live,
             provider_id,
         ) = {
@@ -687,6 +689,7 @@ async fn source(app: &App, lease: &ResourceLease, id: String) -> Result<Source, 
                     .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
                     .collect::<BTreeMap<_, _>>(),
                 entry.required_audio_index,
+                entry.media_facts.clone(),
                 entry.live,
                 entry.provider_id,
             )
@@ -728,6 +731,7 @@ async fn source(app: &App, lease: &ResourceLease, id: String) -> Result<Source, 
             requires_torrent_gateway,
             headers,
             required_audio_index,
+            media_facts,
             live,
             provider_id,
             identity,
@@ -1542,21 +1546,59 @@ fn validate(request: &Start) -> Result<(), Error> {
     }
     Ok(())
 }
+fn canonical_video_codec(codec: &str) -> String {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "avc" | "h264" | "x264" => "h264".into(),
+        "hevc" | "h265" | "x265" => "hevc".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn direct_codecs_compatible(facts: &crate::app_state::StreamMediaFacts, client: &Facts) -> bool {
+    if !facts.audio_codecs.is_empty() {
+        let audio_match = facts.audio_codecs.iter().any(|stream_codec| {
+            client
+                .audio_codecs
+                .iter()
+                .any(|client_codec| client_codec.eq_ignore_ascii_case(stream_codec))
+        });
+        if !audio_match {
+            return false;
+        }
+    }
+    if let Some(video_codec) = facts.video_codec.as_deref() {
+        let stream_video = canonical_video_codec(video_codec);
+        if stream_video == "h264" && facts.video_ten_bit {
+            return false;
+        }
+        let video_match = client
+            .video_codecs
+            .iter()
+            .any(|client_codec| canonical_video_codec(client_codec) == stream_video);
+        if !video_match {
+            return false;
+        }
+    }
+    if facts.dv_only && !cast::supports_dolby_vision(client) {
+        return false;
+    }
+    true
+}
+
 fn direct_eligible(source: &Source, request: &Start) -> bool {
     !source.requires_torrent_gateway
         && request.client.can_play_direct
         && !matches!(request.client.platform, Platform::Vizio)
         && (!matches!(
             request.client.platform,
-            Platform::Web | Platform::Webos | Platform::Roku
+            Platform::Web | Platform::Webos | Platform::Roku | Platform::Ios
         ) || (source.url.starts_with("https://") && source.headers.is_empty()))
         && (source.required_audio_index.is_none() || request.client.supports_required_audio_index)
         && !request.force_gateway
         && request.conversion == Conversion::Auto
         && request.audio_track.is_none()
         && request.subtitle_track.is_none()
-        && request.audio_language.is_none()
-        && !request.subtitles_off
+        && direct_codecs_compatible(&source.media_facts, &request.client)
 }
 pub(crate) async fn start(
     State(app): State<App>,
@@ -1932,9 +1974,37 @@ async fn prepare(
     if native_candidate {
         return prepare_native(&app, &entry, &source, &request).await;
     }
-    let destination = if direct {
-        app.direct_probe.resolve(&source.url, &source.headers, || validate_entry(&app, &entry)).await?
-    } else { None };
+    let mut destination = if direct {
+        app.direct_probe
+            .resolve(&source.url, &source.headers, || validate_entry(&app, &entry))
+            .await?
+    } else {
+        None
+    };
+    let mut resolved_gateway_url: Option<String> = None;
+    let mut sniffed_non_mp4 = false;
+    if let Some(dest) = &destination {
+        if matches!(
+            dest.container,
+            super::direct_probe::SniffedContainer::Matroska
+                | super::direct_probe::SniffedContainer::Avi
+        ) {
+            let mkv_ok = matches!(
+                request.client.platform,
+                Platform::Desktop | Platform::Android | Platform::AndroidTv
+            ) || request.client.containers.iter().any(|c| c == "mkv");
+            if !mkv_ok {
+                if source.headers.is_empty()
+                    && dest.headers.is_empty()
+                    && dest.url.starts_with("https://")
+                {
+                    resolved_gateway_url = Some(dest.url.clone());
+                }
+                sniffed_non_mp4 = true;
+                destination = None;
+            }
+        }
+    }
     let mut delivery = if let Some(destination) = destination {
         if let Some(provider) = source.provider_id {
             let permit = app
@@ -1944,7 +2014,14 @@ async fn prepare(
                 .map_err(ApiError::from)?;
             *entry.permit.lock().unwrap() = Some(permit);
         }
-        let mut delivery = json!({"kind":"direct","url":destination.url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":request.preferred_audio_language,"subtitle_language":request.preferred_subtitle_language,"subtitles_enabled":request.preferred_subtitle_language.is_some()}});
+        let audio_pref = request
+            .audio_language
+            .as_deref()
+            .or(request.preferred_audio_language.as_deref());
+        let subtitle_pref = (!request.subtitles_off)
+            .then_some(request.preferred_subtitle_language.as_deref())
+            .flatten();
+        let mut delivery = json!({"kind":"direct","url":destination.url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":audio_pref,"subtitle_language":subtitle_pref,"subtitles_enabled":subtitle_pref.is_some()}});
         if let Some(index) = source.required_audio_index { delivery["required_audio_index"] = json!(index); }
         delivery
     } else {
@@ -1961,9 +2038,10 @@ async fn prepare(
         {
             return Err(Error::Code("delivery_unsupported"));
         }
+        let gateway_url = resolved_gateway_url.as_deref().unwrap_or(&source.url);
         let client_frame_ack = request.decoder_start
             && source.requires_torrent_gateway
-            && !url::Url::parse(&source.url)
+            && !url::Url::parse(gateway_url)
                 .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".rar"));
         let (target, viewer_lease) = choose(
             app.clone(),
@@ -1975,13 +2053,34 @@ async fn prepare(
         .await?;
         validate_entry(&app, &entry).await?;
         let requires_audio = source.required_audio_index.is_some() && request.audio_track.is_none();
-        let native_mp4_candidate = request.client.can_play_direct
+        let known_non_mp4 = sniffed_non_mp4
+            || matches!(
+                source.media_facts.container.as_deref(),
+                Some("mkv" | "avi" | "webm" | "ts" | "m2ts" | "hls")
+            );
+        let native_mp4_candidate = ((matches!(
+            request.client.platform,
+            Platform::Android | Platform::AndroidTv | Platform::Desktop
+        ) && request.client.can_play_direct)
+            || request.client.containers.iter().any(|c| c == "mp4"))
+            && !known_non_mp4
             && source.required_audio_index.is_none()
-            && matches!(request.client.platform,Platform::Android|Platform::AndroidTv|Platform::Desktop)
-            && request.conversion==Conversion::Auto && !source.live && !source.requires_torrent_gateway;
+            && request.conversion == Conversion::Auto
+            && !source.live
+            && !source.requires_torrent_gateway;
         let capabilities = if requires_audio || native_mp4_candidate {
-            Some(app.gateway_client.capabilities(&target.gateway.endpoint,target.key.expose(),&target.gateway.namespace).await?)
-        } else { None };
+            Some(
+                app.gateway_client
+                    .cached_capabilities(
+                        &target.gateway.endpoint,
+                        target.key.expose(),
+                        &target.gateway.namespace,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
         if requires_audio && !capabilities.as_ref().is_some_and(|caps|caps.required_audio_index) {
             return Err(Error::Code("delivery_unsupported"));
         }
@@ -1992,7 +2091,7 @@ async fn prepare(
                 client: app.gateway_client.clone(),
             });
         }
-        let mut input = json!({"url":source.url,"headers":source.headers,"live":source.live});
+        let mut input = json!({"url":gateway_url,"headers":source.headers,"live":source.live});
         if let Some(file_index) = source.file_index {
             input["file_index"] = json!(file_index);
         }

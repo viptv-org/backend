@@ -12,7 +12,7 @@ const ARTWORK_WINDOW: u64 = 6 * 3600;
 const ARTWORK_BYTES: usize = 4 * 1024 * 1024;
 const VIDEO_CODECS: [&str; 4] = ["h264", "hevc", "vp9", "av1"];
 const AUDIO_CODECS: [&str; 3] = ["aac", "ac3", "eac3"];
-const CONTAINERS: [&str; 4] = ["hls_fmp4", "hls_ts", "mp4", "dash"];
+const CONTAINERS: [&str; 5] = ["hls_fmp4", "hls_ts", "mp4", "dash", "mkv"];
 const TEXT_FORMATS: [&str; 4] = ["webvtt", "ttml", "cea608", "cea708"];
 const HDR: [&str; 3] = ["hdr10", "hlg", "dolby_vision"];
 
@@ -164,6 +164,14 @@ pub(super) fn normalize(request: &mut Start) -> Result<bool, Error> {
     client.supports_required_audio_index = false;
     request.force_gateway = true;
     Ok(true)
+}
+
+pub(super) fn supports_dolby_vision(client: &Facts) -> bool {
+    client.video.iter().any(|fact| {
+        fact.hdr
+            .iter()
+            .any(|hdr| hdr.eq_ignore_ascii_case("dolby_vision"))
+    })
 }
 
 pub(super) fn receiver(client: &Facts) -> Option<Value> {

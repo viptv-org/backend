@@ -26,6 +26,8 @@ pub const RELEASE_TYPES: [&str; 8] = [
 pub const DYNAMIC_RANGES: [&str; 5] = ["dv", "hdr10_plus", "hdr10", "hdr", "hlg"];
 pub const DV_BASE_LAYERS: [&str; 3] = ["hdr10", "sdr", "none"];
 pub const VIDEO_CODECS: [&str; 4] = ["avc", "hevc", "av1", "vp9"];
+pub const AUDIO_CODECS: [&str; 8] = ["eac3", "ac3", "aac", "opus", "flac", "mp3", "dts", "truehd"];
+pub const CONTAINERS: [&str; 9] = ["mp4", "m4v", "mov", "mkv", "webm", "hls", "ts", "avi", "flv"];
 pub const AUDIO_FLAGS: [&str; 3] = ["dual", "multi", "dubbed"];
 pub const DELIVERIES: [&str; 2] = ["direct", "torrent"];
 pub const BINGE_GROUP_MAX: usize = 128;
@@ -53,6 +55,18 @@ pub struct ReleaseFacts {
     /// The add-on's `behaviorHints.bingeGroup`, add-on scoped at ranking time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binge_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debrid_cached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_web_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_codecs: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video_ten_bit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// `torrent` for infoHash, magnet or `.torrent` transports, otherwise `direct`.
@@ -281,27 +295,220 @@ fn codec(line: &str) -> Option<&'static str> {
         .find_map(|m| video_codec(m.as_str()))
 }
 
-fn hdr10_base(line: &str) -> bool {
-    pattern!(r"(?i)\bHDR10\b|\bHDR\b").is_match(line)
-}
-
 fn derived_base_layer(lines: &[String], dynamic_range: &[String]) -> Option<String> {
     if !dynamic_range.iter().any(|range| range == "dv") {
         return None;
     }
-    lines
+    let has_p5 = lines.iter().any(|line| {
+        pattern!(r"(?i)\b(?:DV|DoVi|Dolby[ .-]?Vision)[ .-]*P(?:rofile[ .-]*)?5\b|\bP5\b")
+            .is_match(line)
+    });
+    let has_hdr10_line = lines.iter().any(|line| pattern!(r"(?i)\bHDR10\b").is_match(line));
+    if has_p5 && !has_hdr10_line {
+        return Some("none".into());
+    }
+    if dynamic_range
         .iter()
-        .find(|line| pattern!(r"(?i)\bDV\b|\bDoVi\b|\bdolby[ .-]?vision\b").is_match(line))
-        .map(|line| {
-            if hdr10_base(line) {
-                "hdr10"
-            } else if pattern!(r"(?i)\bSDR\b").is_match(line) {
-                "sdr"
-            } else {
-                "none"
-            }
-            .to_owned()
+        .any(|range| matches!(range.as_str(), "hdr10" | "hdr10_plus" | "hdr"))
+        || lines.iter().any(|line| {
+            pattern!(
+                r"(?i)\bHDR10\+?\b|\bHDR\b|\b(?:DV|DoVi|Dolby[ .-]?Vision)[ .-]*P(?:rofile[ .-]*)?[78]\b|\bP[78](?:\.[12])?\b|\bREMUX\b"
+            )
+            .is_match(line)
         })
+    {
+        return Some("hdr10".into());
+    }
+    if lines
+        .iter()
+        .any(|line| pattern!(r"(?i)\bSDR\b").is_match(line))
+    {
+        return Some("sdr".into());
+    }
+    Some("none".into())
+}
+
+fn debrid_cached(source: &Value) -> Option<bool> {
+    if let Some(cached) = source["debrid_cached"].as_bool() {
+        return Some(cached);
+    }
+    let raw_texts: Vec<String> = [
+        source.get("name"),
+        source.get("title"),
+        source.get("description"),
+        source.get("filename"),
+        source.pointer("/behaviorHints/filename"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(|text| text.chars().take(4096).collect())
+    .collect();
+    if raw_texts.iter().any(|text| {
+        text.contains('⏳')
+            || pattern!(r"(?i)\[(?:RD|TB|AD|PM|DL|ED|OC)[ .-]+download\]|\[uncached\]")
+                .is_match(text)
+    }) {
+        return Some(false);
+    }
+    if raw_texts.iter().any(|text| {
+        text.contains('⚡') || pattern!(r"(?i)\[(?:RD|TB|AD|PM|DL|ED|OC)\+\]").is_match(text)
+    }) {
+        return Some(true);
+    }
+    None
+}
+
+fn canonical_container(value: &str) -> Option<&'static str> {
+    match value.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "mp4" => Some("mp4"),
+        "m4v" => Some("m4v"),
+        "mov" => Some("mov"),
+        "mkv" | "matroska" => Some("mkv"),
+        "webm" => Some("webm"),
+        "hls" | "m3u8" => Some("hls"),
+        "ts" | "m2ts" => Some("ts"),
+        "avi" => Some("avi"),
+        "flv" => Some("flv"),
+        _ => None,
+    }
+}
+
+fn filename_container(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    let (_, ext) = trimmed.rsplit_once('.')?;
+    canonical_container(ext)
+}
+
+fn container(source: &Value, lines: &[String]) -> Option<String> {
+    source["source_container"]
+        .as_str()
+        .and_then(canonical_container)
+        .or_else(|| source["container"].as_str().and_then(canonical_container))
+        .or_else(|| {
+            [
+                source.get("filename"),
+                source.pointer("/behaviorHints/filename"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(filename_container)
+        })
+        .or_else(|| {
+            super::streams::SourcePresentation::from_stream(source).and_then(|presentation| {
+                presentation
+                    .container
+                    .as_deref()
+                    .and_then(canonical_container)
+                    .or_else(|| {
+                        (presentation.delivery_format.as_deref() == Some("hls")).then_some("hls")
+                    })
+            })
+        })
+        .or_else(|| {
+            lines.iter().find_map(|line| {
+                let lower = line.trim().to_ascii_lowercase();
+                if lower.ends_with(".m3u8") {
+                    Some("hls")
+                } else if lower.ends_with(".flv") {
+                    Some("flv")
+                } else {
+                    None
+                }
+            })
+        })
+        .map(str::to_owned)
+}
+
+fn not_web_ready(source: &Value) -> Option<bool> {
+    source["not_web_ready"].as_bool().or_else(|| {
+        source
+            .pointer("/behaviorHints/notWebReady")
+            .and_then(Value::as_bool)
+    })
+}
+
+fn canonical_audio_codec(value: &str) -> Option<&'static str> {
+    let token: String = value
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+')
+        .collect();
+    if token.starts_with("eac3") || token.starts_with("ddp") || token.starts_with("dd+") {
+        Some("eac3")
+    } else if token == "ac3" || token.starts_with("dd2") || token.starts_with("dd5") || token.starts_with("dd7") {
+        Some("ac3")
+    } else if token.starts_with("dts") {
+        Some("dts")
+    } else if token.starts_with("truehd") {
+        Some("truehd")
+    } else if token.starts_with("heaac") || token.starts_with("aac") {
+        Some("aac")
+    } else if token.starts_with("flac") {
+        Some("flac")
+    } else if token == "opus" {
+        Some("opus")
+    } else if token == "mp3" {
+        Some("mp3")
+    } else {
+        None
+    }
+}
+
+fn audio_codecs_from_line(line: &str, out: &mut Vec<String>) {
+    let normalized = pattern!(r"(?i)\bdd\+").replace_all(line, "DDP");
+    for captures in pattern!(
+        r"(?i)(?:^|[^a-z0-9])(e[ ._-]?ac[ ._-]?3|ddp(?:[ ._-]?[257][.]1)?|dd[ ._-]?[257][.][01]|ac[ ._-]?3|dts(?:[ ._-]?hd(?:[ ._-]?ma)?|[ ._-]?:?x)?|true[ ._-]?hd|(?:he[ ._-]?)?aac(?:[ ._-]?[257][.][01])?|flac(?:[ ._-]?[257][.][01])?|opus|mp3)\b"
+    )
+    .captures_iter(&normalized)
+    {
+        if let Some(codec) = canonical_audio_codec(&captures[1]) {
+            if !out.iter().any(|existing| existing == codec) {
+                out.push(codec.to_owned());
+            }
+        }
+    }
+}
+
+fn audio_codecs(source: &Value, lines: &[String]) -> Vec<String> {
+    if let Some(values) = source["audio_codecs"].as_array() {
+        let mut declared = Vec::new();
+        for value in values.iter().take(16) {
+            if let Some(codec) = value.as_str().and_then(canonical_audio_codec) {
+                if !declared.iter().any(|existing| existing == codec) {
+                    declared.push(codec.to_owned());
+                }
+            }
+        }
+        if !declared.is_empty() {
+            return declared;
+        }
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        audio_codecs_from_line(line, &mut out);
+    }
+    if out.is_empty() {
+        if let Some(presentation) = super::streams::SourcePresentation::from_stream(source) {
+            for raw in presentation.audio_codecs {
+                if let Some(codec) = canonical_audio_codec(&raw) {
+                    if !out.iter().any(|existing| existing == codec) {
+                        out.push(codec.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn video_ten_bit(source: &Value, lines: &[String]) -> bool {
+    source["video_ten_bit"].as_bool().unwrap_or_else(|| {
+        lines.iter().any(|line| {
+            pattern!(r"(?i)\b(?:10[ .-]?bit|hi10p|yuv420p10(?:le)?)\b").is_match(line)
+        })
+    })
 }
 
 fn binge_group(source: &Value) -> Option<String> {
@@ -417,5 +624,11 @@ pub fn source_release_facts(source: &Value) -> ReleaseFacts {
         audio_flags,
         seeders: seeders(source),
         binge_group: binge_group(&source),
+        debrid_cached: debrid_cached(source),
+        container: container(source, &lines),
+        not_web_ready: not_web_ready(source),
+        audio_codecs: audio_codecs(source, &lines),
+        video_ten_bit: video_ten_bit(source, &lines),
+        size_bytes: super::source_metadata::source_size_bytes(source),
     }
 }
