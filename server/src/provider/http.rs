@@ -23,7 +23,11 @@ impl ProviderService {
             .await
             .map_err(|_| "Provider service is shutting down".to_string())?;
         let id = provider.id;
-        let kind = action_kind(action);
+        let kind = match action {
+            "get_vod_categories" => "movie",
+            "get_series_categories" => "series",
+            _ => action_kind(action),
+        };
         let snapshot = provider.clone();
         self.blocking(move |s| {
             s.provider_for_kind(id, kind)?;
@@ -48,6 +52,11 @@ impl ProviderService {
         if protected {
             if egress::enabled(&*self.lock()?, provider.id)? {
                 return Err("source_route_migration_required".into());
+            }
+            if response_limit >= MAX_RESPONSE {
+                return self
+                    .protected_json_with_timeout(url, response_limit, Duration::from_secs(90))
+                    .await;
             }
             return self.protected_json(url, response_limit).await;
         }
@@ -97,7 +106,11 @@ impl ProviderService {
         let key = format!("{action}:{item_id}");
         let now = crate::util::now();
         let provider_id = provider.id;
-        let kind = action_kind(action);
+        let kind = match action {
+            "get_vod_categories" => "movie",
+            "get_series_categories" => "series",
+            _ => action_kind(action),
+        };
         let cache_key = key.clone();
         let snapshot = provider.clone();
         let cached = self.blocking(move |s| {

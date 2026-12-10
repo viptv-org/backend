@@ -441,6 +441,10 @@ impl App {
         engine_v3::revisions::init(&db).map_err(|_| "Profile revision initialization failed")?;
         engine_v3::configuration::init(&db)
             .map_err(|_| "Engine configuration initialization failed")?;
+        if let Some(vault) = secret_vault.as_deref() {
+            provider::migrate_xtream_connections(&db, vault)
+                .map_err(|_| "Xtream connection migration failed")?;
+        }
         engine_v3::history::init(&db).map_err(|_| "Library revision initialization failed")?;
         engine_v3::scoped_library::init(&db).map_err(|_| "Scoped library initialization failed")?;
         engine_v3::library_stats::init(&db)

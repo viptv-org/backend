@@ -301,7 +301,7 @@ async fn live_page_snapshot_changes_for_configuration_catalog_and_query_scope() 
     let app = fixture();
     {
         let db=app.db.lock().unwrap();
-        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)VALUES(10,'Snapshot live','https://provider.example','private-user','private-password',1,1,0,0);INSERT INTO provider_ownership VALUES(10,1);INSERT INTO provider_live(id,provider_id,stream_id,name,category_id,category,ordinal)VALUES('snap-one',10,'1','One','news','News',1),('snap-two',10,'2','Two','news','News',2);INSERT INTO provider_live_categories_v2 VALUES(10,'news','News',1);").unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)VALUES(10,'Snapshot live','https://provider.example','private-user','private-password',1,1,0,0);INSERT INTO provider_ownership VALUES(10,1);INSERT INTO provider_live(id,provider_id,stream_id,name,category_id,category,ordinal)VALUES('snap-one',10,'1','One','news','News',1),('snap-two',10,'2','Two','news','News',2);INSERT INTO provider_live_categories_v2 VALUES(10,'news','News',1,0);").unwrap();
     }
     crate::test_support::encrypt_fixture_sources(&app);
     async fn read(app:&App,path:&str)->(StatusCode,Value){request(app,"member-token-1","GET",path,Value::Null).await}

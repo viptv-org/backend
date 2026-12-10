@@ -53,6 +53,10 @@ fn scope(
     kids::require_parent(&db, &lease.principal)?;
     drop(db);
     let (config, connections) = super::configuration::read(app, lease, profile)?;
+    let mut config = config;
+    config
+        .assignments
+        .retain(|assignment| connections.iter().any(|c| c.id == assignment.connection_id));
     let allowed = viptv_engine::registry::Registry::builtin()
         .connections_for(&config, &connections, Capability::LiveTv)
         .map_err(|_| ApiError::from("Live connections unavailable"))?
@@ -72,10 +76,29 @@ pub(crate) async fn channels(
         .map_err(|_| ApiError::from("Invalid live query"))?;
     let app = app.with_lease(lease.clone());
     let (config, connections) = scope(&app, &lease, profile)?;
-    let Some(connection) = connections
-        .iter()
-        .find(|c| query.connection_id.as_ref().is_none_or(|id| id == &c.id))
-    else {
+    let selected = if let Some(id) = query.connection_id.as_deref() {
+        connections.iter().find(|c| c.id == id).cloned()
+    } else {
+        let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
+        let default = {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            crate::provider::v2::live_catalog(&db, account, None)
+                .ok()
+                .flatten()
+        };
+        default
+            .and_then(|id| {
+                connections
+                    .iter()
+                    .find(|c| c.id == format!("iptv:{id}"))
+                    .cloned()
+            })
+            .or_else(|| connections.first().cloned())
+    };
+    let Some(connection) = selected else {
         return snapshot::project(&app, profile, config.scope.revision, &query, "empty", 0, LivePage {
             channels: vec![],
             groups: vec![],
@@ -110,9 +133,16 @@ pub(crate) async fn channels(
         .db
         .lock()
         .map_err(|_| ApiError::from("Database unavailable"))?;
-    let mut group_query=db.prepare("SELECT id,name FROM provider_live_categories_v2 WHERE provider_id=?1 ORDER BY ordinal LIMIT 1000").map_err(db_error)?;
+    let filter_adult: bool = db
+        .query_row(
+            "SELECT filter_adult FROM providers WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    let mut group_query=db.prepare("SELECT id,name FROM provider_live_categories_v2 WHERE provider_id=?1 AND (?2=0 OR is_adult=0) ORDER BY ordinal LIMIT 1000").map_err(db_error)?;
     let groups = group_query
-        .query_map([id], |r| {
+        .query_map(params![id, filter_adult], |r| {
             Ok(LiveGroup {
                 id: r.get(0)?,
                 label: r.get(1)?,
@@ -121,12 +151,12 @@ pub(crate) async fn channels(
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    let total:u64=db.query_row("SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0)",params![id,query.group_id,query.search],|r|r.get(0)).map_err(db_error)?;
+    let total:u64=db.query_row("SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0)",params![id,query.group_id,query.search,filter_adult],|r|r.get(0)).map_err(db_error)?;
     let limit = query.limit.unwrap_or(100);
-    let mut channel_query=db.prepare("SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) ORDER BY ordinal,id LIMIT ?4 OFFSET ?5").map_err(db_error)?;
+    let mut channel_query=db.prepare("SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) ORDER BY ordinal,id LIMIT ?5 OFFSET ?6").map_err(db_error)?;
     let channels = channel_query
         .query_map(
-            params![id, query.group_id, query.search, limit, query.offset],
+            params![id, query.group_id, query.search, filter_adult, limit, query.offset],
             |r| {
                 let channel_id: String = r.get(0)?;
                 let name: String = r.get(1)?;

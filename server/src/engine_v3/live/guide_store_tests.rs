@@ -19,9 +19,15 @@ async fn connect(app: &App, plugin: &str, configuration: Value) -> String {
     let (status, body) = request(app, "member-token-1", "PUT", "/api/profiles/1/source-integrations",
         json!({"revision":0,"plugin_id":plugin,"configuration":configuration})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, snapshot) = request(app, "member-token-1", "GET", "/api/profiles/1/source-integrations", Value::Null).await;
-    snapshot["connections"].as_array().unwrap().iter().find(|c| c["plugin_id"] == plugin).unwrap()["id"]
-        .as_str()
+    body["configuration"]["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|assignment| {
+            assignment["connection_id"]
+                .as_str()
+                .filter(|id| id.starts_with(&format!("{plugin}:")))
+        })
         .unwrap()
         .to_owned()
 }

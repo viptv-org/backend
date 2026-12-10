@@ -243,6 +243,10 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             axum::routing::put(provider::connections_v2::renew),
         )
         .route(
+            "/iptv/connections/:id/check",
+            post(provider::connections_v2::check),
+        )
+        .route(
             "/iptv/connections/:id/refresh",
             get(provider::refresh_v2::get)
                 .post(provider::refresh_v2::request)

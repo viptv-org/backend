@@ -46,7 +46,7 @@ impl ProviderService {
         self.protected_json_with_timeout(target, limit, Duration::from_secs(25))
             .await
     }
-    async fn protected_json_with_timeout(
+    pub(super) async fn protected_json_with_timeout(
         &self,
         target: Url,
         limit: usize,

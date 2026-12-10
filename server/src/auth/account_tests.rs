@@ -273,7 +273,7 @@ fn seed(app: &App, account: i64) {
     db.execute("INSERT INTO provider_live_generations VALUES(?1,1)", [provider])
         .unwrap();
     db.execute(
-        "INSERT INTO provider_live_categories_v2 VALUES(?1,'1','News',1)",
+        "INSERT INTO provider_live_categories_v2 VALUES(?1,'1','News',1,0)",
         [provider],
     )
     .unwrap();

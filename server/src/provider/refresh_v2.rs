@@ -85,7 +85,7 @@ impl Guard {
 fn claim(db: &Connection) -> Result<Option<Guard>, &'static str> {
     let tx = db.unchecked_transaction().map_err(storage)?;
     let now = crate::util::now();
-    tx.execute("UPDATE provider_refresh_v2 SET state='queued',error_code='provider_refresh_interrupted' WHERE state='running' AND started_at<=?1-125",[now]).map_err(storage)?;
+    tx.execute("UPDATE provider_refresh_v2 SET state='queued',error_code='provider_refresh_interrupted' WHERE state='running' AND started_at<=?1-245",[now]).map_err(storage)?;
     tx.execute("UPDATE provider_refresh_v2 SET state='queued' WHERE state IN ('succeeded','failed') AND next_at IS NOT NULL AND next_at<=?1",[now]).map_err(storage)?;
     let active: i64 = tx
         .query_row(
@@ -122,7 +122,7 @@ fn claim(db: &Connection) -> Result<Option<Guard>, &'static str> {
         token,
         configuration,
         cancelled: Arc::new(AtomicBool::new(false)),
-        deadline: Instant::now() + Duration::from_secs(120),
+        deadline: Instant::now() + Duration::from_secs(240),
     }))
 }
 fn safe_error(raw: &str) -> &'static str {
@@ -137,7 +137,7 @@ async fn run(service: ProviderService, guard: Guard) {
     }
     let _cancel_on_drop = CancelOnDrop(guard.cancelled.clone());
     let result = tokio::time::timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(240),
         service
             .for_account(guard.account)
             .sync_account(guard.provider, guard.clone()),
@@ -479,7 +479,7 @@ mod tests {
         assert!(claim(&db).unwrap().is_none());
         db.execute(
             "UPDATE provider_refresh_v2 SET started_at=?2 WHERE provider_id=?1",
-            params![id, crate::util::now() - 126],
+            params![id, crate::util::now() - 246],
         )
         .unwrap();
         let second = claim(&db).unwrap().unwrap();

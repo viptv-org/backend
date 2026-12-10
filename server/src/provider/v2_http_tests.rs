@@ -565,7 +565,7 @@ async fn raw_live_pages_preserve_order_logos_and_account_default() {
             for index in 0..235 {
                 db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name,logo,category_id,category,ordinal) VALUES(?1,?2,?3,?4,'http://images.invalid/logo.png',?5,?5,?6)", params![format!("iptv:{provider}:{index}"),provider,index.to_string(),format!("Channel {:03}",235-index),if index%2==0 {"news"} else {"sports"},index]).unwrap();
             }
-            db.execute("INSERT INTO provider_live_categories_v2 VALUES(?1,'sports','Sports',0),(?1,'news','News',1)", [provider]).unwrap();
+            db.execute("INSERT INTO provider_live_categories_v2 VALUES(?1,'sports','Sports',0,0),(?1,'news','News',1,0)", [provider]).unwrap();
         }
     }
     let root = "/api/iptv/live/channels";
@@ -1469,5 +1469,93 @@ async fn approved_kids_vod_uses_v2_without_unlock_and_cannot_smuggle_other_title
             .await
             .0,
         StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn adult_filter_toggle_takes_effect_immediately_without_resync() {
+    let app = seeded();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch(
+            "INSERT INTO provider_live_generations VALUES(1,1);
+             INSERT INTO provider_live(id,provider_id,stream_id,name,category_id,category,ordinal,is_adult)
+                VALUES('iptv:1:safe',1,'safe','News','news','News',0,0),
+                      ('iptv:1:adult',1,'adult','XXX After Dark','adult','Adult',1,1);
+             INSERT INTO provider_live_categories_v2(provider_id,id,name,ordinal,is_adult)
+                VALUES(1,'news','News',0,0),(1,'adult','Adult',1,1);",
+        )
+        .unwrap();
+    }
+    let (status, page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/iptv/live/channels?catalog_id=1&limit=50",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let names: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, vec!["News"]);
+    let (_, categories) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/iptv/live/categories?catalog_id=1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        categories["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["News"]
+    );
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE providers SET filter_adult=0 WHERE id=1", [])
+        .unwrap();
+    let (status, page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/iptv/live/channels?catalog_id=1&limit=50",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let names: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, vec!["News", "XXX After Dark"]);
+    let (_, categories) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/iptv/live/categories?catalog_id=1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        categories["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["News", "Adult"]
     );
 }
