@@ -20,8 +20,13 @@ pub(super) fn project(
     query: &LiveQuery,
     catalog: &str,
     total: u64,
-    page: LivePage,
+    mut page: LivePage,
 ) -> ApiResult {
+    for channel in &mut page.channels {
+        if channel.display_name.is_none() {
+            channel.display_name = live_events::display_name(&channel.card.title);
+        }
+    }
     let identity = json!({
         "account": app.identity().account_id().ok_or_else(auth::unauthorized)?,
         "profile": profile, "configuration": configuration_revision,

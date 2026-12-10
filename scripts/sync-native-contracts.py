@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
     'core': ((ROOT / 'CORE_REF').read_text().strip(), ['Cargo.toml', 'crates/viptv-core', 'LICENSE']),
     'playback-gateway': ('f318d6df9bb3d4d03a4c81c3ea2e524e6f5405d1', ['torrent-policy', 'LICENSE']),
-    'live': ('cc4f42d1107697d9785d7422d15bd3709a08e9be', ['Cargo.toml', 'crates/live-model', 'crates/live-events', 'crates/live-match', 'crates/live-xmltv']),
+    'live': ('d74842e5067671103cbd5fda014bcb50646945a9', ['Cargo.toml', 'crates/live-model', 'crates/live-events', 'crates/live-match', 'crates/live-xmltv']),
 }
 LICENSES = {'core': ['GPL-2.0-only'], 'playback-gateway': ['GPL-2.0-only', 'Apache-2.0'], 'live': ['MIT']}
 def prepare(name, revision, paths, stage):

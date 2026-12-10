@@ -6,17 +6,17 @@ use regex::{Captures, Regex};
 
 use crate::{Slot, SlotTime};
 
-fn regex(pattern: &str) -> Regex {
+pub(crate) fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"))
 }
 
-static STAMP: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static STAMP: LazyLock<Regex> = LazyLock::new(|| {
     regex(
         r"[\(\[]?\s*(?P<date>\d{4}-\d{2}-\d{2})[ T](?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?\s*[\)\]]?\s*$",
     )
 });
 
-static NUMBERED: LazyLock<Regex> =
+pub(crate) static NUMBERED: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(?P<label>.*?\D)\s*(?P<num>\d{1,3})\s*:(?:\s+(?P<rest>.*))?$"));
 
 static EVENT_SEGMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^event\s*\d{1,3}$"));
@@ -34,7 +34,72 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+static ZONE_TAIL: LazyLock<Regex> = LazyLock::new(|| regex(r"\s*//.*$"));
+
+static ID: LazyLock<Regex> = LazyLock::new(|| regex(r"\s*\[\d+\]"));
+
+static DATE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?i)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\s+\d{1,2}(?::\d{2})?\s*[ap]m(?:\s*[ecmp]t)?$",
+    )
+});
+
+static SPACES: LazyLock<Regex> = LazyLock::new(|| regex(r"\s+"));
+
 pub fn parse(name: &str) -> Option<Slot> {
+    Some(match parse_raw(name)? {
+        Slot::Scheduled { title, start } => Slot::Scheduled {
+            title: tidy(&title),
+            start,
+        },
+        Slot::Empty => Slot::Empty,
+    })
+}
+
+fn tidy(title: &str) -> String {
+    let text = ZONE_TAIL.replace(title, "");
+    let text = ID.replace_all(&text, "");
+    let text = DATE_TAIL.replace(&text, "");
+    let text = text
+        .replace('`', "'")
+        .replace(" _ ", " - ")
+        .replace("_ ", ", ")
+        .replace('_', "-");
+    let text = SPACES.replace_all(text.trim(), " ");
+    let text = text.as_ref();
+    let tidy = match last_parenthetical(text) {
+        Some((before, inside))
+            if before.contains(inside.trim())
+                || last_parenthetical(inside.trim())
+                    .is_some_and(|(core, _)| before.contains(core.trim())) =>
+        {
+            before.trim_end()
+        }
+        _ => text,
+    };
+    let tidy = clean(tidy);
+    if tidy.is_empty() {
+        title.trim().to_owned()
+    } else {
+        tidy.to_owned()
+    }
+}
+
+fn last_parenthetical(text: &str) -> Option<(&str, &str)> {
+    let inside = text.strip_suffix(')')?;
+    let mut depth = 0;
+    for (at, c) in inside.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth == 0 => return Some((&text[..at], &inside[at + 1..])),
+            '(' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_raw(name: &str) -> Option<Slot> {
     let name = name.trim();
     if let Some(stamp) = STAMP.captures(name) {
         let at = stamp_time(&stamp)?;
@@ -97,7 +162,7 @@ fn event_title(before_stamp: &str) -> Option<String> {
     Some(title.to_owned())
 }
 
-fn clean(text: &str) -> &str {
+pub(crate) fn clean(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '|' | '-' | '–' | ':' | '@'))
 }
 

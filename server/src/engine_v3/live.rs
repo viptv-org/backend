@@ -143,6 +143,7 @@ pub(crate) async fn channels(
                     group_name: r.get(4)?,
                     group_ids: r.get::<_, Option<String>>(3)?.into_iter().collect(),
                     number: r.get(5)?,
+                    display_name: None,
                 })
             },
         )

@@ -1,3 +1,4 @@
+mod display;
 mod length;
 mod parse;
 
@@ -6,6 +7,7 @@ use chrono_tz::Tz;
 use live_model::{Channel, GuideSource, Programme};
 use serde::Serialize;
 
+pub use display::display_name;
 pub use parse::parse;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

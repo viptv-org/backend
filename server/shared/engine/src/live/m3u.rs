@@ -211,6 +211,7 @@ pub fn parse_m3u(raw: &str, base: &Url, connection: &str) -> Result<Vec<PrivateC
                 group_name: groups.first().map(|group| group.label.clone()),
                 group_ids: groups.iter().map(|group| group.id.clone()).collect(),
                 number: 0,
+                display_name: None,
             },
             groups,
             epg_id: epg,
