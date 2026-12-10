@@ -249,6 +249,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             get(provider::discovery_v2::poll).delete(provider::discovery_v2::cancel),
         )
         .route("/iptv/guide/:id", get(provider::discovery_v2::guide))
+        .route("/iptv/guides", post(provider::discovery_v2::guides))
         .route(
             "/iptv/live/:id/source",
             post(provider::discovery_v2::live_source),

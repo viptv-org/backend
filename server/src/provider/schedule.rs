@@ -6,7 +6,7 @@ const MAX_XMLTV: usize = 96 * 1024 * 1024;
 const MAX_ROWS: usize = 400_000;
 const REFRESH_SECONDS: i64 = 24 * 60 * 60;
 const RETRY_SECONDS: i64 = 60 * 60;
-const PAST_SECONDS: i64 = 2 * 60 * 60;
+pub(super) const PAST_SECONDS: i64 = 2 * 60 * 60;
 const AHEAD_SECONDS: i64 = 36 * 60 * 60;
 
 static REFRESHING: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Default::default);
@@ -67,12 +67,21 @@ pub(super) fn parse(xmltv: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result
     Ok(rows)
 }
 
-pub(super) fn stored(db: &Connection, provider: i64, epg_id: &str, now: i64) -> Result<Vec<Value>, String> {
+pub(super) fn has(db: &Connection, provider: i64, epg_id: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2)",
+        params![provider, epg_id.to_lowercase()],
+        |r| r.get(0),
+    )
+    .map_err(db_error)
+}
+
+pub(super) fn stored(db: &Connection, provider: i64, epg_id: &str, from: i64, to: i64) -> Result<Vec<Value>, String> {
     let mut statement = db
-        .prepare("SELECT start,stop,title,description FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 ORDER BY start LIMIT 100")
+        .prepare("SELECT start,stop,title,description FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 AND start<?4 ORDER BY start LIMIT 200")
         .map_err(db_error)?;
     let rows = statement
-        .query_map(params![provider, epg_id.to_lowercase(), now - PAST_SECONDS], |r| {
+        .query_map(params![provider, epg_id.to_lowercase(), from, to], |r| {
             let start: i64 = r.get(0)?;
             Ok(json!({"id":format!("{epg_id}:{start}"),"title":r.get::<_,String>(2)?,
                 "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?}))

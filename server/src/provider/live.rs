@@ -74,33 +74,98 @@ impl ProviderService {
     }
 
     pub async fn guide(&self, channel_id: String) -> Result<Value, String> {
-        let lookup_id = channel_id.clone();
-        let (provider, stream, name, epg) = self
-            .blocking(move |s| {
-                let (provider, stream) = s.channel(&lookup_id)?;
-                let (name, epg): (String, Option<String>) = s.lock()?.query_row(
-                    "SELECT name,epg_channel_id FROM provider_live WHERE id=?1",
-                    [&lookup_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                ).map_err(|_| "Live channel not found".to_string())?;
-                Ok((provider, stream, name, epg.filter(|id| !id.trim().is_empty())))
-            })
-            .await?;
-        self.refresh_schedule_if_due(&provider);
+        let row = self.guide_row(channel_id).await?;
+        self.refresh_schedule_if_due(&row.provider);
         let now = crate::util::now();
-        if let Some(epg) = epg {
-            let provider_id = provider.id;
-            let programs = self
-                .blocking(move |s| schedule::stored(&*s.lock()?, provider_id, &epg, now))
+        self.guide_between(&row, now - schedule::PAST_SECONDS, i64::MAX).await
+    }
+
+    pub async fn guides(&self, channel_ids: Vec<String>, from: i64, to: i64) -> Vec<Value> {
+        let mut rows = Vec::new();
+        for id in channel_ids {
+            if let Ok(row) = self.guide_row(id).await {
+                rows.push(row);
+            }
+        }
+        let mut refreshed = HashSet::new();
+        for row in &rows {
+            if refreshed.insert(row.provider.id) {
+                self.refresh_schedule_if_due(&row.provider);
+            }
+        }
+        let now = crate::util::now();
+        stream::iter(rows)
+            .map(|row| async move {
+                let mut guide = self
+                    .guide_between(&row, from, to)
+                    .await
+                    .unwrap_or_else(|_| json!({"programs":[]}));
+                if let Some(programs) = guide["programs"].as_array_mut() {
+                    for program in programs {
+                        let live = program["start"].as_i64().is_some_and(|start| start <= now)
+                            && program["end"].as_i64().is_some_and(|end| end > now);
+                        program["live"] = json!(live);
+                    }
+                }
+                guide["channel_id"] = json!(row.channel_id);
+                guide
+            })
+            .buffered(4)
+            .collect()
+            .await
+    }
+
+    async fn guide_row(&self, channel_id: String) -> Result<GuideRow, String> {
+        self.blocking(move |s| {
+            let (provider, stream) = s.channel(&channel_id)?;
+            let (name, epg): (String, Option<String>) = s
+                .lock()?
+                .query_row(
+                    "SELECT name,epg_channel_id FROM provider_live WHERE id=?1",
+                    [&channel_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| "Live channel not found".to_string())?;
+            Ok(GuideRow {
+                channel_id,
+                provider,
+                stream,
+                name,
+                epg: epg.filter(|id| !id.trim().is_empty()),
+            })
+        })
+        .await
+    }
+
+    async fn guide_between(&self, row: &GuideRow, from: i64, to: i64) -> Result<Value, String> {
+        let overlaps = |p: &Value| {
+            p["start"].as_i64().is_some_and(|start| start < to)
+                && p["end"].as_i64().is_some_and(|end| end > from)
+        };
+        let now = crate::util::now();
+        if let Some(epg) = row.epg.clone() {
+            let provider_id = row.provider.id;
+            let stored = self
+                .blocking(move |s| {
+                    let db = s.lock()?;
+                    if !schedule::has(&db, provider_id, &epg)? {
+                        return Ok(None);
+                    }
+                    schedule::stored(&db, provider_id, &epg, from, to).map(Some)
+                })
                 .await?;
-            if !programs.is_empty() {
+            if let Some(programs) = stored {
                 return Ok(json!({"programs":programs,"source":"provider_guide"}));
             }
         }
-        if let Some(guide) = event_guide(&channel_id, &name, now) {
+        if let Some(mut guide) = event_guide(&row.channel_id, &row.name, now) {
+            if let Some(programs) = guide["programs"].as_array_mut() {
+                programs.retain(|p| overlaps(p));
+            }
             return Ok(guide);
         }
-        let result = self.cached_api(&provider, "get_short_epg", &stream).await?;
+        let result = self.cached_api(&row.provider, "get_short_epg", &row.stream).await?;
+        let channel_id = &row.channel_id;
         let listings = result
             .get("epg_listings")
             .and_then(Value::as_array)
@@ -112,9 +177,17 @@ impl ProviderService {
             Some(json!({"id":item.get("id").and_then(scalar).unwrap_or_else(|| format!("{channel_id}:{start}")),
                 "title":decode_epg(item.get("title")), "description":decode_epg(item.get("description")),
                 "start":start,"end":end}))
-        }).collect();
+        }).filter(|p| to == i64::MAX || overlaps(p)).collect();
         Ok(json!({"programs":programs}))
     }
+}
+
+struct GuideRow {
+    channel_id: String,
+    provider: Provider,
+    stream: String,
+    name: String,
+    epg: Option<String>,
 }
 
 pub(super) fn event_guide(channel_id: &str, name: &str, now: i64) -> Option<Value> {

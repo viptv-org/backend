@@ -139,6 +139,7 @@ pub(crate) fn details(code: &str) -> (StatusCode, &'static str) {
         "addon_storage_unavailable" => (StatusCode::SERVICE_UNAVAILABLE,"Addon settings are temporarily unavailable. Try again."),
         "invalid_episode_selection" => (StatusCode::BAD_REQUEST,"Choose a specific season and episode before requesting IPTV sources."),
         "invalid_discovery_request" => (StatusCode::BAD_REQUEST,"Choose a movie, exact episode or live channel and valid source filters."),
+        "invalid_guide_request" => (StatusCode::BAD_REQUEST,"Choose 1 to 60 live channels and a guide window of at most 48 hours."),
         "invalid_discovery_cursor" => (StatusCode::BAD_REQUEST,"Use a valid non-negative discovery event position or restart source discovery."),
         "discovery_capacity" => (StatusCode::TOO_MANY_REQUESTS,"Too many source searches are active. Wait briefly before trying again."),
         "discovery_not_found" => (StatusCode::NOT_FOUND,"This source search expired or is unavailable in this session. Search for sources again."),

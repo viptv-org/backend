@@ -139,3 +139,60 @@ async fn provider_xmltv_feeds_the_guide_with_revalidation_and_last_good_fallback
     assert_eq!(empty["nothing_scheduled"], true, "{empty}");
     assert_eq!(hits.load(Ordering::Relaxed), 3);
 }
+
+#[tokio::test]
+async fn batched_guides_answer_each_visible_row_in_one_request() {
+    let mut app = fixture();
+    app.providers.allow_test_loopback = true;
+    let now = crate::util::now() / 1800 * 1800;
+    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series) VALUES(1,'Fixture','https://provider.invalid','private-user','private-password',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series) VALUES(2,'Other','https://other.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(2,2);").unwrap();
+        for i in 0..20 {
+            let epg = (i < 18).then(|| format!("Ch{i}.us"));
+            let name = if i == 18 { format!("US (Sports+ 214) | NHL: A vs. B ({})", event.format("%Y-%m-%d %H:%M:%S")) } else { format!("Channel {i}") };
+            db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name,epg_channel_id) VALUES(?1,1,?2,?3,?4)", params![format!("iptv:1:{i}"), i.to_string(), name, epg]).unwrap();
+        }
+        db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('iptv:2:1',2,'1','Hidden')", []).unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+        for i in 1..18 {
+            for (start, stop, title) in [(now - 1800, now + 1800, "Before"), (now + 3600, now + 7200, "Inside"), (now + 9000, now + 10800, "After")] {
+                db.execute("INSERT INTO provider_schedule_v1 VALUES(1,?1,?2,?3,?4,NULL)", params![format!("ch{i}.us"), start, stop, title]).unwrap();
+            }
+        }
+        db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:19',?1,?2)", params![now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let mut ids: Vec<String> = (0..20).map(|i| format!("iptv:1:{i}")).collect();
+    ids.push("iptv:2:1".into());
+    ids.push("iptv:1:1".into());
+    let (status, body) = request(&app, "member-token-1", "POST", "/api/iptv/guides",
+        json!({"channel_ids": ids, "from": now, "to": now + 5400})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let guides = body["guides"].as_array().unwrap();
+    assert_eq!(guides.len(), 20, "hidden and repeated ids are dropped");
+    assert_eq!(guides[0]["channel_id"], "iptv:1:0");
+    assert_eq!(guides[0]["programs"], json!([]), "a stored-schedule provider without rows for this id has nothing");
+    let titles: Vec<&str> = guides[1]["programs"].as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Before", "Inside"]);
+    assert_eq!(guides[1]["programs"][0]["live"], true);
+    assert_eq!(guides[1]["programs"][1]["live"], false);
+    assert_eq!(guides[1]["source"], "provider_guide");
+    assert_eq!(guides[18]["programs"][0]["title"], "NHL: A vs. B");
+    assert_eq!(guides[18]["source"], "event_name");
+    assert_eq!(guides[19]["programs"], json!([]));
+
+    for bad in [json!({"channel_ids": [], "from": now, "to": now + 60}),
+        json!({"channel_ids": ["iptv:1:1"], "from": now, "to": now}),
+        json!({"channel_ids": ["iptv:1:1"], "from": now, "to": now + 49 * 3600}),
+        json!({"channel_ids": (0..61).map(|i| format!("iptv:1:{i}")).collect::<Vec<_>>(), "from": now, "to": now + 60}),
+        json!({"channel_ids": "iptv:1:1"})] {
+        let (status, body) = request(&app, "member-token-1", "POST", "/api/iptv/guides", bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error_code"], "invalid_guide_request");
+    }
+}

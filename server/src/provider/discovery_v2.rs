@@ -167,6 +167,46 @@ pub(crate) async fn guide(
     Ok(axum::Json(value))
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct GuidesRequest {
+    channel_ids: Vec<String>,
+    from: i64,
+    to: i64,
+}
+
+pub(crate) const MAX_GUIDE_CHANNELS: usize = 60;
+pub(crate) const MAX_GUIDE_WINDOW_SECONDS: i64 = 48 * 60 * 60;
+
+pub(crate) async fn guides(
+    State(app): State<App>,
+    Extension(lease): Extension<ResourceLease>,
+    request: Result<axum::Json<GuidesRequest>, JsonRejection>,
+) -> Result<axum::Json<Value>, crate::account_api::Error> {
+    let axum::Json(request) = request.map_err(|_| Error::Code("invalid_guide_request"))?;
+    let app = scoped(app, lease).await?;
+    {
+        let db = app.db.lock().unwrap();
+        kids::require_parent(&db, &app.identity())?;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = request
+        .channel_ids
+        .into_iter()
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    if ids.is_empty()
+        || ids.len() > MAX_GUIDE_CHANNELS
+        || request.to <= request.from
+        || request.to - request.from > MAX_GUIDE_WINDOW_SECONDS
+    {
+        return Err("invalid_guide_request".into());
+    }
+    let guides = app.providers.guides(ids, request.from, request.to).await;
+    blocking(move || app.require_media(&app.db.lock().unwrap())).await?;
+    Ok(axum::Json(json!({"from":request.from,"to":request.to,"guides":guides})))
+}
+
 pub(crate) async fn live_source(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
