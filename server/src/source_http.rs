@@ -162,12 +162,55 @@ pub(crate) struct ResponseBytes {
     pub(crate) content_type: Option<String>,
 }
 pub(crate) async fn bytes_with_content_type(
-    mut target: Url,
+    target: Url,
     limit: usize,
     timeout: Duration,
     fixture: bool,
     redirects: bool,
 ) -> Result<ResponseBytes, Failure> {
+    match fetch(target, limit, timeout, fixture, redirects, None).await? {
+        Fetched::Body(body) => Ok(body.response),
+        Fetched::NotModified => Err(Failure::Protocol),
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Validators {
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+}
+pub(crate) struct Body {
+    pub(crate) response: ResponseBytes,
+    pub(crate) validators: Validators,
+}
+pub(crate) enum Fetched {
+    Body(Body),
+    NotModified,
+}
+pub(crate) async fn conditional_bytes(
+    target: Url,
+    limit: usize,
+    timeout: Duration,
+    fixture: bool,
+    validators: &Validators,
+) -> Result<Fetched, Failure> {
+    fetch(target, limit, timeout, fixture, false, Some(validators)).await
+}
+fn validator(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
+        .map(str::to_owned)
+}
+async fn fetch(
+    mut target: Url,
+    limit: usize,
+    timeout: Duration,
+    fixture: bool,
+    redirects: bool,
+    conditional: Option<&Validators>,
+) -> Result<Fetched, Failure> {
     tokio::time::timeout(timeout + Duration::from_secs(5), async {
         for hop in 0..=10 {
             validate(&target, fixture)?;
@@ -205,13 +248,22 @@ pub(crate) async fn bytes_with_content_type(
                 .timeout(timeout)
                 .build()
                 .map_err(|e| request_error(&e, false))?;
-            let mut response = client
-                .get(target.clone())
+            let mut request = client.get(target.clone());
+            if let Some(conditional) = conditional {
+                if let Some(etag) = &conditional.etag {
+                    request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+                if let Some(modified) = &conditional.last_modified {
+                    request = request.header(reqwest::header::IF_MODIFIED_SINCE, modified);
+                }
+            }
+            let mut response = request
                 .send()
                 .await
                 .map_err(|e| request_error(&e, false))?;
             match response.status().as_u16() {
                 200..=299 => {}
+                304 if conditional.is_some() => return Ok(Fetched::NotModified),
                 301 | 302 | 303 | 307 | 308 => {
                     if !redirects || hop == 10 {
                         return Err(Failure::Redirect);
@@ -239,6 +291,10 @@ pub(crate) async fn bytes_with_content_type(
                 .and_then(|v| v.to_str().ok())
                 .filter(|v| v.len() <= 256)
                 .map(str::to_owned);
+            let validators = Validators {
+                etag: validator(&response, reqwest::header::ETAG),
+                last_modified: validator(&response, reqwest::header::LAST_MODIFIED),
+            };
             let mut bytes = zeroize::Zeroizing::new(Vec::new());
             while let Some(chunk) = response
                 .chunk()
@@ -250,10 +306,13 @@ pub(crate) async fn bytes_with_content_type(
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            return Ok(ResponseBytes {
-                body: bytes,
-                content_type,
-            });
+            return Ok(Fetched::Body(Body {
+                response: ResponseBytes {
+                    body: bytes,
+                    content_type,
+                },
+                validators,
+            }));
         }
         Err(Failure::Redirect)
     })

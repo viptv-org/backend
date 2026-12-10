@@ -1,0 +1,19 @@
+[package]
+name = "live-xmltv"
+description = "Streaming XMLTV reader with a programme window filter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+flate2.workspace = true
+quick-xml.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+flate2.workspace = true

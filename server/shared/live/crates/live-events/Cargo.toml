@@ -1,0 +1,18 @@
+[package]
+name = "live-events"
+description = "Event-slot channel names parsed into a single programme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+live-model.workspace = true
+regex.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

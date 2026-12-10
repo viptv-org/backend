@@ -245,6 +245,11 @@ async fn guide_inner(
                 })
                 .collect();
             let empty = programs.is_empty();
+            let reason = if value["nothing_scheduled"] == true {
+                "Nothing scheduled"
+            } else {
+                "No programme guide for this channel"
+            };
             LiveGuide {
                 channel_id: channel.clone(),
                 programs,
@@ -253,7 +258,7 @@ async fn guide_inner(
                 } else {
                     Availability::Available
                 },
-                reason: empty.then(|| "No programme guide for this channel".into()),
+                reason: empty.then(|| reason.into()),
             }
         }
         _ => LiveGuide {

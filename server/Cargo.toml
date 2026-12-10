@@ -16,6 +16,9 @@ viptv-engine = { path = "shared/engine", features = ["runtime"] }
 service-telemetry = { path = "shared/service-telemetry" }
 viptv-core = { path = "shared/core/crates/viptv-core" }
 torrent-policy = { path = "shared/playback-gateway/torrent-policy" }
+live-events = { path = "shared/live/crates/live-events" }
+live-model = { path = "shared/live/crates/live-model" }
+live-xmltv = { path = "shared/live/crates/live-xmltv" }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

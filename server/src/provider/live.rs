@@ -1,4 +1,5 @@
 use super::*;
+use super::schedule;
 
 impl ProviderService {
     pub(super) fn channel(&self, id: &str) -> Result<(Provider, String), String> {
@@ -74,7 +75,31 @@ impl ProviderService {
 
     pub async fn guide(&self, channel_id: String) -> Result<Value, String> {
         let lookup_id = channel_id.clone();
-        let (provider, stream) = self.blocking(move |s| s.channel(&lookup_id)).await?;
+        let (provider, stream, name, epg) = self
+            .blocking(move |s| {
+                let (provider, stream) = s.channel(&lookup_id)?;
+                let (name, epg): (String, Option<String>) = s.lock()?.query_row(
+                    "SELECT name,epg_channel_id FROM provider_live WHERE id=?1",
+                    [&lookup_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                ).map_err(|_| "Live channel not found".to_string())?;
+                Ok((provider, stream, name, epg.filter(|id| !id.trim().is_empty())))
+            })
+            .await?;
+        self.refresh_schedule_if_due(&provider);
+        let now = crate::util::now();
+        if let Some(epg) = epg {
+            let provider_id = provider.id;
+            let programs = self
+                .blocking(move |s| schedule::stored(&*s.lock()?, provider_id, &epg, now))
+                .await?;
+            if !programs.is_empty() {
+                return Ok(json!({"programs":programs,"source":"provider_guide"}));
+            }
+        }
+        if let Some(guide) = event_guide(&channel_id, &name, now) {
+            return Ok(guide);
+        }
         let result = self.cached_api(&provider, "get_short_epg", &stream).await?;
         let listings = result
             .get("epg_listings")
@@ -89,5 +114,16 @@ impl ProviderService {
                 "start":start,"end":end}))
         }).collect();
         Ok(json!({"programs":programs}))
+    }
+}
+
+pub(super) fn event_guide(channel_id: &str, name: &str, now: i64) -> Option<Value> {
+    let clock = live_events::EventClock::new(chrono_tz::UTC, chrono::DateTime::from_timestamp(now, 0)?);
+    match live_events::guide(&live_model::Channel::named(channel_id, name), &clock)? {
+        live_events::EventGuide::Programme(p) => Some(json!({"programs":[{
+            "id":format!("{channel_id}:event:{}",p.start.timestamp()),"title":p.title,"description":null,
+            "start":p.start.timestamp(),"end":p.end.timestamp()}],"source":"event_name"})),
+        live_events::EventGuide::NothingScheduled(_) => Some(json!({"programs":[],"source":"event_name","nothing_scheduled":true})),
+        live_events::EventGuide::Untimed { .. } => None,
     }
 }
