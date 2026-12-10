@@ -20,6 +20,11 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
 }
 #[cfg(feature = "live-runtime")]
 mod native;
+#[cfg(feature = "live-runtime")]
+mod guide_store;
+#[cfg(all(test, feature = "live-runtime"))]
+#[path = "live/guide_store_tests.rs"]
+mod guide_store_tests;
 #[derive(Clone)]
 pub(crate) struct Cache {
     pub revision: i64,

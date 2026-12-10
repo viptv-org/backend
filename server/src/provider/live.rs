@@ -165,7 +165,7 @@ struct GuideRow {
     epg: Option<String>,
 }
 
-pub(super) fn event_guide(channel_id: &str, name: &str, now: i64) -> Option<Value> {
+pub(crate) fn event_guide(channel_id: &str, name: &str, now: i64) -> Option<Value> {
     let clock = live_events::EventClock::new(chrono_tz::UTC, chrono::DateTime::from_timestamp(now, 0)?);
     match live_events::guide(&live_model::Channel::named(channel_id, name), &clock)? {
         live_events::EventGuide::Programme(p) => Some(json!({"programs":[{

@@ -119,7 +119,7 @@ async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
 
     let matched = |live: &str| {
         let db = app.db.lock().unwrap();
-        rusqlite::OptionalExtension::optional(db.query_row("SELECT guide_id FROM public_guide_match_v1 WHERE live_id=?1", [live], |r| r.get::<_, String>(0))).unwrap()
+        rusqlite::OptionalExtension::optional(db.query_row("SELECT guide_id FROM public_guide_match_v2 WHERE live_id=?1", [live], |r| r.get::<_, String>(0))).unwrap()
     };
     assert_eq!(matched("iptv:1:1").as_deref(), Some("WAGA.us"));
     assert_eq!(matched("iptv:1:4").as_deref(), Some("DiscoveryChannel.us"));
@@ -164,7 +164,7 @@ async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
         db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('iptv:1:6',1,'6','US| Quiet')", []).unwrap();
         db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name,epg_channel_id) VALUES('iptv:1:7',1,'7','US| Later Channel','Later.us')", []).unwrap();
     }
-    assert_eq!(rematch(&service, Some(1)), Ok(5));
+    assert_eq!(rematch(&service, Some("provider:1")), Ok(5));
     let db = app.db.lock().unwrap();
     assert!(!due(&db, "test/a", now).unwrap(), "a matched channel without programmes needs no refetch");
     assert!(due(&db, "test/b", now).unwrap(), "a new match with programmes refetches its feed");
