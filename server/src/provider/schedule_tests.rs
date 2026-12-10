@@ -187,7 +187,8 @@ async fn batched_guides_answer_each_visible_row_in_one_request() {
 
     let (_, later) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
         json!({"channel_ids": ["iptv:1:18"], "from": now + 20 * 3600, "to": now + 22 * 3600})).await;
-    assert_eq!(later["guides"][0]["reason"], "Nothing scheduled");
+    assert_eq!(later["guides"][0]["programs"], json!([]));
+    assert_eq!(later["guides"][0]["reason"], "No programme guide for this channel", "Nothing scheduled is only for empty event slots");
 
     for bad in [json!({"channel_ids": [], "from": now, "to": now + 60}),
         json!({"channel_ids": ["iptv:1:1"], "from": now, "to": now}),

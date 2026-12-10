@@ -284,7 +284,7 @@ fn windowed(mut guide: LiveGuide, from: i64, to: i64) -> LiveGuide {
         .retain(|p| p.start_millis < to && p.end_millis > from);
     if had && guide.programs.is_empty() {
         guide.availability = Availability::Unsupported;
-        guide.reason = Some("Nothing scheduled".into());
+        guide.reason = Some("No programme guide for this channel".into());
     }
     guide
 }

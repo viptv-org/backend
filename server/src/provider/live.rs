@@ -123,15 +123,12 @@ impl ProviderService {
                 })
                 .await?;
             if let Some(programs) = stored {
-                return Ok(json!({"nothing_scheduled":programs.is_empty(),"programs":programs,"source":"provider_guide"}));
+                return Ok(json!({"programs":programs,"source":"provider_guide"}));
             }
         }
         if let Some(mut guide) = event_guide(&row.channel_id, &row.name, now) {
             if let Some(programs) = guide["programs"].as_array_mut() {
                 programs.retain(|p| overlaps(p));
-                if programs.is_empty() {
-                    guide["nothing_scheduled"] = json!(true);
-                }
             }
             return Ok(guide);
         }
