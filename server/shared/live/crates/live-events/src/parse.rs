@@ -19,6 +19,8 @@ static STAMP: LazyLock<Regex> = LazyLock::new(|| {
 static NUMBERED: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(?P<label>.*?\D)\s*(?P<num>\d{1,3})\s*:(?:\s+(?P<rest>.*))?$"));
 
+static EVENT_SEGMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^event\s*\d{1,3}$"));
+
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     regex(
         r"(?ix)^
@@ -44,9 +46,7 @@ pub fn parse(name: &str) -> Option<Slot> {
         });
     }
 
-    let last = name.rsplit('|').next().unwrap_or(name).trim();
-    let numbered = NUMBERED.captures(last)?;
-    let rest = clean(numbered.name("rest").map_or("", |m| m.as_str()));
+    let rest = slot_rest(name)?;
     if rest.is_empty() {
         return Some(Slot::Empty);
     }
@@ -69,6 +69,19 @@ pub fn parse(name: &str) -> Option<Slot> {
             start: None,
         },
     })
+}
+
+fn slot_rest(name: &str) -> Option<&str> {
+    let mut segments = name.rsplit('|').map(str::trim);
+    let last = segments.next().unwrap_or(name);
+    if EVENT_SEGMENT.is_match(last) {
+        return Some("");
+    }
+    if segments.next().is_some_and(|s| EVENT_SEGMENT.is_match(s)) && segments.next().is_some() {
+        return Some(clean(last));
+    }
+    let numbered = NUMBERED.captures(last)?;
+    Some(clean(numbered.name("rest").map_or("", |m| m.as_str())))
 }
 
 fn event_title(before_stamp: &str) -> Option<String> {

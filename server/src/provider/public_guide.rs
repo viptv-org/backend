@@ -194,7 +194,12 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
     channels.sort_by_key(|(feed, id, ..)| (order.get(feed).copied().unwrap_or(usize::MAX), id.clone()));
     for (feed, id, names, scheduled) in channels {
         let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
-        index.add(&feed, &live_xmltv::GuideChannel { id: id.clone(), names, icon: None });
+        let channel = live_xmltv::GuideChannel { id: id.clone(), names, icon: None };
+        if feed.starts_with("imjh/") {
+            index.add_fast(&feed, &channel);
+        } else {
+            index.add(&feed, &channel);
+        }
         if scheduled {
             index.mark_scheduled(&id);
         }

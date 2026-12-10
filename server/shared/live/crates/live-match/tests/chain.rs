@@ -199,3 +199,65 @@ fn a_guide_with_programmes_beats_an_earlier_empty_one_of_the_same_confidence() {
         "a scheduled medium never beats a high match"
     );
 }
+
+fn fast_index() -> GuideIndex {
+    let mut index = index();
+    index.add_fast("fast/a", &guide("a1b2", &["Classic Westerns"]));
+    index.add_fast("fast/a", &guide("c3d4", &["Game Shows"]));
+    index.add_fast("fast/b", &guide("e5f6", &["Game Shows"]));
+    index.add_fast("fast/b", &guide("g7h8", &["Sports Zone"]));
+    index.add_fast("fast/b", &guide("i9j0", &["Cooking"]));
+    index.add_fast("fast/b", &guide("k1l2", &["Cooking"]));
+    index
+}
+
+#[test]
+fn name_of_one_fast_channel_per_feed_is_applied_for_us_prefixed_channels() {
+    let none = Overrides::default();
+    for (name, id) in [
+        ("US | Classic Westerns HD", "a1b2"),
+        ("US | Game Shows", "c3d4"),
+    ] {
+        let Resolution::Applied(m) = resolve(&channel(name, None), &fast_index(), &none) else {
+            panic!("{name} not applied");
+        };
+        assert_eq!(
+            (m.guide.id.as_str(), m.matcher),
+            (id, Matcher::FastName),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn fast_names_skip_unprefixed_loops_foreign_prefixes_and_ambiguous_feeds() {
+    let none = Overrides::default();
+    for name in [
+        "Classic Westerns",
+        "24/7 | Classic Westerns",
+        "UK | Classic Westerns",
+        "US | Cooking",
+        "US-Music Choice | Classic Westerns",
+    ] {
+        assert!(
+            matches!(
+                resolve(&channel(name, None), &fast_index(), &none),
+                Resolution::Suggested(_)
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn fast_names_rank_below_a_country_match_and_above_any_name() {
+    let pick = |name| best(&channel(name, None), &fast_index()).map(|m| (m.guide.id, m.matcher));
+    assert_eq!(
+        pick("UK | Sports Zone"),
+        Some(("SportsZone.uk".to_owned(), Matcher::CountryName))
+    );
+    assert_eq!(
+        pick("US | Sports Zone"),
+        Some(("g7h8".to_owned(), Matcher::FastName))
+    );
+}

@@ -15,11 +15,11 @@
     "archive_sha256": "90a514d87f5d8526670291919d207a29ef2cd1ec3c2b08aaa94ca0cc77c210ac"
   },
   "live": {
-    "revision": "0aee48869742f041fa3aced21912ca5fdfb61b98",
+    "revision": "cc4f42d1107697d9785d7422d15bd3709a08e9be",
     "license": [
       "MIT"
     ],
-    "archive_sha256": "8b86476005e9ed0b3fb1d96acac3bbc465083941fe8d65d42dbbde6caf7fd21b"
+    "archive_sha256": "4b74624ca988768e3351205b6d326d25fb286dd81b9b708ce4b5968472ac2f3e"
   },
   "design_revision": "9998da83ef42cfe1d1c46d76f7ee6d8a2e43242e"
 }
