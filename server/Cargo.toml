@@ -17,6 +17,7 @@ service-telemetry = { path = "shared/service-telemetry" }
 viptv-core = { path = "shared/core/crates/viptv-core" }
 torrent-policy = { path = "shared/playback-gateway/torrent-policy" }
 live-events = { path = "shared/live/crates/live-events" }
+live-match = { path = "shared/live/crates/live-match" }
 live-model = { path = "shared/live/crates/live-model" }
 live-xmltv = { path = "shared/live/crates/live-xmltv" }
 hyper = { version = "1", features = ["client", "http1"] }

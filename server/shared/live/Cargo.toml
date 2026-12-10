@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/live-model",
     "crates/live-events",
+    "crates/live-match",
     "crates/live-xmltv",
 ]
 
