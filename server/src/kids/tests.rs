@@ -839,3 +839,110 @@ async fn a_fully_restricted_catalog_stops_at_the_page_cap_with_a_cursor_that_adv
     assert_eq!(rest["complete"], true);
     task.abort();
 }
+
+fn sqlite_steps<T>(db: &rusqlite::Connection, run: impl FnOnce() -> T) -> (T, usize) {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    db.progress_handler(
+        10,
+        Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
+    let result = run();
+    db.progress_handler(10, None::<fn() -> bool>);
+    (result, steps.load(Ordering::Relaxed))
+}
+
+struct SeriesCost {
+    observe_steps: usize,
+    observe_time: std::time::Duration,
+    check_steps: usize,
+}
+
+fn observe_series(episodes: usize) -> SeriesCost {
+    let a = crate::auth_integration_tests::fixture();
+    let db = a.db.lock().unwrap();
+    db.execute("INSERT INTO kids_profiles(profile_id,enabled,max_age)VALUES(1,1,7)", [])
+        .unwrap();
+    let origin = json!({"provider_id":"stremio","connection_id":"addon:1","incarnation":"0".repeat(32)});
+    let card = |id: &str, episode: Value, parent: Value| -> viptv_engine::presentation::Card {
+        serde_json::from_value(json!({"identity":{"id":id,"kind":"series","ids":[],"episode":episode,"edition":null},"parent_identity":parent,"metadata_origin":origin,"provider_id":"stremio","title":id,"badges":[]})).unwrap()
+    };
+    let parent = card("large", Value::Null, Value::Null);
+    let cards: Vec<_> = (0..episodes)
+        .map(|n| {
+            card(
+                &format!("large-{n}"),
+                json!({"order":"aired","season":1,"episode":n+1}),
+                json!(parent.identity),
+            )
+        })
+        .collect();
+    let meta = json!({"id":"large","type":"series","contentRating":"TV-Y","videos":(0..episodes).map(|n|json!({"id":format!("large-{n}"),"season":1,"episode":n+1,"description":"x".repeat(512),"contentRating":"TV-Y"})).collect::<Vec<_>>()});
+    let started = std::time::Instant::now();
+    let ((), observe_steps) = sqlite_steps(&db, || {
+        for _ in 0..2 {
+            scoped::observe_document(&db, 1, &parent, &cards, &meta).unwrap();
+        }
+    });
+    let observe_time = started.elapsed();
+    let stored: usize = db
+        .query_row(
+            "SELECT count(*) FROM kids_origin_media WHERE account_id=1 AND current=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, episodes + 1);
+    let child = auth::Principal::Account {
+        account_id: 1,
+        role: "owner".into(),
+        profile_id: Some(1),
+        session_id: None,
+    };
+    let (allowed, check_steps) =
+        sqlite_steps(&db, || scoped::require_card(&db, &child, true, &cards[episodes / 2]));
+    assert!(allowed.is_ok());
+    SeriesCost {
+        observe_steps,
+        observe_time,
+        check_steps,
+    }
+}
+
+#[tokio::test]
+async fn observing_a_large_series_scales_linearly_with_its_episodes() {
+    let fastest = |episodes| {
+        (0..3)
+            .map(|_| observe_series(episodes))
+            .min_by_key(|cost| cost.observe_time)
+            .unwrap()
+    };
+    let small = fastest(250);
+    let large = fastest(4000);
+    assert!(
+        large.observe_steps <= small.observe_steps * 20,
+        "SQLite steps grew {} -> {} for 16x the episodes",
+        small.observe_steps,
+        large.observe_steps
+    );
+    assert!(
+        large.observe_time <= small.observe_time * 24,
+        "observe time grew {:?} -> {:?} for 16x the episodes",
+        small.observe_time,
+        large.observe_time
+    );
+    assert!(
+        large.observe_time < std::time::Duration::from_secs(20),
+        "{:?}",
+        large.observe_time
+    );
+    assert!(
+        large.check_steps <= small.check_steps + 2,
+        "one card check grew {} -> {} SQLite steps for 16x the episodes",
+        small.check_steps,
+        large.check_steps
+    );
+}
