@@ -472,3 +472,139 @@ async fn delayed_metadata_is_cached_under_its_original_addon_revision() {
         Some("https://images.example/fresh.png")
     );
 }
+
+#[tokio::test]
+async fn legacy_simkl_browsing_plugin_is_stored_as_stremio() {
+    let app = fixture();
+    let (status, saved) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/integrations",
+        json!({"revision": 0, "browsing_plugin": "simkl", "assignments": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["configuration"]["browsing_plugin"], "stremio");
+    let (status, integrations) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/integrations",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{integrations}");
+    assert_eq!(integrations["configuration"]["browsing_plugin"], "stremio");
+}
+
+#[tokio::test]
+async fn stremio_detail_prefers_simkl_imdb_recommendations() {
+    use axum::routing::get;
+    let addon = axum::Router::new()
+        .route(
+            "/meta/movie/tt123.json",
+            get(|| async {
+                axum::Json(json!({"meta":{
+                    "id":"tt123","type":"movie","name":"Fixture Movie",
+                    "genres":["Action"]
+                }}))
+            }),
+        )
+        .route(
+            "/catalog/movie/top/:extras",
+            get(|| async { axum::Json(json!({"metas":[{"id":"tt999","type":"movie","name":"Genre fallback"}]})) }),
+        );
+    let simkl = axum::Router::new()
+        .route(
+            "/search/id",
+            get(|axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                let _ = query;
+                axum::Json(json!({"simkl":42,"type":"movie","imdb":"tt123"}))
+            }),
+        )
+        .route(
+            "/movies/42",
+            get(|| async {
+                axum::Json(json!({"title":"Fixture Movie","ids":{"simkl":42,"imdb":"tt123"},
+                    "users_recommendations":[{"title":"Recommended","type":"movie","ids":{"simkl":7,"imdb":"tt7654321"}}]}))
+            }),
+        );
+    let addon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addon_address = addon_listener.local_addr().unwrap();
+    let addon_task = crate::test_support::spawn(async move { axum::serve(addon_listener, addon).await.unwrap() });
+    let simkl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let simkl_address = simkl_listener.local_addr().unwrap();
+    let simkl_task = crate::test_support::spawn(async move { axum::serve(simkl_listener, simkl).await.unwrap() });
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    app.simkl = Arc::new(crate::simkl::Service::fixture_public(&format!("http://{simkl_address}")));
+    let manifest = json!({"id":"cinemeta","name":"Cinemeta","version":"1","resources":["catalog","meta"],"types":["movie"],
+        "catalogs":[{"id":"top","name":"Top","type":"movie","extra":[{"name":"genre","options":["Action"]}]}]});
+    app.db.lock().unwrap().execute(
+        "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'Cinemeta',?1,?2,1)",
+        params![format!("http://{addon_address}/manifest.json"), manifest.to_string()],
+    ).unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, detail) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/meta/movie/tt123",
+        Value::Null,
+    )
+    .await;
+    addon_task.abort();
+    simkl_task.abort();
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["recommendations"][0]["identity"]["id"], "tt7654321", "{detail}");
+    assert!(!detail["recommendations"].as_array().unwrap().iter().any(|card| card["identity"]["id"] == "tt999"), "{detail}");
+}
+
+#[tokio::test]
+async fn stremio_detail_falls_back_to_genre_catalog_without_simkl_recommendations() {
+    use axum::routing::get;
+    let addon = axum::Router::new()
+        .route(
+            "/meta/movie/tt123.json",
+            get(|| async {
+                axum::Json(json!({"meta":{
+                    "id":"tt123","type":"movie","name":"Fixture Movie",
+                    "genres":["Action"]
+                }}))
+            }),
+        )
+        .route(
+            "/catalog/movie/top/:extras",
+            get(|axum::extract::Path(extras): axum::extract::Path<String>| async move {
+                if !extras.contains("genre=Action") {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                Ok(axum::Json(json!({"metas":[{"id":"tt999","type":"movie","name":"Genre fallback"}]})))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = crate::test_support::spawn(async move { axum::serve(listener, addon).await.unwrap() });
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    app.simkl = Arc::new(crate::simkl::Service::unconfigured());
+    let manifest = json!({"id":"cinemeta","name":"Cinemeta","version":"1","resources":["catalog","meta"],"types":["movie"],
+        "catalogs":[{"id":"top","name":"Top","type":"movie","extra":[{"name":"genre","options":["Action"]}]}]});
+    app.db.lock().unwrap().execute(
+        "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(1,'Cinemeta',?1,?2,1)",
+        params![format!("http://{address}/manifest.json"), manifest.to_string()],
+    ).unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, detail) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/meta/movie/tt123",
+        Value::Null,
+    )
+    .await;
+    task.abort();
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["recommendations"][0]["identity"]["id"], "tt999", "{detail}");
+}

@@ -202,21 +202,13 @@ pub(crate) async fn start_streams(
             metadata_origin.is_some(),
         )?;
     }
-    let resolved_lookup = if metadata_origin
-        .as_ref()
-        .is_some_and(|(provider, _, _)| provider == "stremio")
-    {
-        None
-    } else {
-        crate::simkl::resolve_request(&metadata_app, &mut v).await?
-    };
     let context = matching_context(&v)?;
     v.as_object_mut()
         .ok_or("Invalid stream request")?
         .extend(context.as_object().unwrap().clone());
     let kind = media_type(&v)?.to_string();
     let id = text(&v, "id", 512)?.to_string();
-    let lookup_id = resolved_lookup.unwrap_or_else(|| id.clone());
+    let lookup_id = id.clone();
     a.prune();
     let addons = a.addons.clone();
     let (sources, source_errors) = blocking(move || Ok(addons.entries_with_errors()?)).await?;
@@ -315,8 +307,22 @@ pub(crate) async fn start_streams(
     let work_job = job.clone();
     tokio::spawn(async move {
     let job = work_job;
+    enrich_matching(&mut v, &Value::Null);
     #[cfg(feature = "vsources-runtime")]
     let preferred_context = crate::engine_v3::preferred_discovery::context(&a,&v).await.ok().flatten();
+    // A remembered IPTV source must see the corrected premiere year and episode
+    // context before its attempt starts; fallback IPTV resolves it in parallel.
+    #[cfg(feature = "vsources-runtime")]
+    let iptv_enriched = !only_addons
+        && allow_iptv
+        && preferred_context
+            .as_ref()
+            .is_some_and(|context| context.provider_id().starts_with("iptv:"));
+    #[cfg(not(feature = "vsources-runtime"))]
+    let iptv_enriched = false;
+    if iptv_enriched {
+        enrich_iptv_request(&metadata_app, &mut v, &kind, &id).await;
+    }
     #[cfg(feature = "vsources-runtime")]
     let preferred_enabled = preferred_context.is_some() && only_provider.is_none() && !only_addons;
     #[cfg(feature = "vsources-runtime")]
@@ -369,24 +375,8 @@ pub(crate) async fn start_streams(
     }
     if !only_addons && allow_iptv {
         tokio::spawn(async move {
-            enrich_matching(&mut v, &Value::Null);
-            if only_provider.is_none()
-                && !id.starts_with("simkl:")
-                && kind != "live"
-                && (blank_name(&v)
-                    || v["year"].is_null()
-                    || v["imdb_id"].is_null()
-                    || v["tmdb_id"].is_null())
-            {
-                let base = enrichment_id(&v, &kind, &id);
-                if let Ok(Ok(m)) = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    metadata_app.addons.meta(&kind, &base),
-                )
-                .await
-                {
-                    enrich_matching(&mut v, &m["meta"]);
-                }
+            if !iptv_enriched {
+                enrich_iptv_request(&metadata_app, &mut v, &kind, &id).await;
             }
             let r = a
                 .providers
@@ -399,4 +389,34 @@ pub(crate) async fn start_streams(
     }
     });
     Ok(axum::Json(json!({"id":jid})))
+}
+
+/// Provider discovery needs the series premiere year and the requested
+/// episode's own title/date. Fetch the parent metadata once, before every
+/// source (including the remembered one) is attempted.
+async fn enrich_iptv_request(app: &App, value: &mut Value, kind: &str, id: &str) {
+    enrich_matching(value, &Value::Null);
+    resolve_external_ids(app, value).await;
+    if id.starts_with("simkl:") || kind == "live" {
+        return;
+    }
+    let episode = kind == "series" && season_episode(value).is_some();
+    if !episode
+        && !blank_name(value)
+        && !value["year"].is_null()
+        && !value["imdb_id"].is_null()
+        && !value["tmdb_id"].is_null()
+    {
+        return;
+    }
+    let base = enrichment_id(value, kind, id);
+    if let Ok(Ok(meta)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        app.addons.meta(kind, &base),
+    )
+    .await
+    {
+        enrich_matching(value, &meta["meta"]);
+        enrich_episode_context(value, &meta["meta"]);
+    }
 }

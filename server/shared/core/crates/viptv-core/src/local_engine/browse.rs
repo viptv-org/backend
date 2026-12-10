@@ -39,7 +39,7 @@ impl LocalEngine {
             .into_iter()
             .filter(|c| {
                 c.enabled
-                    && c.plugin_id == profile.browsing_plugin
+                    && c.plugin_id == profile.browsing_plugin()
                     && profile
                         .assignments
                         .iter()
@@ -48,60 +48,145 @@ impl LocalEngine {
             .collect())
     }
 }
+fn valid_catalog_type(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+fn catalog_browsable(catalog: &serde_json::Value) -> bool {
+    stremio::catalog_extras(catalog)
+        .iter()
+        .filter(|extra| extra.required && extra.name != "skip")
+        .all(|extra| {
+            extra.options_limit != Some(0)
+                && if extra.name == "search" {
+                    extra.default.is_some()
+                } else {
+                    extra.default.is_some() || !extra.options.is_empty()
+                }
+        })
+}
+
+fn type_label(kind: &str) -> String {
+    match kind {
+        "movie" => "Movies".into(),
+        "series" => "TV Shows".into(),
+        "tv" => "TV".into(),
+        other => {
+            let label = other
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if label.is_empty() {
+                other.to_owned()
+            } else {
+                label
+            }
+        }
+    }
+}
+
 #[uniffi::export]
 impl LocalEngine {
     pub fn discovery_controls(&self, profile: String, kind: String) -> Result<String, CoreError> {
-        if !matches!(kind.as_str(), "movie" | "series") {
+        if !kind.is_empty() && !valid_catalog_type(&kind) {
             return Err(CoreError::InvalidInput);
         }
         let profile: ProfileConfiguration =
             serde_json::from_str(&self.profile(profile)?).map_err(|_| CoreError::Bridge)?;
         let discovery = self.browse_connections(&profile, Capability::Discovery)?;
         let search = self.browse_connections(&profile, Capability::Search)?;
-        let mut catalogs = Vec::new();
-        for connection in discovery.iter().take(8) {
-            let stored = match self.addon(&connection.id) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
+        let addons: Vec<_> = discovery
+            .iter()
+            .take(8)
+            .filter_map(|connection| self.addon(&connection.id).ok().map(|stored| (connection, stored)))
+            .collect();
+        let mut kinds = Vec::new();
+        let mut browsable = Vec::new();
+        for (connection, stored) in &addons {
             for catalog in stored.manifest["catalogs"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|c| c["type"] == kind)
-                .take(64)
+                .take(256)
             {
                 let Some(id) = catalog["id"]
                     .as_str()
-                    .filter(|v| !v.is_empty() && v.len() <= 128)
+                    .filter(|v| !v.is_empty() && v.len() <= 256)
                 else {
                     continue;
                 };
-                let controls = stremio::catalog_controls(catalog);
-                catalogs.push(json!({"id":id,"name":catalog["name"].as_str().unwrap_or(&connection.name),"type":kind,"connection_id":connection.id,"addon_id":null,"connection_name":connection.name,"supports_search":controls.iter().any(|c|c.id=="search"),"supports_skip":stremio::catalog_pageable(catalog),"controls":controls}));
+                let Some(catalog_type) = catalog["type"]
+                    .as_str()
+                    .filter(|v| valid_catalog_type(v))
+                else {
+                    continue;
+                };
+                if !catalog_browsable(catalog) {
+                    continue;
+                }
+                if !kinds.iter().any(|existing| existing == catalog_type) {
+                    kinds.push(catalog_type.to_owned());
+                }
+                browsable.push((*connection, id, catalog_type, catalog));
             }
         }
-        let controls = vec![QueryControl {
-            id: "type".into(),
-            label: "Type".into(),
-            kind: ControlKind::SingleChoice,
-            required: false,
-            choices: vec![
-                Choice {
-                    value: "movie".into(),
-                    label: "Movies".into(),
-                },
-                Choice {
-                    value: "series".into(),
-                    label: "TV Shows".into(),
-                },
-            ],
-            minimum: None,
-            maximum: None,
-            maximum_selections: None,
-        }];
+        let selected_kind = if kind.is_empty() {
+            kinds.first().cloned()
+        } else {
+            Some(kind)
+        };
+        let mut catalogs = Vec::new();
+        if let Some(selected) = selected_kind.as_deref() {
+            for (connection, id, catalog_type, catalog) in browsable {
+                if catalog_type != selected {
+                    continue;
+                }
+                if catalogs.len() >= 100 {
+                    break;
+                }
+                let raw_controls = stremio::catalog_controls(catalog);
+                let supports_search = raw_controls.iter().any(|c| c.id == "search");
+                let controls: Vec<_> = raw_controls
+                    .into_iter()
+                    .filter(|c| c.id != "search")
+                    .collect();
+                catalogs.push(json!({"id":id,"name":catalog["name"].as_str().unwrap_or(&connection.name),"type":catalog_type,"connection_id":connection.id,"addon_id":null,"connection_name":connection.name,"supports_search":supports_search,"supports_skip":stremio::catalog_pageable(catalog),"controls":controls}));
+            }
+        }
+        let controls = if kinds.is_empty() {
+            Vec::new()
+        } else {
+            vec![QueryControl {
+                id: "type".into(),
+                label: "Type".into(),
+                kind: ControlKind::SingleChoice,
+                required: false,
+                choices: kinds
+                    .iter()
+                    .map(|k| Choice {
+                        value: k.clone(),
+                        label: type_label(k),
+                    })
+                    .collect(),
+                minimum: None,
+                maximum: None,
+                maximum_selections: None,
+            }]
+        };
         let state = |enabled: bool| json!({"availability":if enabled{"Available"}else{"NeedsConfiguration"},"message":if enabled{None}else{Some("Enable this capability for the selected profile")}});
-        serde_json::to_string(&json!({"provider_id":profile.browsing_plugin,"media_types":["movie","series"],"controls":controls,"catalogs":catalogs,"discovery":state(!discovery.is_empty()),"search":state(!search.is_empty()),"filters":state(!catalogs.is_empty()),"calendar":{"availability":"Unsupported","message":"Calendar is not available for Stremio addons"}})).map_err(|_|CoreError::Bridge)
+        serde_json::to_string(&json!({"provider_id":profile.browsing_plugin(),"media_types":kinds,"controls":controls,"catalogs":catalogs,"discovery":state(!discovery.is_empty()),"search":state(!search.is_empty()),"filters":state(!catalogs.is_empty()),"calendar":{"availability":"Unsupported","message":"Calendar is not available for Stremio addons"}})).map_err(|_|CoreError::Bridge)
     }
     pub fn project_discover(
         &self,
@@ -207,7 +292,7 @@ impl LocalEngine {
         }
         let query: Query =
             serde_json::from_str(&query_json).map_err(|_| CoreError::InvalidInput)?;
-        if !matches!(query.kind.as_str(), "movie" | "series")
+        if !valid_catalog_type(&query.kind)
             || query.skip > 10_000
             || query
                 .search
@@ -462,6 +547,295 @@ mod tests {
                 .plan_discover("default".into(), query.to_string())
                 .is_err()
         );
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn aiometadata_manifest_exposes_dynamic_types_filters_unbrowsable_and_plans_anime() {
+        let dir = std::env::temp_dir().join(format!("viptv-aiom-browse-{}", uuid::Uuid::new_v4()));
+        let engine = LocalEngine::new(
+            dir.join("local.sqlite").to_string_lossy().into(),
+            Arc::new(Secrets::default()),
+        )
+        .unwrap();
+        let mut catalogs = Vec::new();
+        for i in 0..35 {
+            catalogs.push(json!({
+                "id": format!("movie.cat.{i}"),
+                "name": format!("Movie {i}"),
+                "type": "movie",
+                "extra": [{"name": "skip"}]
+            }));
+        }
+        for i in 0..30 {
+            catalogs.push(json!({
+                "id": format!("series.cat.{i}"),
+                "name": format!("Series {i}"),
+                "type": "series",
+                "extra": [{"name": "skip"}]
+            }));
+        }
+        catalogs.push(json!({
+            "id": "anime.popular",
+            "name": "Popular Anime",
+            "type": "anime",
+            "extra": [{"name": "skip"}, {"name": "search"}]
+        }));
+        catalogs.push(json!({
+            "id": "anime.genres",
+            "name": "Anime by Genre",
+            "type": "anime",
+            "extra": [
+                {"name": "genre", "isRequired": true, "options": ["Action", "Slice of Life"]},
+                {"name": "skip"}
+            ]
+        }));
+        catalogs.push(json!({
+            "id": "anime.seasonal",
+            "name": "Seasonal Anime",
+            "type": "anime",
+            "extra": [
+                {"name": "genre", "isRequired": true, "default": "Current"},
+                {"name": "skip"}
+            ]
+        }));
+        catalogs.push(json!({
+            "id": "calendar-videos",
+            "name": "Calendar",
+            "type": "series",
+            "extra": [{"name": "calendarVideosIds", "isRequired": true, "optionsLimit": 0, "options": ["x"]}]
+        }));
+        catalogs.push(json!({
+            "id": "calendar-type",
+            "name": "Calendar Only",
+            "type": "calendar-videos",
+            "extra": [{"name": "calendarVideosIds", "isRequired": true}]
+        }));
+        catalogs.push(json!({
+            "id": "aiom.similar",
+            "name": "Similar",
+            "type": "aiom.similar",
+            "extra": [{"name": "similar", "isRequired": true}]
+        }));
+        catalogs.push(json!({
+            "id": "search.anime.series",
+            "name": "Search Anime Series",
+            "type": "anime.series",
+            "extra": [{"name": "search", "isRequired": true}]
+        }));
+        catalogs.push(json!({
+            "id": "search.anime.movie",
+            "name": "Search Anime Movies",
+            "type": "anime.movie",
+            "extra": [{"name": "search", "isRequired": true}]
+        }));
+        catalogs.push(json!({
+            "id": "search.collection",
+            "name": "Search Collections",
+            "type": "collection",
+            "extra": [{"name": "search", "isRequired": true}]
+        }));
+        for i in 0..8 {
+            catalogs.push(json!({
+                "id": format!("search.tail.{i}"),
+                "name": format!("Tail Search {i}"),
+                "type": "movie",
+                "extra": [{"name": "search", "isRequired": true}]
+            }));
+        }
+        assert!(catalogs.len() >= 78);
+        let manifest = json!({
+            "id": "aiometadata",
+            "name": "AIOMetadata",
+            "version": "1.0.0",
+            "resources": ["catalog", "meta"],
+            "catalogs": catalogs
+        });
+        let connection: Value = serde_json::from_str(
+            &engine
+                .install_addon(
+                    "default".into(),
+                    "https://aiom.example/manifest.json".into(),
+                    manifest.to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let capabilities = connection["capabilities"].as_array().unwrap();
+        assert!(capabilities.iter().any(|c| c == "Search"));
+
+        let anime_controls: Value = serde_json::from_str(
+            &engine
+                .discovery_controls("default".into(), "anime".into())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(anime_controls["media_types"], json!(["movie", "series", "anime"]));
+        assert_eq!(anime_controls["search"]["availability"], "Available");
+        assert_eq!(
+            anime_controls["controls"][0]["choices"],
+            json!([
+                {"value": "movie", "label": "Movies"},
+                {"value": "series", "label": "TV Shows"},
+                {"value": "anime", "label": "Anime"}
+            ])
+        );
+        let anime_catalogs = anime_controls["catalogs"].as_array().unwrap();
+        let anime_ids: Vec<&str> = anime_catalogs
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(anime_ids, vec!["anime.popular", "anime.genres", "anime.seasonal"]);
+        assert_eq!(anime_catalogs[0]["supports_search"], true);
+        assert!(
+            anime_catalogs[0]["controls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["id"] != "search")
+        );
+
+        let default_controls: Value = serde_json::from_str(
+            &engine
+                .discovery_controls("default".into(), String::new())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_controls["media_types"], json!(["movie", "series", "anime"]));
+        let default_catalogs = default_controls["catalogs"].as_array().unwrap();
+        assert_eq!(default_catalogs.len(), 35);
+        assert!(default_catalogs.iter().all(|c| c["type"] == "movie"));
+        assert!(
+            default_catalogs
+                .iter()
+                .all(|c| !c["id"].as_str().unwrap().starts_with("search.tail."))
+        );
+
+        let series_controls: Value = serde_json::from_str(
+            &engine
+                .discovery_controls("default".into(), "series".into())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            series_controls["catalogs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["id"] != "calendar-videos")
+        );
+
+        let plan: Value = serde_json::from_str(
+            &engine
+                .plan_discover(
+                    "default".into(),
+                    json!({
+                        "type": "anime",
+                        "catalog": "anime.genres",
+                        "connection_id": connection["id"],
+                        "genre": "Action"
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan["requests"].as_array().unwrap().len(), 1);
+        let url = plan["requests"][0]["url"].as_str().unwrap();
+        assert!(url.contains("/catalog/anime/anime.genres/"));
+        assert!(url.contains("genre=Action"));
+
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn anime_only_addon_advertises_anime_even_when_probed_for_movie() {
+        let dir = std::env::temp_dir().join(format!("viptv-anime-only-{}", uuid::Uuid::new_v4()));
+        let engine = LocalEngine::new(
+            dir.join("local.sqlite").to_string_lossy().into(),
+            Arc::new(Secrets::default()),
+        )
+        .unwrap();
+        let manifest = json!({
+            "id": "anime-only",
+            "name": "Anime Addon",
+            "version": "1.0.0",
+            "resources": ["catalog"],
+            "catalogs": [{
+                "id": "anime.top",
+                "name": "Top Anime",
+                "type": "anime",
+                "extra": [{"name": "skip"}]
+            }]
+        });
+        engine
+            .install_addon(
+                "default".into(),
+                "https://anime.example/manifest.json".into(),
+                manifest.to_string(),
+            )
+            .unwrap();
+
+        let probed: Value = serde_json::from_str(
+            &engine
+                .discovery_controls("default".into(), "movie".into())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(probed["media_types"], json!(["anime"]));
+        assert_eq!(probed["catalogs"], json!([]));
+        assert_eq!(
+            probed["controls"][0]["choices"],
+            json!([{"value": "anime", "label": "Anime"}])
+        );
+
+        let empty_kind: Value = serde_json::from_str(
+            &engine
+                .discovery_controls("default".into(), String::new())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty_kind["media_types"], json!(["anime"]));
+        assert_eq!(empty_kind["catalogs"].as_array().unwrap().len(), 1);
+        assert_eq!(empty_kind["catalogs"][0]["id"], "anime.top");
+
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_catalog_type_returns_invalid_input_and_type_labels_format_cleanly() {
+        let dir = std::env::temp_dir().join(format!("viptv-invalid-type-{}", uuid::Uuid::new_v4()));
+        let engine = LocalEngine::new(
+            dir.join("local.sqlite").to_string_lossy().into(),
+            Arc::new(Secrets::default()),
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.discovery_controls("default".into(), "bad/type".into()),
+            Err(CoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            engine.plan_discover("default".into(), json!({"type": "bad/type"}).to_string()),
+            Err(CoreError::InvalidInput)
+        ));
+        let empty: Value = serde_json::from_str(
+            &engine
+                .discovery_controls("default".into(), String::new())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty["media_types"], json!([]));
+        assert_eq!(empty["controls"], json!([]));
+        assert_eq!(empty["catalogs"], json!([]));
+        assert_eq!(type_label("movie"), "Movies");
+        assert_eq!(type_label("series"), "TV Shows");
+        assert_eq!(type_label("tv"), "TV");
+        assert_eq!(type_label("anime"), "Anime");
+        assert_eq!(type_label("anime.series"), "Anime Series");
+
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }

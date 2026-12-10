@@ -123,7 +123,6 @@ const RETIRED_TABLES: &[&str] = &[
     "candidate_health",
     "health_accounts",
     "health_settings",
-    "live_category_rules",
     "live_policy_settings",
     "provider_pools",
     "account_observations",

@@ -23,11 +23,25 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             ALTER TABLE provider_live ADD COLUMN number INTEGER;",
         )?;
     }
+    if !columns.iter().any(|name| name == "is_adult") {
+        tx.execute_batch(
+            "ALTER TABLE provider_live ADD COLUMN is_adult INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     tx.execute_batch("CREATE INDEX IF NOT EXISTS provider_live_page_v2 ON provider_live(provider_id,ordinal,id);
         CREATE INDEX IF NOT EXISTS provider_live_category_page_v2 ON provider_live(provider_id,category_id,ordinal,id);
         CREATE TABLE IF NOT EXISTS provider_live_generations(provider_id INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,generation INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS provider_live_categories_v2(provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,id TEXT NOT NULL,name TEXT NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(provider_id,id));
+        CREATE TABLE IF NOT EXISTS provider_live_categories_v2(provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,id TEXT NOT NULL,name TEXT NOT NULL,ordinal INTEGER NOT NULL,is_adult INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(provider_id,id));
         CREATE INDEX IF NOT EXISTS provider_live_categories_page_v2 ON provider_live_categories_v2(provider_id,ordinal,id);")?;
+    let cat_columns = tx
+        .prepare("PRAGMA table_info(provider_live_categories_v2)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !cat_columns.iter().any(|name| name == "is_adult") {
+        tx.execute_batch(
+            "ALTER TABLE provider_live_categories_v2 ADD COLUMN is_adult INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     tx.execute_batch("INSERT INTO provider_live_categories_v2(provider_id,id,name,ordinal)
         SELECT provider_id,category_id,COALESCE(category,category_id),MIN(ordinal) FROM provider_live
         WHERE category_id IS NOT NULL AND provider_id NOT IN (SELECT provider_id FROM provider_live_generations)
@@ -45,17 +59,61 @@ pub(super) fn replace_categories(
         "DELETE FROM provider_live_categories_v2 WHERE provider_id=?1",
         [provider],
     )?;
-    let mut insert = db.prepare("INSERT INTO provider_live_categories_v2(provider_id,id,name,ordinal) VALUES(?1,?2,?3,?4) ON CONFLICT(provider_id,id) DO NOTHING")?;
+    let mut insert = db.prepare("INSERT INTO provider_live_categories_v2(provider_id,id,name,ordinal,is_adult) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(provider_id,id) DO NOTHING")?;
     for (ordinal, value) in categories.iter().enumerate() {
         if let Some(id) = value.get("category_id").and_then(super::scalar) {
             let name = super::text(value, "category_name").unwrap_or_else(|| id.clone());
-            insert.execute(params![provider, id, name, ordinal as i64])?;
+            let is_adult = super::adult_filter::is_adult_flag(value)
+                || super::adult_filter::is_adult_category(&name);
+            insert.execute(params![provider, id, name, ordinal as i64, is_adult])?;
         }
     }
-    db.execute("INSERT INTO provider_live_categories_v2(provider_id,id,name,ordinal)
-        SELECT provider_id,category_id,COALESCE(category,category_id),?2+MIN(ordinal) FROM provider_live
-        WHERE provider_id=?1 AND category_id IS NOT NULL GROUP BY category_id
-        ON CONFLICT(provider_id,id) DO NOTHING", params![provider,categories.len() as i64])?;
+    let mut extra = db.prepare(
+        "SELECT category_id,COALESCE(category,category_id),MIN(ordinal),MIN(is_adult) FROM provider_live
+         WHERE provider_id=?1 AND category_id IS NOT NULL GROUP BY category_id",
+    )?;
+    let fallbacks = extra
+        .query_map([provider], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(extra);
+    let base = categories.len() as i64;
+    for (id, name, min_ordinal, all_adult) in fallbacks {
+        let is_adult = all_adult || super::adult_filter::is_adult_category(&name);
+        insert.execute(params![provider, id, name, base + min_ordinal, is_adult])?;
+    }
+    Ok(())
+}
+
+pub(super) fn replace_vod_categories(
+    db: &Connection,
+    provider: i64,
+    kind: &str,
+    categories: &[Value],
+) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM provider_vod_categories_v2 WHERE provider_id=?1 AND kind=?2",
+        params![provider, kind],
+    )?;
+    let mut insert = db.prepare(
+        "INSERT INTO provider_vod_categories_v2(provider_id,kind,id,name,is_adult,ordinal)
+         VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(provider_id,kind,id) DO NOTHING",
+    )?;
+    for (ordinal, value) in categories.iter().enumerate() {
+        let Some(id) = value.get("category_id").and_then(super::scalar) else {
+            continue;
+        };
+        let name = super::text(value, "category_name").unwrap_or_else(|| id.clone());
+        let is_adult = super::adult_filter::is_adult_flag(value)
+            || super::adult_filter::is_adult_category(&name);
+        insert.execute(params![provider, kind, id, name, is_adult, ordinal as i64])?;
+    }
     Ok(())
 }
 
@@ -75,6 +133,9 @@ pub(crate) enum Kind {
     Channels,
     Categories,
 }
+fn default_filter_adult() -> bool {
+    true
+}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -88,6 +149,8 @@ struct Cursor {
     id: String,
     #[serde(default)]
     direction: Direction,
+    #[serde(default = "default_filter_adult")]
+    filter_adult: bool,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct Page {
@@ -169,10 +232,18 @@ pub(crate) fn page(
         .optional()
         .map_err(storage)?
         .unwrap_or(0);
-    if previous
-        .as_ref()
-        .is_some_and(|c| c.catalog != catalog || c.generation != generation)
-    {
+    let filter_adult: bool = tx
+        .query_row(
+            "SELECT filter_adult FROM providers WHERE id=?1",
+            [catalog],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .unwrap_or(true);
+    if previous.as_ref().is_some_and(|c| {
+        c.catalog != catalog || c.generation != generation || c.filter_adult != filter_adult
+    }) {
         return Err("catalog_changed");
     }
     let ordinal = previous.as_ref().map_or(-1, |c| c.ordinal);
@@ -181,26 +252,26 @@ pub(crate) fn page(
         (Kind::Channels,None) => {
             "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id,COALESCE(l.number,l.ordinal+1) FROM provider_live l
             WHERE l.provider_id=?1 AND (l.ordinal,l.id)>(?2,?3) AND (?4 IS NULL OR l.category_id=?4)
-            AND (?5='' OR instr(lower(l.name),lower(?5))>0) AND ?7 IS NULL ORDER BY l.ordinal,l.id LIMIT ?6"
+            AND (?5='' OR instr(lower(l.name),lower(?5))>0) AND ?7 IS NULL AND (?8=0 OR l.is_adult=0) ORDER BY l.ordinal,l.id LIMIT ?6"
         }
         (Kind::Channels,Some("favorites")) => {
             "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id,COALESCE(l.number,l.ordinal+1)
             FROM favorites saved CROSS JOIN provider_live l ON l.id=saved.id
             WHERE saved.profile_id=?7 AND saved.type='live' AND l.provider_id=?1
             AND (l.ordinal,l.id)>(?2,?3) AND (?4 IS NULL OR l.category_id=?4)
-            AND (?5='' OR instr(lower(l.name),lower(?5))>0) ORDER BY l.ordinal,l.id LIMIT ?6"
+            AND (?5='' OR instr(lower(l.name),lower(?5))>0) AND (?8=0 OR l.is_adult=0) ORDER BY l.ordinal,l.id LIMIT ?6"
         }
         (Kind::Channels,Some("recent")) => {
             "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id,COALESCE(l.number,l.ordinal+1)
             FROM progress saved CROSS JOIN provider_live l ON l.id=saved.id
             WHERE saved.profile_id=?7 AND saved.type='live' AND l.provider_id=?1
             AND (l.ordinal,l.id)>(?2,?3) AND (?4 IS NULL OR l.category_id=?4)
-            AND (?5='' OR instr(lower(l.name),lower(?5))>0) ORDER BY l.ordinal,l.id LIMIT ?6"
+            AND (?5='' OR instr(lower(l.name),lower(?5))>0) AND (?8=0 OR l.is_adult=0) ORDER BY l.ordinal,l.id LIMIT ?6"
         }
         (Kind::Categories,None) => {
             "SELECT ordinal,id,name,NULL,id,name,NULL,NULL FROM provider_live_categories_v2
             WHERE provider_id=?1 AND (ordinal,id)>(?2,?3) AND ?4 IS NULL
-            AND (?5='' OR instr(lower(name),lower(?5))>0) AND ?7 IS NULL ORDER BY ordinal,id LIMIT ?6"
+            AND (?5='' OR instr(lower(name),lower(?5))>0) AND ?7 IS NULL AND (?8=0 OR is_adult=0) ORDER BY ordinal,id LIMIT ?6"
         }
         _=>return Err("invalid_catalog_query"),
     };
@@ -219,7 +290,7 @@ pub(crate) fn page(
         } else {
             sql.to_owned()
         };
-        let rows = tx.prepare(&sql).map_err(storage)?.query_map(params![catalog,ordinal,id,filter.category_id,filter.search,bound,filter.profile_id], |row| {
+        let rows = tx.prepare(&sql).map_err(storage)?.query_map(params![catalog,ordinal,id,filter.category_id,filter.search,bound,filter.profile_id,filter_adult], |row| {
         let item = match kind {
             Kind::Channels => json!({"id":row.get::<_,String>(1)?,"name":row.get::<_,String>(2)?,"logo":row.get::<_,Option<String>>(3)?,"category_id":row.get::<_,Option<String>>(4)?,"category":row.get::<_,Option<String>>(5)?,"epg_channel_id":row.get::<_,Option<String>>(6)?,"number":row.get::<_,u32>(7)?}),
             Kind::Categories => json!({"id":row.get::<_,String>(1)?,"name":row.get::<_,String>(2)?}),
@@ -252,6 +323,7 @@ pub(crate) fn page(
                 ordinal: row.0,
                 id: row.1.clone(),
                 direction,
+                filter_adult,
             },
             LIVE_CURSOR_BYTES,
         )

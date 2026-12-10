@@ -9,7 +9,7 @@ pub mod playback;
 pub mod query;
 pub mod registry;
 pub mod stremio;
-pub mod simkl;
+mod media_time;
 #[cfg(feature = "runtime")]
 pub mod store;
 

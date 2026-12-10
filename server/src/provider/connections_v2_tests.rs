@@ -34,7 +34,23 @@ async fn upstream() -> (String, tokio::task::JoinHandle<()>) {
                             .into_response(),
                         Some("large") => "x".repeat(300_000).into_response(),
                         _ => axum::Json(
-                            json!({"user_info":{"auth":1,"status":"Active","max_connections":"5"}}),
+                            json!({
+                                "user_info":{
+                                    "auth":1,
+                                    "status":"Active",
+                                    "max_connections":"5",
+                                    "exp_date":"1893456000",
+                                    "is_trial":0,
+                                    "active_cons":"2",
+                                    "created_at":"1700000000",
+                                    "allowed_output_formats":["m3u8","ts"]
+                                },
+                                "server_info":{
+                                    "url":"http://provider.example:8080",
+                                    "server_protocol":"http",
+                                    "timezone":"Europe/London"
+                                }
+                            }),
                         )
                         .into_response(),
                     }
@@ -494,5 +510,236 @@ async fn connection_validation_rechecks_revoked_account_before_persistence() {
             .unwrap(),
         0
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn account_info_is_parsed_persisted_and_refreshed_by_check() {
+    let app = app();
+    let (base, server) = upstream().await;
+    let (status, created) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        ROOT,
+        input(&base, "account-info-user", "private-password"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    assert_eq!(created["filter_adult"], true);
+    assert_eq!(created["max_connections"], 5);
+    let info = &created["account_info"];
+    assert_eq!(info["status"], "Active");
+    assert_eq!(info["exp_date"], 1893456000i64);
+    assert_eq!(info["is_trial"], false);
+    assert_eq!(info["active_cons"], 2);
+    assert_eq!(info["max_connections"], 5);
+    assert_eq!(info["created_at"], 1700000000i64);
+    assert_eq!(info["allowed_output_formats"], json!(["m3u8", "ts"]));
+    assert_eq!(info["server_host"], "http://provider.example:8080");
+    assert_eq!(info["server_protocol"], "http");
+    assert_eq!(info["server_timezone"], "Europe/London");
+    let checked_at = info["checked_at"].as_i64().unwrap();
+    assert!(checked_at > 0);
+    {
+        let db = app.db.lock().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM provider_account_info_v2 WHERE provider_id=?1",
+                [id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "Active"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT allowed_output_formats FROM provider_account_info_v2 WHERE provider_id=?1",
+                [id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            r#"["m3u8","ts"]"#
+        );
+    }
+    let (status, checked) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        &format!("{ROOT}/{id}/check"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["id"], id);
+    assert_eq!(checked["account_info"]["status"], "Active");
+    assert!(checked["account_info"]["checked_at"].as_i64().unwrap() >= checked_at);
+    assert!(checked.get("refresh").is_some());
+    let (_, listed) = request(&app, "member-token-1", "GET", ROOT, Value::Null).await;
+    assert_eq!(listed["items"][0]["filter_adult"], true);
+    assert_eq!(listed["items"][0]["max_connections"], 5);
+    assert_eq!(
+        listed["items"][0]["account_info"]["server_timezone"],
+        "Europe/London"
+    );
+    let (status, toggled) = request(
+        &app,
+        "member-token-1",
+        "PATCH",
+        &format!("{ROOT}/{id}"),
+        json!({"filter_adult":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{toggled}");
+    assert_eq!(toggled["filter_adult"], false);
+    assert_eq!(
+        app.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT filter_adult FROM providers WHERE id=?1", [id], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap(),
+        false
+    );
+    server.abort();
+}
+
+fn stored_configuration(revision: i64) -> String {
+    json!({
+        "scope":{"connection_id":"server","account_id":"1","profile_id":"1","revision":revision},
+        "mode":"Server",
+        "name":"Profile",
+        "avatar_id":null,
+        "browsing_plugin":"stremio",
+        "assignments":[]
+    })
+    .to_string()
+}
+
+fn seed_live(app: &App, provider: i64, connection: i64, name: &str) {
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO provider_live(id,provider_id,stream_id,name,category_id,category,ordinal,is_adult)
+                VALUES('iptv:{provider}:{connection}',{provider},'{connection}','{name}','news','News',0,0);
+             INSERT INTO provider_live_generations(provider_id,generation) VALUES({provider},1)
+                ON CONFLICT(provider_id) DO UPDATE SET generation=1;
+             INSERT INTO provider_live_categories_v2(provider_id,id,name,ordinal,is_adult)
+                VALUES({provider},'news','News',0,0) ON CONFLICT(provider_id,id) DO NOTHING;"
+        ))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn live_assignments_and_default_provider_survive_existing_profiles() {
+    let app = app();
+    let (base, server) = upstream().await;
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_profile_configuration VALUES(1,1,4,?1)",
+            [stored_configuration(4)],
+        )
+        .unwrap();
+    let (status, first) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        ROOT,
+        input(&base, "first-live-user", "private-password"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_id = first["id"].as_i64().unwrap();
+    let first_connection = format!("iptv:{first_id}");
+    {
+        let db = app.db.lock().unwrap();
+        let (revision, value): (i64, String) = db
+            .query_row(
+                "SELECT revision,value FROM engine_profile_configuration WHERE profile_id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(revision, 5);
+        assert!(value.contains(&first_connection));
+    }
+    seed_live(&app, first_id, 1, "First channel");
+    let (status, page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/live/channels",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["channels"][0]["card"]["title"], "First channel");
+
+    let (status, second) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        ROOT,
+        input(&base, "second-live-user", "private-password"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second_id = second["id"].as_i64().unwrap();
+    seed_live(&app, second_id, 2, "Second channel");
+    provider::v2::set_live_default(&app.db.lock().unwrap(), 1, second_id).unwrap();
+    let (status, page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/live/channels",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["channels"][0]["connection_id"], format!("iptv:{second_id}"));
+    assert_eq!(page["channels"][0]["card"]["title"], "Second channel");
+
+    let (status, _) = request(
+        &app,
+        "member-token-1",
+        "DELETE",
+        &format!("{ROOT}/{first_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let db = app.db.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM providers WHERE id=?1", [first_id], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+        let value: String = db
+            .query_row(
+                "SELECT value FROM engine_profile_configuration WHERE profile_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!value.contains(&first_connection));
+    }
+    let (status, page) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/live/channels",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "live TV must not brick: {page}");
+    assert_eq!(page["channels"][0]["card"]["title"], "Second channel");
     server.abort();
 }

@@ -19,6 +19,8 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(provider_id,epg_id,start),
             FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
         );
+        CREATE INDEX IF NOT EXISTS idx_provider_schedule_v1_epg_lower
+            ON provider_schedule_v1(lower(epg_id), provider_id, start, stop);
         CREATE TABLE IF NOT EXISTS provider_schedule_fetch_v1 (
             provider_id INTEGER PRIMARY KEY, checked_at INTEGER NOT NULL, fetched_at INTEGER,
             etag TEXT, last_modified TEXT, failure TEXT,

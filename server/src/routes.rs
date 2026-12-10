@@ -170,7 +170,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .route("/discover", get(engine_v3::discover))
         .route("/search", get(engine_v3::search::get))
         .route("/search/stream", get(engine_v3::search::get_stream))
-        .route("/calendar", get(simkl::calendar::get))
+        .route("/calendar", get(engine_v3::calendar::get))
         .route("/discovery-controls", get(engine_v3::discovery_controls))
         .route("/meta/:kind/:id", get(engine_v3::detail))
         .route(
@@ -186,11 +186,6 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             get(simkl::status).delete(simkl::disconnect),
         )
         .route("/profiles/:id/simkl/authorize", post(simkl::authorize))
-        .route("/profiles/:id/simkl/search", get(simkl::search))
-        .route(
-            "/profiles/:id/simkl/meta/:category/:title",
-            get(simkl::detail),
-        )
         .route("/profiles/:id/simkl/watched", post(simkl::watched))
         .route("/profiles/:id/playback-events", post(simkl::playback))
         .route(
@@ -241,6 +236,10 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .route(
             "/iptv/connections/:id/credentials",
             axum::routing::put(provider::connections_v2::renew),
+        )
+        .route(
+            "/iptv/connections/:id/check",
+            post(provider::connections_v2::check),
         )
         .route(
             "/iptv/connections/:id/refresh",
@@ -357,8 +356,53 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             get(provider::v2_http::live_channels),
         )
         .route(
+            "/iptv/live/settings",
+            get(engine_v3::live::organize_http::get_settings)
+                .put(engine_v3::live::organize_http::put_settings),
+        )
+        .route(
             "/iptv/live/categories",
-            get(provider::v2_http::live_categories),
+            get(engine_v3::live::organize_http::get_categories)
+                .put(engine_v3::live::organize_http::put_categories),
+        )
+        .route(
+            "/iptv/live/lineups",
+            get(engine_v3::live::organize_http::get_lineups),
+        )
+        .route(
+            "/iptv/live/lineups/preview",
+            post(engine_v3::live::organize_http::preview_lineup),
+        )
+        .route(
+            "/iptv/live/lineups/apply",
+            post(engine_v3::live::organize_http::apply_lineup),
+        )
+        .route(
+            "/iptv/live/custom-categories",
+            post(engine_v3::live::organize_http::create_custom_category),
+        )
+        .route(
+            "/iptv/live/custom-categories/:id",
+            axum::routing::patch(engine_v3::live::organize_http::patch_custom_category)
+                .delete(engine_v3::live::organize_http::delete_custom_category),
+        )
+        .route(
+            "/iptv/live/custom-categories/:id/channels",
+            axum::routing::put(engine_v3::live::organize_http::put_custom_category_channels),
+        )
+        .route(
+            "/iptv/live/health-check",
+            get(engine_v3::live::organize_http::get_health_check)
+                .post(engine_v3::live::organize_http::post_health_check)
+                .delete(engine_v3::live::organize_http::delete_health_check),
+        )
+        .route(
+            "/iptv/live/epg-heal",
+            post(engine_v3::live::organize_http::post_epg_heal),
+        )
+        .route(
+            "/iptv/live/epg-pin",
+            axum::routing::put(engine_v3::live::organize_http::put_epg_pin),
         )
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "API route not found".into()) })
         .route_layer(middleware::from_fn_with_state(

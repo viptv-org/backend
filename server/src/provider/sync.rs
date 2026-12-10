@@ -12,6 +12,52 @@ impl SyncGuard {
     }
 }
 
+fn category_map(categories: &[Value]) -> HashMap<String, (String, bool)> {
+    categories
+        .iter()
+        .filter_map(|value| {
+            let id = scalar(value.get("category_id")?)?;
+            let name = text(value, "category_name").unwrap_or_else(|| id.clone());
+            let adult = super::adult_filter::is_adult_flag(value)
+                || super::adult_filter::is_adult_category(&name);
+            Some((id, (name, adult)))
+        })
+        .collect()
+}
+
+fn category_for(
+    categories: &HashMap<String, (String, bool)>,
+    id: Option<&str>,
+    fallback_name: Option<&str>,
+) -> (Option<String>, bool) {
+    let name = id
+        .and_then(|id| categories.get(id))
+        .map(|(name, _)| name.clone())
+        .or_else(|| fallback_name.map(str::to_owned))
+        .or_else(|| id.map(str::to_owned));
+    let adult = id
+        .and_then(|id| categories.get(id))
+        .is_some_and(|(_, adult)| *adult)
+        || fallback_name.is_some_and(super::adult_filter::is_adult_category);
+    (name, adult)
+}
+
+fn category_adult(
+    categories: &HashMap<String, (String, bool)>,
+    id: Option<&str>,
+    fallback_name: Option<&str>,
+) -> bool {
+    category_for(categories, id, fallback_name).1
+}
+
+fn candidate_from_entry(provider_id: i64, kind: &str, value: &Value) -> Option<Candidate> {
+    let mut candidate = candidate_from_json(provider_id, kind, value)?;
+    if candidate.year.is_none() {
+        candidate.year = value.get("releasedate").and_then(valid_year);
+    }
+    Some(candidate)
+}
+
 impl ProviderService {
     #[cfg(test)]
     pub async fn sync(&self, id: i64) -> Result<Value, String> {
@@ -44,21 +90,51 @@ impl ProviderService {
                 username: provider.username.clone(),
                 password: provider.password.clone(),
             };
-            connections_v2::login(self, &credentials)
+            let info = connections_v2::login(self, &credentials)
                 .await
                 .map_err(|error| match error {
                     crate::account_api::Error::Code(code) => code.to_owned(),
                     crate::account_api::Error::Auth(_) => "provider_refresh_cancelled".to_owned(),
                 })?;
+            self.blocking(move |s| {
+                let db = s.lock()?;
+                let current: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM providers WHERE id=?1 AND enabled=1)",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                if current {
+                    connections_v2::persist_account_info(&db, id, &info)
+                        .map_err(|error| match error {
+                            crate::account_api::Error::Code(code) => code.to_owned(),
+                            crate::account_api::Error::Auth(_) => {
+                                "provider_refresh_cancelled".to_owned()
+                            }
+                        })?;
+                }
+                Ok(())
+            })
+            .await?;
         }
         let scopes = self.blocking(move |s| s.scopes(id)).await?;
         let actions = [
             "get_live_categories",
             "get_live_streams",
+            "get_vod_categories",
             "get_vod_streams",
+            "get_series_categories",
             "get_series",
         ];
-        let enabled = [scopes[0], scopes[0], scopes[1], scopes[2]];
+        let enabled = [
+            scopes[0],
+            scopes[0],
+            scopes[1],
+            scopes[1],
+            scopes[2],
+            scopes[2],
+        ];
         let automated = guard.is_some();
         let fetch = |i: usize| {
             let provider = &provider;
@@ -77,6 +153,11 @@ impl ProviderService {
                 let value = self
                     .api_bounded(provider, actions[i], &[], MAX_RESPONSE)
                     .await?;
+                if matches!(actions[i], "get_vod_categories" | "get_series_categories")
+                    && !value.is_array()
+                {
+                    return Ok(Value::Array(Vec::new()));
+                }
                 array(&value)?;
                 Ok::<_, String>(value)
             }
@@ -87,10 +168,19 @@ impl ProviderService {
                 fetch(1).await?,
                 fetch(2).await?,
                 fetch(3).await?,
+                fetch(4).await?,
+                fetch(5).await?,
             ]
         } else {
-            let (a, b, c, d) = tokio::try_join!(fetch(0), fetch(1), fetch(2), fetch(3))?;
-            [a, b, c, d]
+            let (a, b, c, d, e, f) = tokio::try_join!(
+                fetch(0),
+                fetch(1),
+                fetch(2),
+                fetch(3),
+                fetch(4),
+                fetch(5)
+            )?;
+            [a, b, c, d, e, f]
         };
         let snapshot = provider.clone();
         let counts = self
@@ -106,39 +196,56 @@ impl ProviderService {
     fn store_index_guarded(
         &self,
         id: i64,
-        index: [Value; 4],
+        index: [Value; 6],
         expected: Option<&Provider>,
         guard: Option<&SyncGuard>,
     ) -> Result<Value, String> {
-        let [categories, live, movies, series] = index;
+        let [live_categories, live, vod_categories, movies, series_categories, series] = index;
         let fetched = [!live.is_null(), !movies.is_null(), !series.is_null()];
         let empty = json!([]);
-        let categories = array(if categories.is_null() {
+        let live_categories = array(if live_categories.is_null() {
             &empty
         } else {
-            &categories
+            &live_categories
         })?;
         let live = array(if live.is_null() { &empty } else { &live })?;
+        let vod_categories = array(if vod_categories.is_null() {
+            &empty
+        } else {
+            &vod_categories
+        })?;
         let movies = array(if movies.is_null() { &empty } else { &movies })?;
+        let series_categories = array(if series_categories.is_null() {
+            &empty
+        } else {
+            &series_categories
+        })?;
         let series = array(if series.is_null() { &empty } else { &series })?;
-        let category_names: HashMap<String, String> = categories
-            .iter()
-            .filter_map(|v| Some((scalar(v.get("category_id")?)?, text(v, "category_name")?)))
-            .collect();
+        let live_category_map = category_map(live_categories);
+        let movie_category_map = category_map(vod_categories);
+        let series_category_map = category_map(series_categories);
         let mut candidates = Vec::new();
-        for (items, kind) in [(movies, "movie"), (series, "series")] {
+        for (items, kind, categories) in [
+            (movies, "movie", &movie_category_map),
+            (series, "series", &series_category_map),
+        ] {
             for value in items {
-                if let Some(candidate) = candidate_from_json(id, kind, value) {
-                    candidates.push(candidate);
-                }
+                let Some(candidate) = candidate_from_entry(id, kind, value) else {
+                    continue;
+                };
+                let category_id = value.get("category_id").and_then(scalar);
+                let category_adult = category_adult(
+                    categories,
+                    category_id.as_deref(),
+                    value.get("category").and_then(Value::as_str),
+                );
+                let is_adult = super::adult_filter::is_adult_vod_item(
+                    &candidate.name,
+                    category_adult,
+                    super::adult_filter::is_adult_flag(value),
+                );
+                candidates.push((candidate, category_id, is_adult));
             }
-        }
-        if candidates.len() != movies.len() + series.len()
-            || live
-                .iter()
-                .any(|v| stream_id(v, "stream_id").is_none() || text(v, "name").is_none())
-        {
-            return Err("Provider index contains invalid entries".into());
         }
         let mut db = self.lock()?;
         if let Some(expected) = expected {
@@ -171,10 +278,11 @@ impl ProviderService {
             fetched[2] && scopes[2],
         ];
         tx.execute("DELETE FROM provider_cache WHERE provider_id=?1 AND ((?2 AND cache_key LIKE 'get_short_epg:%') OR (?3 AND cache_key LIKE 'get_vod_info:%') OR (?4 AND cache_key LIKE 'get_series_info:%'))", params![id,active[0],active[1],active[2]]).map_err(db_error)?;
+        let mut live_count = 0;
         if active[0] {
             tx.execute("DELETE FROM provider_live WHERE provider_id=?1", [id])
                 .map_err(db_error)?;
-            let mut stmt = tx.prepare("INSERT INTO provider_live(id,provider_id,stream_id,name,logo,category,category_id,epg_channel_id,ordinal,provider_number,number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)").map_err(db_error)?;
+            let mut stmt = tx.prepare("INSERT INTO provider_live(id,provider_id,stream_id,name,logo,category,category_id,epg_channel_id,ordinal,provider_number,number,is_adult) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO NOTHING").map_err(db_error)?;
             let provider_numbers: Vec<_> = live
                 .iter()
                 .map(|value| {
@@ -184,40 +292,61 @@ impl ProviderService {
                 })
                 .collect();
             let numbers = viptv_engine::live::channel_numbers(provider_numbers.iter().copied());
-            for (ordinal, value) in live.iter().enumerate() {
-                let stream = stream_id(value, "stream_id").ok_or("Invalid live stream ID")?;
+            let mut ordinal = 0i64;
+            let mut seen_live = HashSet::new();
+            for (index, value) in live.iter().enumerate() {
+                let (Some(stream), Some(name)) =
+                    (stream_id(value, "stream_id"), text(value, "name"))
+                else {
+                    continue;
+                };
+                if !seen_live.insert(stream.clone()) {
+                    continue;
+                }
                 let category_id = value.get("category_id").and_then(scalar);
-                let category = category_id
-                    .as_ref()
-                    .and_then(|c| category_names.get(c))
-                    .cloned()
-                    .or_else(|| category_id.clone());
+                let (category, category_adult) = category_for(
+                    &live_category_map,
+                    category_id.as_deref(),
+                    value.get("category").and_then(Value::as_str),
+                );
+                let is_adult = super::adult_filter::is_adult_live_channel(
+                    &name,
+                    category_adult,
+                    super::adult_filter::is_adult_flag(value),
+                );
                 stmt.execute(params![
                     format!("iptv:{id}:{stream}"),
                     id,
                     stream,
-                    text(value, "name"),
+                    name,
                     text(value, "stream_icon"),
                     category,
                     category_id,
                     text(value, "epg_channel_id"),
-                    ordinal as i64,
-                    provider_numbers[ordinal],
-                    numbers[ordinal]
+                    ordinal,
+                    provider_numbers[index],
+                    numbers[index],
+                    is_adult
                 ])
                 .map_err(db_error)?;
+                ordinal += 1;
+                live_count += 1;
             }
-            catalog_v2::replace_categories(&tx, id, categories).map_err(db_error)?;
+            catalog_v2::replace_categories(&tx, id, live_categories).map_err(db_error)?;
             tx.execute("INSERT INTO provider_live_generations(provider_id,generation) VALUES(?1,1) ON CONFLICT(provider_id) DO UPDATE SET generation=generation+1", [id]).map_err(db_error)?;
         }
+        catalog_v2::replace_vod_categories(&tx, id, "movie", vod_categories).map_err(db_error)?;
+        catalog_v2::replace_vod_categories(&tx, id, "series", series_categories).map_err(db_error)?;
         let mut current = HashSet::new();
+        let mut vod_count = 0;
+        let mut series_count = 0;
         {
-            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster,category_id,is_adult,alternates)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,normalized=excluded.normalized,
                 year=excluded.year,imdb_id=excluded.imdb_id,tmdb_id=excluded.tmdb_id,
-                extension=excluded.extension,poster=excluded.poster").map_err(db_error)?;
-            for c in &candidates {
+                extension=excluded.extension,poster=excluded.poster,category_id=excluded.category_id,is_adult=excluded.is_adult,alternates=excluded.alternates").map_err(db_error)?;
+            for (c, category_id, is_adult) in &candidates {
                 if !(if c.kind == "movie" {
                     active[1]
                 } else {
@@ -237,9 +366,17 @@ impl ProviderService {
                     c.imdb_id,
                     c.tmdb_id,
                     c.extension,
-                    c.poster
+                    c.poster,
+                    category_id,
+                    is_adult,
+                    serde_json::to_string(&c.alternate_normalized).unwrap_or_else(|_| "[]".into())
                 ])
                 .map_err(db_error)?;
+                if c.kind == "movie" {
+                    vod_count += 1;
+                } else {
+                    series_count += 1;
+                }
             }
         }
         let stale: Vec<String> = {
@@ -264,11 +401,87 @@ impl ProviderService {
         if let Some(guard) = guard {
             guard.validate(&tx)?;
         }
-        let counts = json!({"provider_id":id,"live":if active[0] {live.len()} else {0},"vod":if active[1] {movies.len()} else {0},"series":if active[2] {series.len()} else {0}});
+        let counts = json!({"provider_id":id,"live":if active[0] {live_count} else {0},"vod":if active[1] {vod_count} else {0},"series":if active[2] {series_count} else {0}});
         if let Some(SyncGuard::Account(guard)) = guard {
             guard.complete(&tx, &counts)?;
         }
         tx.commit().map_err(db_error)?;
         Ok(counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_entries_are_skipped_and_lowercase_releasedate_is_parsed() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE auth_accounts(id INTEGER PRIMARY KEY,disabled INTEGER NOT NULL);",
+        )
+        .unwrap();
+        crate::provider::init(&db).unwrap();
+        db.execute(
+            "INSERT INTO providers(id,name,url,username,password,enabled) VALUES(1,'Fixture','http://fixture.invalid','user','password',1)",
+            [],
+        )
+        .unwrap();
+        let service = ProviderService::new(
+            Arc::new(Mutex::new(db)),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let index = [
+            json!([{"category_id":"1","category_name":"News"}]),
+            json!([
+                {"stream_id":1,"name":"Good channel","category_id":"1"},
+                {"stream_id":"bad","name":"Malformed id"},
+                {"stream_id":2}
+            ]),
+            json!([{"category_id":"10","category_name":"Movies"}]),
+            json!([
+                {"stream_id":10,"name":"Released movie","releasedate":"2020-05-01","category_id":"10"}
+            ]),
+            json!([]),
+            json!([{"series_id":11,"name":"Show","category_id":"missing"}]),
+        ];
+        let counts = service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(counts["live"], 1);
+        assert_eq!(counts["vod"], 1);
+        assert_eq!(counts["series"], 1);
+        let db = service.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM provider_live", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT year FROM provider_vod WHERE id='iptv:1:movie:10'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2020
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT category_id FROM provider_vod WHERE id='iptv:1:movie:10'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "10"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM provider_vod_categories_v2 WHERE provider_id=1 AND kind='movie'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
     }
 }

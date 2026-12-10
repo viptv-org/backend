@@ -56,6 +56,20 @@ impl Probe {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<(), Error>>,
     {
+        self.resolve_with_http(raw, headers, false, check).await
+    }
+
+    pub async fn resolve_with_http<F, Fut>(
+        &self,
+        raw: &str,
+        headers: &BTreeMap<String, String>,
+        allow_http: bool,
+        check: F,
+    ) -> Result<Option<Destination>, Error>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
         #[cfg(test)]
         self.resolves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         check().await?;
@@ -75,7 +89,7 @@ impl Probe {
                 .await
                 .map_err(|_| Error::Code("playback_capacity"))?;
             check().await?;
-            inspect(raw, headers, false, &check).await
+            inspect(raw, headers, allow_http, false, &check).await
         })
         .await
         {
@@ -85,6 +99,68 @@ impl Probe {
                 Ok(None)
             }
         }
+    }
+
+    /// Validates a direct playback URL (syntax, scheme, and public DNS resolution)
+    /// without opening an upstream media connection. Used for live streams so a
+    /// server-side probe never consumes a provider's concurrent connection slot.
+    pub async fn validate_direct_url<F, Fut>(
+        &self,
+        raw: &str,
+        headers: &BTreeMap<String, String>,
+        allow_http: bool,
+        check: F,
+    ) -> Result<Option<Destination>, Error>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
+        check().await?;
+        #[cfg(test)]
+        if self.fixture_stub {
+            return Ok(Some(Destination {
+                url: raw.into(),
+                headers: headers.clone(),
+                size: None,
+                container: SniffedContainer::Unknown,
+            }));
+        }
+        let Ok(target) = Url::parse(raw) else {
+            return Ok(None);
+        };
+        if source_http::validate(&target, false).is_err()
+            || (!allow_http && target.scheme() != "https")
+        {
+            return Ok(None);
+        }
+        let Some(host) = target.host_str().map(str::to_owned) else {
+            return Ok(None);
+        };
+        let Some(port) = target.port_or_known_default() else {
+            return Ok(None);
+        };
+        let addresses = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await;
+        check().await?;
+        let Ok(Ok(addresses)) = addresses else {
+            return Ok(None);
+        };
+        let addresses = addresses.take(17).collect::<Vec<_>>();
+        if addresses.is_empty()
+            || addresses.len() > 16
+            || addresses.iter().any(|a| !source_http::public_ip(a.ip()))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Destination {
+            url: target.into(),
+            headers: headers.clone(),
+            size: None,
+            container: SniffedContainer::Unknown,
+        }))
     }
 }
 
@@ -179,6 +255,7 @@ async fn read_prefix(response: &mut reqwest::Response) -> Option<Vec<u8>> {
 async fn inspect<F, Fut>(
     raw: &str,
     initial: &BTreeMap<String, String>,
+    allow_http: bool,
     fixture: bool,
     check: &F,
 ) -> Result<Option<Destination>, Error>
@@ -193,7 +270,7 @@ where
     for hop in 0..=4 {
         check().await?;
         if source_http::validate(&target, fixture).is_err()
-            || (!fixture && target.scheme() != "https")
+            || (!fixture && !allow_http && target.scheme() != "https")
         {
             return Ok(None);
         }
@@ -223,7 +300,7 @@ where
         }
         let client = reqwest::Client::builder()
             .no_proxy()
-            .https_only(!fixture)
+            .https_only(!fixture && !allow_http)
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(&host, &addresses)
             .connect_timeout(Duration::from_secs(3))

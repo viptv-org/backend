@@ -331,7 +331,7 @@ pub(super) fn request_for(
                     false,
                 ));
             }
-            let mut value = json!({"APP_ID":app_id,"NAME_SPACE":name_space});
+            let mut value = json!({"APP_ID":app_id,"NAME_SPACE":name_space,"MESSAGE":""});
             if let Some(message) = fields.get("message").and_then(Value::as_str) {
                 if message.len() > 4096 || message.chars().any(char::is_control) {
                     return Err(failure(

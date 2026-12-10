@@ -41,9 +41,6 @@ pub(crate) fn for_provider_db(
 
 pub(crate) struct Serving {
     account: i64,
-    profile: i64,
-    simkl_browsing: bool,
-    linked: bool,
     addons: Vec<(i64, Value)>,
 }
 impl Serving {
@@ -53,8 +50,6 @@ impl Serving {
         profile: i64,
     ) -> Result<Self, ApiError> {
         let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-        let linked = crate::simkl::linked(app, profile)?;
-        let (configuration, _) = super::configuration::read(app, lease, profile)?;
         let addons = match super::search::metadata_scope(
             app.clone(),
             lease,
@@ -71,13 +66,7 @@ impl Serving {
                 .collect(),
             Err(_) => Vec::new(),
         };
-        Ok(Self {
-            account,
-            profile,
-            simkl_browsing: configuration.browsing_plugin == "simkl",
-            linked,
-            addons,
-        })
+        Ok(Self { account, addons })
     }
 
     pub(crate) fn origin(
@@ -86,9 +75,7 @@ impl Serving {
         identity: &MediaIdentity,
     ) -> Result<Option<MetadataOrigin>, ApiError> {
         let (kind, id) = (identity.kind.as_str(), identity.id.as_str());
-        if id.starts_with("simkl:")
-            || self.simkl_browsing && self.linked && self.identifies(db, identity)?
-        {
+        if id.starts_with("simkl:") {
             return Ok(Some(MetadataOrigin {
                 provider_id: "simkl".into(),
                 connection_id: None,
@@ -106,14 +93,6 @@ impl Serving {
         Ok(None)
     }
 
-    fn identifies(&self, db: &Connection, identity: &MediaIdentity) -> Result<bool, ApiError> {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM simkl_import_entries WHERE profile_id=?1 AND local_kind=?2 AND local_id=?3)",
-            params![self.profile, identity.kind, identity.id],
-            |r| r.get(0),
-        )
-        .map_err(db_error)
-    }
 }
 
 pub(crate) fn validate_db(
@@ -686,9 +665,20 @@ pub(crate) fn validate_assignment_db(
 pub(crate) fn source_value(card: &viptv_engine::presentation::Card) -> Value {
     let mut value = json!({"type":card.identity.kind,"id":card.identity.id,"name":if card.identity.episode.is_some(){Value::Null}else{json!(card.title)},"poster":card.poster,"card":card,"metadata_origin":card.metadata_origin});
     if let Some(episode) = &card.identity.episode {
-        value["season"] = json!(episode.season);
+        value["season"] = json!(episode.season_number());
         value["episode"] = json!(episode.episode);
         value["series_id"] = json!(card.parent_identity.as_ref().map(|p| p.id.as_str()));
+        let title = card.title.trim();
+        if !title.is_empty() && title.len() <= 512 && !title.chars().any(char::is_control) {
+            value["episode_title"] = json!(title);
+        }
+        if let Some(date) = card
+            .released_at_date
+            .as_deref()
+            .and_then(viptv_provider::normalize::parse_iso_date)
+        {
+            value["episode_air_date"] = json!(date);
+        }
     }
     let identity = card.parent_identity.as_ref().unwrap_or(&card.identity);
     for (namespace, field) in [("imdb", "imdb_id"), ("tmdb", "tmdb_id")] {
@@ -706,8 +696,12 @@ pub(crate) fn source_value(card: &viptv_engine::presentation::Card) -> Value {
             }
         }
     }
-    if let Some(year) = card.metadata.as_ref().and_then(|m| m.year) {
-        value["year"] = json!(year);
+    // Episode cards carry their own air year; the provider matcher must keep the
+    // series premiere year, which request enrichment adds from the parent meta.
+    if card.identity.episode.is_none() {
+        if let Some(year) = card.metadata.as_ref().and_then(|m| m.year) {
+            value["year"] = json!(year);
+        }
     }
     value
 }

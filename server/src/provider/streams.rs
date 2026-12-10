@@ -108,9 +108,15 @@ impl ProviderService {
                 Ok(work)
             })
             .await?;
+        let target = EpisodeTarget::from_request(&matching).unwrap_or(EpisodeTarget {
+            season,
+            episode,
+            ..Default::default()
+        });
         let mut results = stream::iter(chosen.into_iter().map(|(c, lazy)| {
             let service = self.clone();
             let matching = &matching;
+            let target = target.clone();
             async move {
                 let source = format!("iptv:{}", c.provider_id);
                 let result = tokio::time::timeout(Duration::from_secs(30), async move {
@@ -127,7 +133,7 @@ impl ProviderService {
                     } else {
                         c
                     };
-                    service.resolve_candidate(c, season, episode).await
+                    service.resolve_candidate_target(c, target).await
                 })
                 .await
                 .unwrap_or_else(|_| Err("IPTV candidate timed out".into()));

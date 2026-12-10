@@ -158,7 +158,7 @@ pub(crate) async fn playback(
             Target::Simkl(t) if t.category == "anime" && t.episode.is_some() => {
                 tracking::path_a(&app, t.id, t.season, t.episode).await
             }
-            Target::Simkl(_) => None,
+            Target::Simkl(_) | Target::Imdb(_) => None,
         };
         let anime_number = match (&target, &mapped) {
             (Target::Simkl(t), None) if t.category == "anime" && t.episode.is_some() => {
@@ -171,6 +171,15 @@ pub(crate) async fn playback(
         if let Some(mapped) = &mapped {
             body["show"]=json!({"ids":mapped.ids});
             body["episode"]=json!({"season":mapped.season,"number":mapped.episode});
+        } else if let Target::Imdb(t) = &target {
+            if t.movie {
+                body["movie"] = json!({"ids":{"imdb":t.title}});
+            } else {
+                body["show"] = json!({"ids":{"imdb":t.title}});
+                if let Some((season, number)) = t.season {
+                    body["episode"] = json!({"season":season,"number":number});
+                }
+            }
         } else if let Target::Simkl(t) = &target {
             if t.category == "movie" {
                 body["movie"] = json!({"ids":{"simkl":t.id}});
@@ -201,9 +210,16 @@ pub(crate) async fn playback(
             mapped.ids.as_object().is_some_and(|ids| ids.iter().all(|(key,value)| result["show"]["ids"][key]==*value))
                 && (result["episode"]["season"].as_u64()==Some(u64::from(mapped.season))&&result["episode"]["number"].as_u64()==Some(u64::from(mapped.episode))
                     || result["episode"]["tvdb_season"].as_u64()==Some(u64::from(mapped.season))&&result["episode"]["tvdb_number"].as_u64()==Some(u64::from(mapped.episode)))
+        } else if let Target::Imdb(t) = &target {
+            let media_key = if t.movie { "movie" } else { "show" };
+            result[media_key]["ids"]["imdb"].as_str() == Some(t.title.as_str())
+                && (if t.movie { true } else { t.season.is_none_or(|(season, number)| {
+                    result["episode"]["season"].as_u64()==Some(u64::from(season))
+                        && result["episode"]["number"].as_u64()==Some(u64::from(number))
+                })})
         } else if let Target::Simkl(t) = &target {
             let media_key=if t.category=="movie" {"movie"}else if t.category=="anime"{"anime"} else {"show"};
-            viptv_engine::simkl::id(&result[media_key])==Some(t.id)
+            crate::simkl::json_id(&result[media_key])==Some(t.id)
                 && (if t.category=="anime" {if let Some(number)=anime_number{result["episode"]["season"].as_u64()==Some(1)&&result["episode"]["number"].as_u64()==Some(u64::from(number))}else{result["episode"].is_null()}}else{t.category=="movie" || (result["episode"]["season"].as_u64()==t.season.map(u64::from)
                     && result["episode"]["number"].as_u64()==t.episode.map(u64::from))})
         } else {

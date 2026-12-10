@@ -16,6 +16,10 @@ impl LocalEngine {
                 complete: true,
                 availability: Availability::Unsupported,
                 reason: Some("Live runtime unavailable".into()),
+                mode: None,
+                lineup_id: None,
+                hidden_group_count: None,
+                adult_filtered: None,
             })
             .map_err(|_| CoreError::Bridge);
         }
@@ -34,6 +38,10 @@ impl LocalEngine {
                     complete: true,
                     availability: Availability::NeedsConfiguration,
                     reason: Some("Assign a live TV connection".into()),
+                    mode: None,
+                    lineup_id: None,
+                    hidden_group_count: None,
+                    adult_filtered: None,
                 })
                 .map_err(|_| CoreError::Bridge);
             };
@@ -49,6 +57,10 @@ impl LocalEngine {
                         complete: true,
                         availability: Availability::TemporarilyUnavailable,
                         reason: Some("Live TV temporarily unavailable".into()),
+                        mode: None,
+                        lineup_id: None,
+                        hidden_group_count: None,
+                        adult_filtered: None,
                     })
                     .map_err(|_| CoreError::Bridge);
                 }
@@ -87,6 +99,10 @@ impl LocalEngine {
                 complete: end >= filtered.len(),
                 availability: Availability::Available,
                 reason: None,
+                mode: None,
+                lineup_id: None,
+                hidden_group_count: None,
+                adult_filtered: None,
             };
             self.live_validate(&scope)?;
             serde_json::to_string(&page).map_err(|_| CoreError::Bridge)

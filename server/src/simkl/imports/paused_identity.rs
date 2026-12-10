@@ -59,9 +59,9 @@ mod tests {
     use serde_json::json;
     fn cards(category: &str) -> Vec<Card> {
         let parent =
-            viptv_engine::simkl::card(&json!({"title":"Fixture","ids":{"simkl":30}}), category)
+            crate::simkl::projection::card(&json!({"title":"Fixture","ids":{"simkl":30}}), category)
                 .unwrap();
-        viptv_engine::simkl::episodes(
+        crate::simkl::projection::episodes(
             &json!([
                 {"type":"episode","season":1,"episode":1,"ids":{"simkl":301},"tvdb":{"season":1,"episode":1}},
                 {"type":"episode","season":1,"episode":2,"ids":{"simkl":302},"tvdb":{"season":1,"episode":2}}

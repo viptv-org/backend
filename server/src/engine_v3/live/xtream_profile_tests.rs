@@ -24,25 +24,20 @@ async fn private_xtream_save_stays_profile_scoped_without_account_shared_provide
 
 pub(super) async fn setup() -> (App, String) {
     let app = fixture();
-    let(status,_)=request(&app,"member-token-1","PUT","/api/profiles/1/source-integrations",json!({"revision":0,"plugin_id":"xtream","configuration":{"server_url":"https://provider.example","username":"fixture-user","password":"fixture-password"}})).await;
+    let (status, saved) = request(&app, "member-token-1", "PUT", "/api/profiles/1/source-integrations", json!({"revision":0,"plugin_id":"xtream","configuration":{"server_url":"https://provider.example","username":"fixture-user","password":"fixture-password"}})).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, snapshot) = request(
-        &app,
-        "member-token-1",
-        "GET",
-        "/api/profiles/1/source-integrations",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let connection = snapshot["connections"]
+    let connection = saved["configuration"]["assignments"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["plugin_id"] == "xtream")
-        .unwrap();
-    assert_eq!(connection["private_profile_id"], "1");
-    (app, connection["id"].as_str().unwrap().into())
+        .find_map(|assignment| {
+            assignment["connection_id"]
+                .as_str()
+                .filter(|id| id.starts_with("xtream:"))
+        })
+        .unwrap()
+        .to_owned();
+    (app, connection)
 }
 #[tokio::test]
 async fn private_xtream_updates_one_encrypted_connection_and_preserves_metadata_owner() {
@@ -155,6 +150,15 @@ async fn paired_profile_removal_deletes_a_legacy_account_provider_like_a_sign_in
                 0
             ))
             .unwrap(),
-        0
+        1,
+        "source-integrations removal must never delete an owned IPTV provider"
+    );
+    assert_eq!(
+        body["configuration"]["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|assignment| assignment["connection_id"] != "iptv:10"),
+        true
     );
 }

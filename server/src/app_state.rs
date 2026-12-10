@@ -225,6 +225,7 @@ pub struct App {
     pub(crate) pin_cpu_gate: Arc<tokio::sync::Semaphore>,
     pub(crate) live_fetch_gates: Arc<engine_v3::live::FetchGates>,
     pub(crate) live_cache: Arc<tokio::sync::Mutex<HashMap<String, engine_v3::live::Cache>>>,
+    pub(crate) live_health_jobs: Arc<engine_v3::live::health::Jobs>,
     pub(crate) verified_cards: Arc<
         Mutex<
             HashMap<
@@ -441,13 +442,16 @@ impl App {
         engine_v3::revisions::init(&db).map_err(|_| "Profile revision initialization failed")?;
         engine_v3::configuration::init(&db)
             .map_err(|_| "Engine configuration initialization failed")?;
+        if let Some(vault) = secret_vault.as_deref() {
+            provider::migrate_xtream_connections(&db, vault)
+                .map_err(|_| "Xtream connection migration failed")?;
+        }
         engine_v3::history::init(&db).map_err(|_| "Library revision initialization failed")?;
         engine_v3::scoped_library::init(&db).map_err(|_| "Scoped library initialization failed")?;
         engine_v3::library_stats::init(&db)
             .map_err(|_| "Library statistics schema initialization failed")?;
         simkl::init(&db).map_err(|_| "Simkl schema initialization failed")?;
         let simkl = Arc::new(simkl::Service::from_env()?);
-        simkl.warm_discovery();
         provider::v2::init(&db).map_err(|_| "Account IPTV schema initialization failed")?;
         provider::refresh_v2::prepare(&db).map_err(|_| "IPTV refresh initialization failed")?;
         gateway::playback::init(&db)
@@ -496,6 +500,7 @@ impl App {
             resume_lookup_limits: Arc::new(engine_v3::resume::limiter()),
             live_cache: Default::default(),
             live_fetch_gates: Default::default(),
+            live_health_jobs: Default::default(),
             streams: Default::default(),
             principal: None,
             resource_owners: Default::default(),

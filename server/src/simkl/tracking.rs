@@ -83,6 +83,59 @@ pub(super) enum Target {
     Simkl(Watched),
     /// An episode of the show behind an anime release, written by Path A.
     Show(PathA),
+    /// A Stremio title or episode written natively by its IMDb id.
+    Imdb(Imdb),
+}
+
+#[derive(Clone)]
+pub(super) struct Imdb {
+    pub(super) title: String,
+    pub(super) movie: bool,
+    pub(super) season: Option<(u32, u32)>,
+}
+
+fn imdb_title(raw: &str) -> Option<&str> {
+    (raw.len() <= 16 && raw.len() > 2)
+        .then_some(raw)
+        .filter(|raw| {
+            raw.strip_prefix("tt")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// A Stremio identity Simkl can write directly with its IMDb id.
+fn imdb_target(value: &Value) -> Option<Imdb> {
+    let kind = value["type"].as_str()?;
+    if !matches!(kind, "movie" | "series") {
+        return None;
+    }
+    let id = value["id"].as_str()?;
+    let movie = kind == "movie";
+    let coordinates = match value["season"].as_u64().zip(value["episode"].as_u64()) {
+        Some((season, episode)) => Some((
+            u32::try_from(season).ok()?,
+            u32::try_from(episode).ok()?,
+        )),
+        None => None,
+    };
+    if movie {
+        let title = imdb_title(id)?.to_owned();
+        return Some(Imdb {
+            title,
+            movie: true,
+            season: None,
+        });
+    }
+    let title = match coordinates {
+        Some(_) => value["series_id"].as_str().and_then(imdb_title)?,
+        None => imdb_title(id)?,
+    }
+    .to_owned();
+    Some(Imdb {
+        title,
+        movie: false,
+        season: coordinates,
+    })
 }
 
 /// The Simkl write a playback value names, if it names one at all.
@@ -90,7 +143,10 @@ pub(super) async fn target(app: &App, value: &Value) -> Option<Target> {
     if value["id"].as_str()?.starts_with("simkl:") {
         return Watched::canonical(value).ok().map(Target::Simkl);
     }
-    show_path(app, value).await.map(Target::Show)
+    if let Some(show) = show_path(app, value).await {
+        return Some(Target::Show(show));
+    }
+    imdb_target(value).map(Target::Imdb)
 }
 
 async fn show_path(app: &App, value: &Value) -> Option<PathA> {
@@ -186,6 +242,19 @@ pub(super) async fn verify(
             kids::require_item(&db, &app.identity(), "series", &path.parent)?;
             return Ok(None);
         }
+        Target::Imdb(imdb) => {
+            if imdb.title.is_empty() || imdb.season.is_some_and(|(_, episode)| episode == 0) {
+                return Err("An exact IMDb movie or TV episode is required".into());
+            }
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            app.require_profile(&db, profile)?;
+            let kind = if imdb.movie { "movie" } else { "series" };
+            kids::require_item(&db, &app.identity(), kind, &imdb.title)?;
+            return Ok(None);
+        }
         Target::Simkl(q) => q,
     };
     if q.id == 0
@@ -249,6 +318,25 @@ pub(super) async fn record(
                 body["shows"][0]["seasons"][0]["episodes"][0]["watched_at"] = json!(at);
             }
             (body, "episodes")
+        }
+        Target::Imdb(imdb) => {
+            let mut body = if imdb.movie {
+                json!({"movies":[{"ids":{"imdb":imdb.title}}]})
+            } else if let Some((season, episode)) = imdb.season {
+                json!({"shows":[{"ids":{"imdb":imdb.title},"seasons":[{"number":season,"episodes":[{"number":episode}]}]}]})
+            } else {
+                json!({"shows":[{"ids":{"imdb":imdb.title}}]})
+            };
+            if let Some(at) = watched_at {
+                if imdb.movie {
+                    body["movies"][0]["watched_at"] = json!(at);
+                } else if imdb.season.is_some() {
+                    body["shows"][0]["seasons"][0]["episodes"][0]["watched_at"] = json!(at);
+                } else {
+                    body["shows"][0]["watched_at"] = json!(at);
+                }
+            }
+            (body, if imdb.movie { "movies" } else { "episodes" })
         }
         Target::Simkl(q) => {
             let mapped = if q.category == "anime" {

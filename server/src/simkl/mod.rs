@@ -1,56 +1,45 @@
 use crate::*;
 use viptv_engine::{capabilities::Capability, profile::IntegrationConnection};
+mod anime_episode;
 mod automatic;
-mod completion;
-pub(crate) use automatic::schedule_progress;
-mod event_fence;
-mod history;
-pub(crate) mod watchlists;
-pub(crate) use history::progress;
-mod lifecycle;
-pub(crate) use lifecycle::playback;
 mod cache;
 mod client;
-mod mapping;
-pub(crate) use mapping::{resolve_id, resolve_request};
-pub(crate) mod browse;
-pub(crate) mod calendar;
-mod continuation;
-mod discovery;
-mod metadata;
-mod parent;
-pub(crate) use continuation::{episodes as continuation_document, identifies as continuation_identifies};
-pub(crate) use parent::{metadata as parent_metadata, search as parent_search};
-mod artwork;
-pub(crate) use artwork::enrich as enrich_artwork;
-pub(crate) mod key;
-pub(crate) use discovery::{home_cards, page};
-pub(crate) use metadata::home_metadata;
+mod completion;
+pub(crate) mod enrichment;
+mod event_fence;
+mod history;
 pub(crate) mod imports;
+pub(crate) mod key;
+mod lifecycle;
+mod metadata;
 mod oauth;
+pub(crate) mod projection;
 mod store;
 #[cfg(test)]
 mod tests;
 mod tokens;
 mod tracking;
+pub(crate) mod watchlists;
+
+pub(crate) use automatic::schedule_progress;
 pub(crate) use client::Service;
-pub(crate) use metadata::{detail, search, Page, Search};
+pub(crate) use history::progress;
+pub(crate) use lifecycle::playback;
 pub(crate) use oauth::{authorize, callback, disconnect, status};
-pub(crate) use store::{connections, init, linked, linked_db, retain_unlinked_capabilities};
+pub(crate) use store::{connections, init, retain_unlinked_capabilities};
 pub(crate) use tracking::watched;
 
 pub(crate) fn capabilities() -> Vec<Capability> {
-    let mut capabilities = public_capabilities();
-    capabilities.extend([
-        Capability::Authorization,
-        Capability::Search,
-        Capability::Tracking,
-    ]);
-    capabilities
+    vec![Capability::Tracking, Capability::Authorization]
 }
 
-pub(crate) fn public_capabilities() -> Vec<Capability> {
-    vec![Capability::Discovery, Capability::Metadata]
+pub(crate) fn json_id(value: &Value) -> Option<u64> {
+    let primary = value["ids"]["simkl"].as_u64();
+    let alternate = value["ids"]["simkl_id"].as_u64();
+    if primary.zip(alternate).is_some_and(|(a, b)| a != b) {
+        return None;
+    }
+    primary.or(alternate).filter(|id| *id > 0)
 }
 
 fn unavailable() -> ApiError {
@@ -77,5 +66,3 @@ fn require_edit(app: &App, lease: &ResourceLease, profile: i64) -> Result<(), Ap
     app.require_profile(&db, profile)?;
     kids::require_parent(&db, &lease.principal)
 }
-
-mod anime_episode;

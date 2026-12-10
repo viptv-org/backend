@@ -3,6 +3,7 @@ use super::*;
 #[tokio::test]
 async fn profile_switch_while_metadata_is_queued_prevents_upstream_request() {
     let (mut app, token_server, _) = server().await;
+    link(&app).await;
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();
     let mock = axum::Router::new().route(
@@ -31,9 +32,9 @@ async fn profile_switch_while_metadata_is_queued_prevents_upstream_request() {
         request(
             &request_app,
             "member-token-1",
-            "GET",
-            "/api/profiles/1/simkl/meta/movie/10",
-            json!({}),
+            "POST",
+            "/api/profiles/1/simkl/watched",
+            json!({"category":"movie","id":10,"season":null,"episode":null}),
         )
         .await
     });

@@ -41,6 +41,8 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             title TEXT NOT NULL, description TEXT,
             PRIMARY KEY(feed,guide_id,start)
         );
+        CREATE INDEX IF NOT EXISTS idx_public_guide_programme_v1_guide_lower
+            ON public_guide_programme_v1(lower(guide_id), start, stop);
         DROP TABLE IF EXISTS public_guide_match_v2;
         CREATE TABLE IF NOT EXISTS public_guide_match_v2 (
             live_id TEXT PRIMARY KEY, source TEXT NOT NULL, feed TEXT NOT NULL,
@@ -57,6 +59,8 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             title TEXT NOT NULL, description TEXT,
             PRIMARY KEY(source,epg_id,start)
         );
+        CREATE INDEX IF NOT EXISTS idx_live_source_schedule_v1_epg_lower
+            ON live_source_schedule_v1(lower(epg_id), start, stop);
         CREATE TABLE IF NOT EXISTS live_source_fetch_v1 (
             source TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, fetched_at INTEGER,
             etag TEXT, last_modified TEXT, failure TEXT

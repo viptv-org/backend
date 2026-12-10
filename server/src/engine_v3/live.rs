@@ -4,9 +4,16 @@ use viptv_engine::{
     live::*,
     profile::IntegrationConnection,
 };
+pub(crate) mod categories;
 mod configuration;
+pub(crate) mod epg_janitor;
 pub(crate) mod favorites;
 mod fetch_gates;
+pub(crate) mod health;
+pub(crate) mod lineup;
+pub(crate) mod lineup_presets;
+pub(crate) mod matcher;
+pub(crate) mod organize_http;
 mod snapshot;
 #[cfg(feature = "live-runtime")]
 mod xtream;
@@ -14,9 +21,14 @@ mod xtream;
 mod xtream_configuration;
 pub(crate) use configuration::{available_m3u, configure, connections, remove};
 pub(crate) use fetch_gates::FetchGates;
+pub(crate) use lineup::LiveChannelEnrichment;
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     configuration::init(db)?;
-    favorites::init(db)
+    favorites::init(db)?;
+    categories::init(db)?;
+    lineup::init(db)?;
+    health::init(db)?;
+    epg_janitor::init(db)
 }
 #[cfg(feature = "live-runtime")]
 mod native;
@@ -53,6 +65,10 @@ fn scope(
     kids::require_parent(&db, &lease.principal)?;
     drop(db);
     let (config, connections) = super::configuration::read(app, lease, profile)?;
+    let mut config = config;
+    config
+        .assignments
+        .retain(|assignment| connections.iter().any(|c| c.id == assignment.connection_id));
     let allowed = viptv_engine::registry::Registry::builtin()
         .connections_for(&config, &connections, Capability::LiveTv)
         .map_err(|_| ApiError::from("Live connections unavailable"))?
@@ -72,10 +88,98 @@ pub(crate) async fn channels(
         .map_err(|_| ApiError::from("Invalid live query"))?;
     let app = app.with_lease(lease.clone());
     let (config, connections) = scope(&app, &lease, profile)?;
-    let Some(connection) = connections
-        .iter()
-        .find(|c| query.connection_id.as_ref().is_none_or(|id| id == &c.id))
-    else {
+    if connections.is_empty() {
+        return snapshot::project(
+            &app,
+            profile,
+            config.scope.revision,
+            &query,
+            "empty",
+            0,
+            LivePage {
+                channels: vec![],
+                groups: vec![],
+                connections,
+                next_cursor: None,
+                complete: true,
+                availability: Availability::NeedsConfiguration,
+                reason: Some("Assign a live TV connection".into()),
+                mode: None,
+                lineup_id: None,
+                hidden_group_count: None,
+                adult_filtered: None,
+            },
+        );
+    }
+    let account_id = lease.principal.account_id().ok_or_else(auth::forbidden)?;
+    let settings = {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        categories::get_settings(&db, account_id)?
+    };
+    if query.connection_id.is_none() {
+        if settings.mode == "lineup" {
+            if let Some(result) = lineup::serve_lineup_page(
+                &app,
+                profile,
+                account_id,
+                config.scope.revision,
+                connections.clone(),
+                &query,
+                &settings,
+            )
+            .await?
+            {
+                return result;
+            }
+        } else if settings.mode == "combined" {
+            return lineup::serve_combined_page(
+                &app,
+                profile,
+                account_id,
+                config.scope.revision,
+                connections,
+                &query,
+                &settings,
+            )
+            .await;
+        } else if settings.combine_sources && connections.len() > 1 {
+            return lineup::serve_raw_multi_source_page(
+                &app,
+                profile,
+                account_id,
+                config.scope.revision,
+                connections,
+                &query,
+                &settings,
+            )
+            .await;
+        }
+    }
+    let selected = if let Some(id) = query.connection_id.as_deref() {
+        connections.iter().find(|c| c.id == id).cloned()
+    } else {
+        let default = {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            crate::provider::v2::live_catalog(&db, account_id, None)
+                .ok()
+                .flatten()
+        };
+        default
+            .and_then(|id| {
+                connections
+                    .iter()
+                    .find(|c| c.id == format!("iptv:{id}"))
+                    .cloned()
+            })
+            .or_else(|| connections.first().cloned())
+    };
+    let Some(connection) = selected else {
         return snapshot::project(&app, profile, config.scope.revision, &query, "empty", 0, LivePage {
             channels: vec![],
             groups: vec![],
@@ -83,7 +187,11 @@ pub(crate) async fn channels(
             next_cursor: None,
             complete: true,
             availability: Availability::NeedsConfiguration,
-            reason: Some("Assign a live TV connection".into())
+            reason: Some("Assign a live TV connection".into()),
+            mode: None,
+            lineup_id: None,
+            hidden_group_count: None,
+            adult_filtered: None,
         });
     };
     if connection.plugin_id == "m3u" || connection.id.starts_with("xtream:") {
@@ -110,57 +218,187 @@ pub(crate) async fn channels(
         .db
         .lock()
         .map_err(|_| ApiError::from("Database unavailable"))?;
-    let mut group_query=db.prepare("SELECT id,name FROM provider_live_categories_v2 WHERE provider_id=?1 ORDER BY ordinal LIMIT 1000").map_err(db_error)?;
-    let groups = group_query
-        .query_map([id], |r| {
+    let filter_adult: bool = db
+        .query_row(
+            "SELECT filter_adult FROM providers WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    let rules = categories::load_rules(&db, account_id)?;
+    let hidden_ids = lineup::hidden_category_ids_for_source(&connection.id, &rules);
+    let mut group_query = db.prepare("SELECT id,name FROM provider_live_categories_v2 WHERE provider_id=?1 AND (?2=0 OR is_adult=0) ORDER BY ordinal LIMIT 1000").map_err(db_error)?;
+    let raw_groups = group_query
+        .query_map(params![id, filter_adult], |r| {
             Ok(LiveGroup {
                 id: r.get(0)?,
                 label: r.get(1)?,
+                hidden: None,
+                is_adult: None,
+                connection_id: None,
+                channel_count: None,
             })
         })
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    let total:u64=db.query_row("SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0)",params![id,query.group_id,query.search],|r|r.get(0)).map_err(db_error)?;
+    let groups = lineup::apply_single_source_group_rules(&connection.id, raw_groups, &rules);
     let limit = query.limit.unwrap_or(100);
-    let mut channel_query=db.prepare("SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) ORDER BY ordinal,id LIMIT ?4 OFFSET ?5").map_err(db_error)?;
-    let channels = channel_query
-        .query_map(
-            params![id, query.group_id, query.search, limit, query.offset],
-            |r| {
+    let (total, mut channels) = if query
+        .group_id
+        .as_deref()
+        .is_some_and(|g| hidden_ids.contains(g))
+    {
+        (0u64, Vec::new())
+    } else if hidden_ids.is_empty() {
+        let total:u64=db.query_row("SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0)",params![id,query.group_id,query.search,filter_adult],|r|r.get(0)).map_err(db_error)?;
+        let mut channel_query=db.prepare("SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) ORDER BY ordinal,id LIMIT ?5 OFFSET ?6").map_err(db_error)?;
+        let channels = channel_query
+            .query_map(
+                params![id, query.group_id, query.search, filter_adult, limit, query.offset],
+                |r| {
+                    let channel_id: String = r.get(0)?;
+                    let name: String = r.get(1)?;
+                    Ok(lineup::channel_entry(
+                        channel_id,
+                        connection.id.clone(),
+                        name,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, Option<String>>(3)?.into_iter().collect(),
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        (total, channels)
+    } else {
+        let mut hidden_vec: Vec<String> = hidden_ids.into_iter().collect();
+        hidden_vec.sort();
+        let count_placeholders = (0..hidden_vec.len())
+            .map(|i| format!("?{}", i + 5))
+            .collect::<Vec<_>>()
+            .join(",");
+        let list_placeholders = (0..hidden_vec.len())
+            .map(|i| format!("?{}", i + 7))
+            .collect::<Vec<_>>()
+            .join(",");
+        let count_sql = format!(
+            "SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) AND (category_id IS NULL OR category_id NOT IN ({count_placeholders}))"
+        );
+        let list_sql = format!(
+            "SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) AND (category_id IS NULL OR category_id NOT IN ({list_placeholders})) ORDER BY ordinal,id LIMIT ?5 OFFSET ?6"
+        );
+        let mut count_params: Vec<rusqlite::types::Value> = vec![
+            id.into(),
+            query.group_id.clone().into(),
+            query.search.clone().into(),
+            (if filter_adult { 1i64 } else { 0i64 }).into(),
+        ];
+        let mut list_params: Vec<rusqlite::types::Value> = vec![
+            id.into(),
+            query.group_id.clone().into(),
+            query.search.clone().into(),
+            (if filter_adult { 1i64 } else { 0i64 }).into(),
+            (limit as i64).into(),
+            (query.offset as i64).into(),
+        ];
+        for h in &hidden_vec {
+            count_params.push(h.clone().into());
+            list_params.push(h.clone().into());
+        }
+        let total: u64 = db
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(count_params.iter()),
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let mut channel_query = db.prepare(&list_sql).map_err(db_error)?;
+        let channels = channel_query
+            .query_map(rusqlite::params_from_iter(list_params.iter()), |r| {
                 let channel_id: String = r.get(0)?;
                 let name: String = r.get(1)?;
-                Ok(LiveChannel {
-                    id: channel_id.clone(),
-                    connection_id: connection.id.clone(),
-                    card: live_card(
-                        channel_id,
-                        name,
-                        artwork(r.get::<_, Option<String>>(2)?.as_deref()),
-                        connection.id.clone(),
-                    ),
-                    group_id: r.get(3)?,
-                    group_name: r.get(4)?,
-                    group_ids: r.get::<_, Option<String>>(3)?.into_iter().collect(),
-                    number: r.get(5)?,
-                    display_name: None,
-                })
-            },
-        )
-        .map_err(db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error)?;
+                Ok(lineup::channel_entry(
+                    channel_id,
+                    connection.id.clone(),
+                    name,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<String>>(3)?.into_iter().collect(),
+                    r.get(5)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        (total, channels)
+    };
+    for ch in &mut channels {
+        if let Some(gid) = ch.group_id.as_ref() {
+            if let Some(custom) = rules
+                .get(&(connection.id.clone(), gid.clone()))
+                .and_then(|r| r.custom_name.clone())
+            {
+                ch.group_name = Some(custom);
+            }
+        }
+    }
     let next = u64::from(query.offset) + u64::from(limit);
-    let catalog_revision = snapshot::catalog_revision(&db, id)?;
-    snapshot::project(&app, profile, config.scope.revision, &query, &catalog_revision, total, LivePage {
+    let base_revision = snapshot::catalog_revision(&db, id)?;
+    let catalog_revision = if rules.is_empty() {
+        base_revision
+    } else {
+        let rules_rev = categories::rules_revision_token(&db, account_id)?;
+        format!("{base_revision}:rules:{rules_rev}")
+    };
+    let health_keys: Vec<(String, String)> = channels
+        .iter()
+        .map(|ch| (ch.connection_id.clone(), ch.id.clone()))
+        .collect();
+    let health_map = health::load_health_map(&db, &health_keys)?;
+    let mut enrichment: HashMap<String, LiveChannelEnrichment> = HashMap::new();
+    for ch in &channels {
+        let stream = lineup::BackingStream {
+            source_id: ch.connection_id.clone(),
+            raw_channel_id: ch.id.clone(),
+            stream_name: ch.card.title.clone(),
+            match_method: "raw".into(),
+            match_score: 100,
+            quality_rank: matcher::extract_quality(&ch.card.title).as_i32(),
+            priority: 0,
+        };
+        enrichment.insert(
+            ch.id.clone(),
+            lineup::channel_enrichment(&[stream], &health_map, None),
+        );
+    }
+    let hidden_group_count = rules
+        .iter()
+        .filter(|((source, _), rule)| rule.hidden && source == &connection.id)
+        .count() as u32;
+    let result = snapshot::project(&app, profile, config.scope.revision, &query, &catalog_revision, total, LivePage {
         channels,
         groups,
         connections,
         next_cursor: (next < total).then(|| next.to_string()),
         complete: next >= total,
         availability: Availability::Available,
-        reason: None
-    })
+        reason: None,
+        mode: None,
+        lineup_id: None,
+        hidden_group_count: None,
+        adult_filtered: None,
+    });
+    lineup::attach_page_enrichment(
+        result,
+        &enrichment,
+        lineup::page_meta(&settings, hidden_group_count, filter_adult),
+    )
 }
 async fn connection_for(
     app: &App,
@@ -257,30 +495,71 @@ pub(crate) async fn guides(
         return Err(invalid());
     }
     let app = app.with_lease(lease.clone());
-    scope(&app, &lease, profile)?;
+    let (config, connections) = scope(&app, &lease, profile)?;
+    let merged_ids: Vec<String> = ids
+        .iter()
+        .filter(|id| id.starts_with("lineup:") || id.starts_with("combined:"))
+        .cloned()
+        .collect();
+    let merged_map = if !merged_ids.is_empty() {
+        lineup::resolve_merged_guides_batch(
+            app.clone(),
+            lease.clone(),
+            profile,
+            config.scope.revision,
+            connections,
+            merged_ids,
+            from,
+            to,
+        )
+        .await?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let raw_ids: Vec<String> = ids
+        .iter()
+        .filter(|id| !id.starts_with("lineup:") && !id.starts_with("combined:"))
+        .cloned()
+        .collect();
     use futures::StreamExt;
-    let guides: Vec<Option<LiveGuide>> = futures::stream::iter(ids)
+    let raw_guides: Vec<(String, Option<LiveGuide>)> = futures::stream::iter(raw_ids)
         .map(|channel| {
             let (app, lease) = (app.clone(), lease.clone());
             async move {
-                match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
+                let res = match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
                     Ok(axum::Json(value)) => serde_json::from_value(value)
                         .ok()
                         .map(|guide| windowed(guide, from, to)),
                     Err(error) if error.0 == StatusCode::FORBIDDEN => None,
                     Err(_) => Some(LiveGuide {
-                        channel_id: channel,
+                        channel_id: channel.clone(),
                         programs: vec![],
                         availability: Availability::TemporarilyUnavailable,
                         reason: Some("Guide temporarily unavailable".into()),
                     }),
-                }
+                };
+                (channel, res)
             }
         })
         .buffered(4)
         .collect()
         .await;
-    Ok(axum::Json(json!({"guides": guides.into_iter().flatten().collect::<Vec<_>>()})))
+    let mut raw_map: std::collections::HashMap<String, LiveGuide> = raw_guides
+        .into_iter()
+        .filter_map(|(id, g)| g.map(|guide| (id, guide)))
+        .collect();
+    let mut merged_map = merged_map;
+    let ordered: Vec<LiveGuide> = ids
+        .into_iter()
+        .filter_map(|id| {
+            if let Some(guide) = merged_map.remove(&id) {
+                Some(windowed(guide, from, to))
+            } else {
+                raw_map.remove(&id)
+            }
+        })
+        .collect();
+    Ok(axum::Json(json!({"guides": ordered})))
 }
 fn windowed(mut guide: LiveGuide, from: i64, to: i64) -> LiveGuide {
     let (from, to) = (from.max(0) as u64 * 1000, to.max(0) as u64 * 1000);
@@ -301,7 +580,35 @@ async fn live_guide(
     channel: String,
     window: Option<(i64, i64)>,
 ) -> ApiResult {
+    if channel.starts_with("lineup:") || channel.starts_with("combined:") {
+        let (config, connections) = scope(&app, &lease, profile)?;
+        return lineup::resolve_merged_guide(
+            app,
+            lease,
+            profile,
+            config.scope.revision,
+            connections,
+            channel,
+            window,
+        )
+        .await;
+    }
     let (revision, connection) = connection_for(&app, &lease, profile, &channel).await?;
+    if let Some(account_id) = lease.principal.account_id() {
+        let now = util::now();
+        let (from, to) = window.unwrap_or((now - 2 * 60 * 60, i64::MAX));
+        let pinned = {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            epg_janitor::resolve_pinned_guide(&db, account_id, &channel, from, to)?
+        };
+        if let Some((guide, _)) = pinned {
+            super::configuration::validate_revision(&app, profile, revision)?;
+            return Ok(axum::Json(json!(guide)));
+        }
+    }
     if connection.plugin_id == "m3u" || connection.id.starts_with("xtream:") {
         #[cfg(feature = "live-runtime")]
         return bounded(native::guide(
@@ -357,12 +664,49 @@ async fn live_guide(
             }
         }
         _ => LiveGuide {
-            channel_id: channel,
+            channel_id: channel.clone(),
             programs: vec![],
             availability: Availability::TemporarilyUnavailable,
             reason: Some("Guide temporarily unavailable".into()),
         },
     };
+    if guide.programs.is_empty() {
+        if let Some(account_id) = lease.principal.account_id() {
+            let now = util::now();
+            let (from, to) = window.unwrap_or((now - 2 * 60 * 60, i64::MAX));
+            let borrowed = {
+                let db = app
+                    .db
+                    .lock()
+                    .map_err(|_| ApiError::from("Database unavailable"))?;
+                let epg_id: Option<String> = db
+                    .query_row(
+                        "SELECT epg_channel_id FROM provider_live WHERE id=?1",
+                        [&channel],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_error)?
+                    .flatten();
+                epg_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|epg| {
+                        epg_janitor::programs_for_epg_id(&db, account_id, epg, from, to)
+                            .ok()
+                            .flatten()
+                    })
+            };
+            if let Some((programs, _)) = borrowed {
+                return Ok(axum::Json(json!(LiveGuide {
+                    channel_id: channel,
+                    programs,
+                    availability: Availability::Available,
+                    reason: None,
+                })));
+            }
+        }
+    }
     Ok(axum::Json(json!(guide)))
 }
 #[cfg(feature = "live-runtime")]
@@ -378,6 +722,18 @@ pub(crate) async fn sources(
     Path((profile, channel)): Path<(i64, String)>,
 ) -> ApiResult {
     let app = app.with_lease(lease.clone());
+    if channel.starts_with("lineup:") || channel.starts_with("combined:") {
+        let (config, connections) = scope(&app, &lease, profile)?;
+        return lineup::resolve_merged_sources(
+            app,
+            lease,
+            profile,
+            config.scope.revision,
+            connections,
+            channel,
+        )
+        .await;
+    }
     let (revision, connection) = connection_for(&app, &lease, profile, &channel).await?;
     if connection.plugin_id == "m3u" || connection.id.starts_with("xtream:") {
         #[cfg(feature = "live-runtime")]
@@ -396,9 +752,32 @@ pub(crate) async fn sources(
     .await
     .map_err(|_| ApiError::from("Live source unavailable"))?;
     super::configuration::validate_revision(&app, profile, revision)?;
-    if let Some(id) = value["source"]["id"].as_str() {
+    let mut source_card = value["source"].clone();
+    if let Some(id) = source_card["id"].as_str() {
         if let Some(entry) = app.streams.lock().unwrap().get_mut(id) {
             entry.profile_revision = Some((profile, revision));
+        }
+    }
+    if let Some(obj) = source_card.as_object_mut() {
+        let provider_name = obj
+            .get("source_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| connection.name.clone());
+        obj.insert("provider_id".into(), json!(connection.id));
+        obj.insert("source_id".into(), json!(connection.id));
+        obj.insert("source_name".into(), json!(provider_name));
+        let presentation = obj.entry("presentation").or_insert_with(|| json!({}));
+        if let Some(pres) = presentation.as_object_mut() {
+            if pres
+                .get("provider_name")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                pres.insert("provider_name".into(), json!(provider_name));
+            }
+            pres.insert("source_id".into(), json!(connection.id));
         }
     }
     remember_sources(
@@ -407,7 +786,7 @@ pub(crate) async fn sources(
         revision,
         &channel,
         &connection.id,
-        &[value["source"].clone()],
+        &[source_card.clone()],
     );
     let card = {
         let db = app.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
@@ -417,7 +796,7 @@ pub(crate) async fn sources(
     };
     let action = viewing_action(&app, &lease, profile, &card)?;
     Ok(axum::Json(
-        json!({"streams":[value["source"].clone()],"live":true,"action":action}),
+        json!({"streams":[source_card],"live":true,"action":action}),
     ))
 }
 
@@ -483,6 +862,10 @@ async fn bounded(future: impl std::future::Future<Output = ApiResult>) -> ApiRes
             )
         })?
 }
+
+#[cfg(test)]
+#[path = "live/organize_tests.rs"]
+mod organize_tests;
 
 #[cfg(all(test, feature = "live-runtime"))]
 #[path = "live/xtream_profile_tests.rs"]

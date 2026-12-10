@@ -99,17 +99,15 @@ pub(crate) async fn schemas(
     drop(db);
     let (configuration, connections) = configuration::read(&app, &lease, profile)?;
     let mut schemas = vec![schema];
-    for plugin in ["xtream", "m3u"] {
-        let connection = connections.iter().find(|c| c.plugin_id == plugin);
-        schemas.push(viptv_engine::source_integration::live_schema(
-            plugin,
-            connection.is_some(),
-            connection.map(|c| c.id.clone()),
-            plugin == "xtream" || cfg!(feature = "live-runtime"),
-        ));
-    }
+    let m3u = connections.iter().find(|c| c.plugin_id == "m3u");
+    schemas.push(viptv_engine::source_integration::live_schema(
+        "m3u",
+        m3u.is_some(),
+        m3u.map(|c| c.id.clone()),
+        cfg!(feature = "live-runtime"),
+    ));
     Ok(axum::Json(
-        json!({"schemas":schemas,"revision":configuration.scope.revision,"connections":connections.into_iter().filter(|c|["vsources","xtream","m3u"].contains(&c.plugin_id.as_str())).collect::<Vec<_>>()}),
+        json!({"schemas":schemas,"revision":configuration.scope.revision,"connections":connections.into_iter().filter(|c|["vsources","m3u"].contains(&c.plugin_id.as_str())).collect::<Vec<_>>()}),
     ))
 }
 #[derive(Deserialize)]

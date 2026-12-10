@@ -34,6 +34,34 @@ fn upstream_remote_and_conjure_contract_is_preserved() {
 }
 
 #[test]
+fn app_launch_always_carries_message() {
+    // SCTV launchers ignore a launch without the MESSAGE key and fall back to
+    // the home app: Vizio's own clients always send it, empty when there is no
+    // deeplink. The TV answers SUCCESS either way, so this cannot be detected
+    // from the response.
+    let VizioRequestResult::Ok(plain) =
+        plan_request("launchApp", &input(json!({"appId":"1","nameSpace":3})))
+    else {
+        panic!()
+    };
+    assert_eq!(plain.url, "https://192.0.2.4:7345/app/launch");
+    assert_eq!(
+        plain.body.unwrap()["VALUE"],
+        json_value(json!({"APP_ID":"1","NAME_SPACE":3,"MESSAGE":""}))
+    );
+    let VizioRequestResult::Ok(deeplink) = plan_request(
+        "launchApp",
+        &input(json!({"appId":"1","nameSpace":3,"message":"https://example.invalid/x"})),
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        deeplink.body.unwrap()["VALUE"],
+        json_value(json!({"APP_ID":"1","NAME_SPACE":3,"MESSAGE":"https://example.invalid/x"}))
+    );
+}
+
+#[test]
 fn pairing_and_protocol_status_are_case_insensitive() {
     let response = parse_protocol_response(
         200,

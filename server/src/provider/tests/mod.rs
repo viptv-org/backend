@@ -1,6 +1,7 @@
 use super::*;
 
 mod matching;
+mod migration;
 
 fn service() -> ProviderService {
     let db = Connection::open_in_memory().unwrap();

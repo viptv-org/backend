@@ -475,3 +475,29 @@ async fn delegated_metadata_proof_covers_the_actual_matching_producer_beyond_unr
     );
     server.abort();
 }
+
+#[test]
+fn episode_air_year_never_overrides_the_series_premiere_year() {
+    let card: viptv_engine::presentation::Card = serde_json::from_value(json!({
+        "identity": {
+            "id": "tt0278866:2:1",
+            "kind": "series",
+            "ids": [],
+            "episode": {"order": "aired", "season": 2, "episode": 1}
+        },
+        "parent_identity": {"id": "tt0278866", "kind": "series", "ids": [{"namespace":"imdb","value":"tt0278866"}], "episode": null},
+        "provider_id": "stremio",
+        "title": "Naked Genius",
+        "badges": [],
+        "metadata": {"year": 2003},
+        "released_at_date": "2003-07-18"
+    }))
+    .unwrap();
+    let value = super::origins::source_value(&card);
+    assert!(value["year"].is_null());
+    assert_eq!(value["season"], 2);
+    assert_eq!(value["episode"], 1);
+    assert_eq!(value["series_id"], "tt0278866");
+    assert_eq!(value["episode_title"], "Naked Genius");
+    assert_eq!(value["episode_air_date"], "2003-07-18");
+}

@@ -5,6 +5,10 @@ fn candidate_row(
     r: &rusqlite::Row<'_>,
     override_id: Option<String>,
 ) -> rusqlite::Result<Candidate> {
+    let stored_alternates: Vec<String> = r
+        .get::<_, Option<String>>(11)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
     Ok(Candidate {
         id: r.get(0)?,
         provider_id: r.get(1)?,
@@ -18,6 +22,11 @@ fn candidate_row(
         extension: r.get(9)?,
         poster: r.get(10)?,
         override_id,
+        alternate_normalized: stored_alternates,
+        languages: Vec::new(),
+        subtitled: false,
+        quality_height: None,
+        hdr: false,
     })
 }
 
@@ -36,18 +45,19 @@ impl ProviderService {
         let title = request.and_then(|r| r.normalized.as_deref());
         let year = request.and_then(|r| r.year);
         let owner = self.ownership_predicate();
-        let mut stmt = db.prepare(&format!("SELECT v.id,v.provider_id,v.stream_id,v.kind,v.name,v.normalized,v.year,v.imdb_id,v.tmdb_id,v.extension,v.poster,m.metadata_id
+        let mut stmt = db.prepare(&format!("SELECT v.id,v.provider_id,v.stream_id,v.kind,v.name,v.normalized,v.year,v.imdb_id,v.tmdb_id,v.extension,v.poster,v.alternates,m.metadata_id
             FROM provider_vod v JOIN providers p ON p.id=v.provider_id
             LEFT JOIN provider_matches m ON m.vod_id=v.id AND m.kind=v.kind
-            WHERE p.enabled=1 AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1)) AND (?1 IS NULL OR v.kind=?1) AND (?2 IS NULL OR v.id IN (
+            WHERE p.enabled=1 AND (p.filter_adult=0 OR v.is_adult=0) AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1)) AND (?1 IS NULL OR v.kind=?1) AND (?2 IS NULL OR v.id IN (
                 SELECT id FROM provider_vod WHERE imdb_id IN (SELECT value FROM json_each(?2))
                 UNION SELECT id FROM provider_vod WHERE tmdb_id IN (SELECT value FROM json_each(?2))
                 UNION SELECT vod_id FROM provider_matches WHERE metadata_id IN (SELECT value FROM json_each(?2))
-                UNION SELECT id FROM provider_vod WHERE kind=?1 AND normalized=?3 AND year=?4
+                UNION SELECT id FROM provider_vod WHERE kind=?1 AND normalized=?3 AND year BETWEEN ?4-1 AND ?4+1
+                UNION SELECT id FROM provider_vod WHERE kind=?1 AND ?3 IS NOT NULL AND alternates LIKE '%\"' || ?3 || '\"%'
             )) {owner} ORDER BY v.provider_id,v.id")).map_err(db_error)?;
         let rows = stmt
             .query_map(params![kind, ids, title, year], |r| {
-                candidate_row(r, r.get(11)?)
+                candidate_row(r, r.get(12)?)
             })
             .map_err(db_error)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
@@ -64,9 +74,9 @@ impl ProviderService {
         };
         let db = self.lock()?;
         let owner = self.ownership_predicate();
-        let mut stmt = db.prepare(&format!("SELECT v.id,v.provider_id,v.stream_id,v.kind,v.name,v.normalized,v.year,v.imdb_id,v.tmdb_id,v.extension,v.poster
+        let mut stmt = db.prepare(&format!("SELECT v.id,v.provider_id,v.stream_id,v.kind,v.name,v.normalized,v.year,v.imdb_id,v.tmdb_id,v.extension,v.poster,v.alternates
             FROM provider_vod v JOIN providers p ON p.id=v.provider_id
-            WHERE v.kind=?1 AND v.normalized=?2 AND p.enabled=1 AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1))
+            WHERE v.kind=?1 AND (v.normalized=?2 OR alternates LIKE '%\"' || ?2 || '\"%') AND p.enabled=1 AND (p.filter_adult=0 OR v.is_adult=0) AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1))
             AND (v.year IS NULL OR (?3 IS NULL AND (v.imdb_id IS NULL OR v.tmdb_id IS NULL)))
             AND NOT EXISTS(SELECT 1 FROM provider_matches m WHERE m.vod_id=v.id)
             AND (?5 IS NULL OR v.provider_id=?5)
@@ -168,33 +178,150 @@ impl ProviderService {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn resolve_candidate(
         &self,
         c: Candidate,
         season: i64,
         episode: i64,
     ) -> Result<Vec<Value>, String> {
+        let target = EpisodeTarget {
+            season,
+            episode,
+            ..Default::default()
+        };
+        self.resolve_candidate_target(c, target).await
+    }
+
+    pub(super) async fn resolve_candidate_target(
+        &self,
+        c: Candidate,
+        target: EpisodeTarget,
+    ) -> Result<Vec<Value>, String> {
         let provider_id = c.provider_id;
         let kind = c.kind.clone();
         let provider = self
             .blocking(move |s| s.provider_for_kind(provider_id, &kind))
             .await?;
+        let source = format!("iptv:{}", provider.id);
         if c.kind == "movie" {
-            return Ok(vec![
-                json!({"url":media_url(&provider.url,&provider.username,&provider.password,"movie",&c.stream_id,&c.extension)?,"name":format!("{} · {}",provider.name,c.name),"source":format!("iptv:{}",provider.id)}),
-            ]);
+            return Ok(vec![movie_stream(&provider, &c, source)?]);
         }
         let info = self
             .cached_api(&provider, "get_series_info", &c.stream_id)
             .await?;
         let mut streams = Vec::new();
-        for item in episode_rows(&info, season, episode).into_iter().take(100) {
-            let Some(id) = stream_id(item, "id") else {
+        let mut seen = HashSet::new();
+        let base_facts = candidate_facts(&c);
+        for resolved in resolve_episodes(&info, &target).into_iter().take(100) {
+            let Some(id) = stream_id(resolved.row, "id") else {
                 continue;
             };
-            let ext = episode_extension(item.get("container_extension"));
-            streams.push(json!({"url":media_url(&provider.url,&provider.username,&provider.password,"series",&id,&ext)?,"name":format!("{} · {} S{:02}E{:02}",provider.name,c.name,season,episode),"source":format!("iptv:{}",provider.id)}));
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let ext = episode_extension(resolved.row.get("container_extension"));
+            let facts = episode_facts(resolved.row, &base_facts);
+            let label = format!(
+                "{} · {} S{:02}E{:02}",
+                provider.name, c.name, target.season, target.episode
+            );
+            let stream = stream_json(
+                media_url(
+                    &provider.url,
+                    &provider.username,
+                    &provider.password,
+                    "series",
+                    &id,
+                    &ext,
+                )?,
+                &label,
+                &facts,
+                &provider.name,
+                &source,
+            );
+            streams.push(stream);
         }
         Ok(streams)
     }
+}
+
+fn movie_stream(provider: &Provider, c: &Candidate, source: String) -> Result<Value, String> {
+    let facts = candidate_facts(c);
+    let label = format!("{} · {}", provider.name, c.name);
+    Ok(stream_json(
+        media_url(
+            &provider.url,
+            &provider.username,
+            &provider.password,
+            "movie",
+            &c.stream_id,
+            &c.extension,
+        )?,
+        &label,
+        &facts,
+        &provider.name,
+        &source,
+    ))
+}
+
+fn quality_label(height: Option<u32>) -> Option<String> {
+    height.map(|height| {
+        if height >= 2160 {
+            "4K".to_string()
+        } else {
+            format!("{height}p")
+        }
+    })
+}
+
+fn stream_json(
+    url: String,
+    label: &str,
+    facts: &EpisodeFacts,
+    provider_name: &str,
+    source: &str,
+) -> Value {
+    let quality = quality_label(facts.quality_height);
+    let detail = [
+        quality.clone(),
+        facts.video_codec.clone(),
+        facts.audio_codec.clone(),
+        (!facts.audio_languages.is_empty()).then(|| facts.audio_languages.join(", ")),
+        Some(facts.container.clone().unwrap_or_default()).filter(|value| !value.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let mut presentation = json!({"provider_name":provider_name});
+    if let Some(quality) = &quality {
+        presentation["quality"] = json!(quality);
+    }
+    if let Some(codec) = &facts.video_codec {
+        presentation["video_codec"] = json!(codec);
+    }
+    if let Some(codec) = &facts.audio_codec {
+        presentation["audio_codecs"] = json!([codec]);
+    }
+    if let Some(container) = &facts.container {
+        presentation["container"] = json!(container);
+    }
+    let mut stream = json!({
+        "url": url,
+        "name": label,
+        "title": detail,
+        "source": source,
+        "presentation": presentation,
+    });
+    if let Some(height) = facts.quality_height {
+        stream["quality_height"] = json!(height);
+    }
+    if !facts.audio_languages.is_empty() {
+        stream["audio_languages"] = json!(facts.audio_languages);
+    }
+    if facts.subtitled {
+        stream["subbed"] = json!(true);
+    }
+    stream
 }

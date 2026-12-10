@@ -1,156 +1,97 @@
 use super::*;
 use zeroize::Zeroizing;
 
-pub(super) struct Config {
-    pub client_id: String,
+pub(super) struct OAuthConfig {
     pub secret: Zeroizing<String>,
     pub redirect: String,
 }
 
 pub(crate) struct Service {
-    pub(super) config: Option<Config>,
+    pub(super) client_id: Option<String>,
+    pub(super) oauth: Option<OAuthConfig>,
     client: reqwest::Client,
     base: String,
-    pub(super) data_base: String,
-    pub(super) trending: super::discovery::PublicCache,
-    pub(super) public_documents: tokio::sync::Mutex<
-        std::collections::HashMap<String, Arc<tokio::sync::Mutex<Option<(Instant, Arc<Value>)>>>>,
-    >,
     pub(super) metadata: super::cache::Cache,
     pub(super) imports: super::imports::Jobs,
     pub(super) watchlists: super::watchlists::Cache,
     pub(super) watchlist_metadata_limit: tokio::sync::Semaphore,
     pub(super) tracking: super::automatic::Queue,
-    startup_warming: std::sync::atomic::AtomicBool,
     next: tokio::sync::Mutex<tokio::time::Instant>,
     pub(super) refresh_gate: tokio::sync::Mutex<()>,
 }
 
 impl Service {
-    pub(crate) fn warm_discovery(self: &Arc<Self>) {
-        if !self.configured() {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        self.startup_warming
-            .store(true, std::sync::atomic::Ordering::Release);
-        let service = self.clone();
-        runtime.spawn(async move {
-            let document = service.trending(|| Ok(())).await;
-            service
-                .startup_warming
-                .store(false, std::sync::atomic::Ordering::Release);
-            if let Ok(document) = document {
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(6), service.warm_featured(&document))
-                        .await;
-            }
-        });
-    }
-    async fn warm_featured(&self, document: &Value) {
-        use futures::StreamExt;
-        let rows = [("movies", "movie"), ("tv", "tv"), ("anime", "anime")]
-            .into_iter()
-            .map(|(key, category)| viptv_engine::presentation::HomeRow {
-                browse: None,
-                id: format!("simkl:{category}:trending"),
-                title: "Trending".into(),
-                provider_id: "simkl".into(),
-                state: viptv_engine::presentation::RowState::Ready,
-                cards: document[key]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .take(24)
-                    .filter_map(|v| viptv_engine::simkl::card(v, category).ok())
-                    .collect(),
-                next_cursor: None,
-                message: None,
-            })
-            .collect::<Vec<_>>();
-        let cards = viptv_engine::home::select_featured(&rows);
-        futures::stream::iter(cards.into_iter().map(|mut card| async move {
-            let parts = card.identity.id.split(':').collect::<Vec<_>>();
-            if parts.len() == 3 {
-                let endpoint = if parts[1] == "movie" {
-                    "movies"
-                } else {
-                    parts[1]
-                };
-                let _ = self
-                    .metadata_document(
-                        &format!("/{endpoint}/{}?extended=full", parts[2]),
-                        || Ok(()),
-                    )
-                    .await;
-            }
-            super::artwork::enrich_service(self, &mut card).await;
-        }))
-        .buffer_unordered(3)
-        .collect::<Vec<_>>()
-        .await;
-    }
-    pub(crate) fn home_budget(&self) -> Duration {
-        if self
-            .startup_warming
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            Duration::from_secs(4)
-        } else {
-            Duration::from_secs(2)
-        }
+    pub(crate) fn public_configured(&self) -> bool {
+        self.client_id.is_some()
     }
 
-    pub(super) fn public_artwork(&self) -> bool {
-        self.base == "https://api.simkl.com"
-    }
     pub(crate) fn configured(&self) -> bool {
-        self.config.is_some()
+        self.client_id.is_some() && self.oauth.is_some()
     }
+
+    pub(super) fn oauth_config(&self) -> Option<(&str, &OAuthConfig)> {
+        Some((self.client_id.as_deref()?, self.oauth.as_ref()?))
+    }
+
     pub(crate) fn from_env() -> Result<Self, String> {
-        let client_id = std::env::var("SIMKL_CLIENT_ID")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let secret = std::env::var("SIMKL_CLIENT_SECRET")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let config = match (client_id, secret) {
-            (Some(client_id), Some(secret)) => {
-                if client_id.len() > 512
-                    || secret.len() > 512
-                    || client_id.chars().any(char::is_control)
-                    || secret.chars().any(char::is_control)
-                {
+        let client_id = std::env::var("SIMKL_CLIENT_ID").ok();
+        let secret = std::env::var("SIMKL_CLIENT_SECRET").ok();
+        // Public enrichment only needs the application key; the callback origin
+        // is required only when OAuth tokens can be issued.
+        let origin = if secret
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            auth::canonical_origin().map_err(|_| "Invalid Simkl callback origin")?
+        } else {
+            None
+        };
+        Self::from_values(client_id, secret, origin, "https://api.simkl.com")
+    }
+
+    pub(super) fn from_values(
+        client_id: Option<String>,
+        secret: Option<String>,
+        origin: Option<url::Url>,
+        base: &str,
+    ) -> Result<Self, String> {
+        let client_id = client_id.filter(|v| !v.trim().is_empty());
+        let secret = secret.filter(|v| !v.trim().is_empty());
+        let Some(client_id) = client_id else {
+            return Self::new(None, None, base);
+        };
+        if client_id.len() > 512 || client_id.chars().any(char::is_control) {
+            return Err("Invalid Simkl application configuration".into());
+        }
+        let oauth = match secret {
+            Some(secret) => {
+                if secret.len() > 512 || secret.chars().any(char::is_control) {
                     return Err("Invalid Simkl application configuration".into());
                 }
-                let Some(origin) = auth::canonical_origin()
-                    .map_err(|_| "Invalid Simkl callback origin")?
-                else {
-                    if cfg!(all(test, debug_assertions)) {
-                        return Self::new(None, "https://api.simkl.com");
+                match origin {
+                    Some(origin) => {
+                        let redirect = origin
+                            .join("/api/simkl/callback")
+                            .map_err(|_| "Invalid Simkl callback origin")?
+                            .to_string();
+                        Some(OAuthConfig {
+                            secret: Zeroizing::new(secret),
+                            redirect,
+                        })
                     }
-                    return Err("A pinned HTTPS origin is required for Simkl".into());
-                };
-                let redirect = origin
-                    .join("/api/simkl/callback")
-                    .map_err(|_| "Invalid Simkl callback origin")?
-                    .to_string();
-                Some(Config {
-                    client_id,
-                    secret: Zeroizing::new(secret),
-                    redirect,
-                })
+                    None if cfg!(all(test, debug_assertions)) => None,
+                    None => return Err("A pinned HTTPS origin is required for Simkl".into()),
+                }
             }
-            _ => None,
+            None => None,
         };
-        Self::new(config, "https://api.simkl.com")
+        Self::new(Some(client_id), oauth, base)
     }
 
-    fn new(config: Option<Config>, base: &str) -> Result<Self, String> {
+    fn new(client_id: Option<String>, oauth: Option<OAuthConfig>, base: &str) -> Result<Self, String> {
         Ok(Self {
-            config,
+            client_id,
+            oauth,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -160,15 +101,11 @@ impl Service {
                 .build()
                 .map_err(|_| "Simkl HTTP client unavailable")?,
             base: base.into(),
-            data_base: "https://data.simkl.in".into(),
-            trending: Default::default(),
-            public_documents: Default::default(),
             metadata: Default::default(),
             watchlists: Default::default(),
             imports: Default::default(),
             watchlist_metadata_limit: tokio::sync::Semaphore::new(3),
             tracking: Default::default(),
-            startup_warming: std::sync::atomic::AtomicBool::new(false),
             next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             refresh_gate: tokio::sync::Mutex::new(()),
         })
@@ -181,7 +118,7 @@ impl Service {
         body: Option<Value>,
         check: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<Value, ApiError> {
-        let config = self.config.as_ref().ok_or_else(unavailable)?;
+        let client_id = self.client_id.as_deref().ok_or_else(unavailable)?;
         if !path.starts_with('/') || path.starts_with("//") {
             return Err("Invalid Simkl request".into());
         }
@@ -201,7 +138,7 @@ impl Service {
         } else {
             self.client.get(url)
         }
-        .header("simkl-api-key", &config.client_id)
+        .header("simkl-api-key", client_id)
         .header("app-name", "viptv")
         .header("app-version", env!("CARGO_PKG_VERSION"));
         if let Some(token) = token {
@@ -236,18 +173,44 @@ impl Service {
     }
 
     #[cfg(test)]
+    pub(crate) fn unconfigured() -> Self {
+        Self::new(None, None, "https://api.simkl.com").unwrap()
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture(base: &str) -> Self {
-        let mut service = Self::new(
-            Some(Config {
-                client_id: "fixture-client".into(),
+        Self::new(
+            Some("fixture-client".into()),
+            Some(OAuthConfig {
                 secret: Zeroizing::new("fixture-secret".into()),
                 redirect: "https://tv.example/api/simkl/callback".into(),
             }),
             base,
         )
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_public(base: &str) -> Self {
+        Self::new(Some("fixture-client".into()), None, base).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_key_alone_does_not_require_an_oauth_origin() {
+        let service = Service::from_values(
+            Some("public-client".into()),
+            None,
+            None,
+            "https://api.simkl.com",
+        )
         .unwrap();
-        service.data_base = base.into();
-        service
+        assert!(service.public_configured());
+        assert!(!service.configured());
     }
 }
 

@@ -130,6 +130,10 @@ pub(crate) async fn configure(
     if !cfg!(feature = "live-runtime") || plugin != "m3u" {
         return Err("Live runtime unavailable".into());
     }
+    let mut value = value;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("filter_adult");
+    }
     let credentials: M3uConfiguration = serde_json::from_value(value)
         .map_err(|_| ApiError::from("Invalid playlist configuration"))?;
     credentials
@@ -231,7 +235,11 @@ pub(crate) async fn remove(
     }
     let (kind, id) = connection.split_once(':').ok_or_else(auth::forbidden)?;
     let id = id.parse::<i64>().map_err(|_| auth::forbidden())?;
-    let changed=if kind=="xtream"{tx.execute("DELETE FROM engine_xtream_connections WHERE id=?1 AND account_id=?2 AND profile_id=?3",params![id,account,profile])}else if kind=="m3u"{tx.execute("DELETE FROM engine_m3u_connections WHERE id=?1 AND account_id=?2 AND profile_id=?3",params![id,account,profile])}else if kind=="iptv"{tx.execute("DELETE FROM providers WHERE id=?1 AND EXISTS(SELECT 1 FROM provider_ownership WHERE provider_id=?1 AND account_id=?2)",params![id,account])}else{return Err(auth::forbidden());}.map_err(db_error)?;
+    let changed=if kind=="xtream"{tx.execute("DELETE FROM engine_xtream_connections WHERE id=?1 AND account_id=?2 AND profile_id=?3",params![id,account,profile]).map_err(db_error)?}else if kind=="m3u"{tx.execute("DELETE FROM engine_m3u_connections WHERE id=?1 AND account_id=?2 AND profile_id=?3",params![id,account,profile]).map_err(db_error)?}else if kind=="iptv"{
+        let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM provider_ownership WHERE provider_id=?1 AND account_id=?2)",params![id,account],|r|r.get(0)).map_err(db_error)?;
+        if !owned {return Err(auth::forbidden());}
+        1usize
+    }else{return Err(auth::forbidden());};
     if changed != 1 {
         return Err(auth::forbidden());
     }
