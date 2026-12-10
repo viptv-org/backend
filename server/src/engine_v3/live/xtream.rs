@@ -68,6 +68,8 @@ pub(super) async fn directory(
         }
     }
     xtream_configuration::validate(app, lease, profile, revision, connection)?;
+    super::guide_store::index(app, &connection.id, &channels);
+    super::guide_store::refresh_if_due(app, lease, profile, revision, connection, super::guide_store::xtream_url(&credentials));
     let cache = Cache {
         revision: revision as i64,
         expires: Instant::now() + Duration::from_secs(300),
@@ -98,6 +100,13 @@ pub(super) async fn guide(
         .iter()
         .find(|entry| entry.channel.id == channel)
         .ok_or_else(auth::forbidden)?;
+    if let Some(guide) = super::guide_store::serve(&app, &connection.id, selected)? {
+        if let Ok(credentials) = xtream_configuration::credential(&app, &lease, profile, &connection) {
+            super::guide_store::refresh_if_due(&app, &lease, profile, revision, &connection, super::guide_store::xtream_url(&credentials));
+        }
+        xtream_configuration::validate(&app, &lease, profile, revision, &connection)?;
+        return Ok(axum::Json(json!(guide)));
+    }
     if let Some((_, guide)) = cache
         .guides
         .get(&channel)
@@ -110,6 +119,7 @@ pub(super) async fn guide(
         .await
         .map_err(|_| ApiError::from("Guide temporarily unavailable"))?;
     let credentials = xtream_configuration::credential(&app, &lease, profile, &connection)?;
+    super::guide_store::refresh_if_due(&app, &lease, profile, revision, &connection, super::guide_store::xtream_url(&credentials));
     let cached = app
         .live_cache
         .lock()

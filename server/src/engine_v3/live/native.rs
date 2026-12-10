@@ -133,6 +133,8 @@ async fn directory(
             }
         }
     }
+    super::guide_store::index(app, &connection.id, &channels);
+    super::guide_store::refresh_if_due(app, lease, profile, revision, connection, credentials.epg_url.clone());
     let cache = Cache {
         revision: revision as i64,
         expires: Instant::now() + Duration::from_secs(300),
@@ -212,6 +214,19 @@ pub(crate) async fn guide(
         .find(|c| c.channel.id == channel)
         .ok_or_else(auth::forbidden)?;
     let credentials = credential(&app, &lease, profile, &connection)?;
+    super::guide_store::refresh_if_due(&app, &lease, profile, revision, &connection, credentials.epg_url.clone());
+    if let Some(guide) = super::guide_store::serve(&app, &connection.id, selected)? {
+        super::super::configuration::validate_revision(&app, profile, revision)?;
+        return Ok(axum::Json(json!(guide)));
+    }
+    if super::guide_store::fetched(&app, &connection.id) {
+        return Ok(axum::Json(json!(LiveGuide {
+            channel_id: channel,
+            programs: vec![],
+            availability: Availability::Unsupported,
+            reason: Some("No programme guide for this channel".into())
+        })));
+    }
     if let Some((expiry, guide)) = cache
         .guides
         .get(&channel)

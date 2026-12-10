@@ -40,11 +40,26 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             title TEXT NOT NULL, description TEXT,
             PRIMARY KEY(feed,guide_id,start)
         );
-        CREATE TABLE IF NOT EXISTS public_guide_match_v1 (
-            live_id TEXT PRIMARY KEY, provider_id INTEGER NOT NULL, feed TEXT NOT NULL,
+        DROP TABLE IF EXISTS public_guide_match_v2;
+        CREATE TABLE IF NOT EXISTS public_guide_match_v2 (
+            live_id TEXT PRIMARY KEY, source TEXT NOT NULL, feed TEXT NOT NULL,
             guide_id TEXT NOT NULL, shift_seconds INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS public_guide_match_provider ON public_guide_match_v1(provider_id);",
+        CREATE INDEX IF NOT EXISTS public_guide_match_source ON public_guide_match_v2(source);
+        CREATE TABLE IF NOT EXISTS live_source_channel_v1 (
+            source TEXT NOT NULL, channel_id TEXT NOT NULL, name TEXT NOT NULL, epg_id TEXT, group_name TEXT,
+            PRIMARY KEY(source,channel_id)
+        );
+        CREATE TABLE IF NOT EXISTS live_source_index_v1 (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS live_source_schedule_v1 (
+            source TEXT NOT NULL, epg_id TEXT NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
+            title TEXT NOT NULL, description TEXT,
+            PRIMARY KEY(source,epg_id,start)
+        );
+        CREATE TABLE IF NOT EXISTS live_source_fetch_v1 (
+            source TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, fetched_at INTEGER,
+            etag TEXT, last_modified TEXT, failure TEXT
+        );",
     )
 }
 
@@ -117,9 +132,9 @@ pub(super) fn parse(body: &[u8], now: i64) -> Result<Parsed, String> {
     Ok(Parsed { channels, rows })
 }
 
-pub(super) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Result<Option<Vec<Value>>, String> {
+pub(crate) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Result<Option<Vec<Value>>, String> {
     let matched: Option<(String, String, i64)> = rusqlite::OptionalExtension::optional(db.query_row(
-        "SELECT m.feed,m.guide_id,m.shift_seconds FROM public_guide_match_v1 m
+        "SELECT m.feed,m.guide_id,m.shift_seconds FROM public_guide_match_v2 m
          WHERE m.live_id=?1 AND EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id)",
         [live_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -144,9 +159,9 @@ pub(super) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Resu
 }
 
 type GuideRow = (String, String, String, bool);
-type LiveRow = (String, i64, String, Option<String>, Option<String>);
+type LiveRow = (String, String, String, Option<String>, Option<String>);
 
-fn rematch_inputs(db: &Connection, provider: Option<i64>) -> Result<(Vec<GuideRow>, Vec<LiveRow>), String> {
+fn rematch_inputs(db: &Connection, source: Option<&str>) -> Result<(Vec<GuideRow>, Vec<LiveRow>), String> {
     let channels = db
         .prepare("SELECT feed,guide_id,names,scheduled FROM public_guide_channel_v1")
         .map_err(db_error)?
@@ -155,18 +170,19 @@ fn rematch_inputs(db: &Connection, provider: Option<i64>) -> Result<(Vec<GuideRo
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db_error)?;
     let live = db
-        .prepare("SELECT l.id,l.provider_id,l.name,l.epg_channel_id,l.category FROM provider_live l JOIN providers p ON p.id=l.provider_id
-                  WHERE p.enabled=1 AND p.enable_live=1 AND (?1 IS NULL OR l.provider_id=?1)")
+        .prepare("SELECT l.id,'provider:'||l.provider_id,l.name,l.epg_channel_id,l.category FROM provider_live l JOIN providers p ON p.id=l.provider_id
+                  WHERE p.enabled=1 AND p.enable_live=1 AND (?1 IS NULL OR 'provider:'||l.provider_id=?1)
+                  UNION ALL SELECT channel_id,source,name,epg_id,group_name FROM live_source_channel_v1 WHERE ?1 IS NULL OR source=?1")
         .map_err(db_error)?
-        .query_map([provider], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .query_map([source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .map_err(db_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db_error)?;
     Ok((channels, live))
 }
 
-pub(super) fn rematch(service: &ProviderService, provider: Option<i64>) -> Result<usize, String> {
-    let (channels, live) = rematch_inputs(&*service.lock()?, provider)?;
+pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result<usize, String> {
+    let (channels, live) = rematch_inputs(&*service.lock()?, source)?;
     let mut index = live_match::GuideIndex::default();
     let order: HashMap<String, usize> = feeds().into_iter().enumerate().map(|(i, (feed, _))| (feed, i)).collect();
     let mut channels = channels;
@@ -179,7 +195,7 @@ pub(super) fn rematch(service: &ProviderService, provider: Option<i64>) -> Resul
         }
     }
     let mut matches = Vec::new();
-    for (id, provider_id, name, epg, group) in live {
+    for (id, origin, name, epg, group) in live {
         if live_events::parse(&name).is_some() {
             continue;
         }
@@ -191,24 +207,24 @@ pub(super) fn rematch(service: &ProviderService, provider: Option<i64>) -> Resul
         if let Some(found) = live_match::best(&channel, &index)
             .filter(|m| m.confidence() == live_match::Confidence::High)
         {
-            matches.push((id, provider_id, found.guide.feed, found.guide.id, i64::from(found.shift_hours) * 3600));
+            matches.push((id, origin, found.guide.feed, found.guide.id, i64::from(found.shift_hours) * 3600));
         }
     }
     let mut db = service.lock()?;
     let tx = db.transaction().map_err(db_error)?;
-    tx.execute("DELETE FROM public_guide_match_v1 WHERE ?1 IS NULL OR provider_id=?1", [provider])
+    tx.execute("DELETE FROM public_guide_match_v2 WHERE ?1 IS NULL OR source=?1", [source])
         .map_err(db_error)?;
     {
         let mut insert = tx
-            .prepare("INSERT OR REPLACE INTO public_guide_match_v1(live_id,provider_id,feed,guide_id,shift_seconds) VALUES(?1,?2,?3,?4,?5)")
+            .prepare("INSERT OR REPLACE INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds) VALUES(?1,?2,?3,?4,?5)")
             .map_err(db_error)?;
-        for (id, provider_id, feed, guide_id, shift) in &matches {
-            insert.execute(params![id, provider_id, feed, guide_id, shift]).map_err(db_error)?;
+        for (id, origin, feed, guide_id, shift) in &matches {
+            insert.execute(params![id, origin, feed, guide_id, shift]).map_err(db_error)?;
         }
     }
     tx.execute(
         "UPDATE public_guide_feed_v1 SET checked_at=0,etag=NULL,last_modified=NULL WHERE feed IN (
-            SELECT DISTINCT m.feed FROM public_guide_match_v1 m JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
+            SELECT DISTINCT m.feed FROM public_guide_match_v2 m JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
             WHERE c.scheduled=1 AND NOT EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))",
         [],
     )
@@ -240,10 +256,10 @@ fn record(db: &Connection, feed: &str, now: i64, failure: Option<&str>) {
 }
 
 impl ProviderService {
-    pub(super) fn rematch_public_guide(&self, provider: Option<i64>) {
+    pub(crate) fn rematch_public_guide(&self, source: Option<String>) {
         let service = self.clone();
         tokio::spawn(async move {
-            let _ = service.blocking(move |s| rematch(&s, provider)).await;
+            let _ = service.blocking(move |s| rematch(&s, source.as_deref())).await;
             service.refresh_public_guide_if_due();
         });
     }
@@ -251,7 +267,7 @@ impl ProviderService {
     pub(super) fn refresh_public_guide_if_due(&self) {
         let now = crate::util::now();
         let wanted = self.lock().is_ok_and(|db| {
-            db.query_row("SELECT EXISTS(SELECT 1 FROM provider_live)", [], |r| r.get::<_, bool>(0))
+            db.query_row("SELECT EXISTS(SELECT 1 FROM provider_live) OR EXISTS(SELECT 1 FROM live_source_channel_v1)", [], |r| r.get::<_, bool>(0))
                 .unwrap_or(false)
                 && feeds().iter().any(|(feed, _)| due(&db, feed, now).unwrap_or(false))
         });
@@ -354,7 +370,7 @@ impl ProviderService {
             let mut db = s.lock()?;
             let wanted: HashSet<String> = {
                 let mut statement = db
-                    .prepare("SELECT DISTINCT guide_id FROM public_guide_match_v1 WHERE feed=?1")
+                    .prepare("SELECT DISTINCT guide_id FROM public_guide_match_v2 WHERE feed=?1")
                     .map_err(db_error)?;
                 let ids = statement
                     .query_map([&feed], |r| r.get(0))
@@ -390,3 +406,54 @@ impl ProviderService {
 #[cfg(test)]
 #[path = "public_guide_tests.rs"]
 mod tests;
+
+#[cfg_attr(not(feature = "live-runtime"), allow(dead_code))]
+pub(crate) type IndexedChannel = (String, String, Option<String>, Option<String>);
+
+#[cfg_attr(not(feature = "live-runtime"), allow(dead_code))]
+pub(crate) fn index_source(db: &mut Connection, source: &str, channels: &[IndexedChannel]) -> Result<bool, String> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    for (id, name, epg, group) in channels {
+        for part in [id.as_str(), name, epg.as_deref().unwrap_or(""), group.as_deref().unwrap_or("")] {
+            hash.update(part.as_bytes());
+            hash.update([0]);
+        }
+    }
+    let digest = format!("{:x}", hash.finalize());
+    let known: Option<String> = rusqlite::OptionalExtension::optional(db.query_row(
+        "SELECT digest FROM live_source_index_v1 WHERE source=?1",
+        [source],
+        |r| r.get(0),
+    ))
+    .map_err(db_error)?;
+    if known.as_deref() == Some(digest.as_str()) {
+        return Ok(false);
+    }
+    let tx = db.transaction().map_err(db_error)?;
+    tx.execute("DELETE FROM live_source_channel_v1 WHERE source=?1", [source]).map_err(db_error)?;
+    {
+        let mut insert = tx
+            .prepare("INSERT OR IGNORE INTO live_source_channel_v1(source,channel_id,name,epg_id,group_name) VALUES(?1,?2,?3,?4,?5)")
+            .map_err(db_error)?;
+        for (id, name, epg, group) in channels {
+            insert.execute(params![source, id, name, epg, group]).map_err(db_error)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO live_source_index_v1(source,digest) VALUES(?1,?2) ON CONFLICT(source) DO UPDATE SET digest=excluded.digest",
+        params![source, digest],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(true)
+}
+
+pub(crate) fn prune_sources(db: &Connection) -> Result<(), String> {
+    let gone = "(source LIKE 'xtream:%' AND CAST(substr(source,8) AS INTEGER) NOT IN (SELECT id FROM engine_xtream_connections WHERE enabled=1))
+        OR (source LIKE 'm3u:%' AND CAST(substr(source,5) AS INTEGER) NOT IN (SELECT id FROM engine_m3u_connections WHERE enabled=1))";
+    for table in ["live_source_channel_v1", "live_source_index_v1", "live_source_schedule_v1", "live_source_fetch_v1", "public_guide_match_v2"] {
+        db.execute(&format!("DELETE FROM {table} WHERE {gone}"), []).map_err(db_error)?;
+    }
+    Ok(())
+}

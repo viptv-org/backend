@@ -142,6 +142,7 @@ pub(crate) fn start(service: &ProviderService) {
     let db = Arc::downgrade(&service.db);
     let (client, vault, network) = (service.client.clone(), service.vault.clone(), service.semaphore.clone());
     runtime.spawn(async move {
+        let mut first = true;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             let Some(db) = db.upgrade() else { break };
@@ -149,7 +150,14 @@ pub(crate) fn start(service: &ProviderService) {
             service.vault = vault.clone();
             service.semaphore = network.clone();
             service.refresh_due_schedules();
-            service.refresh_public_guide_if_due();
+            if let Ok(db) = service.lock() {
+                let _ = super::public_guide::prune_sources(&db);
+            }
+            if std::mem::take(&mut first) {
+                service.rematch_public_guide(None);
+            } else {
+                service.refresh_public_guide_if_due();
+            }
             drop(service);
             tokio::time::sleep(std::time::Duration::from_secs(14 * 60)).await;
         }
