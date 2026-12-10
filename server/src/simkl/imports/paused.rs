@@ -32,12 +32,12 @@ pub(super) async fn pause(
     if titles.next().is_some() {
         return None;
     }
-    let id = viptv_engine::simkl::id(data)?;
+    let id = crate::simkl::json_id(data)?;
     let parent = entries
         .iter()
         .find(|entry| entry.card.identity.id == format!("simkl:{category}:{id}"))
         .map(|entry| entry.card.clone())
-        .or_else(|| viptv_engine::simkl::card(data, category).ok())?;
+        .or_else(|| crate::simkl::projection::card(data, category).ok())?;
     let verified = metadata::title(app, profile, access, category, id)
         .await
         .ok()?;
@@ -60,7 +60,7 @@ pub(super) async fn pause(
         let document = cache::metadata(app, profile, access, &format!("/{category}/episodes/{id}"))
             .await
             .ok()?;
-        let all = viptv_engine::simkl::episodes(&document, &verified).ok()?;
+        let all = crate::simkl::projection::episodes(&document, &verified).ok()?;
         if category == "anime" {
             anime_identity::select(episode, &document, all)?
         } else {

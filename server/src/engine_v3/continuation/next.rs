@@ -64,12 +64,7 @@ pub(crate) async fn resolve(
     } else {
         None
     };
-    let simkl = origin
-        .as_ref()
-        .map(|(provider, _, _)| provider.as_str())
-        .unwrap_or(&config.browsing_plugin)
-        == "simkl";
-    let provider = if simkl { "simkl" } else { "stremio" };
+    let provider = "stremio";
     if metadata_proof.is_none() {
         kids::consumers::require(
             &app,
@@ -107,7 +102,6 @@ pub(crate) async fn resolve(
             &lease,
             profile,
             &input,
-            simkl,
             false,
             Duration::from_secs(8),
         )
@@ -120,7 +114,6 @@ pub(crate) async fn resolve(
                 &lease,
                 profile,
                 &input,
-                simkl,
                 origin.as_ref(),
                 request.metadata_origin.as_ref(),
                 false,

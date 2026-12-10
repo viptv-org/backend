@@ -62,14 +62,7 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             "simkl",
             "Simkl",
             vec![Server],
-            vec![
-                Discovery,
-                Search,
-                Metadata,
-                Tracking,
-                Authorization,
-                Mapping,
-            ],
+            vec![Tracking, Authorization],
         ),
         ("vsources", "Sources", vec![Local, Server], vec![Sources]),
         (

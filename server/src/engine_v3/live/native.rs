@@ -195,7 +195,11 @@ pub(crate) async fn page(
         next_cursor: (end < filtered.len()).then(|| end.to_string()),
         complete: end >= filtered.len(),
         availability: Availability::Available,
-        reason: None
+        reason: None,
+        mode: None,
+        lineup_id: None,
+        hidden_group_count: None,
+        adult_filtered: None,
     })
 }
 pub(crate) async fn guide(

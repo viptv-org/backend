@@ -77,8 +77,8 @@ pub(super) async fn cached_title(
     let (_, value) = cached
         .as_ref()
         .filter(|(created, _)| created.elapsed() < Duration::from_secs(3600))?;
-    if viptv_engine::simkl::id(value) != Some(id) {
+    if super::json_id(value) != Some(id) {
         return None;
     }
-    viptv_engine::simkl::card(value, category).ok()
+    super::projection::card(value, category).ok()
 }

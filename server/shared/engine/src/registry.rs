@@ -22,10 +22,11 @@ impl Registry {
         profile: &ProfileConfiguration,
         connections: &[IntegrationConnection],
     ) -> Result<(), Error> {
+        let browsing_plugin = profile.browsing_plugin();
         let browser = self
             .plugins
             .iter()
-            .find(|p| p.id == profile.browsing_plugin)
+            .find(|p| p.id == browsing_plugin)
             .ok_or(Error::Unavailable)?;
         if !browser.locations.contains(&profile.mode)
             || !browser.capabilities.contains(&Capability::Discovery)
@@ -72,6 +73,7 @@ impl Registry {
         capability: Capability,
     ) -> Result<Vec<&'a IntegrationConnection>, Error> {
         self.validate(profile, connections)?;
+        let browsing_plugin = profile.browsing_plugin();
         Ok(connections
             .iter()
             .filter(|c| {
@@ -83,7 +85,7 @@ impl Registry {
                     && (!matches!(
                         capability,
                         Capability::Discovery | Capability::Metadata
-                    ) || c.plugin_id == profile.browsing_plugin)
+                    ) || c.plugin_id == browsing_plugin)
             })
             .collect())
     }

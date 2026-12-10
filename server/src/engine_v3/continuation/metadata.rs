@@ -5,40 +5,20 @@ pub(super) async fn series_document(
     lease: &ResourceLease,
     profile: i64,
     request: &NextEpisodeRequest,
-    simkl: bool,
     fresh: bool,
     timeout: Duration,
 ) -> Result<(Card, Vec<EpisodeAvailability>), ApiError> {
-    let parent = request
+    request
         .parent_identity
         .as_ref()
         .ok_or_else(|| ApiError::from("An explicit parent identity is required"))?;
     let deadline = tokio::time::Instant::now() + timeout;
-    let addons = ("stremio".to_owned(), None, String::new());
-    let read = |simkl: bool, named: bool| {
-        let explicit = named.then_some(&addons);
-        async move {
-            tokio::time::timeout_at(
-                deadline,
-                document(app, lease, profile, request, simkl, explicit, None, fresh),
-            )
-            .await
-            .map_err(|_| ApiError::from("Metadata unavailable"))?
-        }
-    };
-    if simkl && !crate::simkl::continuation_identifies(app, profile, &parent.kind, &parent.id) {
-        return read(false, true).await;
-    }
-    match read(simkl, false).await {
-        Err(error)
-            if !simkl
-                && parent.id.starts_with("simkl:")
-                && !matches!(error.0, StatusCode::UNAUTHORIZED | StatusCode::CONFLICT) =>
-        {
-            read(true, false).await
-        }
-        result => result,
-    }
+    tokio::time::timeout_at(
+        deadline,
+        document(app, lease, profile, request, None, None, fresh),
+    )
+    .await
+    .map_err(|_| ApiError::from("Metadata unavailable"))?
 }
 
 pub(super) async fn document(
@@ -46,7 +26,6 @@ pub(super) async fn document(
     lease: &ResourceLease,
     profile: i64,
     request: &NextEpisodeRequest,
-    simkl: bool,
     explicit: Option<&(String, Option<i64>, String)>,
     metadata_origin: Option<&viptv_engine::origin::MetadataOrigin>,
     fresh: bool,
@@ -55,20 +34,6 @@ pub(super) async fn document(
         .parent_identity
         .as_ref()
         .ok_or_else(|| ApiError::from("An explicit parent identity is required"))?;
-    if simkl {
-        let (mut parent, mut entries) =
-            crate::simkl::continuation_document(app, profile, &parent.kind, &parent.id).await?;
-        let origin = metadata_origin.cloned().unwrap_or(viptv_engine::origin::MetadataOrigin {
-            provider_id: "simkl".into(),
-            connection_id: None,
-            incarnation: None,
-        });
-        parent.metadata_origin = Some(origin.clone());
-        for entry in &mut entries {
-            entry.card.metadata_origin = Some(origin.clone());
-        }
-        return Ok((parent, entries));
-    }
     let (host, origin, revision) = if let Some((provider, addon, _)) = explicit {
         super::super::search::metadata_scope(app.clone(), lease, profile, provider, *addon)?
     } else {

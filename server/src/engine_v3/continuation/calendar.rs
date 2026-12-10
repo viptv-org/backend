@@ -36,7 +36,6 @@ struct CacheKey {
     account: i64,
     configuration: u64,
     addon_revision: String,
-    simkl: bool,
     series: Vec<(String, String)>,
     window: Option<(NaiveDate, NaiveDate)>,
 }
@@ -327,7 +326,6 @@ pub(crate) async fn episodes(
     app: &App,
     lease: &ResourceLease,
     profile: i64,
-    simkl: bool,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Arc<Episodes>, ApiError> {
@@ -348,7 +346,6 @@ pub(crate) async fn episodes(
             account: lease.principal.account_id().ok_or_else(auth::forbidden)?,
             configuration: configuration_revision(&db, profile)?,
             addon_revision: app.addons.revision_db(&db)?,
-            simkl,
             series: series
                 .iter()
                 .map(|card| (card.identity.kind.clone(), card.identity.id.clone()))
@@ -389,7 +386,7 @@ pub(crate) async fn episodes(
     }) {
         return Ok(value.clone());
     }
-    let value = Arc::new(fetch(app, lease, profile, simkl, series, window).await);
+    let value = Arc::new(fetch(app, lease, profile, series, window).await);
     configuration::validate_revision(app, profile, key.configuration)?;
     *cached = Some((Instant::now(), key, value.clone()));
     Ok(value)
@@ -711,14 +708,13 @@ async fn document(
     app: &App,
     lease: &ResourceLease,
     profile: i64,
-    simkl: bool,
     series: &Card,
 ) -> Result<(Card, Vec<EpisodeAvailability>), ApiError> {
     let request = NextEpisodeRequest {
         identity: series.identity.clone(),
         parent_identity: Some(series.identity.clone()),
     };
-    super::metadata::series_document(app, lease, profile, &request, simkl, false, LOOKUP_TIMEOUT)
+    super::metadata::series_document(app, lease, profile, &request, false, LOOKUP_TIMEOUT)
         .await
 }
 
@@ -726,7 +722,6 @@ async fn fetch(
     app: &App,
     lease: &ResourceLease,
     profile: i64,
-    simkl: bool,
     series: Vec<Card>,
     window: Option<(NaiveDate, NaiveDate)>,
 ) -> Episodes {
@@ -751,7 +746,7 @@ async fn fetch(
     let total = remaining.len();
     let mut lookups = futures::stream::iter(remaining)
         .map(|series| async move {
-            let found = document(app, lease, profile, simkl, &series).await;
+            let found = document(app, lease, profile, &series).await;
             (series, found)
         })
         .buffer_unordered(CONCURRENCY);

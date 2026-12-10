@@ -104,6 +104,10 @@ pub(crate) async fn channels(
                 complete: true,
                 availability: Availability::NeedsConfiguration,
                 reason: Some("Assign a live TV connection".into()),
+                mode: None,
+                lineup_id: None,
+                hidden_group_count: None,
+                adult_filtered: None,
             },
         );
     }
@@ -183,7 +187,11 @@ pub(crate) async fn channels(
             next_cursor: None,
             complete: true,
             availability: Availability::NeedsConfiguration,
-            reason: Some("Assign a live TV connection".into())
+            reason: Some("Assign a live TV connection".into()),
+            mode: None,
+            lineup_id: None,
+            hidden_group_count: None,
+            adult_filtered: None,
         });
     };
     if connection.plugin_id == "m3u" || connection.id.starts_with("xtream:") {
@@ -225,6 +233,10 @@ pub(crate) async fn channels(
             Ok(LiveGroup {
                 id: r.get(0)?,
                 label: r.get(1)?,
+                hidden: None,
+                is_adult: None,
+                connection_id: None,
+                channel_count: None,
             })
         })
         .map_err(db_error)?
@@ -376,12 +388,16 @@ pub(crate) async fn channels(
         next_cursor: (next < total).then(|| next.to_string()),
         complete: next >= total,
         availability: Availability::Available,
-        reason: None
+        reason: None,
+        mode: None,
+        lineup_id: None,
+        hidden_group_count: None,
+        adult_filtered: None,
     });
     lineup::attach_page_enrichment(
         result,
         &enrichment,
-        lineup::page_meta(&settings, hidden_group_count, false),
+        lineup::page_meta(&settings, hidden_group_count, filter_adult),
     )
 }
 async fn connection_for(

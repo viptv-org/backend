@@ -1,14 +1,26 @@
 use super::*;
 use viptv_engine::{
     capabilities::{Availability, Capability},
-    query::Choice,
+    query::{Choice, ControlKind, QueryControl},
     registry::Registry,
 };
+
+fn choice(id: &str, label: &str, choices: Vec<Choice>) -> QueryControl {
+    QueryControl {
+        id: id.into(),
+        label: label.into(),
+        kind: ControlKind::SingleChoice,
+        required: false,
+        choices,
+        minimum: None,
+        maximum: None,
+        maximum_selections: None,
+    }
+}
 #[derive(Deserialize, Default)]
 pub(crate) struct ControlsQuery {
     #[serde(rename = "type")]
     kind: Option<String>,
-    genre: Option<String>,
 }
 fn state(availability: Availability, message: Option<&str>) -> Value {
     json!({"availability":availability,"message":message})
@@ -103,7 +115,7 @@ pub(crate) async fn get(
         if !restricted_kinds.contains(&kind.as_str()) {
             return Err("Invalid discovery type".into());
         }
-        let controls = vec![crate::simkl::browse::choice(
+        let controls = vec![choice(
             "type",
             "Type",
             restricted_kinds
@@ -118,8 +130,6 @@ pub(crate) async fn get(
             json!({"provider_id":"library","media_types":restricted_kinds,"controls":controls,"catalogs":[],"discovery":available(true),"search":available(true),"filters":filter_state,"calendar":state(Availability::Unsupported,Some("Calendar requires approved library observations"))}),
         ));
     }
-    let is_simkl = configuration.browsing_plugin == "simkl";
-    let simkl_discovery = is_simkl && !discovery.is_empty();
     let (scoped, _) =
         configuration::apply(app.clone(), &lease, profile, Capability::Discovery)?;
     let scoped_catalogs_value = scoped.addons.catalogs()?;
@@ -134,11 +144,6 @@ pub(crate) async fn get(
             kinds.push(kind.to_owned());
         }
     };
-    if simkl_discovery {
-        for kind in ["movie", "series", "anime"] {
-            push_kind(kind);
-        }
-    }
     for catalog in &scoped_catalogs {
         if catalog["id"].as_str().is_none_or(str::is_empty) || !catalog_browsable(catalog) {
             continue;
@@ -158,7 +163,7 @@ pub(crate) async fn get(
     };
     let mut controls = Vec::new();
     if !kinds.is_empty() {
-        controls.push(crate::simkl::browse::choice(
+        controls.push(choice(
             "type",
             "Type",
             kinds
@@ -171,58 +176,6 @@ pub(crate) async fn get(
         ));
     }
     let mut catalogs = Vec::new();
-    let simkl_handled = simkl_discovery
-        && selected_kind
-            .as_deref()
-            .is_some_and(|kind| matches!(kind, "movie" | "series" | "anime"));
-    if simkl_handled {
-        let kind = selected_kind.as_deref().expect("simkl kind checked");
-        let category = if kind == "series" { "tv" } else { kind };
-        let mut catalog_controls = Vec::new();
-        match tokio::time::timeout(
-            Duration::from_secs(4),
-            crate::simkl::browse::controls(&app, profile, category),
-        )
-        .await
-        {
-            Ok(Ok(mut extra)) => {
-                if let Some(genre) = q.genre.as_deref().filter(|g| *g != "all") {
-                    if !extra[0].choices.iter().any(|c| c.value == genre) {
-                        return Err("Unsupported Simkl genre".into());
-                    }
-                    for control in &mut extra {
-                        if control.id == "timeframe" {
-                            control.choices.retain(|c| c.value == "month");
-                        }
-                    }
-                }
-                catalog_controls = extra.clone();
-                controls.extend(extra);
-                filter_state = state(Availability::Available, None);
-            }
-            _ => {
-                filter_state = state(
-                    Availability::TemporarilyUnavailable,
-                    Some("Simkl genre controls are unavailable. Try again."),
-                )
-            }
-        }
-        catalogs.push(json!({
-            "id":"simkl-trending",
-            "name":"Simkl Trending",
-            "title":match kind {
-                "movie" => "Simkl Trending Movies",
-                "series" => "Simkl Trending TV Shows",
-                _ => "Simkl Trending Anime",
-            },
-            "type":kind,
-            "connection_id":format!("simkl:{profile}"),
-            "connection_name":"Simkl",
-            "supports_search":true,
-            "supports_skip":false,
-            "controls":catalog_controls,
-        }));
-    }
     let titles = super::home_titles::catalog_row_titles(
         &scoped_catalogs
             .iter()
@@ -253,28 +206,12 @@ pub(crate) async fn get(
             catalogs.push(json!({"id":catalog["id"],"name":catalog["name"],"title":title,"type":catalog["type"],"addon_id":catalog["addon_id"],"connection_name":catalog["addon_name"],"connection_id":catalog["addon_id"].as_i64().map(|id|format!("addon:{id}")),"supports_search":catalog["supports_search"],"supports_skip":catalog["supports_skip"],"controls":options}));
         }
     }
-    if !simkl_handled && !catalogs.is_empty() {
+    if !catalogs.is_empty() {
         filter_state = state(Availability::Available, None);
     }
     configuration::validate_revision(&app, profile, configuration.scope.revision)?;
-    let search_state = if is_simkl && !search.is_empty() {
-        let db = app
-            .db
-            .lock()
-            .map_err(|_| ApiError::from("Database unavailable"))?;
-        let linked = crate::simkl::linked_db(&db, lease.principal.account_id().ok_or_else(auth::forbidden)?, profile)?;
-        if linked {
-            available(true)
-        } else {
-            state(
-                Availability::NeedsAuthorization,
-                Some("Link Simkl for authenticated search"),
-            )
-        }
-    } else {
-        available(!search.is_empty())
-    };
+    let search_state = available(!search.is_empty());
     Ok(axum::Json(
-        json!({"provider_id":configuration.browsing_plugin,"media_types":kinds,"controls":controls,"catalogs":catalogs,"discovery":available(!discovery.is_empty()),"search":search_state,"filters":filter_state,"calendar":if library_series || (is_simkl && !discovery.is_empty()){available(true)}else if is_simkl{available(false)}else{state(Availability::Unsupported,Some("Calendar needs series in the library or Simkl"))}}),
+        json!({"provider_id":configuration.browsing_plugin,"media_types":kinds,"controls":controls,"catalogs":catalogs,"discovery":available(!discovery.is_empty()),"search":search_state,"filters":filter_state,"calendar":if library_series{available(true)}else{state(Availability::Unsupported,Some("Calendar needs series in the library"))}}),
     ))
 }

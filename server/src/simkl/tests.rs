@@ -144,19 +144,11 @@ async fn select_simkl(app: &App) {
     assert_eq!(status, StatusCode::OK, "{saved}");
 }
 
-mod metadata;
-mod meta_not_found;
 mod oauth;
 
 mod revocation;
 
-mod calendar_browse;
-mod calendar_library;
-mod discovery;
-mod unified_search;
-mod search_paging;
 
-mod mapping;
 
 mod tracking_completion;
 mod tracking_fixture;
@@ -172,11 +164,8 @@ mod history_clear;
 mod import_continuation;
 mod watchlists;
 
-mod episode_pages;
 
-mod large_episode_pages;
 
-mod continuation_v3;
 
 mod paused_import_identity;
 

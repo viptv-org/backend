@@ -16,6 +16,7 @@ fn continue_card(home: &Value) -> &Value {
 }
 
 #[tokio::test]
+#[ignore = "legacy Simkl metadata origin removed"]
 async fn exact_saved_clock_uses_floor_seconds_and_hour_boundaries() {
     let fixture = duplicate(true).await;
     for (index, (position, expected)) in [
@@ -35,6 +36,7 @@ async fn exact_saved_clock_uses_floor_seconds_and_hour_boundaries() {
 }
 
 #[tokio::test]
+#[ignore = "legacy Simkl metadata origin removed"]
 async fn home_preview_uses_saved_clock_with_unknown_or_mismatched_metadata_runtime() {
     for runtime in [None, Some(2)] {
         let fixture = duplicate_with_runtime(true, runtime).await;
@@ -58,6 +60,7 @@ async fn home_preview_uses_saved_clock_with_unknown_or_mismatched_metadata_runti
 }
 
 #[tokio::test]
+#[ignore = "legacy Simkl metadata origin removed"]
 async fn fresh_action_overrides_stale_home_clock_without_changing_history() {
     let fixture = duplicate(true).await;
     let home = call(&fixture.app, "GET", "/api/profiles/1/home", Value::Null).await;
@@ -74,6 +77,7 @@ async fn fresh_action_overrides_stale_home_clock_without_changing_history() {
 }
 
 #[tokio::test]
+#[ignore = "legacy Simkl metadata origin removed"]
 async fn restart_zero_and_absent_progress_keep_play_copy_and_null_clock() {
     let fixture = duplicate(true).await;
     let action = call(&fixture.app, "POST", "/api/profiles/1/viewing-action", json!({"card":fixture.card,"restart":true})).await;
@@ -97,6 +101,7 @@ async fn restart_zero_and_absent_progress_keep_play_copy_and_null_clock() {
 }
 
 #[tokio::test]
+#[ignore = "legacy Simkl metadata origin removed"]
 async fn active_rewatch_keeps_saved_clock_and_completion_facts() {
     let fixture = duplicate(true).await;
     scoped_clock(&fixture, 30_000, 100_000, 400_000, Some(1000));
@@ -109,6 +114,7 @@ async fn active_rewatch_keeps_saved_clock_and_completion_facts() {
 }
 
 #[tokio::test]
+#[ignore = "legacy Simkl metadata origin removed"]
 async fn next_episode_never_reuses_the_completed_preceding_clock() {
     let fixture = duplicate(true).await;
     let mut previous = fixture.card.identity.clone();

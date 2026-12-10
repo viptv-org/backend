@@ -85,7 +85,9 @@ impl Store {
         {
             return Err(Error::Conflict);
         }
-        let json = serde_json::to_string(profile).map_err(|_| Error::Storage)?;
+        let mut normalized = profile.clone();
+        normalized.normalize_browsing_plugin();
+        let json = serde_json::to_string(&normalized).map_err(|_| Error::Storage)?;
         tx.execute("INSERT INTO engine_profiles VALUES(?1,?2,?3,?4,?5) ON CONFLICT(connection,account,profile) DO UPDATE SET revision=excluded.revision,value=excluded.value",params![s.connection_id,s.account_id,s.profile_id,s.revision,json]).map_err(|_| Error::Storage)?;
         tx.commit().map_err(|_| Error::Storage)
     }

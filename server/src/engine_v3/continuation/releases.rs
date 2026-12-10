@@ -650,7 +650,6 @@ async fn refresh(app: &App, lease: &ResourceLease, profile: i64, candidates: Vec
     let Ok((configuration, _)) = configuration::read(app, lease, profile) else {
         return;
     };
-    let simkl = configuration.browsing_plugin == "simkl";
     let revision = configuration.scope.revision;
     futures::stream::iter(candidates)
         .map(|candidate| async move {
@@ -660,7 +659,7 @@ async fn refresh(app: &App, lease: &ResourceLease, profile: i64, candidates: Vec
             tokio::time::sleep(LOOKUP_SPACING).await;
             let series = candidate.series.clone();
             let from = candidate.anchor.identity.id.clone();
-            if refresh_one(app, lease, profile, simkl, revision, candidate).await.is_err() {
+            if refresh_one(app, lease, profile, revision, candidate).await.is_err() {
                 failed(app, profile, &series, &from);
             }
         })
@@ -692,7 +691,6 @@ async fn refresh_one(
     app: &App,
     lease: &ResourceLease,
     profile: i64,
-    simkl: bool,
     configuration: u64,
     candidate: Candidate,
 ) -> Result<(), ApiError> {
@@ -707,7 +705,6 @@ async fn refresh_one(
         lease,
         profile,
         &input,
-        simkl,
         true,
         LOOKUP_TIMEOUT,
     )

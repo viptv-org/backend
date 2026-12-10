@@ -23,7 +23,6 @@ struct AddonCatalog {
 
 #[derive(Clone)]
 enum Plan {
-    Simkl(&'static str, &'static str),
     Addon {
         addon: i64,
         kind: String,
@@ -34,12 +33,6 @@ enum Plan {
 impl Plan {
     fn identity(&self) -> (String, String, &'static str, Option<i64>) {
         match self {
-            Self::Simkl(category, title) => (
-                format!("simkl:{category}"),
-                title.to_string(),
-                "simkl",
-                None,
-            ),
             Self::Addon {
                 addon,
                 kind,
@@ -243,16 +236,6 @@ fn prepare(
         .connections_for(&configuration, &connections, Capability::Search)
         .map_err(|_| ApiError::from("Integration unavailable"))?;
     let mut plans = Vec::new();
-    if selected
-        .iter()
-        .any(|connection| connection.plugin_id == "simkl")
-    {
-        plans.extend([
-            Plan::Simkl("anime", "Anime"),
-            Plan::Simkl("movie", "Movies"),
-            Plan::Simkl("tv", "TV Shows"),
-        ]);
-    }
     let ids = selected
         .iter()
         .filter_map(|connection| connection.id.strip_prefix("addon:")?.parse::<i64>().ok())
@@ -453,7 +436,6 @@ async fn complete_row(
         Err(_) => return plan.row(vec![], true, false),
     };
     let provider = match plan {
-        Plan::Simkl(_, _) => "simkl".to_owned(),
         Plan::Addon { addon, .. } => format!("addon:{addon}"),
     };
     match super::origins::stamp(app, &mut cards, &provider) {
@@ -468,36 +450,13 @@ async fn complete_row(
 async fn load(
     app: &App,
     lease: &ResourceLease,
-    profile: i64,
+    _profile: i64,
     plan: &Plan,
     query: &str,
     parent: Option<&crate::kids::parent_scope::ParentScope>,
     deadline: tokio::time::Instant,
 ) -> Result<(Vec<Card>, bool, bool), ApiError> {
     match plan {
-        Plan::Simkl(category, _) => {
-            if let Some(scope) = parent {
-                return Ok((
-                    crate::simkl::parent_search(app, scope, category, query).await?,
-                    false,
-                    false,
-                ));
-            }
-            let axum::Json(value) = crate::simkl::search(
-                State(app.clone()),
-                Extension(lease.clone()),
-                Path(profile),
-                Query(crate::simkl::Search {
-                    category: category.to_string(),
-                    query: query.to_owned(),
-                    page: 1,
-                }),
-            )
-            .await?;
-            let page: viptv_engine::presentation::CatalogPage = serde_json::from_value(value)
-                .map_err(|_| ApiError::from("Invalid search response"))?;
-            Ok((page.cards, false, false))
-        }
         Plan::Addon {
             addon,
             kind,
@@ -669,6 +628,11 @@ fn metadata_scope_inner(
             .any(|connection| connection.id == assignment.connection_id)
     });
     let revision = configuration.scope.revision;
+    // Legacy stored origins may still name Simkl, but Simkl no longer serves
+    // metadata; resolve those titles through the Stremio add-ons instead.
+    if provider == "simkl" && addon.is_none() {
+        return Ok((app, "simkl".into(), revision));
+    }
     configuration.browsing_plugin = provider.to_owned();
     let registry = Registry::builtin();
     let metadata = registry

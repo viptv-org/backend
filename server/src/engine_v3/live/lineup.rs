@@ -1070,6 +1070,10 @@ pub(crate) fn live_group(id: impl Into<String>, label: impl Into<String>) -> Liv
     LiveGroup {
         id: id.into(),
         label: label.into(),
+        hidden: None,
+        is_adult: None,
+        connection_id: None,
+        channel_count: None,
     }
 }
 
@@ -1097,6 +1101,10 @@ pub(crate) fn channel_entry(
         group_ids,
         number,
         display_name: None,
+        source_count: None,
+        health: None,
+        quality_label: None,
+        epg_source: None,
     }
 }
 
@@ -1518,6 +1526,10 @@ pub(crate) async fn serve_lineup_page(
             complete: end >= total as usize,
             availability: Availability::Available,
             reason: None,
+            mode: None,
+            lineup_id: None,
+            hidden_group_count: None,
+            adult_filtered: None,
         },
     );
     Ok(Some(attach_page_enrichment(
@@ -1627,6 +1639,10 @@ pub(crate) async fn serve_combined_page(
             complete: end >= total as usize,
             availability: Availability::Available,
             reason: None,
+            mode: None,
+            lineup_id: None,
+            hidden_group_count: None,
+            adult_filtered: None,
         },
     );
     attach_page_enrichment(
@@ -1865,6 +1881,10 @@ pub(crate) async fn serve_raw_multi_source_page(
             complete: end >= total as usize,
             availability: Availability::Available,
             reason: None,
+            mode: None,
+            lineup_id: None,
+            hidden_group_count: None,
+            adult_filtered: None,
         },
     );
     attach_page_enrichment(

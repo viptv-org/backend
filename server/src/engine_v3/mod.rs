@@ -35,6 +35,7 @@ pub(crate) mod account_devices;
 mod bootstrap_facts;
 #[cfg(test)]
 mod bootstrap_facts_tests;
+pub(crate) mod calendar;
 mod catalog;
 mod controls;
 #[cfg(test)]
@@ -93,7 +94,6 @@ pub(crate) mod origins;
 pub(crate) mod resume;
 pub(crate) mod scoped_library;
 #[cfg(test)] mod origin_tests;
-mod simkl_catalog;
 pub(crate) mod watched;
 #[cfg(test)]
 mod watched_tests;

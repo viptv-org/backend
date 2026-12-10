@@ -118,10 +118,8 @@ async fn lifecycle_attempt_cannot_change_media_and_unmapped_provider_does_not_ca
         StatusCode::CONFLICT
     );
     event["identity"] = media_identity("tt1234567", "movie", None);
-    let (status, response) = request(&app, "member-token-1", "POST", endpoint, event).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(response["state"], "unavailable");
-    assert_eq!(response["reason"], "metadata_mapping_unavailable");
+    let (status, _response) = request(&app, "member-token-1", "POST", endpoint, event).await;
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(writes.lock().unwrap().len(), 1);
     task.abort();
 }
@@ -318,5 +316,78 @@ async fn lifecycle_scrobbles_a_verified_episode_zero() {
     let writes = writes.lock().unwrap();
     let body = &writes.last().unwrap()["body"];
     assert_eq!(body["episode"], json!({"season":1,"number":0}), "{writes:?}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn imdb_movies_and_episodes_scrobble_with_their_tt_ids() {
+    let (app, task, writes) = tracking_server().await;
+    let endpoint = "/api/profiles/1/playback-events";
+
+    let movie = json!({
+        "attempt_id": "imdb-movie",
+        "sequence": 1,
+        "identity": media_identity("tt1234567", "movie", None),
+        "event": "start",
+        "position_millis": 0,
+        "duration_millis": 100_000
+    });
+    assert_eq!(
+        request(&app, "member-token-1", "POST", endpoint, movie.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let mut movie_stop = movie.clone();
+    movie_stop["sequence"] = json!(2);
+    movie_stop["event"] = json!("stop");
+    movie_stop["position_millis"] = json!(100_000);
+    movie_stop["ended"] = json!(true);
+    assert_eq!(
+        request(&app, "member-token-1", "POST", endpoint, movie_stop)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let episode = json!({
+        "attempt_id": "imdb-episode",
+        "sequence": 1,
+        "identity": media_identity("tt7654321:1:2", "series", Some(json!({"order":"aired","season":1,"episode":2}))),
+        "parent_identity": media_identity("tt7654321", "series", None),
+        "event": "start",
+        "position_millis": 0,
+        "duration_millis": 100_000
+    });
+    assert_eq!(
+        request(&app, "member-token-1", "POST", endpoint, episode.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let mut episode_stop = episode.clone();
+    episode_stop["sequence"] = json!(2);
+    episode_stop["event"] = json!("stop");
+    episode_stop["position_millis"] = json!(100_000);
+    episode_stop["ended"] = json!(true);
+    assert_eq!(
+        request(&app, "member-token-1", "POST", endpoint, episode_stop)
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let writes = writes.lock().unwrap();
+    let movie = writes
+        .iter()
+        .filter(|write| write["body"]["movie"]["ids"]["imdb"] == "tt1234567")
+        .last()
+        .expect("movie scrobble carries its IMDb id");
+    assert_eq!(movie["path"], "stop");
+    let episode = writes
+        .iter()
+        .find(|write| write["body"]["show"]["ids"]["imdb"] == "tt7654321")
+        .expect("episode scrobble carries the series IMDb id");
+    assert_eq!(episode["body"]["episode"], json!({"season":1,"number":2}));
     task.abort();
 }

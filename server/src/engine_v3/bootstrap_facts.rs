@@ -37,9 +37,6 @@ pub(super) fn navigation(app: &App, lease: &ResourceLease, profile: Option<i64>)
     };
     let (movies, series) = if restricted {
         (true, true)
-    } else if configuration.browsing_plugin == "simkl" {
-        let discovery = enabled(Capability::Discovery)?;
-        (discovery, discovery)
     } else {
         let (catalog_scope, _) = configuration::apply(scoped.clone(), lease, profile, Capability::Discovery)?;
         let catalogs = catalog_scope.addons.catalogs()?;
@@ -49,8 +46,7 @@ pub(super) fn navigation(app: &App, lease: &ResourceLease, profile: Option<i64>)
     let media_search = restricted || enabled(Capability::Search)?;
     let live = live_allowed && enabled(Capability::LiveTv)?;
     let search = media_search || live;
-    let calendar = !restricted
-        && (library_series || (configuration.browsing_plugin == "simkl" && enabled(Capability::Discovery)?));
+    let calendar = !restricted && library_series;
     configuration::validate_revision(&scoped, profile, configuration.scope.revision)?;
     let navigation = [
         ("search", "Search", search),

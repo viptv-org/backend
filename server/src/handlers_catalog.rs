@@ -202,21 +202,13 @@ pub(crate) async fn start_streams(
             metadata_origin.is_some(),
         )?;
     }
-    let resolved_lookup = if metadata_origin
-        .as_ref()
-        .is_some_and(|(provider, _, _)| provider == "stremio")
-    {
-        None
-    } else {
-        crate::simkl::resolve_request(&metadata_app, &mut v).await?
-    };
     let context = matching_context(&v)?;
     v.as_object_mut()
         .ok_or("Invalid stream request")?
         .extend(context.as_object().unwrap().clone());
     let kind = media_type(&v)?.to_string();
     let id = text(&v, "id", 512)?.to_string();
-    let lookup_id = resolved_lookup.unwrap_or_else(|| id.clone());
+    let lookup_id = id.clone();
     a.prune();
     let addons = a.addons.clone();
     let (sources, source_errors) = blocking(move || Ok(addons.entries_with_errors()?)).await?;

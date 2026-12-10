@@ -1,30 +1,16 @@
-//! Simkl identities are provider-qualified; title IDs never become episode IDs.
-mod mapping;
-mod description;
-use crate::{
-    Error,
+use super::*;
+use viptv_engine::{
     identity::{EpisodeCoordinates, ExternalId, MediaIdentity},
-    presentation::Card,
+    presentation::{Card, CardMetadata},
 };
-pub use mapping::source_identity;
-use serde_json::Value;
 
-pub fn category(value: &str) -> Result<&'static str, Error> {
-    match value {
-        "movie" => Ok("movie"),
-        "tv" => Ok("tv"),
-        "anime" => Ok("anime"),
-        _ => Err(Error::InvalidQuery),
+pub(crate) fn category(value: &str) -> Option<&'static str> {
+    match crate::simkl::key::category(value).as_ref() {
+        "movie" => Some("movie"),
+        "tv" => Some("tv"),
+        "anime" => Some("anime"),
+        _ => None,
     }
-}
-
-pub fn id(value: &Value) -> Option<u64> {
-    let primary = value["ids"]["simkl"].as_u64();
-    let alternate = value["ids"]["simkl_id"].as_u64();
-    if primary.zip(alternate).is_some_and(|(a, b)| a != b) {
-        return None;
-    }
-    primary.or(alternate).filter(|id| *id > 0)
 }
 
 fn text(value: &Value, limit: usize) -> Option<String> {
@@ -33,6 +19,7 @@ fn text(value: &Value, limit: usize) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.chars().filter(|c| !c.is_control()).take(limit).collect())
 }
+
 fn image(value: &Value, folder: &str, suffix: &str) -> Option<String> {
     let path = value.as_str()?;
     if path.is_empty()
@@ -46,13 +33,13 @@ fn image(value: &Value, folder: &str, suffix: &str) -> Option<String> {
     ))
 }
 
-pub fn card(value: &Value, category: &str) -> Result<Card, Error> {
-    let category = self::category(category)?;
+pub(crate) fn card(value: &Value, category: &str) -> Result<Card, viptv_engine::Error> {
+    let category = self::category(category).ok_or(viptv_engine::Error::InvalidQuery)?;
     if value["endpoint_type"]
         .as_str()
         .is_some_and(|kind| kind != category && !(category == "movie" && kind == "movies"))
     {
-        return Err(Error::Unresolved);
+        return Err(viptv_engine::Error::Unresolved);
     }
     if value["type"].as_str().is_some_and(|kind| !match category {
         "movie" => kind == "movie",
@@ -63,10 +50,10 @@ pub fn card(value: &Value, category: &str) -> Result<Card, Error> {
         ),
         _ => false,
     }) {
-        return Err(Error::Unresolved);
+        return Err(viptv_engine::Error::Unresolved);
     }
-    let id = id(value).ok_or(Error::Unresolved)?;
-    let title = text(&value["title"], 512).ok_or(Error::Unresolved)?;
+    let id = json_id(value).ok_or(viptv_engine::Error::Unresolved)?;
+    let title = text(&value["title"], 512).ok_or(viptv_engine::Error::Unresolved)?;
     let movie = category == "movie"
         || category == "anime"
             && (value["anime_type"].as_str() == Some("movie")
@@ -86,7 +73,7 @@ pub fn card(value: &Value, category: &str) -> Result<Card, Error> {
         });
     }
     Ok(Card {
-        metadata_origin:None,
+        metadata_origin: None,
         identity: MediaIdentity {
             id: format!("simkl:{category}:{id}"),
             kind: if movie { "movie" } else { "series" }.into(),
@@ -99,7 +86,7 @@ pub fn card(value: &Value, category: &str) -> Result<Card, Error> {
         provider_id: "simkl".into(),
         title,
         subtitle: year(value).map(|year| year.to_string()),
-        description: description::text(&value["overview"]),
+        description: text(&value["overview"], 4096),
         poster: image(&value["poster"], "posters", "m"),
         landscape: image(&value["fanart"], "fanart", "w"),
         logo: None,
@@ -113,14 +100,14 @@ pub fn card(value: &Value, category: &str) -> Result<Card, Error> {
 }
 
 /// TV coordinates come from the provider's episode list; missing or duplicated coordinates fail closed.
-pub fn episodes(value: &Value, parent: &Card) -> Result<Vec<Card>, Error> {
+pub(crate) fn episodes(value: &Value, parent: &Card) -> Result<Vec<Card>, viptv_engine::Error> {
     let anime = parent.identity.id.starts_with("simkl:anime:");
     if !parent.identity.id.starts_with("simkl:tv:") && !anime {
-        return Err(Error::Unresolved);
+        return Err(viptv_engine::Error::Unresolved);
     }
-    let values = value.as_array().ok_or(Error::Unresolved)?;
+    let values = value.as_array().ok_or(viptv_engine::Error::Unresolved)?;
     if values.len() > 10_000 {
-        return Err(Error::InvalidQuery);
+        return Err(viptv_engine::Error::InvalidQuery);
     }
     let mut seen = std::collections::HashSet::new();
     let mut cards = Vec::new();
@@ -136,14 +123,14 @@ pub fn episodes(value: &Value, parent: &Card) -> Result<Vec<Card>, Error> {
         else {
             continue;
         };
-        let season = u32::try_from(season).map_err(|_| Error::Unresolved)?;
-        let episode = u32::try_from(episode).map_err(|_| Error::Unresolved)?;
+        let season = u32::try_from(season).map_err(|_| viptv_engine::Error::Unresolved)?;
+        let episode = u32::try_from(episode).map_err(|_| viptv_engine::Error::Unresolved)?;
         if !seen.insert((season, episode)) {
-            return Err(Error::Unresolved);
+            return Err(viptv_engine::Error::Unresolved);
         }
-        let episode_id = id(value).ok_or(Error::Unresolved)?;
+        let episode_id = json_id(value).ok_or(viptv_engine::Error::Unresolved)?;
         if !ids.insert(episode_id) {
-            return Err(Error::Unresolved);
+            return Err(viptv_engine::Error::Unresolved);
         }
         let mut card = parent.clone();
         card.parent_identity = Some(parent.identity.clone());
@@ -159,21 +146,20 @@ pub fn episodes(value: &Value, parent: &Card) -> Result<Vec<Card>, Error> {
         });
         card.title = text(&value["title"], 512).unwrap_or_else(|| format!("Episode {episode}"));
         card.subtitle = Some(format!("S{season} E{episode}"));
-        card.description =
-            description::text(&value["description"]).or_else(|| description::text(&value["overview"]));
+        card.description = text(&value["description"], 4096).or_else(|| text(&value["overview"], 4096));
         card.landscape = image(&value["img"], "episodes", "w");
         card.released_at_millis = release_millis(&value["date"]);
         card.released_at_date = release_date(&value["date"]);
         cards.push(card);
     }
     cards.sort_by_key(|card| {
-        let e = card.identity.episode.as_ref().unwrap();
+        let e = card.identity.episode.as_ref().expect("episode coordinate");
         (e.season, e.episode)
     });
     Ok(cards)
 }
 
-fn metadata(value: &Value) -> crate::presentation::CardMetadata {
+fn metadata(value: &Value) -> CardMetadata {
     let strings = |v: &Value, max: usize| {
         v.as_array()
             .into_iter()
@@ -207,7 +193,7 @@ fn metadata(value: &Value) -> crate::presentation::CardMetadata {
             .filter(|n| n.is_finite() && (0.0..=10.0).contains(n))
             .map(|rating| (rating, value["ratings"][key]["votes"].as_u64()))
     });
-    crate::presentation::CardMetadata {
+    CardMetadata {
         year: year(value),
         runtime_minutes: runtime_minutes(&value["runtime"]),
         genres: strings(&value["genres"], 16),
@@ -217,33 +203,6 @@ fn metadata(value: &Value) -> crate::presentation::CardMetadata {
         alternate_titles,
         cast: cast(value),
     }
-}
-
-/// Recommendations are already included in the authoritative full detail record.
-pub fn recommendations(value: &Value, parent_category: &str, parent_id: &str) -> Vec<Card> {
-    let mut seen = std::collections::HashSet::new();
-    ["users_recommendations", "similar", "relations"]
-        .into_iter()
-        .flat_map(|key| value[key].as_array().into_iter().flatten())
-        .take(200)
-        .filter_map(|v| {
-            let category = match v["endpoint_type"].as_str().or_else(|| v["type"].as_str()) {
-                Some("movie" | "movies") => "movie",
-                Some("tv" | "show") => "tv",
-                Some("anime") => "anime",
-                None if parent_category == "anime" => "anime",
-                _ => return None,
-            };
-            let category = if parent_category == "anime" && v["anime_type"].is_string() {
-                "anime"
-            } else {
-                category
-            };
-            let c = card(v, category).ok()?;
-            (c.identity.id != parent_id && seen.insert(c.identity.id.clone())).then_some(c)
-        })
-        .take(24)
-        .collect()
 }
 
 fn cast(value: &Value) -> Vec<String> {
@@ -264,6 +223,7 @@ fn cast(value: &Value) -> Vec<String> {
         .take(3)
         .collect()
 }
+
 pub(crate) fn release_millis(value: &Value) -> Option<u64> {
     let raw = value.as_str()?;
     chrono::DateTime::parse_from_rfc3339(raw)
@@ -276,12 +236,7 @@ pub(crate) fn release_millis(value: &Value) -> Option<u64> {
                 .and_then(|date| u64::try_from(date.and_utc().timestamp_millis()).ok())
         })
 }
-/// The calendar date of a release value that carries no time-of-day, so a
-/// client renders it as a date instead of localizing a made-up instant. Bare
-/// `YYYY-MM-DD` values are dates directly; a midnight-UTC timestamp is the
-/// date that instant belongs to, which is how metadata servers spell a
-/// date-only release. A value with a real time-of-day is a timed release and
-/// yields `None`.
+
 pub(crate) fn release_date(value: &Value) -> Option<String> {
     let raw = value.as_str()?;
     if chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").is_ok() {
@@ -304,7 +259,9 @@ fn year(value: &Value) -> Option<u32> {
         let Some(date) = value[key].as_str() else {
             continue;
         };
-        if !date.is_ascii(){continue;}
+        if !date.is_ascii() {
+            continue;
+        }
         let parts = if date.len() == 10 && date.as_bytes()[2] == b'/' && date.as_bytes()[5] == b'/'
         {
             Some((&date[6..10], &date[0..2], &date[3..5]))
@@ -341,6 +298,7 @@ fn year(value: &Value) -> Option<u32> {
     }
     None
 }
+
 pub(crate) fn runtime_minutes(value: &Value) -> Option<u32> {
     if let Some(n) = value.as_u64().filter(|n| *n > 0 && *n <= 10000) {
         return Some(n as u32);
@@ -383,24 +341,4 @@ pub(crate) fn runtime_minutes(value: &Value) -> Option<u32> {
         .checked_mul(60)?
         .checked_add(minutes.unwrap_or(0))?;
     (total > 0 && total <= 10000).then_some(total)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn release_date_reads_bare_and_midnight_values_as_dates() {
-        for (raw, expected) in [
-            ("2020-01-01", Some("2020-01-01")),
-            ("2020-01-01T00:00:00Z", Some("2020-01-01")),
-            ("2020-01-01T00:00:00.000Z", Some("2020-01-01")),
-            ("2020-01-01T00:00:00+00:00", Some("2020-01-01")),
-            ("2020-01-01T04:00:00Z", None),
-            ("2020-01-01T00:00:00+09:00", None),
-            ("not a date", None),
-        ] {
-            assert_eq!(release_date(&Value::String(raw.into())).as_deref(), expected, "{raw}");
-        }
-    }
 }

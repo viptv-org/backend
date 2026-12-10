@@ -41,9 +41,6 @@ pub(crate) fn for_provider_db(
 
 pub(crate) struct Serving {
     account: i64,
-    profile: i64,
-    simkl_browsing: bool,
-    linked: bool,
     addons: Vec<(i64, Value)>,
 }
 impl Serving {
@@ -53,8 +50,6 @@ impl Serving {
         profile: i64,
     ) -> Result<Self, ApiError> {
         let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-        let linked = crate::simkl::linked(app, profile)?;
-        let (configuration, _) = super::configuration::read(app, lease, profile)?;
         let addons = match super::search::metadata_scope(
             app.clone(),
             lease,
@@ -71,13 +66,7 @@ impl Serving {
                 .collect(),
             Err(_) => Vec::new(),
         };
-        Ok(Self {
-            account,
-            profile,
-            simkl_browsing: configuration.browsing_plugin == "simkl",
-            linked,
-            addons,
-        })
+        Ok(Self { account, addons })
     }
 
     pub(crate) fn origin(
@@ -86,9 +75,7 @@ impl Serving {
         identity: &MediaIdentity,
     ) -> Result<Option<MetadataOrigin>, ApiError> {
         let (kind, id) = (identity.kind.as_str(), identity.id.as_str());
-        if id.starts_with("simkl:")
-            || self.simkl_browsing && self.linked && self.identifies(db, identity)?
-        {
+        if id.starts_with("simkl:") {
             return Ok(Some(MetadataOrigin {
                 provider_id: "simkl".into(),
                 connection_id: None,
@@ -106,14 +93,6 @@ impl Serving {
         Ok(None)
     }
 
-    fn identifies(&self, db: &Connection, identity: &MediaIdentity) -> Result<bool, ApiError> {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM simkl_import_entries WHERE profile_id=?1 AND local_kind=?2 AND local_id=?3)",
-            params![self.profile, identity.kind, identity.id],
-            |r| r.get(0),
-        )
-        .map_err(db_error)
-    }
 }
 
 pub(crate) fn validate_db(

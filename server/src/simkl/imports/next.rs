@@ -92,7 +92,7 @@ pub(super) async fn prepare(
     if !aired(candidate, entry.statistics.next_air_millis) {
         return None;
     }
-    let mut cards = viptv_engine::simkl::episodes(&json!([candidate]), &parent).ok()?;
+    let mut cards = crate::simkl::projection::episodes(&json!([candidate]), &parent).ok()?;
     let mut target = cards.pop()?;
     let coordinates = target.identity.episode.as_ref()?;
     let mut parent = parent;

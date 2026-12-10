@@ -167,6 +167,10 @@ pub fn parse_m3u(raw: &str, base: &Url, connection: &str) -> Result<Vec<PrivateC
             .map(|label| LiveGroup {
                 id: channel_id(connection, &format!("group:{label}")),
                 label,
+                hidden: None,
+                is_adult: None,
+                connection_id: None,
+                channel_count: None,
             })
             .collect();
         let original_group = attrs
@@ -212,6 +216,10 @@ pub fn parse_m3u(raw: &str, base: &Url, connection: &str) -> Result<Vec<PrivateC
                 group_ids: groups.iter().map(|group| group.id.clone()).collect(),
                 number: 0,
                 display_name: None,
+                source_count: None,
+                health: None,
+                quality_label: None,
+                epg_source: None,
             },
             groups,
             epg_id: epg,
