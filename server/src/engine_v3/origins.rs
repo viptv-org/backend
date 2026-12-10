@@ -686,9 +686,20 @@ pub(crate) fn validate_assignment_db(
 pub(crate) fn source_value(card: &viptv_engine::presentation::Card) -> Value {
     let mut value = json!({"type":card.identity.kind,"id":card.identity.id,"name":if card.identity.episode.is_some(){Value::Null}else{json!(card.title)},"poster":card.poster,"card":card,"metadata_origin":card.metadata_origin});
     if let Some(episode) = &card.identity.episode {
-        value["season"] = json!(episode.season);
+        value["season"] = json!(episode.season_number());
         value["episode"] = json!(episode.episode);
         value["series_id"] = json!(card.parent_identity.as_ref().map(|p| p.id.as_str()));
+        let title = card.title.trim();
+        if !title.is_empty() && title.len() <= 512 && !title.chars().any(char::is_control) {
+            value["episode_title"] = json!(title);
+        }
+        if let Some(date) = card
+            .released_at_date
+            .as_deref()
+            .and_then(viptv_provider::normalize::parse_iso_date)
+        {
+            value["episode_air_date"] = json!(date);
+        }
     }
     let identity = card.parent_identity.as_ref().unwrap_or(&card.identity);
     for (namespace, field) in [("imdb", "imdb_id"), ("tmdb", "tmdb_id")] {
@@ -706,8 +717,12 @@ pub(crate) fn source_value(card: &viptv_engine::presentation::Card) -> Value {
             }
         }
     }
-    if let Some(year) = card.metadata.as_ref().and_then(|m| m.year) {
-        value["year"] = json!(year);
+    // Episode cards carry their own air year; the provider matcher must keep the
+    // series premiere year, which request enrichment adds from the parent meta.
+    if card.identity.episode.is_none() {
+        if let Some(year) = card.metadata.as_ref().and_then(|m| m.year) {
+            value["year"] = json!(year);
+        }
     }
     value
 }

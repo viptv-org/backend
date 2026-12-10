@@ -337,11 +337,11 @@ impl ProviderService {
         let mut vod_count = 0;
         let mut series_count = 0;
         {
-            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster,category_id,is_adult)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster,category_id,is_adult,alternates)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,normalized=excluded.normalized,
                 year=excluded.year,imdb_id=excluded.imdb_id,tmdb_id=excluded.tmdb_id,
-                extension=excluded.extension,poster=excluded.poster,category_id=excluded.category_id,is_adult=excluded.is_adult").map_err(db_error)?;
+                extension=excluded.extension,poster=excluded.poster,category_id=excluded.category_id,is_adult=excluded.is_adult,alternates=excluded.alternates").map_err(db_error)?;
             for (c, category_id, is_adult) in &candidates {
                 if !(if c.kind == "movie" {
                     active[1]
@@ -364,7 +364,8 @@ impl ProviderService {
                     c.extension,
                     c.poster,
                     category_id,
-                    is_adult
+                    is_adult,
+                    serde_json::to_string(&c.alternate_normalized).unwrap_or_else(|_| "[]".into())
                 ])
                 .map_err(db_error)?;
                 if c.kind == "movie" {

@@ -129,6 +129,11 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
     if !vod_columns.iter().any(|name| name == "category_id") {
         db.execute_batch("ALTER TABLE provider_vod ADD COLUMN category_id TEXT;")?;
     }
+    if !vod_columns.iter().any(|name| name == "alternates") {
+        db.execute_batch(
+            "ALTER TABLE provider_vod ADD COLUMN alternates TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS provider_vod_categories_v2(
             provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
