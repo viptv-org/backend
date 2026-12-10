@@ -149,6 +149,7 @@ pub(crate) fn start(service: &ProviderService) {
             service.vault = vault.clone();
             service.semaphore = network.clone();
             service.refresh_due_schedules();
+            service.refresh_public_guide_if_due();
             drop(service);
             tokio::time::sleep(std::time::Duration::from_secs(14 * 60)).await;
         }

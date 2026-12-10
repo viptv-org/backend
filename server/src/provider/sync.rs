@@ -98,6 +98,7 @@ impl ProviderService {
             .await?;
         if scopes[0] {
             self.refresh_schedule_if_due(&snapshot);
+            self.rematch_public_guide(Some(id));
         }
         Ok(counts)
     }

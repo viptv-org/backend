@@ -1,0 +1,392 @@
+use super::*;
+use crate::source_http::{Fetched, Validators};
+use std::io::Read;
+use std::sync::LazyLock;
+
+#[cfg_attr(test, allow(dead_code))]
+const EPGSHARE01: [&str; 25] = [
+    "AR1", "BR1", "BR2", "CA2", "CL1", "CO1", "CR1", "DO1", "EC1", "ES1", "FR1", "IE1", "IT1",
+    "JM1", "MX1", "NL1", "PA1", "PE1", "PH2", "PT1", "UK1", "US2", "US_LOCALS1", "US_SPORTS1",
+    "UY1",
+];
+#[cfg_attr(test, allow(dead_code))]
+const IMJH: [&str; 3] = ["Plex/us", "PlutoTV/us", "SamsungTVPlus/us"];
+const MAX_FEED: usize = 128 * 1024 * 1024;
+const MAX_ROWS: usize = 1_000_000;
+const REFRESH_SECONDS: i64 = 24 * 60 * 60;
+const RETRY_SECONDS: i64 = 60 * 60;
+const PAST_SECONDS: i64 = 2 * 60 * 60;
+const AHEAD_SECONDS: i64 = 36 * 60 * 60;
+
+static REFRESHING: LazyLock<Mutex<bool>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_FEEDS: std::cell::RefCell<Vec<(String, String)>> = Default::default();
+}
+
+pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS public_guide_feed_v1 (
+            feed TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, fetched_at INTEGER,
+            etag TEXT, last_modified TEXT, failure TEXT
+        );
+        CREATE TABLE IF NOT EXISTS public_guide_channel_v1 (
+            feed TEXT NOT NULL, guide_id TEXT NOT NULL, names TEXT NOT NULL, scheduled INTEGER NOT NULL,
+            PRIMARY KEY(feed,guide_id)
+        );
+        CREATE TABLE IF NOT EXISTS public_guide_programme_v1 (
+            feed TEXT NOT NULL, guide_id TEXT NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
+            title TEXT NOT NULL, description TEXT,
+            PRIMARY KEY(feed,guide_id,start)
+        );
+        CREATE TABLE IF NOT EXISTS public_guide_match_v1 (
+            live_id TEXT PRIMARY KEY, provider_id INTEGER NOT NULL, feed TEXT NOT NULL,
+            guide_id TEXT NOT NULL, shift_seconds INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS public_guide_match_provider ON public_guide_match_v1(provider_id);",
+    )
+}
+
+pub(super) fn feeds() -> Vec<(String, String)> {
+    #[cfg(test)]
+    {
+        TEST_FEEDS.with(|feeds| feeds.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        EPGSHARE01
+            .iter()
+            .map(|code| {
+                (
+                    format!("epgshare01/{code}"),
+                    format!("https://epgshare01.online/epgshare01/epg_ripper_{code}.xml.gz"),
+                )
+            })
+            .chain(IMJH.iter().map(|path| (format!("imjh/{path}"), format!("https://i.mjh.nz/{path}.xml.gz"))))
+            .collect()
+    }
+}
+
+pub(super) struct Parsed {
+    pub(super) channels: Vec<(live_xmltv::GuideChannel, bool)>,
+    pub(super) rows: Vec<super::schedule::Row>,
+}
+
+pub(super) fn parse(body: &[u8], now: i64) -> Result<Parsed, String> {
+    let reader: Box<dyn Read + '_> = if body.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::read::GzDecoder::new(body))
+    } else {
+        Box::new(body)
+    };
+    let window = live_xmltv::Window {
+        from: chrono::DateTime::from_timestamp(now - PAST_SECONDS, 0).ok_or("clock_unavailable")?,
+        to: chrono::DateTime::from_timestamp(now + AHEAD_SECONDS, 0).ok_or("clock_unavailable")?,
+    };
+    let mut channels = Vec::new();
+    let mut scheduled = HashSet::new();
+    let mut rows = Vec::new();
+    for item in live_xmltv::from_reader(reader).within(window) {
+        match item.map_err(|_| "public_guide_invalid")? {
+            live_xmltv::Item::Channel(channel) => channels.push(channel),
+            live_xmltv::Item::Programme(p) => {
+                let Some(stop) = p.stop.filter(|stop| *stop > p.start) else {
+                    continue;
+                };
+                if p.title.is_empty() || rows.len() >= MAX_ROWS {
+                    continue;
+                }
+                scheduled.insert(p.channel.clone());
+                rows.push(super::schedule::Row {
+                    epg_id: p.channel,
+                    start: p.start.timestamp(),
+                    stop: stop.timestamp(),
+                    title: p.title,
+                    description: p.description,
+                });
+            }
+        }
+    }
+    let channels = channels
+        .into_iter()
+        .map(|channel| {
+            let has = scheduled.contains(&channel.id);
+            (channel, has)
+        })
+        .collect();
+    Ok(Parsed { channels, rows })
+}
+
+pub(super) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Result<Option<Vec<Value>>, String> {
+    let matched: Option<(String, String, i64)> = rusqlite::OptionalExtension::optional(db.query_row(
+        "SELECT m.feed,m.guide_id,m.shift_seconds FROM public_guide_match_v1 m
+         WHERE m.live_id=?1 AND EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id)",
+        [live_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ))
+    .map_err(db_error)?;
+    let Some((feed, guide_id, shift)) = matched else {
+        return Ok(None);
+    };
+    let mut statement = db
+        .prepare("SELECT start+?3,stop+?3,title,description FROM public_guide_programme_v1 WHERE feed=?1 AND guide_id=?2 AND stop+?3>?4 AND start+?3<?5 ORDER BY start LIMIT 200")
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map(params![feed, guide_id, shift, from, to], |r| {
+            let start: i64 = r.get(0)?;
+            Ok(json!({"id":format!("{live_id}:public:{start}"),"title":r.get::<_,String>(2)?,
+                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?}))
+        })
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?;
+    Ok(Some(rows))
+}
+
+type GuideRow = (String, String, String, bool);
+type LiveRow = (String, i64, String, Option<String>, Option<String>);
+
+fn rematch_inputs(db: &Connection, provider: Option<i64>) -> Result<(Vec<GuideRow>, Vec<LiveRow>), String> {
+    let channels = db
+        .prepare("SELECT feed,guide_id,names,scheduled FROM public_guide_channel_v1")
+        .map_err(db_error)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?;
+    let live = db
+        .prepare("SELECT l.id,l.provider_id,l.name,l.epg_channel_id,l.category FROM provider_live l JOIN providers p ON p.id=l.provider_id
+                  WHERE p.enabled=1 AND p.enable_live=1 AND (?1 IS NULL OR l.provider_id=?1)")
+        .map_err(db_error)?
+        .query_map([provider], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?;
+    Ok((channels, live))
+}
+
+pub(super) fn rematch(service: &ProviderService, provider: Option<i64>) -> Result<usize, String> {
+    let (channels, live) = rematch_inputs(&*service.lock()?, provider)?;
+    let mut index = live_match::GuideIndex::default();
+    let order: HashMap<String, usize> = feeds().into_iter().enumerate().map(|(i, (feed, _))| (feed, i)).collect();
+    let mut channels = channels;
+    channels.sort_by_key(|(feed, id, ..)| (order.get(feed).copied().unwrap_or(usize::MAX), id.clone()));
+    for (feed, id, names, scheduled) in channels {
+        let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
+        index.add(&feed, &live_xmltv::GuideChannel { id: id.clone(), names, icon: None });
+        if scheduled {
+            index.mark_scheduled(&id);
+        }
+    }
+    let mut matches = Vec::new();
+    for (id, provider_id, name, epg, group) in live {
+        if live_events::parse(&name).is_some() {
+            continue;
+        }
+        let channel = live_model::Channel {
+            tvg_id: epg.filter(|id| !id.trim().is_empty()),
+            group,
+            ..live_model::Channel::named(id.clone(), name)
+        };
+        if let Some(found) = live_match::best(&channel, &index)
+            .filter(|m| m.confidence() == live_match::Confidence::High)
+        {
+            matches.push((id, provider_id, found.guide.feed, found.guide.id, i64::from(found.shift_hours) * 3600));
+        }
+    }
+    let mut db = service.lock()?;
+    let tx = db.transaction().map_err(db_error)?;
+    tx.execute("DELETE FROM public_guide_match_v1 WHERE ?1 IS NULL OR provider_id=?1", [provider])
+        .map_err(db_error)?;
+    {
+        let mut insert = tx
+            .prepare("INSERT OR REPLACE INTO public_guide_match_v1(live_id,provider_id,feed,guide_id,shift_seconds) VALUES(?1,?2,?3,?4,?5)")
+            .map_err(db_error)?;
+        for (id, provider_id, feed, guide_id, shift) in &matches {
+            insert.execute(params![id, provider_id, feed, guide_id, shift]).map_err(db_error)?;
+        }
+    }
+    tx.execute(
+        "UPDATE public_guide_feed_v1 SET checked_at=0,etag=NULL,last_modified=NULL WHERE feed IN (
+            SELECT DISTINCT m.feed FROM public_guide_match_v1 m JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
+            WHERE c.scheduled=1 AND NOT EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))",
+        [],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(matches.len())
+}
+
+fn due(db: &Connection, feed: &str, now: i64) -> Result<bool, String> {
+    let last: Option<(i64, Option<String>)> = rusqlite::OptionalExtension::optional(db.query_row(
+        "SELECT checked_at,failure FROM public_guide_feed_v1 WHERE feed=?1",
+        [feed],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))
+    .map_err(db_error)?;
+    Ok(match last {
+        None => true,
+        Some((checked, None)) => now - checked >= REFRESH_SECONDS,
+        Some((checked, Some(_))) => now - checked >= RETRY_SECONDS,
+    })
+}
+
+fn record(db: &Connection, feed: &str, now: i64, failure: Option<&str>) {
+    let _ = db.execute(
+        "INSERT INTO public_guide_feed_v1(feed,checked_at,failure) VALUES(?1,?2,?3)
+         ON CONFLICT(feed) DO UPDATE SET checked_at=excluded.checked_at,failure=excluded.failure",
+        params![feed, now, failure],
+    );
+}
+
+impl ProviderService {
+    pub(super) fn rematch_public_guide(&self, provider: Option<i64>) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let _ = service.blocking(move |s| rematch(&s, provider)).await;
+            service.refresh_public_guide_if_due();
+        });
+    }
+
+    pub(super) fn refresh_public_guide_if_due(&self) {
+        let now = crate::util::now();
+        let wanted = self.lock().is_ok_and(|db| {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM provider_live)", [], |r| r.get::<_, bool>(0))
+                .unwrap_or(false)
+                && feeds().iter().any(|(feed, _)| due(&db, feed, now).unwrap_or(false))
+        });
+        if !wanted || !REFRESHING.lock().is_ok_and(|mut busy| !std::mem::replace(&mut *busy, true)) {
+            return;
+        }
+        let service = self.clone();
+        let feeds = feeds();
+        tokio::spawn(async move {
+            let mut changed = false;
+            for (feed, url) in feeds {
+                match service.refresh_feed(&feed, &url).await {
+                    Ok(updated) => changed |= updated,
+                    Err(code) => tracing::warn!(feed = %feed, code = %code, "public guide refresh failed"),
+                }
+            }
+            if changed {
+                let _ = service.blocking(|s| rematch(&s, None)).await;
+            }
+            if let Ok(mut busy) = REFRESHING.lock() {
+                *busy = false;
+            }
+        });
+    }
+
+    pub(super) async fn refresh_feed(&self, feed: &str, url: &str) -> Result<bool, String> {
+        let now = crate::util::now();
+        let name = feed.to_owned();
+        let validators = self
+            .blocking(move |s| {
+                let db = s.lock()?;
+                if !due(&db, &name, now)? {
+                    return Ok(None);
+                }
+                rusqlite::OptionalExtension::optional(db.query_row(
+                    "SELECT etag,last_modified FROM public_guide_feed_v1 WHERE feed=?1 AND fetched_at IS NOT NULL",
+                    [&name],
+                    |r| Ok(Validators { etag: r.get(0)?, last_modified: r.get(1)? }),
+                ))
+                .map(|found| Some(found.unwrap_or_default()))
+                .map_err(db_error)
+            })
+            .await?;
+        let Some(validators) = validators else {
+            return Ok(false);
+        };
+        let result = self.fetch_feed(feed, url, now, &validators).await;
+        if let Err(code) = &result {
+            record(&*self.lock()?, feed, now, Some(code));
+        }
+        result
+    }
+
+    async fn fetch_feed(&self, feed: &str, url: &str, now: i64, validators: &Validators) -> Result<bool, String> {
+        let target = url::Url::parse(url).map_err(|_| "public_guide_invalid")?;
+        let fetched = crate::source_http::conditional_bytes(
+            target,
+            MAX_FEED,
+            Duration::from_secs(180),
+            self.fixture_transport(),
+            validators,
+        )
+        .await
+        .map_err(|e| e.provider_code().to_owned())?;
+        let body = match fetched {
+            Fetched::NotModified => {
+                record(&*self.lock()?, feed, now, None);
+                return Ok(false);
+            }
+            Fetched::Body(body) => body,
+        };
+        let validators = body.validators;
+        let parsed = tokio::task::spawn_blocking(move || parse(&body.response.body, now))
+            .await
+            .map_err(|_| "public_guide_invalid")??;
+        self.store_feed(feed, parsed, now, validators).await?;
+        Ok(true)
+    }
+
+    pub(super) async fn store_feed(&self, feed: &str, parsed: Parsed, now: i64, validators: Validators) -> Result<(), String> {
+        let feed = feed.to_owned();
+        self.blocking(move |s| {
+            {
+                let mut db = s.lock()?;
+                let tx = db.transaction().map_err(db_error)?;
+                tx.execute("DELETE FROM public_guide_channel_v1 WHERE feed=?1", [&feed]).map_err(db_error)?;
+                {
+                    let mut insert = tx
+                        .prepare("INSERT OR IGNORE INTO public_guide_channel_v1(feed,guide_id,names,scheduled) VALUES(?1,?2,?3,?4)")
+                        .map_err(db_error)?;
+                    for (channel, scheduled) in &parsed.channels {
+                        insert
+                            .execute(params![feed, channel.id, json!(channel.names).to_string(), scheduled])
+                            .map_err(db_error)?;
+                    }
+                }
+                tx.commit().map_err(db_error)?;
+            }
+            rematch(&s, None)?;
+            let mut db = s.lock()?;
+            let wanted: HashSet<String> = {
+                let mut statement = db
+                    .prepare("SELECT DISTINCT guide_id FROM public_guide_match_v1 WHERE feed=?1")
+                    .map_err(db_error)?;
+                let ids = statement
+                    .query_map([&feed], |r| r.get(0))
+                    .map_err(db_error)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(db_error)?;
+                ids
+            };
+            let tx = db.transaction().map_err(db_error)?;
+            tx.execute("DELETE FROM public_guide_programme_v1 WHERE feed=?1", [&feed]).map_err(db_error)?;
+            {
+                let mut insert = tx
+                    .prepare("INSERT OR IGNORE INTO public_guide_programme_v1(feed,guide_id,start,stop,title,description) VALUES(?1,?2,?3,?4,?5,?6)")
+                    .map_err(db_error)?;
+                for row in parsed.rows.iter().filter(|row| wanted.contains(&row.epg_id)) {
+                    insert
+                        .execute(params![feed, row.epg_id, row.start, row.stop, row.title, row.description])
+                        .map_err(db_error)?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO public_guide_feed_v1(feed,checked_at,fetched_at,etag,last_modified,failure) VALUES(?1,?2,?2,?3,?4,NULL)
+                 ON CONFLICT(feed) DO UPDATE SET checked_at=excluded.checked_at,fetched_at=excluded.fetched_at,etag=excluded.etag,last_modified=excluded.last_modified,failure=NULL",
+                params![feed, now, validators.etag, validators.last_modified],
+            )
+            .map_err(db_error)?;
+            tx.commit().map_err(db_error)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+#[path = "public_guide_tests.rs"]
+mod tests;
