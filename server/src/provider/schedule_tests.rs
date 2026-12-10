@@ -54,7 +54,7 @@ fn parse_keeps_known_channels_inside_the_window() {
 #[test]
 fn event_slot_names_become_a_programme_or_nothing_scheduled() {
     let now = 1_800_000_000;
-    let start = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap();
+    let start = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap().with_timezone(&crate::provider::EVENT_ZONE);
     let name = format!("US (Sports+ 214) | NHL: A vs. B ({})", start.format("%Y-%m-%d %H:%M:%S"));
     let guide = super::super::live::event_guide("iptv:1:2", &name, now).unwrap();
     assert_eq!(guide["programs"][0]["title"], "NHL: A vs. B");
@@ -91,7 +91,7 @@ async fn provider_xmltv_feeds_the_guide_with_revalidation_and_last_good_fallback
             }
         }))).await.unwrap();
     });
-    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap();
+    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap().with_timezone(&crate::provider::EVENT_ZONE);
     {
         let db = app.db.lock().unwrap();
         db.execute("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series) VALUES(1,'Fixture',?1,'private-user','private-password',1,1,0,0)", [&base]).unwrap();
@@ -147,7 +147,7 @@ async fn batched_guides_answer_each_visible_row_in_one_request() {
     let mut app = fixture();
     app.providers.allow_test_loopback = true;
     let now = crate::util::now() / 1800 * 1800;
-    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap();
+    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap().with_timezone(&crate::provider::EVENT_ZONE);
     {
         let db = app.db.lock().unwrap();
         db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series) VALUES(1,'Fixture','https://provider.invalid','private-user','private-password',1,1,0,0);
@@ -210,4 +210,14 @@ fn existing_schedule_tables_gain_the_new_flag_once() {
     ensure_new_column(&db, "provider_schedule_v1").unwrap();
     ensure_new_column(&db, "provider_schedule_v1").unwrap();
     assert!(!db.query_row("SELECT is_new FROM provider_schedule_v1", [], |r| r.get::<_, bool>(0)).unwrap());
+}
+
+#[test]
+fn event_slot_clocks_are_us_eastern_wall_time() {
+    let winter = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z").unwrap().timestamp();
+    let guide = super::super::live::event_guide("iptv:1:2", "US (ESPN+ 1) | Hockey: A vs. B (2026-12-10 19:00:00)", winter).unwrap();
+    assert_eq!(guide["programs"][0]["start"], chrono::DateTime::parse_from_rfc3339("2026-12-11T00:00:00Z").unwrap().timestamp());
+    let summer = chrono::DateTime::parse_from_rfc3339("2026-07-10T12:00:00Z").unwrap().timestamp();
+    let guide = super::super::live::event_guide("iptv:1:2", "US (ESPN+ 1) | Hockey: A vs. B (2026-07-10 19:00:00)", summer).unwrap();
+    assert_eq!(guide["programs"][0]["start"], chrono::DateTime::parse_from_rfc3339("2026-07-10T23:00:00Z").unwrap().timestamp());
 }

@@ -89,7 +89,7 @@ async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
             }
         }))).await.unwrap();
     });
-    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap();
+    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap().with_timezone(&crate::provider::EVENT_ZONE);
     {
         let db = app.db.lock().unwrap();
         db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series) VALUES(1,'Fixture','https://provider.invalid','private-user','private-password',1,1,0,0);
