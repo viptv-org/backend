@@ -17,6 +17,7 @@
     <episode-num system="xmltv_ns">0.4.</episode-num>
     <episode-num system="onscreen">S01E05</episode-num>
     <icon src="https://example.invalid/p1.png"/>
+    <new/>
   </programme>
   <programme channel="NewsChannel.us" start="20261211120000 +0000" stop="20261211130000 +0000">
     <title>Tomorrow</title>

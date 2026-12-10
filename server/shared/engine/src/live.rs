@@ -82,6 +82,8 @@ pub struct LiveProgram {
     pub description: Option<String>,
     pub start_millis: u64,
     pub end_millis: u64,
+    #[serde(default)]
+    pub new: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Facet)]
 pub struct LiveGuide {

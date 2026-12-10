@@ -47,6 +47,7 @@ fn reads_programme_fields() {
     assert_eq!(p.categories, ["News", "Talk"]);
     assert_eq!(p.episode.as_deref(), Some("S01E05"));
     assert_eq!(p.icon.as_deref(), Some("https://example.invalid/p1.png"));
+    assert!(p.new);
     assert_eq!(
         p.start,
         Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
@@ -108,4 +109,21 @@ fn opens_gzip_and_plain_files() {
         assert_eq!(n, 6, "{}", path.display());
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn marks_new_programmes_in_either_form() {
+    let xml = br#"<tv><programme channel="a" start="20261210120000 +0000"><title>Old</title></programme>
+        <programme channel="a" start="20261210130000 +0000"><title>Fresh</title><new></new></programme></tv>"#;
+    let flags: Vec<(String, bool)> = items(from_reader(&xml[..]))
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Programme(p) => Some((p.title, p.new)),
+            Item::Channel(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        [("Old".to_owned(), false), ("Fresh".to_owned(), true)]
+    );
 }

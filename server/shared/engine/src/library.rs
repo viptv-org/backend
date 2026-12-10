@@ -72,8 +72,11 @@ pub struct LibrarySnapshot {
     pub cards: Vec<Card>,
     pub next_cursor: Option<String>,
     pub complete: bool,
+    #[serde(default)]
     pub controls: Vec<QueryControl>,
+    #[serde(default)]
     pub sources: Vec<LibrarySource>,
+    #[serde(default)]
     pub statistics: Vec<LibraryStatistics>,
     pub availability: Availability,
     pub reason: Option<String>,
