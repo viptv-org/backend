@@ -10,10 +10,14 @@ mod streams;
 mod source_metadata;
 mod release_facts;
 pub use release_facts::{
-    AUDIO_FLAGS, BINGE_GROUP_MAX, DELIVERIES, DV_BASE_LAYERS, DYNAMIC_RANGES, RELEASE_TYPES,
-    VIDEO_CODECS, ReleaseFacts, source_release_facts, stream_delivery,
+    AUDIO_CODECS, AUDIO_FLAGS, BINGE_GROUP_MAX, CONTAINERS, DELIVERIES, DV_BASE_LAYERS,
+    DYNAMIC_RANGES, RELEASE_TYPES, VIDEO_CODECS, ReleaseFacts, source_release_facts,
+    stream_delivery,
 };
-pub use source_metadata::{source_audio_languages, source_detail, source_quality_height};
+pub use source_metadata::{
+    parse_size_bytes, source_audio_languages, source_detail, source_quality_height,
+    source_size_bytes,
+};
 mod subtitle_text;
 mod subtitle_encoding;
 mod subtitles;

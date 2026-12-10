@@ -139,3 +139,194 @@ async fn native_mp4_is_capability_negotiated_and_preserves_one_native_seek() {
         assert_eq!(peer.outputs.lock().unwrap()[index]["protocol"],if expected=="mp4"{"native_mp4"}else{"hls"});
     }
 }
+
+#[tokio::test]
+async fn subtitles_off_and_audio_language_allow_direct_play_and_web_mp4_unlocks_native_mp4_proxy() {
+    let (app, peer) = setup().await;
+    let http_src = source(&app);
+    let scoped = app.clone().with_lease(lease());
+    let (https_sources, _) = scoped.register(
+        "addon:1",
+        vec![json!({"url":"https://source.fixture.invalid/movie.mp4","name":"Fixture HTTPS"})],
+        "movie",
+    );
+    let https_src = https_sources[0]["id"].as_str().unwrap().to_owned();
+
+    // iOS with http:// requires gateway (same HTTPS gate as Web/WebOS/Roku).
+    let ios_http = body(&http_src, "ios_http_requires_gw", "ios");
+    let (status, denied) = request(&app, "member-token-1", "POST", "/api/playback", ios_http).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error_code"], "gateway_required");
+
+    // subtitles_off: true + audio_language: Some("fr") MUST allow Direct Play over HTTPS without a gateway.
+    let mut direct_req = body(&https_src, "direct_subs_off_audio_lang", "web");
+    direct_req["subtitles_off"] = json!(true);
+    direct_req["audio_language"] = json!("fr");
+    let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", direct_req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let ready = settled(&app, created["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct");
+    assert_eq!(ready["delivery"]["preferences"]["audio_language"], "fr");
+    assert_eq!(ready["delivery"]["preferences"]["subtitles_enabled"], false);
+    assert!(ready["delivery"]["preferences"]["subtitle_language"].is_null());
+
+    // Web client declaring `containers: ["hls_fmp4", "mp4"]` unlocks native_mp4 Gateway Range Proxy
+    // with `external_subtitles_supported: true` even when external_captions is empty.
+    gateway(&app, "first", 0);
+    peer.mode.store(9, Ordering::SeqCst);
+    let mut web_mp4 = body(&https_src, "web_native_mp4_proxy", "web");
+    web_mp4["force_gateway"] = json!(true);
+    web_mp4["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+    web_mp4["client"]["video"] = json!([{"codec": "h264", "max_height": 1080}]);
+    let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", web_mp4).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let ready = settled(&app, created["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "gateway");
+    assert_eq!(ready["delivery"]["format"], "mp4");
+    assert_eq!(ready["delivery"]["mode"], "direct");
+    assert_eq!(ready["delivery"]["external_subtitles_supported"], true);
+    assert_eq!(peer.outputs.lock().unwrap()[0]["protocol"], "native_mp4");
+}
+
+#[tokio::test]
+async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams() {
+    let (app, peer) = setup().await;
+    let _ = source(&app);
+    let scoped = app.clone().with_lease(lease());
+    let (streams, err) = scoped.register(
+        "addon:1",
+        vec![
+            json!({
+                "url": "https://source.fixture.invalid/remux-dts.mkv",
+                "name": "Tizen DTS",
+                "title": "Movie.2024.1080p.BluRay.REMUX.H.264.DTS-HD.MA.5.1-GRP.mkv"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/remux-truehd.mkv",
+                "name": "Tizen TrueHD",
+                "title": "Movie.2024.1080p.BluRay.REMUX.H.264.TrueHD.7.1-GRP.mkv"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/mp4-ac3.mp4",
+                "name": "MP4 AC3",
+                "title": "Movie.2024.1080p.WEB-DL.H264.AC3-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/hevc-aac.mp4",
+                "name": "HEVC AAC",
+                "title": "Movie.2024.2160p.WEB-DL.HEVC.AAC-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/hi10p.mkv",
+                "name": "Hi10P",
+                "title": "Anime.01.1080p.x264.Hi10P.AAC-GRP.mkv"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/dv-p5.mp4",
+                "name": "DV P5",
+                "title": "Show.S01E01.2160p.WEB-DL.DV.P5.HEVC.EAC3-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/avc-eac3.mp4",
+                "name": "AVC EAC3",
+                "title": "Movie.2024.1080p.WEB-DL.H.264.DDP5.1-GRP.mp4"
+            }),
+        ],
+        "movie",
+    );
+    assert!(err.is_none(), "{err:?}");
+    let id_of = |idx: usize| streams[idx]["id"].as_str().unwrap().to_owned();
+
+    // Tizen with MKV container + h264/hevc + aac/ac3/eac3 (NO dts/truehd, NO dolby_vision):
+    let tizen_req = |stream_id: &str, req_id: &str| {
+        json!({
+            "request_id": req_id,
+            "stream_id": stream_id,
+            "client": {
+                "platform": "tizen",
+                "can_play_direct": true,
+                "max_width": 3840,
+                "max_height": 2160,
+                "video_codecs": ["h264", "hevc"],
+                "audio_codecs": ["aac", "ac3", "eac3"],
+                "containers": ["hls_fmp4", "mp4", "mkv"],
+                "video": [
+                    {"codec": "h264", "max_height": 1080},
+                    {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": ["hdr10"]}
+                ]
+            },
+            "position": 0
+        })
+    };
+
+    // DTS, TrueHD, Hi10P, and DV-only (without dolby_vision in client.video[].hdr) MUST require gateway.
+    for (idx, req_id) in [
+        (0, "tizen_dts"),
+        (1, "tizen_truehd"),
+        (4, "tizen_hi10p"),
+        (5, "tizen_dv_p5"),
+    ] {
+        let (status, resp) = request(
+            &app,
+            "member-token-1",
+            "POST",
+            "/api/playback",
+            tizen_req(&id_of(idx), req_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{req_id}: {resp}");
+        assert_eq!(resp["error_code"], "gateway_required", "{req_id}: {resp}");
+    }
+
+    // AAC-only Web client MUST reject AC3 MP4 and HEVC MP4 for Direct Play.
+    for (idx, req_id) in [(2, "web_ac3_mp4"), (3, "web_hevc_mp4")] {
+        let (status, resp) = request(
+            &app,
+            "member-token-1",
+            "POST",
+            "/api/playback",
+            body(&id_of(idx), req_id, "web"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{req_id}: {resp}");
+        assert_eq!(resp["error_code"], "gateway_required", "{req_id}: {resp}");
+    }
+
+    // Compatible H.264 (avc) + EAC3 (DDP5.1) stream IS Direct Play eligible on Tizen!
+    let (status, ok_tizen) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        tizen_req(&id_of(6), "tizen_avc_eac3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ok_tizen}");
+    let ready = settled(&app, ok_tizen["id"].as_str().unwrap()).await;
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+
+    // DV-only stream IS Direct Play eligible when client declares dolby_vision in video[].hdr + matching audio.
+    let mut dv_ok_req = tizen_req(&id_of(5), "tizen_dv_supported");
+    dv_ok_req["client"]["video"][1]["hdr"] = json!(["hdr10", "dolby_vision"]);
+    let (status, ok_dv) = request(&app, "member-token-1", "POST", "/api/playback", dv_ok_req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ok_dv}");
+    let ready = settled(&app, ok_dv["id"].as_str().unwrap()).await;
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+
+    // With a gateway enabled, Tizen DTS falls through to Gateway instead of failing direct on TV.
+    gateway(&app, "first", 0);
+    let (status, gw_dts) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        tizen_req(&id_of(0), "tizen_dts_gw"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{gw_dts}");
+    let ready = settled(&app, gw_dts["id"].as_str().unwrap()).await;
+    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+    assert_eq!(peer.outputs.lock().unwrap().len(), 1);
+}

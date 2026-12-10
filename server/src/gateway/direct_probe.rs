@@ -2,10 +2,22 @@ use crate::{account_api::Error, source_http};
 use std::{collections::BTreeMap, future::Future, time::Duration};
 use url::Url;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SniffedContainer {
+    Mp4,
+    Matroska,
+    Hls,
+    Avi,
+    Archive,
+    Html,
+    Unknown,
+}
+
 pub(crate) struct Destination {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub size: Option<u64>,
+    pub container: SniffedContainer,
 }
 pub(crate) struct Probe {
     slots: tokio::sync::Semaphore,
@@ -53,6 +65,7 @@ impl Probe {
                 url: raw.into(),
                 headers: headers.clone(),
                 size: None,
+                container: SniffedContainer::Unknown,
             }));
         }
         match tokio::time::timeout(Duration::from_secs(8), async {
@@ -100,6 +113,69 @@ fn size(response: &reqwest::Response) -> Option<u64> {
     };
     (size > 0).then_some(size)
 }
+fn sniff_container(content_type: &str, body: &[u8]) -> SniffedContainer {
+    let ct = content_type.trim().to_ascii_lowercase();
+    let trimmed_start = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &body[idx..]);
+    let lower_prefix: Vec<u8> = trimmed_start
+        .iter()
+        .take(16)
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    if ct.starts_with("text/html")
+        || lower_prefix.starts_with(b"<!doctype html")
+        || lower_prefix.starts_with(b"<html")
+    {
+        return SniffedContainer::Html;
+    }
+    if body.starts_with(b"Rar!") || body.starts_with(b"PK\x03\x04") {
+        return SniffedContainer::Archive;
+    }
+    if lower_prefix.starts_with(b"#extm3u") || ct.contains("mpegurl") {
+        return SniffedContainer::Hls;
+    }
+    if (body.len() >= 8 && &body[4..8] == b"ftyp")
+        || ct.contains("video/mp4")
+        || ct.contains("video/quicktime")
+        || ct.contains("video/x-m4v")
+    {
+        return SniffedContainer::Mp4;
+    }
+    if body.starts_with(b"\x1A\x45\xDF\xA3") || ct.contains("matroska") || ct.contains("webm") {
+        return SniffedContainer::Matroska;
+    }
+    if (body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"AVI ")
+        || ct.contains("msvideo")
+    {
+        return SniffedContainer::Avi;
+    }
+    SniffedContainer::Unknown
+}
+
+async fn read_prefix(response: &mut reqwest::Response) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    let read = tokio::time::timeout(Duration::from_secs(2), async {
+        while out.len() < 32 {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = (64 - out.len()).min(chunk.len());
+                    out.extend_from_slice(&chunk[..take]);
+                    if out.len() >= 32 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        Some(out)
+    })
+    .await;
+    read.ok().flatten()
+}
+
 async fn inspect<F, Fut>(
     raw: &str,
     initial: &BTreeMap<String, String>,
@@ -166,12 +242,12 @@ where
         }
         check().await?;
         let response = request
-            .header(reqwest::header::RANGE, "bytes=0-0")
+            .header(reqwest::header::RANGE, "bytes=0-31")
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
             .await;
         check().await?;
-        let Ok(response) = response else {
+        let Ok(mut response) = response else {
             return Ok(None);
         };
         if response
@@ -185,11 +261,30 @@ where
         }
         match response.status().as_u16() {
             200..=299 => {
+                let file_size = size(&response);
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let Some(body) = read_prefix(&mut response).await else {
+                    return Ok(None);
+                };
+                check().await?;
+                let container = sniff_container(&content_type, &body);
+                if matches!(
+                    container,
+                    SniffedContainer::Html | SniffedContainer::Archive
+                ) {
+                    return Ok(None);
+                }
                 return Ok(Some(Destination {
                     url: target.into(),
                     headers,
-                    size: size(&response),
-                }))
+                    size: file_size,
+                    container,
+                }));
             }
             301 | 302 | 303 | 307 | 308 if hop < 4 => {
                 let Some(location) = response

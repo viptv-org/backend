@@ -186,6 +186,7 @@ impl App {
                 public["presentation"]["provider_name"] = public["source_name"].clone();
             }
             public["delivery"] = json!(if input.torrent { "torrent" } else { "direct" });
+            let media_facts = crate::app_state::StreamMediaFacts::from_card(&public);
             entries.insert(
                 id.clone(),
                 StreamEntry {
@@ -206,6 +207,7 @@ impl App {
                     requires_torrent_gateway: input.requires_gateway,
                     headers,
                     required_audio_index,
+                    media_facts,
                     created: Instant::now(),
                     upstream_deadline: None,
                 },
@@ -349,6 +351,26 @@ fn redact_private_value(text: &str, value: &str) -> String {
     out
 }
 
+fn url_container(url: &str) -> Option<&'static str> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let last = parsed.path().rsplit('/').next()?;
+    let (_, ext) = last.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "mp4" => Some("mp4"),
+        "m4v" => Some("m4v"),
+        "mov" => Some("mov"),
+        "mkv" => Some("mkv"),
+        "webm" => Some("webm"),
+        "m3u8" => Some("hls"),
+        "ts" => Some("ts"),
+        "avi" => Some("avi"),
+        _ => None,
+    }
+}
+
 fn source_card(
     raw: &Value,
     source: &str,
@@ -466,6 +488,19 @@ fn source_card(
         if !group.is_empty() {
             card["source_binge_group"] = json!(group);
         }
+    }
+    if let Some(container) = url_container(url) {
+        card["source_container"] = json!(container);
+    }
+    if let Some(not_web_ready) = raw
+        .get("not_web_ready")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            raw.pointer("/behaviorHints/notWebReady")
+                .and_then(Value::as_bool)
+        })
+    {
+        card["not_web_ready"] = json!(not_web_ready);
     }
     if let Some(size) = raw
         .get("size_bytes")

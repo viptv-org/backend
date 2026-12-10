@@ -72,9 +72,8 @@ pub(crate) async fn schemas(
                 &envelope,
             ) {
                 if let Ok(saved) = serde_json::from_slice::<VsourcesConfiguration>(secret.expose()) {
-                    let selected = saved.providers.len() as u32;
-                    schema.saved_provider_count = Some(if selected > 0 {
-                        selected
+                    let active_providers: Vec<String> = if !saved.providers.is_empty() {
+                        saved.providers.clone()
                     } else {
                         viptv_engine::vsources_runtime::engine(
                             &saved,
@@ -82,9 +81,17 @@ pub(crate) async fn schemas(
                                 Arc::new(|| false),
                             )),
                         )
-                        .map(|engine| engine.providers().len() as u32)
-                        .unwrap_or(0)
-                    });
+                        .map(|engine| {
+                            engine
+                                .providers()
+                                .iter()
+                                .map(|provider| provider.id.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                    };
+                    schema.saved_provider_count = Some(active_providers.len() as u32);
+                    schema.saved_providers = active_providers;
                 }
             }
         }
