@@ -321,7 +321,7 @@ impl LocalEngine {
                 )
             {
                 let identity = card.parent_identity.as_ref().unwrap_or(&card.identity);
-                if card.provider_id == current.browsing_plugin
+                if card.provider_id == current.browsing_plugin()
                     && origins::shared_lookup(&identity.kind, &identity.id)
                 {
                     card.provider_id = eligible[0].id.clone();
@@ -639,7 +639,7 @@ impl LocalEngine {
             .iter()
             .filter(|c| {
                 c.enabled
-                    && c.plugin_id == selected.browsing_plugin
+                    && c.plugin_id == selected.browsing_plugin()
                     && selected.assignments.iter().any(|a| {
                         a.connection_id == c.id && a.enabled.contains(&Capability::Metadata)
                     })
@@ -650,7 +650,7 @@ impl LocalEngine {
             eligible.retain(|c| c.id == preferred);
         } else if !public_delegation
             && !preferred.is_empty()
-            && preferred != selected.browsing_plugin
+            && preferred != selected.browsing_plugin()
         {
             return Err(CoreError::InvalidInput);
         }

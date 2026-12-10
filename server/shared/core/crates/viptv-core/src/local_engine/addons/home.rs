@@ -30,7 +30,7 @@ impl LocalEngine {
             .iter()
             .filter(|c| {
                 c.enabled
-                    && c.plugin_id == profile.browsing_plugin
+                    && c.plugin_id == profile.browsing_plugin()
                     && profile.assignments.iter().any(|a| {
                         a.connection_id == c.id && a.enabled.contains(&Capability::Discovery)
                     })

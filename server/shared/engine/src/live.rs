@@ -22,6 +22,14 @@ pub const LIVE_PLAYLIST_LIMIT: usize = 50 * 1024 * 1024;
 pub struct LiveGroup {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_adult: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_count: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Facet)]
 pub struct LiveChannel {
@@ -36,6 +44,14 @@ pub struct LiveChannel {
     pub number: u32,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_source: Option<String>,
 }
 impl LiveChannel {
     pub fn in_group(&self, id: &str) -> bool {
@@ -76,6 +92,14 @@ pub struct LivePage {
     pub complete: bool,
     pub availability: Availability,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineup_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_group_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adult_filtered: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Facet)]
 pub struct LiveProgram {
@@ -298,6 +322,10 @@ pub fn parse_xtream(
                     .collect(),
                 number: 0,
                 display_name: None,
+                source_count: None,
+                health: None,
+                quality_label: None,
+                epg_source: None,
             },
             epg_id: value["epg_channel_id"]
                 .as_str()
@@ -324,6 +352,10 @@ pub fn xtream_groups(raw: &str) -> Result<Vec<LiveGroup>, Error> {
             Some(LiveGroup {
                 id: viptv_provider::normalize::scalar(&v["category_id"])?,
                 label: v["category_name"].as_str()?.to_owned(),
+                hidden: None,
+                is_adult: None,
+                connection_id: None,
+                channel_count: None,
             })
         })
         .collect())

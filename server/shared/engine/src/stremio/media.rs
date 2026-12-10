@@ -123,10 +123,10 @@ pub fn episode_cards(meta: &Value, provider: &str, item: &Card) -> Result<Vec<Ca
                 });
             }
             card.parent_identity = Some(item.identity.clone());
-            card.released_at_millis = crate::simkl::release_millis(&video["date"])
-                .or_else(|| crate::simkl::release_millis(&video["released"]));
-            card.released_at_date = crate::simkl::release_date(&video["date"])
-                .or_else(|| crate::simkl::release_date(&video["released"]));
+            card.released_at_millis = crate::media_time::release_millis(&video["date"])
+                .or_else(|| crate::media_time::release_millis(&video["released"]));
+            card.released_at_date = crate::media_time::release_date(&video["date"])
+                .or_else(|| crate::media_time::release_date(&video["released"]));
             episodes.push(card);
         }
     }
@@ -193,7 +193,7 @@ pub fn cards(raw: &str, provider: &str) -> Result<Vec<Card>, Error> {
                     year: field(v, "releaseInfo", 256)
                         .and_then(|s| s.get(..4).and_then(|s| s.parse::<u32>().ok()))
                         .filter(|n| *n <= 9999),
-                    runtime_minutes: crate::simkl::runtime_minutes(&v["runtime"]),
+                    runtime_minutes: crate::media_time::runtime_minutes(&v["runtime"]),
                     genres: v["genres"]
                         .as_array()
                         .into_iter()
@@ -432,12 +432,12 @@ mod identity_proof_tests {
     }
 
     #[test]
-    fn episode_cards_project_release_dates_with_simkl_date_winning() {
+    fn episode_cards_project_release_dates_with_date_winning() {
         let detail = detail_page(
             &serde_json::json!({"meta":{"id":"series-id","type":"series","name":"Series",
                 "videos":[
                     {"id":"series-id:1:1","season":1,"episode":1,"name":"Released","released":"2026-03-04T00:00:00Z"},
-                    {"id":"series-id:1:2","season":1,"episode":2,"name":"SimklOnly","date":"2024-04-01"},
+                    {"id":"series-id:1:2","season":1,"episode":2,"name":"DateOnly","date":"2024-04-01"},
                     {"id":"series-id:1:3","season":1,"episode":3,"name":"Both","released":"2026-03-04T00:00:00Z","date":"2026-03-11T00:00:00Z"},
                     {"id":"series-id:1:4","season":1,"episode":4,"name":"None"}
                 ]}}).to_string(),

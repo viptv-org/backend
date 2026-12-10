@@ -230,7 +230,7 @@ impl LocalEngine {
                 .map(|connection| connection.revision)
         };
         let allowed = |origin: &str| producer_revision(origin).is_some();
-        let provider = if !provider.is_empty() && provider != current.browsing_plugin {
+        let provider = if !provider.is_empty() && provider != current.browsing_plugin() {
             if !allowed(&provider) {
                 return Ok(None);
             }

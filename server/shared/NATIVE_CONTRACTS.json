@@ -1,10 +1,10 @@
 {
   "core": {
-    "revision": "bd59c4ff6c78da7b16c089c32b436ee08a519db0",
+    "revision": "de870b2ed1f291e8b6e626c23c1841277fbea55c",
     "license": [
       "GPL-2.0-only"
     ],
-    "archive_sha256": "a493bb7ba987b65cd6eb05225e7a4a7aa8f5b96ae81e2c48051a2ee1f5a5bfbf"
+    "archive_sha256": "6155dce10d5599aa187c8a0c4bfb5acf49df62bcd625bc6971d2e57f5d244309"
   },
   "playback-gateway": {
     "revision": "f318d6df9bb3d4d03a4c81c3ea2e524e6f5405d1",
