@@ -14,5 +14,12 @@
     ],
     "archive_sha256": "90a514d87f5d8526670291919d207a29ef2cd1ec3c2b08aaa94ca0cc77c210ac"
   },
+  "live": {
+    "revision": "fd3c10ddd501c4a1c9d75baf02c9b5f73c327039",
+    "license": [
+      "MIT"
+    ],
+    "archive_sha256": "59c33524a553dbe3b4483665255db14852124080d7cc8bb546a69ab9e8157265"
+  },
   "design_revision": "9998da83ef42cfe1d1c46d76f7ee6d8a2e43242e"
 }

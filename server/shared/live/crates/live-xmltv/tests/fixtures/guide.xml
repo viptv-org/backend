@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="synthetic">
+  <channel id="NewsChannel.us">
+    <display-name lang="en">News Channel</display-name>
+    <display-name>News Channel HD</display-name>
+    <icon src="https://example.invalid/news.png"/>
+  </channel>
+  <channel id="WXXX-DT.us_locals1"><display-name>FOX (WXXX-DT1) Springfield, XX</display-name></channel>
+  <channel id="Empty.us"/>
+  <programme channel="NewsChannel.us" start="20261210120000 +0000" stop="20261210130000 +0000">
+    <title lang="en">Morning &amp; Noon</title>
+    <sub-title>Part &#49;</sub-title>
+    <desc><![CDATA[Headlines <live>]]></desc>
+    <credits><actor>Someone</actor></credits>
+    <category>News</category>
+    <category>Talk</category>
+    <episode-num system="xmltv_ns">0.4.</episode-num>
+    <episode-num system="onscreen">S01E05</episode-num>
+    <icon src="https://example.invalid/p1.png"/>
+  </programme>
+  <programme channel="NewsChannel.us" start="20261211120000 +0000" stop="20261211130000 +0000">
+    <title>Tomorrow</title>
+  </programme>
+  <programme channel="WXXX-DT.us_locals1" start="20261210070000 -0500" stop="20261210080000 -0500">
+    <title>Local Morning</title>
+  </programme>
+  <programme channel="Broken.us" start="bad"><title>Dropped</title></programme>
+</tv>

@@ -349,6 +349,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "num-traits",
+ "serde",
 ]
 
 [[package]]
@@ -1444,6 +1445,34 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+
+[[package]]
+name = "live-events"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "live-model",
+ "regex",
+ "serde",
+]
+
+[[package]]
+name = "live-model"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+]
+
+[[package]]
+name = "live-xmltv"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "quick-xml",
+]
 
 [[package]]
 name = "lock_api"
@@ -3077,6 +3106,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "live-events",
+ "live-model",
+ "live-xmltv",
  "png",
  "qrcode",
  "rand_core 0.6.4",
