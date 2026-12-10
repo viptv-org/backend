@@ -170,3 +170,28 @@ async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
     assert!(!due(&db, "test/a", now).unwrap(), "a matched channel without programmes needs no refetch");
     assert!(due(&db, "test/b", now).unwrap(), "a new match with programmes refetches its feed");
 }
+
+#[tokio::test]
+async fn public_feeds_follow_up_to_three_redirects_to_public_hosts_only() {
+    let mut app = fixture();
+    app.providers.allow_test_loopback = true;
+    let now = crate::util::now();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let _task = crate::test_support::spawn(async move {
+        axum::serve(listener, Router::new().route("/:hop", any(move |Path(hop): Path<String>| async move {
+            match hop.as_str() {
+                "0" => feed(now, &[("Alpha.us", "Alpha")]).into_response(),
+                "private" => (StatusCode::FOUND, [("location", "http://169.254.169.254/feed.xml")]).into_response(),
+                n => {
+                    let next = n.parse::<usize>().unwrap() - 1;
+                    (StatusCode::FOUND, [("location", format!("/{next}"))]).into_response()
+                }
+            }
+        }))).await.unwrap();
+    });
+    let service = app.providers.clone();
+    assert_eq!(service.refresh_feed("test/three", &format!("{base}/3")).await, Ok(true));
+    assert_eq!(service.refresh_feed("test/four", &format!("{base}/4")).await, Err("provider_redirect_rejected".into()));
+    assert_eq!(service.refresh_feed("test/private", &format!("{base}/private")).await, Err("provider_private_destination".into()));
+}

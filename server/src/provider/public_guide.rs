@@ -10,8 +10,9 @@ const EPGSHARE01: [&str; 25] = [
     "UY1",
 ];
 #[cfg_attr(test, allow(dead_code))]
-const IMJH: [&str; 3] = ["Plex/us", "PlutoTV/us", "SamsungTVPlus/us"];
+const IMJH: [&str; 4] = ["Plex/us", "PlutoTV/us", "SamsungTVPlus/us", "Roku/all"];
 const MAX_FEED: usize = 128 * 1024 * 1024;
+const MAX_FEED_REDIRECTS: usize = 3;
 const MAX_ROWS: usize = 1_000_000;
 const REFRESH_SECONDS: i64 = 24 * 60 * 60;
 const RETRY_SECONDS: i64 = 60 * 60;
@@ -332,6 +333,7 @@ impl ProviderService {
             MAX_FEED,
             Duration::from_secs(180),
             self.fixture_transport(),
+            MAX_FEED_REDIRECTS,
             validators,
         )
         .await

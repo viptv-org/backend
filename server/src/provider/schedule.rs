@@ -253,6 +253,7 @@ impl ProviderService {
             MAX_XMLTV,
             Duration::from_secs(120),
             self.fixture_transport(),
+            0,
             &validators,
         )
         .await
