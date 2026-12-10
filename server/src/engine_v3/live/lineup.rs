@@ -1657,7 +1657,7 @@ pub(crate) async fn serve_raw_multi_source_page(
     profile: i64,
     account_id: i64,
     config_revision: u64,
-    connections: Vec<IntegrationConnection>,
+    mut connections: Vec<IntegrationConnection>,
     query: &LiveQuery,
     settings: &LiveViewSettings,
 ) -> ApiResult {
@@ -1666,6 +1666,15 @@ pub(crate) async fn serve_raw_multi_source_page(
         .db
         .lock()
         .map_err(|_| ApiError::from("Database unavailable"))?;
+    if let Ok(Some(default_id)) = crate::provider::v2::live_catalog(&db, account_id, None) {
+        let default_conn = format!("iptv:{default_id}");
+        if let Some(pos) = connections.iter().position(|c| c.id == default_conn) {
+            if pos > 0 {
+                let first = connections.remove(pos);
+                connections.insert(0, first);
+            }
+        }
+    }
     let rules = categories::load_rules(&db, account_id)?;
 
     let mut groups_ranked: Vec<(LiveGroup, i32, usize, i64)> = Vec::new();
