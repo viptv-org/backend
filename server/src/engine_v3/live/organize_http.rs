@@ -381,6 +381,22 @@ pub(crate) async fn post_health_check(
     Ok(axum::Json(json!(status)))
 }
 
+pub(crate) async fn delete_health_check(
+    State(app): State<App>,
+    Extension(lease): Extension<ResourceLease>,
+) -> ApiResult {
+    blocking(move || {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        let account_id = authorize_write(&db, &lease)?;
+        let status = app.live_health_jobs.cancel(account_id);
+        Ok(axum::Json(json!(status)))
+    })
+    .await
+}
+
 pub(crate) async fn post_epg_heal(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,

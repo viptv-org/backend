@@ -96,7 +96,7 @@ async fn real_307_keeps_declared_headers_only_on_the_original_recipient() {
     .into_iter()
     .map(|(k, v)| (k.into(), v.into()))
     .collect();
-    let result = inspect(&initial, &headers, true, &|| async { Ok(()) })
+    let result = inspect(&initial, &headers, false, true, &|| async { Ok(()) })
         .await
         .ok()
         .unwrap()
@@ -139,7 +139,7 @@ async fn revoked_authority_during_probe_never_returns_a_direct_destination() {
     let revoked = Arc::new(AtomicBool::new(false));
     let state = revoked.clone();
     let probe = crate::test_support::spawn(async move {
-        inspect(&url, &BTreeMap::new(), true, &|| async {
+        inspect(&url, &BTreeMap::new(), false, true, &|| async {
             if state.load(Ordering::SeqCst) {
                 Err(Error::Code("playback_expired"))
             } else {
@@ -197,6 +197,7 @@ async fn missing_location_and_redirect_loops_select_gateway_instead_of_unchecked
         assert!(inspect(
             &format!("{base}/{path}"),
             &BTreeMap::new(),
+            false,
             true,
             &|| async { Ok(()) }
         )
@@ -267,7 +268,7 @@ async fn the_probe_reports_the_full_size_from_a_range_or_a_plain_answer() {
         .unwrap()
     });
     for (path, expected) in [("ranged", Some(7_340_032_000)), ("plain", Some(3)), ("unknown", None)] {
-        let found = inspect(&format!("{base}/{path}"), &BTreeMap::new(), true, &|| async { Ok(()) })
+        let found = inspect(&format!("{base}/{path}"), &BTreeMap::new(), false, true, &|| async { Ok(()) })
             .await
             .ok()
             .unwrap()
@@ -342,7 +343,7 @@ async fn magic_header_sniffing_classifies_containers_and_rejects_html_or_archive
         ("rar", None),
         ("zip", None),
     ] {
-        let found = inspect(&format!("{base}/{path}"), &BTreeMap::new(), true, &|| async {
+        let found = inspect(&format!("{base}/{path}"), &BTreeMap::new(), false, true, &|| async {
             Ok(())
         })
         .await
@@ -351,4 +352,39 @@ async fn magic_header_sniffing_classifies_containers_and_rejects_html_or_archive
         assert_eq!(found.map(|d| d.container), expected, "{path}");
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn allow_http_still_rejects_private_addresses_and_https_downgrades() {
+    let probe = Probe::default();
+    let headers = BTreeMap::new();
+    // Private/loopback HTTP targets remain rejected even with allow_http = true.
+    assert!(probe
+        .validate_direct_url("http://127.0.0.1/live/1.ts", &headers, true, || async { Ok(()) })
+        .await
+        .ok()
+        .unwrap()
+        .is_none());
+    assert!(probe
+        .validate_direct_url("http://localhost:8080/live/1.ts", &headers, true, || async { Ok(()) })
+        .await
+        .ok()
+        .unwrap()
+        .is_none());
+    assert!(probe
+        .resolve_with_http("http://127.0.0.1/movie.mp4", &headers, true, || async { Ok(()) })
+        .await
+        .ok()
+        .unwrap()
+        .is_none());
+    // Without allow_http, plain HTTP is still rejected by validate_direct_url.
+    assert!(probe
+        .validate_direct_url("http://public.example/live/1.ts", &headers, false, || async { Ok(()) })
+        .await
+        .ok()
+        .unwrap()
+        .is_none());
+    // HTTPS -> HTTP redirect downgrade stays rejected.
+    let https = Url::parse("https://public.example/stream").unwrap();
+    assert!(next(&https, "http://public.example/stream", false).is_none());
 }

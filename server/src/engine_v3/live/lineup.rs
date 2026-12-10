@@ -2035,12 +2035,31 @@ pub(crate) async fn resolve_merged_sources(
         (name, streams, health_map)
     };
 
+    let connection_names: HashMap<String, String> = connections
+        .iter()
+        .map(|c| (c.id.clone(), c.name.clone()))
+        .collect();
     let mut cards: Vec<Value> = Vec::new();
     for stream in &streams {
         let h_rec = health_map.get(&(stream.source_id.clone(), stream.raw_channel_id.clone()));
         let eff_q = health::effective_quality_rank(stream.quality_rank, h_rec);
-        let quality_label = QualityRank::from_i32(eff_q).label();
+        let quality_rank = QualityRank::from_i32(eff_q);
+        let quality_label = quality_rank.label();
+        let quality_height: Option<i64> = h_rec
+            .and_then(|r| r.height)
+            .filter(|&h| h > 0)
+            .or_else(|| match quality_rank {
+                QualityRank::FourK | QualityRank::Uhd => Some(2160),
+                QualityRank::Fhd => Some(1080),
+                QualityRank::Hd => Some(720),
+                QualityRank::Sd => Some(480),
+                QualityRank::Unknown => None,
+            });
         let health_status = h_rec.map(|r| r.status.as_str());
+        let fallback_provider_name = connection_names
+            .get(&stream.source_id)
+            .cloned()
+            .unwrap_or_else(|| stream.source_id.clone());
 
         if stream.source_id.starts_with("iptv:") {
             let Ok(axum::Json(value)) = crate::provider::discovery_v2::live_source(
@@ -2060,10 +2079,34 @@ pub(crate) async fn resolve_merged_sources(
                 }
             }
             if let Some(obj) = card.as_object_mut() {
+                let provider_name = obj
+                    .get("source_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| fallback_provider_name.clone());
+                obj.insert("provider_id".into(), json!(stream.source_id));
                 obj.insert("source_id".into(), json!(stream.source_id));
+                obj.insert("source_name".into(), json!(provider_name));
                 obj.insert("quality".into(), json!(quality_label));
+                if let Some(height) = quality_height {
+                    obj.insert("quality_height".into(), json!(height));
+                }
                 if let Some(h) = health_status {
                     obj.insert("health".into(), json!(h));
+                }
+                let presentation = obj
+                    .entry("presentation")
+                    .or_insert_with(|| json!({}));
+                if let Some(pres) = presentation.as_object_mut() {
+                    if pres
+                        .get("provider_name")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        pres.insert("provider_name".into(), json!(provider_name));
+                    }
+                    pres.insert("source_id".into(), json!(stream.source_id));
                 }
             }
             cards.push(card);
@@ -2091,7 +2134,8 @@ pub(crate) async fn resolve_merged_sources(
                 .map(|src| {
                     json!({
                         "url": src.url,
-                        "name": selected.channel.card.title,
+                        "name": fallback_provider_name,
+                        "title": selected.channel.card.title,
                         "behaviorHints": {"proxyHeaders": {"request": src.headers}}
                     })
                 })
@@ -2111,10 +2155,22 @@ pub(crate) async fn resolve_merged_sources(
                     }
                 }
                 if let Some(obj) = card.as_object_mut() {
+                    obj.insert("provider_id".into(), json!(stream.source_id));
                     obj.insert("source_id".into(), json!(stream.source_id));
+                    obj.insert("source_name".into(), json!(fallback_provider_name));
                     obj.insert("quality".into(), json!(quality_label));
+                    if let Some(height) = quality_height {
+                        obj.insert("quality_height".into(), json!(height));
+                    }
                     if let Some(h) = health_status {
                         obj.insert("health".into(), json!(h));
+                    }
+                    let presentation = obj
+                        .entry("presentation")
+                        .or_insert_with(|| json!({}));
+                    if let Some(pres) = presentation.as_object_mut() {
+                        pres.insert("provider_name".into(), json!(fallback_provider_name));
+                        pres.insert("source_id".into(), json!(stream.source_id));
                     }
                 }
                 cards.push(card);

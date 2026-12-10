@@ -711,9 +711,32 @@ pub(crate) async fn sources(
     .await
     .map_err(|_| ApiError::from("Live source unavailable"))?;
     super::configuration::validate_revision(&app, profile, revision)?;
-    if let Some(id) = value["source"]["id"].as_str() {
+    let mut source_card = value["source"].clone();
+    if let Some(id) = source_card["id"].as_str() {
         if let Some(entry) = app.streams.lock().unwrap().get_mut(id) {
             entry.profile_revision = Some((profile, revision));
+        }
+    }
+    if let Some(obj) = source_card.as_object_mut() {
+        let provider_name = obj
+            .get("source_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| connection.name.clone());
+        obj.insert("provider_id".into(), json!(connection.id));
+        obj.insert("source_id".into(), json!(connection.id));
+        obj.insert("source_name".into(), json!(provider_name));
+        let presentation = obj.entry("presentation").or_insert_with(|| json!({}));
+        if let Some(pres) = presentation.as_object_mut() {
+            if pres
+                .get("provider_name")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                pres.insert("provider_name".into(), json!(provider_name));
+            }
+            pres.insert("source_id".into(), json!(connection.id));
         }
     }
     remember_sources(
@@ -722,7 +745,7 @@ pub(crate) async fn sources(
         revision,
         &channel,
         &connection.id,
-        &[value["source"].clone()],
+        &[source_card.clone()],
     );
     let card = {
         let db = app.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
@@ -732,7 +755,7 @@ pub(crate) async fn sources(
     };
     let action = viewing_action(&app, &lease, profile, &card)?;
     Ok(axum::Json(
-        json!({"streams":[value["source"].clone()],"live":true,"action":action}),
+        json!({"streams":[source_card],"live":true,"action":action}),
     ))
 }
 

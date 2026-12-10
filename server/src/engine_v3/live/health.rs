@@ -2,7 +2,10 @@ use super::*;
 use crate::engine_v3::live::matcher::QualityRank;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
 use tokio::sync::Semaphore;
 
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
@@ -35,6 +38,8 @@ pub(crate) struct HealthJobStatus {
     pub skipped: usize,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 impl HealthJobStatus {
@@ -49,6 +54,7 @@ impl HealthJobStatus {
 #[derive(Default)]
 pub(crate) struct Jobs {
     states: Mutex<HashMap<i64, HealthJobStatus>>,
+    cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
 }
 
 impl Jobs {
@@ -60,7 +66,13 @@ impl Jobs {
             .unwrap_or_else(HealthJobStatus::idle)
     }
 
-    fn try_start(&self, account_id: i64, total: usize, started_at: i64) -> Option<HealthJobStatus> {
+    fn try_start(
+        &self,
+        account_id: i64,
+        total: usize,
+        started_at: i64,
+        scope: Option<String>,
+    ) -> Option<(HealthJobStatus, Arc<AtomicBool>)> {
         let mut map = self.states.lock().ok()?;
         if map
             .get(&account_id)
@@ -77,9 +89,40 @@ impl Jobs {
             skipped: 0,
             started_at: Some(started_at),
             finished_at: None,
+            scope,
         };
         map.insert(account_id, status.clone());
-        Some(status)
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut cancels) = self.cancels.lock() {
+            cancels.insert(account_id, cancel.clone());
+        }
+        Some((status, cancel))
+    }
+
+    pub(crate) fn cancel(&self, account_id: i64) -> HealthJobStatus {
+        if let Ok(cancels) = self.cancels.lock() {
+            if let Some(flag) = cancels.get(&account_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Ok(mut map) = self.states.lock() {
+            if let Some(status) = map.get_mut(&account_id) {
+                if status.state == "running" {
+                    status.state = "cancelled".into();
+                    status.finished_at = Some(util::now());
+                }
+                return status.clone();
+            }
+        }
+        HealthJobStatus::idle()
+    }
+
+    fn cancel_flag(&self, account_id: i64) -> Arc<AtomicBool> {
+        self.cancels
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&account_id).cloned())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
     }
 
     fn record_step(&self, account_id: i64, outcome: &ProbeOutcome) {
@@ -98,9 +141,14 @@ impl Jobs {
     fn finish(&self, account_id: i64, state: &str, finished_at: i64) {
         if let Ok(mut map) = self.states.lock() {
             if let Some(status) = map.get_mut(&account_id) {
-                status.state = state.into();
-                status.finished_at = Some(finished_at);
+                if status.state == "running" {
+                    status.state = state.into();
+                    status.finished_at = Some(finished_at);
+                }
             }
+        }
+        if let Ok(mut cancels) = self.cancels.lock() {
+            cancels.remove(&account_id);
         }
     }
 }
@@ -114,6 +162,8 @@ pub(crate) struct HealthCheckRequest {
     pub category_ids: Option<Vec<String>>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -463,8 +513,7 @@ pub(crate) fn collect_targets(
     live_cache: &HashMap<String, Cache>,
     account_id: i64,
     req: &HealthCheckRequest,
-) -> Result<Vec<ProbeTarget>, ApiError> {
-    let limit = req.limit.unwrap_or(200).clamp(1, 5000);
+) -> Result<(Vec<ProbeTarget>, String), ApiError> {
     let source_filter: Option<HashSet<String>> = req
         .source_ids
         .as_ref()
@@ -476,8 +525,128 @@ pub(crate) fn collect_targets(
         .filter(|v| !v.is_empty())
         .map(|v| v.iter().cloned().collect());
 
+    let requested_scope = req
+        .scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let active_lineup_id: Option<String> = {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        let settings = crate::engine_v3::live::categories::get_settings(&db, account_id)?;
+        if settings.mode == "lineup" {
+            settings.active_lineup_id
+        } else {
+            None
+        }
+    };
+    let use_lineup_scope = match requested_scope.as_deref() {
+        Some("lineup") => active_lineup_id.is_some(),
+        Some("all") => false,
+        _ => {
+            source_filter.is_none()
+                && category_filter.is_none()
+                && active_lineup_id.is_some()
+        }
+    };
+
+    let limit = req
+        .limit
+        .unwrap_or(if use_lineup_scope { 2000 } else { 200 })
+        .clamp(1, 5000);
     let scoped_providers = app.providers.for_account(account_id);
     let mut targets = Vec::new();
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+
+    if use_lineup_scope {
+        if let Some(ref lineup_id) = active_lineup_id {
+            let (lineup_rows, conn_caps): (Vec<(String, String)>, HashMap<i64, i64>) = {
+                let db = app
+                    .db
+                    .lock()
+                    .map_err(|_| ApiError::from("Database unavailable"))?;
+                let mut stmt = db
+                    .prepare(
+                        "SELECT s.source_id, s.raw_channel_id
+                         FROM live_lineup_streams s
+                         JOIN live_lineup_channels c ON c.id = s.channel_id
+                         WHERE c.account_id=?1 AND c.lineup_id=?2
+                         ORDER BY c.channel_number, c.id, s.priority, s.id",
+                    )
+                    .map_err(db_error)?;
+                let streams = stmt
+                    .query_map(params![account_id, lineup_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(db_error)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(db_error)?;
+                let mut cap_stmt = db
+                    .prepare(
+                        "SELECT p.id, p.max_connections
+                         FROM providers p
+                         JOIN provider_ownership o ON o.provider_id=p.id
+                         WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1",
+                    )
+                    .map_err(db_error)?;
+                let caps = cap_stmt
+                    .query_map([account_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(db_error)?
+                    .collect::<rusqlite::Result<HashMap<_, _>>>()
+                    .map_err(db_error)?;
+                (streams, caps)
+            };
+
+            for (source_id, raw_id) in lineup_rows {
+                if targets.len() >= limit {
+                    break;
+                }
+                if !seen_keys.insert((source_id.clone(), raw_id.clone())) {
+                    continue;
+                }
+                if let Some(provider_id) = source_id
+                    .strip_prefix("iptv:")
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    let Some(&max_conn) = conn_caps.get(&provider_id) else {
+                        continue;
+                    };
+                    if let Ok((url, _)) = scoped_providers.channel_source(&raw_id) {
+                        // Leave 1 slot of headroom when max_connections > 1 so active viewing isn't starved.
+                        let conn_cap = if max_conn > 1 {
+                            usize::try_from(max_conn - 1).unwrap_or(1).clamp(1, 3)
+                        } else {
+                            1
+                        };
+                        targets.push(ProbeTarget {
+                            source_id,
+                            raw_channel_id: raw_id,
+                            url,
+                            max_connections: conn_cap,
+                        });
+                    }
+                } else if let Some(cache) = live_cache.get(&source_id) {
+                    if let Some(src) = cache
+                        .channels
+                        .iter()
+                        .find(|c| c.channel.id == raw_id)
+                        .and_then(|c| c.sources.first())
+                    {
+                        targets.push(ProbeTarget {
+                            source_id,
+                            raw_channel_id: raw_id,
+                            url: src.url.clone(),
+                            max_connections: 1,
+                        });
+                    }
+                }
+            }
+            if !targets.is_empty() {
+                return Ok((targets, "lineup".into()));
+            }
+        }
+    }
 
     let rows: Vec<(i64, String, Option<String>, i64)> = {
         let db = app
@@ -524,8 +693,15 @@ pub(crate) fn collect_targets(
                 continue;
             }
         }
+        if !seen_keys.insert((source_id.clone(), raw_id.clone())) {
+            continue;
+        }
         if let Ok((url, _)) = scoped_providers.channel_source(&raw_id) {
-            let conn_cap = usize::try_from(max_conn).unwrap_or(1).clamp(1, 4);
+            let conn_cap = if max_conn > 1 {
+                usize::try_from(max_conn - 1).unwrap_or(1).clamp(1, 3)
+            } else {
+                1
+            };
             targets.push(ProbeTarget {
                 source_id,
                 raw_channel_id: raw_id,
@@ -589,6 +765,9 @@ pub(crate) fn collect_targets(
                         continue;
                     }
                 }
+                if !seen_keys.insert((source_id.clone(), ch.channel.id.clone())) {
+                    continue;
+                }
                 if let Some(src) = ch.sources.first() {
                     targets.push(ProbeTarget {
                         source_id: source_id.clone(),
@@ -601,7 +780,7 @@ pub(crate) fn collect_targets(
         }
     }
 
-    Ok(targets)
+    Ok((targets, "all".into()))
 }
 
 pub(crate) async fn run_targets_with_prober<F, Fut>(
@@ -614,12 +793,13 @@ pub(crate) async fn run_targets_with_prober<F, Fut>(
     F: Fn(ProbeTarget) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ProbeOutcome> + Send + 'static,
 {
-    let global_gate = Arc::new(Semaphore::new(8));
+    let cancel = jobs.cancel_flag(account_id);
+    let global_gate = Arc::new(Semaphore::new(6));
     let mut source_gates: HashMap<String, Arc<Semaphore>> = HashMap::new();
     for target in &targets {
         source_gates
             .entry(target.source_id.clone())
-            .or_insert_with(|| Arc::new(Semaphore::new(target.max_connections.clamp(1, 4))));
+            .or_insert_with(|| Arc::new(Semaphore::new(target.max_connections.clamp(1, 3))));
     }
 
     let mut handles = Vec::with_capacity(targets.len());
@@ -632,12 +812,22 @@ pub(crate) async fn run_targets_with_prober<F, Fut>(
         let db = db.clone();
         let jobs = jobs.clone();
         let prober = prober.clone();
+        let cancel = cancel.clone();
         handles.push(tokio::spawn(async move {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
             let _global_permit = global.acquire_owned().await.ok();
             let _source_permit = source_gate.acquire_owned().await.ok();
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
             let source_id = target.source_id.clone();
             let raw_channel_id = target.raw_channel_id.clone();
             let outcome = prober(target).await;
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
             let now = util::now();
             if let Ok(guard) = db.lock() {
                 let _ = record_outcome(&guard, &source_id, &raw_channel_id, &outcome, now);
@@ -649,7 +839,12 @@ pub(crate) async fn run_targets_with_prober<F, Fut>(
     for handle in handles {
         let _ = handle.await;
     }
-    jobs.finish(account_id, "completed", util::now());
+    let final_state = if cancel.load(Ordering::SeqCst) {
+        "cancelled"
+    } else {
+        "completed"
+    };
+    jobs.finish(account_id, final_state, util::now());
 }
 
 pub(crate) async fn start_check(
@@ -666,9 +861,12 @@ pub(crate) async fn start_check(
         }
     }
     let live_cache = app.live_cache.lock().await.clone();
-    let targets = collect_targets(&app, &live_cache, account_id, &req)?;
+    let (targets, effective_scope) = collect_targets(&app, &live_cache, account_id, &req)?;
     let now = util::now();
-    let Some(initial) = app.live_health_jobs.try_start(account_id, targets.len(), now) else {
+    let Some((initial, _cancel)) =
+        app.live_health_jobs
+            .try_start(account_id, targets.len(), now, Some(effective_scope))
+    else {
         return Ok(app.live_health_jobs.status(account_id));
     };
 
@@ -806,7 +1004,7 @@ mod tests {
                 max_connections: 1,
             })
             .collect();
-        jobs.try_start(1, targets.len(), 100);
+        jobs.try_start(1, targets.len(), 100, Some("all".into()));
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -846,5 +1044,41 @@ mod tests {
         assert_eq!(status.alive, 4);
         assert_eq!(status.dead, 0);
         assert_eq!(status.skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_health_job_stops_remaining_probes() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let jobs = Arc::new(Jobs::default());
+        let targets: Vec<ProbeTarget> = (0..6)
+            .map(|i| ProbeTarget {
+                source_id: "iptv:1".into(),
+                raw_channel_id: format!("ch-{i}"),
+                url: format!("http://example.invalid/{i}"),
+                max_connections: 1,
+            })
+            .collect();
+        jobs.try_start(1, targets.len(), 100, Some("lineup".into()));
+        let jobs_c = jobs.clone();
+        let prober = Arc::new(move |_t: ProbeTarget| {
+            let jobs = jobs_c.clone();
+            async move {
+                jobs.cancel(1);
+                ProbeOutcome::Alive {
+                    width: None,
+                    height: None,
+                    fps: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    bitrate_kbps: None,
+                }
+            }
+        });
+        run_targets_with_prober(db, jobs.clone(), 1, targets, prober).await;
+        let status = jobs.status(1);
+        assert_eq!(status.state, "cancelled");
+        assert!(status.checked < 6);
     }
 }

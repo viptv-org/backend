@@ -393,7 +393,8 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .route(
             "/iptv/live/health-check",
             get(engine_v3::live::organize_http::get_health_check)
-                .post(engine_v3::live::organize_http::post_health_check),
+                .post(engine_v3::live::organize_http::post_health_check)
+                .delete(engine_v3::live::organize_http::delete_health_check),
         )
         .route(
             "/iptv/live/epg-heal",

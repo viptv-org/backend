@@ -157,7 +157,7 @@ pub(super) async fn load(
     let mut snapshot = assemble(
         scope(&lease, profile, configuration_revision),
         requests,
-        Duration::from_secs(2),
+        Duration::from_secs(8),
     )
     .await;
     if let Ok((metadata_app, _)) = configuration::apply(

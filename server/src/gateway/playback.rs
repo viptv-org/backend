@@ -1684,7 +1684,7 @@ async fn start_mode(
     if input.live && request.position != 0.0 {
         return Err(Error::Code("invalid_playback_request"));
     }
-    let mut direct = direct_eligible(&input, &request);
+    let direct = direct_eligible(&input, &request);
     let native_candidate = native_candidate(&app, &lease, &input, &request);
     if input.requires_torrent_gateway
         && request
@@ -1699,16 +1699,13 @@ async fn start_mode(
     if !native_candidate && input.info_hash.is_some() && !input.url.starts_with("magnet:") {
         return Err(Error::Code("source_format_unsupported"));
     }
-    if (!direct || input.live) && !native_candidate {
+    if !direct && !native_candidate {
         let db = app.db.lock().unwrap();
         lease.validate(&db)?;
         let gateway_enabled = registry::list(&db, account(&lease))?
             .iter()
             .any(|gateway| gateway.enabled);
-        if input.live && gateway_enabled {
-            direct = false;
-        }
-        if !direct && !gateway_enabled {
+        if !gateway_enabled {
             return Err(Error::Code("gateway_required"));
         }
     }
@@ -1974,9 +1971,21 @@ async fn prepare(
     if native_candidate {
         return prepare_native(&app, &entry, &source, &request).await;
     }
-    let mut destination = if direct {
+    let allow_http = matches!(
+        request.client.platform,
+        Platform::Desktop | Platform::Android | Platform::AndroidTv
+    );
+    let mut destination = if direct && source.live {
         app.direct_probe
-            .resolve(&source.url, &source.headers, || validate_entry(&app, &entry))
+            .validate_direct_url(&source.url, &source.headers, allow_http, || {
+                validate_entry(&app, &entry)
+            })
+            .await?
+    } else if direct {
+        app.direct_probe
+            .resolve_with_http(&source.url, &source.headers, allow_http, || {
+                validate_entry(&app, &entry)
+            })
             .await?
     } else {
         None

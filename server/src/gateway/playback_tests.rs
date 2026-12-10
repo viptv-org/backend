@@ -206,8 +206,14 @@ async fn ready_live_admission_records_exact_profile_history_once_for_both_delive
 }
 
 #[tokio::test]
-async fn gateway_served_live_admission_never_probes_the_upstream_directly() {
-    for (platform, force_gateway) in [("android", false), ("desktop", false), ("android", true)] {
+async fn live_admission_defaults_to_direct_on_native_and_gateway_when_forced_without_probing_upstream() {
+    for (platform, force_gateway, expected_kind) in [
+        ("android", false, "direct"),
+        ("desktop", false, "direct"),
+        ("android", true, "gateway"),
+        ("desktop", true, "gateway"),
+        ("roku", false, "gateway"),
+    ] {
         let (app, peer) = setup().await;
         gateway(&app, "first", 1);
         let source = live_source_fixture(&app).await;
@@ -217,8 +223,13 @@ async fn gateway_served_live_admission_never_probes_the_upstream_directly() {
         assert_eq!(status, StatusCode::ACCEPTED, "{start}");
         let ready = settled(&app, start["id"].as_str().unwrap()).await;
         assert_eq!(ready["status"], "ready", "{ready}");
-        assert_eq!(ready["delivery"]["kind"], "gateway");
-        assert_eq!(peer.inputs.lock().unwrap()[0]["live"], true);
+        assert_eq!(ready["delivery"]["kind"], expected_kind, "{platform} {force_gateway}");
+        if expected_kind == "gateway" {
+            assert_eq!(peer.inputs.lock().unwrap()[0]["live"], true);
+        } else {
+            assert_eq!(ready["delivery"]["live"], true);
+            assert!(peer.inputs.lock().unwrap().is_empty());
+        }
         assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0, "{platform} {force_gateway}");
     }
 }
