@@ -563,16 +563,7 @@ impl MetadataProof {
         else {
             return Err(auth::forbidden());
         };
-        let revision: u64 = db
-            .query_row(
-                "SELECT revision FROM engine_profile_configuration WHERE profile_id=?1",
-                [profile],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?
-            .unwrap_or(0);
-        if profile != self.profile || revision != self.profile_revision {
+        if profile != self.profile {
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "Profile configuration changed".into(),
@@ -583,6 +574,7 @@ impl MetadataProof {
             .metadata_origin
             .as_ref()
             .ok_or_else(auth::forbidden)?;
+        validate_assignment_db(db, lease, origin)?;
         validate_db(
             db,
             lease.principal.account_id().ok_or_else(auth::forbidden)?,

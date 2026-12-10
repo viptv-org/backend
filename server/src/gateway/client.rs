@@ -52,6 +52,7 @@ pub(crate) struct Client {
     gate: std::sync::Arc<tokio::sync::Semaphore>,
     starts: std::sync::Arc<tokio::sync::Semaphore>,
     dns: Arc<Mutex<HashMap<(String, u16), (Instant, Vec<SocketAddr>)>>>,
+    capabilities_cache: Arc<Mutex<HashMap<(String, String), (Instant, Capabilities)>>>,
     #[cfg(test)]
     fixture: Option<Url>,
 }
@@ -61,6 +62,7 @@ impl Default for Client {
             gate: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             starts: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             dns: Arc::new(Mutex::new(HashMap::new())),
+            capabilities_cache: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             fixture: None,
         }
@@ -341,13 +343,29 @@ impl Client {
         }
         Ok(())
     }
+    pub(crate) async fn cached_capabilities(
+        &self,
+        base: &str,
+        key: &[u8],
+        namespace: &str,
+    ) -> Result<Capabilities> {
+        let cache_key = (base.to_owned(), namespace.to_owned());
+        if let Some((observed, caps)) = self.capabilities_cache.lock().unwrap().get(&cache_key).cloned() {
+            if observed.elapsed() < Duration::from_secs(60) {
+                return Ok(caps);
+            }
+        }
+        self.capabilities(base, key, namespace).await
+    }
+
     pub(crate) async fn capabilities(
         &self,
         base: &str,
         key: &[u8],
         namespace: &str,
     ) -> Result<Capabilities> {
-        let value = self
+        let cache_key = (base.to_owned(), namespace.to_owned());
+        let value = match self
             .request(
                 base,
                 key,
@@ -357,7 +375,14 @@ impl Client {
                 None,
                 Duration::from_secs(5),
             )
-            .await?;
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => {
+                self.capabilities_cache.lock().unwrap().remove(&cache_key);
+                return Err(err);
+            }
+        };
         let capabilities: Capabilities =
             serde_json::from_value(value).map_err(|_| "gateway_protocol_invalid")?;
         if capabilities.version != 1
@@ -366,6 +391,7 @@ impl Client {
             || capabilities.scopes.len() > 5
             || !capabilities.protocols.iter().any(|value| value == "hls")
         {
+            self.capabilities_cache.lock().unwrap().remove(&cache_key);
             return Err("gateway_protocol_invalid");
         }
         if !capabilities
@@ -376,11 +402,19 @@ impl Client {
                 .iter()
                 .any(|scope| !capabilities.scopes.iter().any(|value| value == scope))
         {
+            self.capabilities_cache.lock().unwrap().remove(&cache_key);
             return Err("gateway_scope_missing");
         }
         if !capabilities.ready {
+            self.capabilities_cache.lock().unwrap().remove(&cache_key);
             return Err("gateway_not_ready");
         }
+        let mut cache = self.capabilities_cache.lock().unwrap();
+        cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(60));
+        if cache.len() >= 64 && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, (Instant::now(), capabilities.clone()));
         Ok(capabilities)
     }
 }

@@ -137,6 +137,57 @@ pub fn source_detail(source: &Value) -> Option<String> {
     (!detail.is_empty()).then_some(detail)
 }
 
+const MAX_SIZE_BYTES: u64 = 1_u64 << 50;
+
+pub fn parse_size_bytes(text: &str) -> Option<u64> {
+    let captures = pattern!(
+        r"(?i)(?:^|[^a-z0-9])([0-9]{1,5}(?:[.,][0-9]{1,3})?)\s*(kib|mib|gib|tib|kb|mb|gb|tb)\b"
+    )
+    .captures(text)?;
+    let number: f64 = captures[1].replace(',', ".").parse().ok()?;
+    if !number.is_finite() || number <= 0.0 {
+        return None;
+    }
+    let multiplier: f64 = match captures[2].to_ascii_lowercase().as_str() {
+        "kb" | "kib" => 1024.0,
+        "mb" | "mib" => 1024.0 * 1024.0,
+        "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let bytes = (number * multiplier).round();
+    if !bytes.is_finite() || bytes < 1.0 || bytes > MAX_SIZE_BYTES as f64 {
+        return None;
+    }
+    Some(bytes as u64)
+}
+
+pub fn source_size_bytes(source: &Value) -> Option<u64> {
+    source["size_bytes"]
+        .as_u64()
+        .or_else(|| {
+            source
+                .pointer("/behaviorHints/videoSize")
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| {
+            source
+                .pointer("/presentation/size_bytes")
+                .and_then(Value::as_u64)
+        })
+        .filter(|n| *n > 0 && *n <= MAX_SIZE_BYTES)
+        .or_else(|| {
+            source
+                .pointer("/presentation/size_label")
+                .and_then(Value::as_str)
+                .and_then(parse_size_bytes)
+        })
+        .or_else(|| {
+            let words = hints(source).replace('_', " ");
+            parse_size_bytes(&words)
+        })
+}
+
 impl SourcePresentation {
     /// Structured declarations take precedence; missing fields use bounded release hints.
     /// Reported codec/container/quality are informational and never authorize playback.
@@ -208,11 +259,18 @@ impl SourcePresentation {
                         .pointer("/behaviorHints/videoSize")
                         .and_then(Value::as_u64)
                 })
-                .filter(|n| *n > 0 && *n <= (1_u64 << 50));
+                .filter(|n| *n > 0 && *n <= MAX_SIZE_BYTES);
         }
         if value.size_label.is_none() && value.size_bytes.is_none() {
             value.size_label = pattern!(r"(?i)(?:^|[^a-z0-9])([0-9]{1,5}(?:[.,][0-9]{1,3})?)\s*(kib|mib|gib|tib|kb|mb|gb|tb)\b")
                 .captures(&words).map(|m| format!("{} {}", m[1].replace(',', "."), m[2].to_ascii_uppercase()));
+        }
+        if value.size_bytes.is_none() {
+            value.size_bytes = value
+                .size_label
+                .as_deref()
+                .and_then(parse_size_bytes)
+                .or_else(|| parse_size_bytes(&words));
         }
         // Provider identity comes only from a host/configured producer, never release text.
         let present = value.provider_name.is_some()

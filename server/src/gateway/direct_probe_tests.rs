@@ -38,7 +38,7 @@ async fn real_307_keeps_declared_headers_only_on_the_original_recipient() {
                         ] {
                             assert!(headers.get(name).is_none(), "{name}");
                         }
-                        assert_eq!(headers["range"], "bytes=0-0");
+                        assert_eq!(headers["range"], "bytes=0-31");
                         assert_eq!(headers["accept-encoding"], "identity");
                         counted.fetch_add(1, Ordering::SeqCst);
                         "x"
@@ -273,6 +273,82 @@ async fn the_probe_reports_the_full_size_from_a_range_or_a_plain_answer() {
             .unwrap()
             .unwrap();
         assert_eq!(found.size, expected, "{path}");
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn magic_header_sniffing_classifies_containers_and_rejects_html_or_archives() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = crate::test_support::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route(
+                    "/mp4",
+                    get(|| async {
+                        let mut bytes = vec![0u8; 32];
+                        bytes[4..8].copy_from_slice(b"ftyp");
+                        bytes[8..12].copy_from_slice(b"isom");
+                        bytes
+                    }),
+                )
+                .route(
+                    "/mkv",
+                    get(|| async {
+                        let mut bytes = vec![0u8; 32];
+                        bytes[0..4].copy_from_slice(b"\x1A\x45\xDF\xA3");
+                        bytes
+                    }),
+                )
+                .route("/hls", get(|| async { "#EXTM3U\n#EXT-X-VERSION:3\n" }))
+                .route(
+                    "/avi",
+                    get(|| async {
+                        let mut bytes = vec![0u8; 32];
+                        bytes[0..4].copy_from_slice(b"RIFF");
+                        bytes[8..12].copy_from_slice(b"AVI ");
+                        bytes
+                    }),
+                )
+                .route(
+                    "/html-body",
+                    get(|| async { "  <!DOCTYPE html><html><body>Login</body></html>" }),
+                )
+                .route(
+                    "/html-ct",
+                    get(|| async {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            "error",
+                        )
+                    }),
+                )
+                .route("/rar", get(|| async { b"Rar!\x1a\x07\x00\x00".to_vec() }))
+                .route("/zip", get(|| async { b"PK\x03\x04\x14\x00\x00\x00".to_vec() })),
+        )
+        .await
+        .ok()
+        .unwrap()
+    });
+    for (path, expected) in [
+        ("mp4", Some(SniffedContainer::Mp4)),
+        ("mkv", Some(SniffedContainer::Matroska)),
+        ("hls", Some(SniffedContainer::Hls)),
+        ("avi", Some(SniffedContainer::Avi)),
+        ("html-body", None),
+        ("html-ct", None),
+        ("rar", None),
+        ("zip", None),
+    ] {
+        let found = inspect(&format!("{base}/{path}"), &BTreeMap::new(), true, &|| async {
+            Ok(())
+        })
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(found.map(|d| d.container), expected, "{path}");
     }
     task.abort();
 }
