@@ -45,14 +45,20 @@ pub fn provider_channel_number(value: Option<&str>) -> Option<u32> {
 }
 pub fn channel_numbers(provider: impl IntoIterator<Item = Option<u32>>) -> Vec<u32> {
     let mut taken = std::collections::HashSet::new();
-    provider
+    let mut numbers: Vec<Option<u32>> = provider
         .into_iter()
-        .enumerate()
-        .map(|(position, number)| match number {
-            Some(number) if taken.insert(number) => number,
-            _ => position as u32 + 1,
-        })
-        .collect()
+        .map(|number| number.filter(|number| taken.insert(*number)))
+        .collect();
+    for (position, number) in numbers.iter_mut().enumerate() {
+        if number.is_none() {
+            let mut fallback = position as u32 + 1;
+            while !taken.insert(fallback) {
+                fallback += 1;
+            }
+            *number = Some(fallback);
+        }
+    }
+    numbers.into_iter().flatten().collect()
 }
 pub fn number_channels(channels: &mut [PrivateChannel], provider: Vec<Option<u32>>) {
     for (channel, number) in channels.iter_mut().zip(channel_numbers(provider)) {
