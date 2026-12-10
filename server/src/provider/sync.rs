@@ -167,7 +167,16 @@ impl ProviderService {
         if active[0] {
             tx.execute("DELETE FROM provider_live WHERE provider_id=?1", [id])
                 .map_err(db_error)?;
-            let mut stmt = tx.prepare("INSERT INTO provider_live(id,provider_id,stream_id,name,logo,category,category_id,epg_channel_id,ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)").map_err(db_error)?;
+            let mut stmt = tx.prepare("INSERT INTO provider_live(id,provider_id,stream_id,name,logo,category,category_id,epg_channel_id,ordinal,provider_number,number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)").map_err(db_error)?;
+            let provider_numbers: Vec<_> = live
+                .iter()
+                .map(|value| {
+                    viptv_engine::live::provider_channel_number(
+                        value.get("num").and_then(scalar).as_deref(),
+                    )
+                })
+                .collect();
+            let numbers = viptv_engine::live::channel_numbers(provider_numbers.iter().copied());
             for (ordinal, value) in live.iter().enumerate() {
                 let stream = stream_id(value, "stream_id").ok_or("Invalid live stream ID")?;
                 let category_id = value.get("category_id").and_then(scalar);
@@ -185,7 +194,9 @@ impl ProviderService {
                     category,
                     category_id,
                     text(value, "epg_channel_id"),
-                    ordinal as i64
+                    ordinal as i64,
+                    provider_numbers[ordinal],
+                    numbers[ordinal]
                 ])
                 .map_err(db_error)?;
             }
