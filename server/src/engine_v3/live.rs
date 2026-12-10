@@ -495,30 +495,71 @@ pub(crate) async fn guides(
         return Err(invalid());
     }
     let app = app.with_lease(lease.clone());
-    scope(&app, &lease, profile)?;
+    let (config, connections) = scope(&app, &lease, profile)?;
+    let merged_ids: Vec<String> = ids
+        .iter()
+        .filter(|id| id.starts_with("lineup:") || id.starts_with("combined:"))
+        .cloned()
+        .collect();
+    let merged_map = if !merged_ids.is_empty() {
+        lineup::resolve_merged_guides_batch(
+            app.clone(),
+            lease.clone(),
+            profile,
+            config.scope.revision,
+            connections,
+            merged_ids,
+            from,
+            to,
+        )
+        .await?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let raw_ids: Vec<String> = ids
+        .iter()
+        .filter(|id| !id.starts_with("lineup:") && !id.starts_with("combined:"))
+        .cloned()
+        .collect();
     use futures::StreamExt;
-    let guides: Vec<Option<LiveGuide>> = futures::stream::iter(ids)
+    let raw_guides: Vec<(String, Option<LiveGuide>)> = futures::stream::iter(raw_ids)
         .map(|channel| {
             let (app, lease) = (app.clone(), lease.clone());
             async move {
-                match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
+                let res = match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
                     Ok(axum::Json(value)) => serde_json::from_value(value)
                         .ok()
                         .map(|guide| windowed(guide, from, to)),
                     Err(error) if error.0 == StatusCode::FORBIDDEN => None,
                     Err(_) => Some(LiveGuide {
-                        channel_id: channel,
+                        channel_id: channel.clone(),
                         programs: vec![],
                         availability: Availability::TemporarilyUnavailable,
                         reason: Some("Guide temporarily unavailable".into()),
                     }),
-                }
+                };
+                (channel, res)
             }
         })
         .buffered(4)
         .collect()
         .await;
-    Ok(axum::Json(json!({"guides": guides.into_iter().flatten().collect::<Vec<_>>()})))
+    let mut raw_map: std::collections::HashMap<String, LiveGuide> = raw_guides
+        .into_iter()
+        .filter_map(|(id, g)| g.map(|guide| (id, guide)))
+        .collect();
+    let mut merged_map = merged_map;
+    let ordered: Vec<LiveGuide> = ids
+        .into_iter()
+        .filter_map(|id| {
+            if let Some(guide) = merged_map.remove(&id) {
+                Some(windowed(guide, from, to))
+            } else {
+                raw_map.remove(&id)
+            }
+        })
+        .collect();
+    Ok(axum::Json(json!({"guides": ordered})))
 }
 fn windowed(mut guide: LiveGuide, from: i64, to: i64) -> LiveGuide {
     let (from, to) = (from.max(0) as u64 * 1000, to.max(0) as u64 * 1000);

@@ -2293,6 +2293,74 @@ pub(crate) async fn resolve_merged_guide(
     })))
 }
 
+/// Fast single-pass batch guide resolution for merged (`lineup:` / `combined:`) channels.
+/// Uses indexed local schedule tables in one DB acquisition and skips slow per-channel
+/// upstream HTTP fallbacks so 60-channel guide grids populate in milliseconds.
+pub(crate) async fn resolve_merged_guides_batch(
+    app: App,
+    lease: ResourceLease,
+    profile: i64,
+    revision: u64,
+    connections: Vec<IntegrationConnection>,
+    channels: Vec<String>,
+    from: i64,
+    to: i64,
+) -> Result<HashMap<String, LiveGuide>, ApiError> {
+    if channels.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let account_id = lease.principal.account_id().ok_or_else(auth::forbidden)?;
+    let needs_cache = channels.iter().any(|id| id.starts_with("combined:"));
+    let live_cache = if needs_cache {
+        app.live_cache.lock().await.clone()
+    } else {
+        HashMap::new()
+    };
+    let app_for_db = app.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let db = app_for_db
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        let mut out = HashMap::with_capacity(channels.len());
+        for channel in channels {
+            let Some((name, epg_id, streams)) =
+                load_merged_channel_details(&db, &live_cache, account_id, &connections, &channel)?
+            else {
+                continue;
+            };
+            let backing: Vec<(String, String)> = streams
+                .iter()
+                .map(|s| (s.source_id.clone(), s.raw_channel_id.clone()))
+                .collect();
+            let guide = match epg_janitor::resolve_borrowed_guide(
+                &db,
+                account_id,
+                &channel,
+                &name,
+                epg_id.as_deref(),
+                &backing,
+                from,
+                to,
+            )? {
+                Some((guide, _source)) => guide,
+                None => LiveGuide {
+                    channel_id: channel.clone(),
+                    programs: vec![],
+                    availability: Availability::Unsupported,
+                    reason: Some("No programme guide for this channel".into()),
+                },
+            };
+            out.insert(channel, guide);
+        }
+        Ok::<_, ApiError>(out)
+    })
+    .await
+    .map_err(|_| ApiError::from("Guide lookup failed"))??;
+    super::super::configuration::validate_revision(&app, profile, revision)?;
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
