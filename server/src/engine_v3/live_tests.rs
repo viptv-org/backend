@@ -391,3 +391,21 @@ async fn live_reverse_requests_are_server_projected_bounded_and_non_overlapping(
     assert_eq!(past["paging"]["previous"],json!({"cursor":"4","limit":3,"page_size":3}));
     assert!(past["paging"]["next"].is_null());
 }
+#[tokio::test]
+async fn live_directory_reports_the_stored_number_or_position() {
+    let app = fixture();
+    app.db.lock().unwrap().execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)VALUES(10,'Numbered live','https://provider.example','fixture-user','fixture-password',1,1,0,0);INSERT INTO provider_ownership VALUES(10,1);INSERT INTO provider_live(id,provider_id,stream_id,name,ordinal,provider_number,number)VALUES('numbered',10,'1','Numbered',0,3778,3778),('positioned',10,'2','Positioned',1,NULL,2);INSERT INTO provider_live(id,provider_id,stream_id,name,ordinal)VALUES('unsynced',10,'3','Unsynced',4);").unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let numbers: Vec<(String, u64)> = page["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap().to_owned(), c["number"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        numbers,
+        vec![("numbered".into(), 3778), ("positioned".into(), 2), ("unsynced".into(), 5)]
+    );
+}

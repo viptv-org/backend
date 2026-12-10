@@ -32,10 +32,31 @@ pub struct LiveChannel {
     pub group_name: Option<String>,
     #[serde(default)]
     pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub number: u32,
 }
 impl LiveChannel {
     pub fn in_group(&self, id: &str) -> bool {
         self.group_id.as_deref() == Some(id) || self.group_ids.iter().any(|group| group == id)
+    }
+}
+pub fn provider_channel_number(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse().ok().filter(|number| *number > 0)
+}
+pub fn channel_numbers(provider: impl IntoIterator<Item = Option<u32>>) -> Vec<u32> {
+    let mut taken = std::collections::HashSet::new();
+    provider
+        .into_iter()
+        .enumerate()
+        .map(|(position, number)| match number {
+            Some(number) if taken.insert(number) => number,
+            _ => position as u32 + 1,
+        })
+        .collect()
+}
+pub fn number_channels(channels: &mut [PrivateChannel], provider: Vec<Option<u32>>) {
+    for (channel, number) in channels.iter_mut().zip(channel_numbers(provider)) {
+        channel.channel.number = number;
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Facet)]
@@ -226,6 +247,7 @@ pub fn parse_xtream(
     let values: Vec<serde_json::Value> =
         serde_json::from_str(raw).map_err(|_| Error::InvalidQuery)?;
     let mut output = Vec::new();
+    let mut numbers = Vec::new();
     for value in values.into_iter() {
         let Some(stream) = viptv_provider::normalize::scalar(&value["stream_id"]) else {
             continue;
@@ -246,6 +268,9 @@ pub fn parse_xtream(
             "ts",
         )
         .map_err(|_| Error::InvalidQuery)?;
+        numbers.push(provider_channel_number(
+            viptv_provider::normalize::scalar(&value["num"]).as_deref(),
+        ));
         output.push(PrivateChannel {
             channel: LiveChannel {
                 id: id.clone(),
@@ -261,6 +286,7 @@ pub fn parse_xtream(
                 group_ids: viptv_provider::normalize::scalar(&value["category_id"])
                     .into_iter()
                     .collect(),
+                number: 0,
             },
             epg_id: value["epg_channel_id"]
                 .as_str()
@@ -274,6 +300,7 @@ pub fn parse_xtream(
             }],
         });
     }
+    number_channels(&mut output, numbers);
     Ok(output)
 }
 

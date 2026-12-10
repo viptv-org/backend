@@ -67,6 +67,7 @@ pub fn parse_m3u(raw: &str, base: &Url, connection: &str) -> Result<Vec<PrivateC
         return Err(Error::InvalidQuery);
     }
     let mut output: Vec<PrivateChannel> = Vec::new();
+    let mut numbers = Vec::new();
     let mut positions = std::collections::HashMap::new();
     let mut info = None;
     let mut headers = BTreeMap::new();
@@ -195,6 +196,7 @@ pub fn parse_m3u(raw: &str, base: &Url, connection: &str) -> Result<Vec<PrivateC
             continue;
         }
         positions.insert(id.clone(), output.len());
+        numbers.push(provider_channel_number(attrs.get("tvg-chno").map(String::as_str)));
         output.push(PrivateChannel {
             channel: LiveChannel {
                 id: id.clone(),
@@ -208,6 +210,7 @@ pub fn parse_m3u(raw: &str, base: &Url, connection: &str) -> Result<Vec<PrivateC
                 group_id: groups.first().map(|group| group.id.clone()),
                 group_name: groups.first().map(|group| group.label.clone()),
                 group_ids: groups.iter().map(|group| group.id.clone()).collect(),
+                number: 0,
             },
             groups,
             epg_id: epg,
@@ -215,5 +218,6 @@ pub fn parse_m3u(raw: &str, base: &Url, connection: &str) -> Result<Vec<PrivateC
             sources: vec![source],
         });
     }
+    number_channels(&mut output, numbers);
     Ok(output)
 }

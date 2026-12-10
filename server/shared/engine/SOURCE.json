@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/viptv-org/core",
-  "revision": "023313a9b4beffacc25c91a4546f74a241a8f668",
+  "revision": "9bc50b00314cf9079ed7d05045625f76df21ee91",
   "path": "crates/viptv-engine",
   "manifest_transform": "viptv-provider path ../../provider",
-  "archive_sha256": "ba4b9c976f01d89d162cfe99d433fefc533c8537a04c1208149580eac0af8302",
+  "archive_sha256": "40963ed5044f92adbc7fdfdfde26c9da516d0b3994b032036f6e80d1cbd5b96a",
   "files": {
     "Cargo.toml": "d5e9426a6c1f172936b2f5783a6a4d2ce9ab2de11f9fa187e8d36947bb64d6d0",
     "src/capabilities.rs": "79905a097058b43742381c916958c0d88a2ff878d55139d08c2b94e40baa3656",
@@ -18,9 +18,9 @@
     "src/library/query.rs": "17370c291a7e56dadf781b3e47a686821053f42a73fe5f42ba82352f9a4da2d4",
     "src/library.rs": "597b38836080f77b2c18e7a926d30b099423f4eb375e50b70972ae97d4285c4f",
     "src/live/guide.rs": "120e313b03aca0821442c51b62727403580a702a7724f3a0248ba5ff3587c040",
-    "src/live/m3u.rs": "684741737c2ff432f663352a250bf3d022d656b593fc53395e4dfb22dd6e5208",
+    "src/live/m3u.rs": "4bd0ceb5ff18bf372d5dce22598ba0dac07c06f0ce1ad614add8885bcc6fc130",
     "src/live/xmltv_body.rs": "2b3e65415172139ca8e365329216e3c041bae62dafd6600414ae3b68268ab7bf",
-    "src/live.rs": "d4b17c708baeb5163ca6105063d4562f6ddb4f7ae348647af122a14243442491",
+    "src/live.rs": "f17ef5624534179baeb6287880ce879454737b0ec6d22f02db46abcbdedfc7d5",
     "src/origin.rs": "4fd9a7820e6c572a5822ead92c6e9f39a2973c709c66572068e177759d480d9a",
     "src/playback.rs": "c5b0c0085a244e4b52bcc7fa1d558b5cdbb2eda6329d234f11e705895596fef5",
     "src/preferences/source_reuse.rs": "18f8eccee06127e78789bb3cc5dcefafde41873654281bcef0106d4a9dddb42d",

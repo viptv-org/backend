@@ -279,7 +279,7 @@ mod tests {
                     if mode==3 && action=="get_live_streams" {entered.notify_one();release.notified().await;}
                     Json(match action.as_str() {
                         "get_live_categories"=>json!([{"category_id":"9","category_name":"Zulu"},{"category_id":"1","category_name":"Alpha"}]),
-                        "get_live_streams"=>json!([{"stream_id":9,"name":"Z first","category_id":"9","stream_icon":"http://art.invalid/logo.png"},{"stream_id":1,"name":"A second","category_id":"1"}]),
+                        "get_live_streams"=>json!([{"stream_id":9,"num":3778,"name":"Z first","category_id":"9","stream_icon":"http://art.invalid/logo.png"},{"stream_id":1,"name":"A second","category_id":"1"}]),
                         "get_vod_streams"=>json!([{"stream_id":21,"name":"Film (2020)","imdb_id":"tt1234567","container_extension":"mp4"}]),
                         "get_series"=>json!([{"series_id":31,"name":"Show (2021)","imdb_id":"tt7654321"}]),
                         _=>json!({}),
@@ -404,6 +404,34 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+    #[tokio::test]
+    async fn live_channels_keep_the_provider_number_or_their_position_across_resyncs() {
+        let f = fixture().await;
+        start(&f.app.providers);
+        let id = create(&f).await;
+        wait(&f, id, "succeeded").await;
+        async fn numbers(f: &Fixture) -> Vec<(String, u64)> {
+            let (_, page) = http(&f.app, "member-token-1", "GET", "/api/iptv/live/channels", Value::Null).await;
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| (item["name"].as_str().unwrap().to_owned(), item["number"].as_u64().unwrap()))
+                .collect()
+        }
+        let first = numbers(&f).await;
+        assert_eq!(first, vec![("Z first".into(), 3778), ("A second".into(), 2)]);
+        let stored: (Option<i64>, i64) = f.app.db.lock().unwrap().query_row("SELECT provider_number,number FROM provider_live WHERE id=?1", [format!("iptv:{id}:1")], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(stored, (None, 2));
+        let path = format!("/api/iptv/connections/{id}/refresh");
+        f.mode.store(1, Ordering::Release);
+        http(&f.app, "member-token-1", "POST", &path, Value::Null).await;
+        wait(&f, id, "failed").await;
+        f.mode.store(0, Ordering::Release);
+        http(&f.app, "member-token-1", "POST", &path, Value::Null).await;
+        wait(&f, id, "succeeded").await;
+        assert_eq!(numbers(&f).await, first);
     }
     #[tokio::test]
     async fn cancelled_inflight_refresh_cannot_publish_late_catalog() {

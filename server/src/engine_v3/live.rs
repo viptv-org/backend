@@ -118,7 +118,7 @@ pub(crate) async fn channels(
         .map_err(db_error)?;
     let total:u64=db.query_row("SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0)",params![id,query.group_id,query.search],|r|r.get(0)).map_err(db_error)?;
     let limit = query.limit.unwrap_or(100);
-    let mut channel_query=db.prepare("SELECT id,name,logo,category_id,category FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) ORDER BY ordinal,id LIMIT ?4 OFFSET ?5").map_err(db_error)?;
+    let mut channel_query=db.prepare("SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) ORDER BY ordinal,id LIMIT ?4 OFFSET ?5").map_err(db_error)?;
     let channels = channel_query
         .query_map(
             params![id, query.group_id, query.search, limit, query.offset],
@@ -137,6 +137,7 @@ pub(crate) async fn channels(
                     group_id: r.get(3)?,
                     group_name: r.get(4)?,
                     group_ids: r.get::<_, Option<String>>(3)?.into_iter().collect(),
+                    number: r.get(5)?,
                 })
             },
         )

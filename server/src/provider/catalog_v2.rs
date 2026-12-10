@@ -17,6 +17,12 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             UPDATE provider_live SET ordinal=rowid;",
         )?;
     }
+    if !columns.iter().any(|name| name == "number") {
+        tx.execute_batch(
+            "ALTER TABLE provider_live ADD COLUMN provider_number INTEGER;
+            ALTER TABLE provider_live ADD COLUMN number INTEGER;",
+        )?;
+    }
     tx.execute_batch("CREATE INDEX IF NOT EXISTS provider_live_page_v2 ON provider_live(provider_id,ordinal,id);
         CREATE INDEX IF NOT EXISTS provider_live_category_page_v2 ON provider_live(provider_id,category_id,ordinal,id);
         CREATE TABLE IF NOT EXISTS provider_live_generations(provider_id INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,generation INTEGER NOT NULL);
@@ -173,26 +179,26 @@ pub(crate) fn page(
     let id = previous.as_ref().map_or("", |c| c.id.as_str());
     let sql = match (kind,filter.collection.as_deref()) {
         (Kind::Channels,None) => {
-            "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id FROM provider_live l
+            "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id,COALESCE(l.number,l.ordinal+1) FROM provider_live l
             WHERE l.provider_id=?1 AND (l.ordinal,l.id)>(?2,?3) AND (?4 IS NULL OR l.category_id=?4)
             AND (?5='' OR instr(lower(l.name),lower(?5))>0) AND ?7 IS NULL ORDER BY l.ordinal,l.id LIMIT ?6"
         }
         (Kind::Channels,Some("favorites")) => {
-            "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id
+            "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id,COALESCE(l.number,l.ordinal+1)
             FROM favorites saved CROSS JOIN provider_live l ON l.id=saved.id
             WHERE saved.profile_id=?7 AND saved.type='live' AND l.provider_id=?1
             AND (l.ordinal,l.id)>(?2,?3) AND (?4 IS NULL OR l.category_id=?4)
             AND (?5='' OR instr(lower(l.name),lower(?5))>0) ORDER BY l.ordinal,l.id LIMIT ?6"
         }
         (Kind::Channels,Some("recent")) => {
-            "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id
+            "SELECT l.ordinal,l.id,l.name,l.logo,l.category_id,l.category,l.epg_channel_id,COALESCE(l.number,l.ordinal+1)
             FROM progress saved CROSS JOIN provider_live l ON l.id=saved.id
             WHERE saved.profile_id=?7 AND saved.type='live' AND l.provider_id=?1
             AND (l.ordinal,l.id)>(?2,?3) AND (?4 IS NULL OR l.category_id=?4)
             AND (?5='' OR instr(lower(l.name),lower(?5))>0) ORDER BY l.ordinal,l.id LIMIT ?6"
         }
         (Kind::Categories,None) => {
-            "SELECT ordinal,id,name,NULL,id,name,NULL FROM provider_live_categories_v2
+            "SELECT ordinal,id,name,NULL,id,name,NULL,NULL FROM provider_live_categories_v2
             WHERE provider_id=?1 AND (ordinal,id)>(?2,?3) AND ?4 IS NULL
             AND (?5='' OR instr(lower(name),lower(?5))>0) AND ?7 IS NULL ORDER BY ordinal,id LIMIT ?6"
         }
@@ -215,7 +221,7 @@ pub(crate) fn page(
         };
         let rows = tx.prepare(&sql).map_err(storage)?.query_map(params![catalog,ordinal,id,filter.category_id,filter.search,bound,filter.profile_id], |row| {
         let item = match kind {
-            Kind::Channels => json!({"id":row.get::<_,String>(1)?,"name":row.get::<_,String>(2)?,"logo":row.get::<_,Option<String>>(3)?,"category_id":row.get::<_,Option<String>>(4)?,"category":row.get::<_,Option<String>>(5)?,"epg_channel_id":row.get::<_,Option<String>>(6)?}),
+            Kind::Channels => json!({"id":row.get::<_,String>(1)?,"name":row.get::<_,String>(2)?,"logo":row.get::<_,Option<String>>(3)?,"category_id":row.get::<_,Option<String>>(4)?,"category":row.get::<_,Option<String>>(5)?,"epg_channel_id":row.get::<_,Option<String>>(6)?,"number":row.get::<_,u32>(7)?}),
             Kind::Categories => json!({"id":row.get::<_,String>(1)?,"name":row.get::<_,String>(2)?}),
         };
         Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,item))
