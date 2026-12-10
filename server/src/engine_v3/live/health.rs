@@ -569,10 +569,10 @@ pub(crate) fn collect_targets(
                 let mut stmt = db
                     .prepare(
                         "SELECT s.source_id, s.raw_channel_id
-                         FROM live_lineup_streams s
+                         FROM live_lineup_channel_streams s
                          JOIN live_lineup_channels c ON c.id = s.channel_id
                          WHERE c.account_id=?1 AND c.lineup_id=?2
-                         ORDER BY c.channel_number, c.id, s.priority, s.id",
+                         ORDER BY c.channel_number, c.id, s.priority, s.source_id, s.raw_channel_id",
                     )
                     .map_err(db_error)?;
                 let streams = stmt
