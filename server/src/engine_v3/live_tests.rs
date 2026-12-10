@@ -409,3 +409,18 @@ async fn live_directory_reports_the_stored_number_or_position() {
         vec![("numbered".into(), 3778), ("positioned".into(), 2), ("unsynced".into(), 5)]
     );
 }
+#[tokio::test]
+async fn event_slot_channels_carry_a_clean_display_name() {
+    let app = fixture();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)VALUES(10,'Owned live','https://provider.example','private-user','private-password',1,1,0,0);INSERT INTO provider_ownership VALUES(10,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name,ordinal)VALUES('live-1',10,'1','News channel',1),('live-2',10,'2','US (Sports+ 067) | Hockey: A vs. B (A vs. B) (2026-12-10 19:00:40)',2),('live-3',10,'3','XX+ | Event 45',3);").unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let shown: Vec<Value> = page["channels"].as_array().unwrap().iter().map(|c| c["display_name"].clone()).collect();
+    assert_eq!(shown, [Value::Null, json!("Sports+ 67 · Hockey: A vs. B"), json!("XX+ 45")]);
+    assert_eq!(page["channels"][1]["card"]["title"], "US (Sports+ 067) | Hockey: A vs. B (A vs. B) (2026-12-10 19:00:40)");
+}

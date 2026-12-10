@@ -34,6 +34,8 @@ pub struct LiveChannel {
     pub group_ids: Vec<String>,
     #[serde(default)]
     pub number: u32,
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 impl LiveChannel {
     pub fn in_group(&self, id: &str) -> bool {
@@ -295,6 +297,7 @@ pub fn parse_xtream(
                     .into_iter()
                     .collect(),
                 number: 0,
+                display_name: None,
             },
             epg_id: value["epg_channel_id"]
                 .as_str()
