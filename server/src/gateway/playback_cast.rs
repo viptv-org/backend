@@ -12,7 +12,7 @@ const ARTWORK_WINDOW: u64 = 6 * 3600;
 const ARTWORK_BYTES: usize = 4 * 1024 * 1024;
 const VIDEO_CODECS: [&str; 4] = ["h264", "hevc", "vp9", "av1"];
 const AUDIO_CODECS: [&str; 3] = ["aac", "ac3", "eac3"];
-const CONTAINERS: [&str; 4] = ["hls_fmp4", "hls_ts", "mp4", "dash"];
+const CONTAINERS: [&str; 5] = ["hls_fmp4", "hls_ts", "mp4", "dash", "mkv"];
 const TEXT_FORMATS: [&str; 4] = ["webvtt", "ttml", "cea608", "cea708"];
 const HDR: [&str; 3] = ["hdr10", "hlg", "dolby_vision"];
 
@@ -26,15 +26,76 @@ pub(crate) enum ClientKind {
 #[serde(deny_unknown_fields)]
 pub(crate) struct VideoFact {
     codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_width: Option<u32>,
     max_height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_level: Option<u32>,
     #[serde(default)]
     ten_bit: bool,
     #[serde(default)]
     hdr: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct ReceiverPayload<'a> {
+    ten_bit: bool,
+    hdr: bool,
+    video: Vec<ReceiverVideoPayload<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReceiverVideoPayload<'a> {
+    codec: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_width: Option<u32>,
+    max_height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_level: Option<u32>,
+    ten_bit: bool,
+    hdr: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hdr_formats: &'a Vec<String>,
+}
+
 pub(super) fn default_platform() -> Platform {
     Platform::CastReceiver
+}
+
+fn known(values: &[String], allowed: &[&str]) -> bool {
+    values.len() <= 8 && values.iter().all(|value| allowed.contains(&value.as_str()))
+}
+
+fn unique(values: &[String]) -> bool {
+    let mut seen = HashSet::with_capacity(values.len());
+    values.iter().all(|value| seen.insert(value.as_str()))
+}
+
+fn valid_video(video: &[VideoFact]) -> bool {
+    if video.is_empty() || video.len() > 8 {
+        return false;
+    }
+    let mut seen_codecs = HashSet::with_capacity(video.len());
+    video.iter().all(|fact| {
+        VIDEO_CODECS.contains(&fact.codec.as_str())
+            && seen_codecs.insert(fact.codec.as_str())
+            && (144..=4320).contains(&fact.max_height)
+            && fact.max_width.is_none_or(|width| (2..=16384).contains(&width))
+            && fact.max_level.is_none_or(|level| (10..=255).contains(&level))
+            && known(&fact.hdr, &HDR)
+            && unique(&fact.hdr)
+            && (fact.hdr.is_empty() || fact.ten_bit)
+    })
+}
+
+fn derived_dimensions(video: &[VideoFact]) -> (u32, u32) {
+    let height = video.iter().map(|fact| fact.max_height).max().unwrap_or(1080);
+    let width = video
+        .iter()
+        .map(|fact| fact.max_width.unwrap_or_else(|| fact.max_height.div_ceil(9) * 16))
+        .max()
+        .unwrap_or_else(|| height.div_ceil(9) * 16);
+    (width, height)
 }
 
 pub(super) fn normalize(request: &mut Start) -> Result<bool, Error> {
@@ -45,25 +106,33 @@ pub(super) fn normalize(request: &mut Start) -> Result<bool, Error> {
         return Err(invalid());
     }
     if !cast {
-        return if client.containers.is_empty() && client.video.is_empty() && client.text_formats.is_empty() {
-            Ok(false)
-        } else {
-            Err(invalid())
-        };
+        if client.containers.is_empty() && client.video.is_empty() && client.text_formats.is_empty() {
+            return Ok(false);
+        }
+        if !known(&client.containers, &CONTAINERS)
+            || !known(&client.text_formats, &TEXT_FORMATS)
+            || !valid_video(&client.video)
+        {
+            return Err(invalid());
+        }
+        for fact in &client.video {
+            if !client.video_codecs.iter().any(|codec| codec == &fact.codec) {
+                client.video_codecs.push(fact.codec.clone());
+            }
+        }
+        let (width, height) = derived_dimensions(&client.video);
+        if client.max_height == 0 {
+            client.max_height = height;
+        }
+        if client.max_width == 0 {
+            client.max_width = width;
+        }
+        return Ok(false);
     }
-    let known = |values: &[String], allowed: &[&str]| {
-        values.len() <= 8 && values.iter().all(|value| allowed.contains(&value.as_str()))
-    };
     if !client.containers.iter().any(|c| c.starts_with("hls_"))
         || !known(&client.containers, &CONTAINERS)
         || !known(&client.text_formats, &TEXT_FORMATS)
-        || client.video.is_empty()
-        || client.video.len() > 8
-        || client.video.iter().any(|fact| {
-            !VIDEO_CODECS.contains(&fact.codec.as_str())
-                || !(144..=4320).contains(&fact.max_height)
-                || !known(&fact.hdr, &HDR)
-        })
+        || !valid_video(&client.video)
         || client.audio_codecs.len() > 16
         || client.native_torrent.is_some()
         || request.purpose != Purpose::Playback
@@ -86,36 +155,58 @@ pub(super) fn normalize(request: &mut Start) -> Result<bool, Error> {
     if audio.first().map(String::as_str) != Some("aac") {
         return Err(Error::Code("delivery_unsupported"));
     }
-    let height = client
-        .video
-        .iter()
-        .map(|fact| fact.max_height)
-        .max()
-        .unwrap_or(1080);
+    let (width, height) = derived_dimensions(&client.video);
     client.video_codecs = video;
     client.audio_codecs = audio;
     client.max_height = height;
-    client.max_width = height.div_ceil(9) * 16;
+    client.max_width = width;
     client.can_play_direct = false;
     client.supports_required_audio_index = false;
     request.force_gateway = true;
     Ok(true)
 }
 
+pub(super) fn supports_dolby_vision(client: &Facts) -> bool {
+    client.video.iter().any(|fact| {
+        fact.hdr
+            .iter()
+            .any(|hdr| hdr.eq_ignore_ascii_case("dolby_vision"))
+    })
+}
+
 pub(super) fn receiver(client: &Facts) -> Option<Value> {
-    if client.kind != Some(ClientKind::CastReceiver) {
+    if client.video.is_empty() || !client.containers.iter().any(|c| c == "hls_fmp4") {
         return None;
     }
-    let ten_bit = client.video.iter().any(|fact| fact.codec != "h264" && fact.ten_bit);
-    let hdr = ten_bit && client.video.iter().any(|fact| fact.ten_bit && !fact.hdr.is_empty());
-    Some(json!({"ten_bit":ten_bit,"hdr":hdr}))
+    let ten_bit = client.video.iter().any(|fact| fact.ten_bit);
+    let hdr = client
+        .video
+        .iter()
+        .any(|fact| fact.ten_bit && !fact.hdr.is_empty());
+    let video = client
+        .video
+        .iter()
+        .map(|fact| ReceiverVideoPayload {
+            codec: &fact.codec,
+            max_width: fact.max_width,
+            max_height: fact.max_height,
+            max_level: fact.max_level,
+            ten_bit: fact.ten_bit,
+            hdr: fact.ten_bit && !fact.hdr.is_empty(),
+            hdr_formats: &fact.hdr,
+        })
+        .collect();
+    serde_json::to_value(ReceiverPayload { ten_bit, hdr, video }).ok()
 }
 
 pub(super) fn core_facts(fields: &mut serde_json::Map<String, Value>) {
     for field in ["kind", "containers", "video", "text_formats"] {
         fields.remove(field);
     }
-    if fields.get("platform").and_then(Value::as_str) == Some("cast_receiver") {
+    if matches!(
+        fields.get("platform").and_then(Value::as_str),
+        Some("cast_receiver" | "ios")
+    ) {
         fields.insert("platform".into(), json!("web"));
     }
 }

@@ -254,3 +254,106 @@ async fn external_caption_attach_requires_exact_media_scope_and_an_advertised_ga
     );
     addon.abort();
 }
+
+#[tokio::test]
+async fn direct_play_exposes_external_subtitles_and_survives_unrelated_addon_install() {
+    let (mut app, _peer) = setup().await;
+    app.addons.allow_test_loopback = true;
+    let source = source(&app);
+    {
+        let mut streams = app.streams.lock().unwrap();
+        let entry = streams.get_mut(&source).unwrap();
+        entry.media_id = Some("tt1".into());
+        entry.url = "https://cdn.example.com/movie.mp4".into();
+        entry.headers.clear();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let routes = Router::new()
+        .route(
+            "/subtitles/movie/:media",
+            axum::routing::get(move || async move {
+                Json(json!({"subtitles":[{"lang":"eng","url":format!("http://{address}/direct.srt")}]}))
+            }),
+        )
+        .route(
+            "/direct.srt",
+            axum::routing::get(|| async {
+                (
+                    [("content-type", "application/x-subrip")],
+                    b"1\n00:00:01,000 --> 00:00:04,000\nDirect Play caption\n".to_vec(),
+                )
+            }),
+        );
+    let addon = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(2,'OpenSubtitles',?1,?2,1)",
+            crate::params![
+                format!("http://{address}/manifest.json"),
+                json!({"id":"opensubs","name":"OpenSubtitles","version":"1","resources":["subtitles"],"types":["movie"]}).to_string()
+            ],
+        )
+        .unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
+
+    let req = body(&source, "direct-captions", "android");
+    let (status, started) = request(&app, "member-token-1", "POST", "/api/playback", req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let id = started["id"].as_str().unwrap();
+    let ready = settled(&app, id).await;
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["external_subtitles_supported"], true, "{ready}");
+    assert_eq!(ready["delivery"]["provider_subtitles_version"], 1, "{ready}");
+    assert_eq!(ready["actions"]["tracks"], true, "{ready}");
+
+    let selected = subtitles(&app, "tt1").await;
+    let (cap_status, caption) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        &format!("/api/playback/{id}/subtitles"),
+        json!({"subtitle_id": selected}),
+    )
+    .await;
+    assert_eq!(cap_status, StatusCode::OK, "{caption}");
+    assert!(caption["canonical_vtt"]
+        .as_str()
+        .unwrap()
+        .contains("Direct Play caption"));
+    assert_eq!(
+        caption["subtitle_hash"],
+        format!("{:x}", Sha256::digest(caption["canonical_vtt"].as_str().unwrap().as_bytes()))
+    );
+
+    // Installing another addon bumps engine_profile_configuration.revision while
+    // keeping existing producers enabled: active playback heartbeat must succeed.
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_profile_configuration(profile_id,account_id,value,revision) VALUES(1,1,?1,2) ON CONFLICT(profile_id) DO UPDATE SET value=excluded.value, revision=revision+1",
+            crate::params![json!({
+                "scope": {"profile_id": "1", "revision": 2},
+                "assignments": [
+                    {"connection_id": "stremio:1", "enabled": ["sources"]},
+                    {"connection_id": "stremio:2", "enabled": ["subtitles"]}
+                ],
+                "priorities": {}
+            }).to_string()],
+        )
+        .unwrap();
+    let (hb_status, hb) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        &format!("/api/playback/{id}/heartbeat"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(hb_status, StatusCode::OK, "unrelated addon install should not kill active playback: {hb}");
+
+    addon.abort();
+}

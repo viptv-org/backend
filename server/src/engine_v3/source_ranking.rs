@@ -19,6 +19,8 @@ pub(crate) struct Rank {
     cross_title_source: Option<RememberedSource>,
     #[serde(default)]
     provider_affinity: Option<String>,
+    #[serde(default)]
+    original_language: Option<String>,
 }
 pub(crate) async fn rank(
     State(app): State<App>,
@@ -35,7 +37,8 @@ pub(crate) async fn rank(
         max_height: input.device_max_height,
         ..Default::default()
     });
-    let ranking_context = RankingContext {
+    let mut ranking_context = RankingContext {
+        original_language: input.original_language.clone(),
         device,
         series_memory: input.series_memory,
         provider_affinity: input.provider_affinity,
@@ -89,6 +92,12 @@ pub(crate) async fn rank(
         .map_err(|_| ApiError::from("Database unavailable"))?;
     app.require_profile(&db, profile)?;
     lease.validate(&db)?;
+    let gateway_enabled = lease
+        .principal
+        .account_id()
+        .and_then(|account| crate::gateway::registry::list(&db, account).ok())
+        .is_some_and(|gateways| gateways.iter().any(|gateway| gateway.enabled));
+    ranking_context.gateway_available = Some(gateway_enabled);
     let grants = app.streams.lock().unwrap();
     let mut candidates = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -117,8 +126,33 @@ pub(crate) async fn rank(
         if let Some(media) = &grant.media_id {
             kids::require_item(&db, &lease.principal, &grant.kind, media)?;
         }
+        if ranking_context.runtime_seconds.is_none() {
+            if let Some(minutes) = grant
+                .metadata_proof
+                .as_ref()
+                .and_then(|proof| proof.card.metadata.as_ref())
+                .and_then(|meta| meta.runtime_minutes)
+                .filter(|minutes| *minutes > 0 && *minutes <= 1440)
+            {
+                ranking_context.runtime_seconds = Some(minutes * 60);
+            }
+        }
         let card = cards.get(&id).ok_or_else(auth::forbidden)?;
-        let candidate = candidate_from_card(id, &grant.producer, card);
+        if ranking_context.original_language.is_none() {
+            if let Some(lang) = card
+                .get("original_language")
+                .and_then(Value::as_str)
+                .filter(|lang| viptv_engine::preferences::language_tag(lang))
+            {
+                ranking_context.original_language = Some(lang.to_owned());
+            }
+        }
+        let mut candidate = candidate_from_card(id, &grant.producer, card);
+        candidate.clean_https = Some(
+            grant.url.starts_with("https://")
+                && grant.headers.is_empty()
+                && !grant.requires_torrent_gateway,
+        );
         candidates.push(candidate);
     }
     drop(grants);
@@ -139,7 +173,7 @@ pub(crate) async fn rank(
                 .iter()
                 .find(|connection| connection.id == candidate.provider_id)
                 .map(|connection| connection.name.clone());
-            card["view"] = display(&candidate, addon_label.as_deref());
+            card["view"] = display(&candidate, addon_label.as_deref(), &ranking_context.device);
             Some(card)
         })
         .collect();
@@ -175,7 +209,7 @@ pub(crate) async fn rank(
     ))
 }
 
-fn display(candidate: &SourceCandidate, addon: Option<&str>) -> Value {
+fn display(candidate: &SourceCandidate, addon: Option<&str>, device: &DeviceCapability) -> Value {
     let presentation = candidate.presentation.as_ref();
     let quality = presentation.and_then(|p| p.quality.clone()).or_else(|| {
         candidate.quality_height.map(|height| {
@@ -200,7 +234,41 @@ fn display(candidate: &SourceCandidate, addon: Option<&str>) -> Value {
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-    json!({"title":candidate.label,"body":candidate.detail,"quality_label":quality,"format_label":format,"addon_label":addon,"provider_label":presentation.and_then(|p|p.provider_name.as_deref())})
+    let audio_label = presentation
+        .and_then(|p| p.audio_codecs.first().cloned())
+        .or_else(|| {
+            candidate.audio_codecs.first().map(|codec| match codec.as_str() {
+                "eac3" => "EAC3".into(),
+                "ac3" => "AC3".into(),
+                "aac" => "AAC".into(),
+                "opus" => "Opus".into(),
+                "flac" => "FLAC".into(),
+                "mp3" => "MP3".into(),
+                "dts" => "DTS".into(),
+                "truehd" => "TrueHD".into(),
+                other => other.to_ascii_uppercase(),
+            })
+        });
+    let container_label = candidate
+        .container
+        .as_deref()
+        .or_else(|| presentation.and_then(|p| p.container.as_deref()))
+        .map(|c| c.to_ascii_uppercase());
+    let predicted_tier = viptv_engine::preferences::predicted_delivery_tier(candidate, device);
+    let warnings = viptv_engine::preferences::candidate_warnings(candidate, device);
+    json!({
+        "title": candidate.label,
+        "body": candidate.detail,
+        "quality_label": quality,
+        "format_label": format,
+        "addon_label": addon,
+        "provider_label": presentation.and_then(|p| p.provider_name.as_deref()),
+        "predicted_tier": predicted_tier,
+        "audio_label": audio_label,
+        "container_label": container_label,
+        "debrid_cached": candidate.debrid_cached,
+        "warnings": warnings,
+    })
 }
 
 pub(super) fn candidate_from_card(id: String, producer: &str, card: &Value) -> SourceCandidate {
