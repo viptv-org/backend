@@ -212,11 +212,11 @@ impl ProviderService {
         }
         let mut current = HashSet::new();
         {
-            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster,alternates)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,normalized=excluded.normalized,
                 year=excluded.year,imdb_id=excluded.imdb_id,tmdb_id=excluded.tmdb_id,
-                extension=excluded.extension,poster=excluded.poster").map_err(db_error)?;
+                extension=excluded.extension,poster=excluded.poster,alternates=excluded.alternates").map_err(db_error)?;
             for c in &candidates {
                 if !(if c.kind == "movie" {
                     active[1]
@@ -237,7 +237,8 @@ impl ProviderService {
                     c.imdb_id,
                     c.tmdb_id,
                     c.extension,
-                    c.poster
+                    c.poster,
+                    serde_json::to_string(&c.alternate_normalized).unwrap_or_else(|_| "[]".into())
                 ])
                 .map_err(db_error)?;
             }

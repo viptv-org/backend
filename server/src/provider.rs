@@ -107,6 +107,17 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
             ))?;
         }
     }
+    let has_alternates = db
+        .prepare("PRAGMA table_info(provider_vod)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "alternates");
+    if !has_alternates {
+        db.execute_batch(
+            "ALTER TABLE provider_vod ADD COLUMN alternates TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
     catalog_v2::init(db)?;
     credentials_v2::init(db)?;
     refresh_v2::init(db)?;

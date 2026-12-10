@@ -163,6 +163,296 @@ pub(crate) fn enrich_matching(request: &mut Value, meta: &Value) {
     }
 }
 
+pub(crate) fn season_episode(value: &Value) -> Option<(i64, i64)> {
+    let season = value["season"].as_i64()?;
+    let episode = value["episode"].as_i64()?;
+    (season >= 0 && episode >= 0).then_some((season, episode))
+}
+
+/// Series episodes carry their own air year in provider and metadata payloads.
+/// The series premiere year is the only year the title matcher may see.
+pub(crate) fn enrich_episode_context(request: &mut Value, meta: &Value) {
+    let Some((season, episode)) = season_episode(request) else {
+        return;
+    };
+    let series_year = ["year", "releaseInfo"].iter().find_map(|key| {
+        let value = meta.get(*key)?;
+        match value {
+            Value::Number(number) => number.as_i64(),
+            Value::String(text) => text
+                .get(..4)
+                .and_then(|year| year.parse::<i64>().ok()),
+            _ => None,
+        }
+    });
+    if let Some(year) = series_year.filter(|year| (1870..=2200).contains(year)) {
+        request["year"] = json!(year);
+    }
+    let Some(video) = meta
+        .get("videos")
+        .and_then(Value::as_array)
+        .and_then(|videos| {
+            videos.iter().find(|video| {
+                video["season"].as_i64() == Some(season)
+                    && video["episode"].as_i64() == Some(episode)
+            })
+        })
+    else {
+        return;
+    };
+    if let Some(title) = ["name", "title"].iter().find_map(|key| {
+        video
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| {
+                !title.is_empty() && title.len() <= 512 && !title.chars().any(char::is_control)
+            })
+    }) {
+        request["episode_title"] = json!(title);
+    }
+    if let Some(date) = ["released", "date"]
+        .iter()
+        .find_map(|key| video.get(*key).and_then(Value::as_str))
+        .and_then(viptv_provider::normalize::parse_iso_date)
+    {
+        request["episode_air_date"] = json!(date);
+    }
+}
+
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const LOOKUP_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const LOOKUP_CACHE_CAP: usize = 2048;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedIds {
+    pub(crate) tmdb: Option<String>,
+    pub(crate) tvdb: Option<String>,
+}
+
+struct LookupEntry {
+    at: Instant,
+    ids: ResolvedIds,
+}
+
+fn lookup_cache() -> &'static Mutex<HashMap<String, LookupEntry>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, LookupEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_ids(imdb: &str) -> Option<ResolvedIds> {
+    let mut cache = lookup_cache().lock().ok()?;
+    let entry = cache.get(imdb)?;
+    if entry.at.elapsed() > LOOKUP_CACHE_TTL {
+        cache.remove(imdb);
+        return None;
+    }
+    Some(entry.ids.clone())
+}
+
+fn store_ids(imdb: &str, ids: &ResolvedIds) {
+    if let Ok(mut cache) = lookup_cache().lock() {
+        if cache.len() >= LOOKUP_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(
+            imdb.to_owned(),
+            LookupEntry {
+                at: Instant::now(),
+                ids: ids.clone(),
+            },
+        );
+    }
+}
+
+fn lookup_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(LOOKUP_TIMEOUT)
+            .timeout(LOOKUP_TIMEOUT)
+            .user_agent(concat!("VIPTV/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("lookup HTTP client")
+    })
+}
+
+fn external_imdb(value: &Value) -> Option<String> {
+    viptv_provider::normalize::imdb_id(value.get("imdb_id")).or_else(|| {
+        let id = value["id"].as_str()?.split(':').next()?;
+        let id = Value::String(id.to_owned());
+        viptv_provider::normalize::imdb_id(Some(&id))
+    })
+}
+
+fn has_tmdb(value: &Value) -> bool {
+    viptv_provider::normalize::tmdb_id(value.get("tmdb_id"))
+        .or_else(|| viptv_provider::normalize::tmdb_id(value.get("tmdb")))
+        .is_some()
+}
+
+fn apply_ids(value: &mut Value, ids: &ResolvedIds) {
+    if let Some(tmdb) = &ids.tmdb {
+        if !has_tmdb(value) {
+            value["tmdb_id"] = json!(tmdb);
+        }
+    }
+    if let Some(tvdb) = &ids.tvdb {
+        if value["tvdb_id"].is_null() {
+            value["tvdb_id"] = json!(tvdb);
+        }
+    }
+}
+
+const FRIBB_RETRY: Duration = Duration::from_secs(10 * 60);
+
+fn fribb_next() -> &'static Mutex<Option<Instant>> {
+    static NEXT: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| Mutex::new(None))
+}
+
+fn fribb_allowed() -> bool {
+    fribb_next()
+        .lock()
+        .ok()
+        .and_then(|next| *next)
+        .is_none_or(|next| Instant::now() >= next)
+}
+
+fn fribb_defer() {
+    if let Ok(mut next) = fribb_next().lock() {
+        *next = Some(Instant::now() + FRIBB_RETRY);
+    }
+}
+
+fn tmdb_find_result(body: &Value) -> Option<String> {
+    ["tv_results", "movie_results"]
+        .iter()
+        .find_map(|key| body.get(*key)?.as_array()?.first()?.get("id")?.as_u64())
+        .map(|id| id.to_string())
+}
+
+fn simkl_result(body: &Value) -> ResolvedIds {
+    let entry = body
+        .as_array()
+        .and_then(|entries| entries.first())
+        .unwrap_or(body);
+    let ids = entry.get("ids").unwrap_or(entry);
+    ResolvedIds {
+        tmdb: ids
+            .get("tmdb")
+            .and_then(Value::as_u64)
+            .map(|id| id.to_string()),
+        tvdb: ids
+            .get("tvdb")
+            .and_then(Value::as_u64)
+            .map(|id| id.to_string()),
+    }
+}
+
+fn tmdb_base() -> String {
+    std::env::var("VIPTV_TMDB_BASE")
+        .ok()
+        .or_else(|| std::env::var("TMDB_API_BASE").ok())
+        .unwrap_or_else(|| "https://api.themoviedb.org/3".into())
+}
+
+fn tmdb_key() -> Option<String> {
+    std::env::var("VIPTV_TMDB_API_KEY")
+        .ok()
+        .or_else(|| std::env::var("TMDB_API_KEY").ok())
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty())
+}
+
+async fn tmdb_lookup(imdb: &str) -> Option<String> {
+    let key = tmdb_key()?;
+    let response = lookup_client()
+        .get(format!("{}/find/{imdb}", tmdb_base().trim_end_matches('/')))
+        .query(&[("external_source", "imdb_id"), ("api_key", key.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    tmdb_find_result(&body)
+}
+
+fn simkl_base() -> String {
+    std::env::var("VIPTV_SIMKL_BASE")
+        .ok()
+        .or_else(|| std::env::var("SIMKL_API_BASE").ok())
+        .unwrap_or_else(|| "https://api.simkl.com".into())
+}
+
+async fn simkl_lookup(imdb: &str) -> Option<ResolvedIds> {
+    let client_id = std::env::var("SIMKL_CLIENT_ID")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())?;
+    let response = lookup_client()
+        .get(format!("{}/search/id", simkl_base().trim_end_matches('/')))
+        .query(&[("imdb", imdb)])
+        .header("simkl-api-key", client_id)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    Some(simkl_result(&body))
+}
+
+/// Bounded, cached IMDb to TMDB/TVDB resolution. Discovery must never wait on a
+/// metadata directory, so every directory call shares a two second budget.
+pub(crate) async fn resolve_external_ids(app: &App, value: &mut Value) {
+    if has_tmdb(value) {
+        return;
+    }
+    let Some(imdb) = external_imdb(value) else {
+        return;
+    };
+    if let Some(ids) = cached_ids(&imdb) {
+        apply_ids(value, &ids);
+        return;
+    }
+    let mut ids = ResolvedIds::default();
+    let identity = [viptv_engine::identity::ExternalId {
+        namespace: "imdb".into(),
+        value: imdb.clone(),
+    }];
+    // The Fribb table is a large, anime-focused download. A stalled fetch must
+    // not tax every discovery request, so defer it after one slow attempt.
+    if fribb_allowed() {
+        match tokio::time::timeout(LOOKUP_TIMEOUT, app.cross_ids.resolve(&identity)).await {
+            Ok(cross) => {
+                ids.tmdb = cross.tmdb.map(|id| id.to_string());
+                ids.tvdb = cross.tvdb.map(|id| id.to_string());
+            }
+            Err(_) => fribb_defer(),
+        }
+    }
+    if ids.tmdb.is_none() {
+        if let Some(tmdb) = tmdb_lookup(&imdb).await {
+            ids.tmdb = Some(tmdb);
+        }
+    }
+    if ids.tmdb.is_none() || ids.tvdb.is_none() {
+        if let Some(simkl) = simkl_lookup(&imdb).await {
+            ids.tmdb = ids.tmdb.or(simkl.tmdb);
+            ids.tvdb = ids.tvdb.or(simkl.tvdb);
+        }
+    }
+    store_ids(&imdb, &ids);
+    apply_ids(value, &ids);
+}
+
 pub(crate) fn legacy_series_id(id: &str) -> &str {
     let parts: Vec<_> = id.split(':').collect();
     if parts.len() == 3
@@ -176,5 +466,66 @@ pub(crate) fn legacy_series_id(id: &str) -> &str {
         parts[0]
     } else {
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_context_keeps_the_series_premiere_year() {
+        let meta = json!({
+            "name": "Kim Possible",
+            "year": 2002,
+            "videos": [
+                {"season": 1, "episode": 1, "name": "Crush", "released": "2002-06-07"},
+                {"season": 2, "episode": 1, "name": "Naked Genius", "released": "2003-07-18"}
+            ]
+        });
+        let mut request = json!({"id":"tt0278866:2:1","type":"series","season":2,"episode":1,"year":2003});
+        enrich_episode_context(&mut request, &meta);
+        assert_eq!(request["year"], 2002);
+        assert_eq!(request["episode_title"], "Naked Genius");
+        assert_eq!(request["episode_air_date"], "2003-07-18");
+    }
+
+    #[test]
+    fn episode_context_requires_coordinates_and_keeps_movies_untouched() {
+        let meta = json!({"year": 2010, "videos": [{"season": 1, "episode": 1, "name": "Pilot"}]});
+        let mut movie = json!({"id":"tt1375666","type":"movie"});
+        enrich_episode_context(&mut movie, &meta);
+        assert!(movie["year"].is_null());
+        assert!(movie["episode_title"].is_null());
+
+        let mut series = json!({"id":"tt1:3:4","type":"series","season":3,"episode":4});
+        enrich_episode_context(&mut series, &meta);
+        assert_eq!(series["year"], 2010);
+        assert!(series["episode_title"].is_null());
+    }
+
+    #[test]
+    fn provider_metadata_ids_normalize_consistently() {
+        let value = json!({"id":"tt0278866:2:1"});
+        assert_eq!(external_imdb(&value).as_deref(), Some("tt0278866"));
+        let value = json!({"imdb_id":"imdb:tt0278866","tmdb_id":"tmdb:2345"});
+        assert_eq!(external_imdb(&value).as_deref(), Some("tt0278866"));
+        assert!(has_tmdb(&value));
+        assert!(!has_tmdb(&json!({"tmdb_id": "0"})));
+    }
+
+    #[test]
+    fn directory_responses_are_parsed_conservatively() {
+        assert_eq!(
+            tmdb_find_result(&json!({"tv_results":[{"id":2345}],"movie_results":[]})),
+            Some("2345".into())
+        );
+        assert_eq!(tmdb_find_result(&json!({})), None);
+        let ids = simkl_result(&json!([{"ids":{"tmdb":2345,"tvdb":76543}}]));
+        assert_eq!(ids.tmdb.as_deref(), Some("2345"));
+        assert_eq!(ids.tvdb.as_deref(), Some("76543"));
+        let ids = simkl_result(&json!({"ids":{"tmdb":1}}));
+        assert_eq!(ids.tmdb.as_deref(), Some("1"));
+        assert_eq!(ids.tvdb, None);
     }
 }

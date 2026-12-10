@@ -15,6 +15,11 @@ pub(crate) struct Context {
     preferences: ProfilePreferences,
     ranking: RankingContext,
 }
+impl Context {
+    pub(crate) fn provider_id(&self) -> &str {
+        &self.memory.provider_id
+    }
+}
 #[derive(Default)]
 pub(crate) struct Attempt {
     pub started: bool,
@@ -358,6 +363,7 @@ pub(crate) async fn attempt(
                     return;
                 }
                 let mut request = value.clone();
+                enrich_matching(&mut request, &Value::Null);
                 request["only_provider_id"] = json!(id);
                 let _ = app
                     .providers

@@ -211,11 +211,20 @@ fn fallback_requires_both_title_and_year() {
     );
     for v in [
         json!({"id":"tt1234567","name":"Amelie"}),
-        json!({"id":"tt1234567","name":"Amelie","year":2002}),
+        json!({"id":"tt1234567","name":"Amelie","year":2005}),
         json!({"id":"tt1234567","name":"Amelie 4K","year":2001}),
     ] {
         assert!(select_candidates(&cs, &request(v)).is_empty());
     }
+    // Release and premiere years can differ by one between metadata sources.
+    assert_eq!(
+        select_candidates(
+            &cs,
+            &request(json!({"id":"tt1234567","name":"Amelie","year":2002}))
+        )
+        .len(),
+        1
+    );
 }
 #[test]
 fn overrides_are_authoritative_and_type_checked() {
@@ -312,4 +321,54 @@ fn lazy_detail_validation_rejects_mismatches_and_preserves_known_evidence() {
     .is_none());
     let empty = candidate(json!({"stream_id":2318,"name":""}));
     assert!(validated_details(&empty, &json!({"info":{"name":"Inception","year":2010}})).is_none());
+}
+
+#[test]
+fn bilingual_provider_titles_are_discoverable_by_their_alias() {
+    let s = service();
+    let p = add_provider(&s);
+    let id = format!("iptv:{p}:series:77");
+    s.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,extension,alternates) VALUES(?1,?2,'77','series','Ataque a los Titanes / Attack on Titan','ataque a los titanes',2019,'mkv','[\"attack on titan\"]')",
+            params![id, p],
+        )
+        .unwrap();
+    let request = request(json!({"type":"series","id":"tt2560140","name":"Attack on Titan","year":2020}));
+    let candidates = s.candidates_filtered(Some("series"), Some(&request)).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(select_candidates(&candidates, &request).len(), 1);
+}
+
+#[test]
+fn episode_resolution_rejects_a_season_the_provider_does_not_have() {
+    let candidate = candidate(json!({"stream_id":9,"name":"Kim Possible"}));
+    let info = json!({"episodes":{
+        "2":[{"id":"201","season":2,"episode_num":1,"title":"Kim Possible - S02E01 - Naked Genius",
+              "info":{"releasedate":"2003-07-18",
+                      "video":{"width":1920,"height":1080,"codec_name":"h264"},
+                      "audio":{"codec_name":"aac","tags":{"language":"spa"}}}},
+             {"id":"202","season":2,"episode_num":2,"title":"Kim Possible - S02E02 - Grudge Match"}]
+    }});
+    let mut request = MatchRequest::parse(
+        &json!({"type":"series","id":"tt0278866","season":2,"episode":1,"episode_title":"Naked Genius","episode_air_date":"2003-07-18"}),
+        "series",
+    )
+    .unwrap();
+    request.year = Some(2002);
+    let target = EpisodeTarget::from_request(&request).unwrap();
+    let rows = resolve_episodes(&info, &target);
+    assert_eq!(rows.len(), 1);
+    let facts = episode_facts(rows[0].row, &candidate_facts(&candidate));
+    assert_eq!(facts.quality_height, Some(1080));
+    assert_eq!(facts.audio_languages, vec!["es".to_string()]);
+    assert_eq!(facts.video_codec.as_deref(), Some("AVC"));
+
+    let missing = MatchRequest::parse(
+        &json!({"type":"series","id":"tt0278866","season":1,"episode":1}),
+        "series",
+    )
+    .unwrap();
+    assert!(resolve_episodes(&info, &EpisodeTarget::from_request(&missing).unwrap()).is_empty());
 }
