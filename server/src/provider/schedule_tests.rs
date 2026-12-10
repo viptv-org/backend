@@ -170,29 +170,31 @@ async fn batched_guides_answer_each_visible_row_in_one_request() {
     let mut ids: Vec<String> = (0..20).map(|i| format!("iptv:1:{i}")).collect();
     ids.push("iptv:2:1".into());
     ids.push("iptv:1:1".into());
-    let (status, body) = request(&app, "member-token-1", "POST", "/api/iptv/guides",
+    let (status, body) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
         json!({"channel_ids": ids, "from": now, "to": now + 5400})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let guides = body["guides"].as_array().unwrap();
     assert_eq!(guides.len(), 20, "hidden and repeated ids are dropped");
     assert_eq!(guides[0]["channel_id"], "iptv:1:0");
-    assert_eq!(guides[0]["programs"], json!([]), "a stored-schedule provider without rows for this id has nothing");
+    assert_eq!(guides[0]["programs"], json!([]));
+    assert_eq!(guides[0]["availability"], "TemporarilyUnavailable", "unstored ids fall back to an unreachable short EPG");
     let titles: Vec<&str> = guides[1]["programs"].as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap()).collect();
     assert_eq!(titles, ["Before", "Inside"]);
-    assert_eq!(guides[1]["programs"][0]["live"], true);
-    assert_eq!(guides[1]["programs"][1]["live"], false);
-    assert_eq!(guides[1]["source"], "provider_guide");
+    assert_eq!(guides[1]["programs"][0]["start_millis"], (now - 1800) * 1000);
+    assert_eq!(guides[1]["availability"], "Available");
     assert_eq!(guides[18]["programs"][0]["title"], "NHL: A vs. B");
-    assert_eq!(guides[18]["source"], "event_name");
     assert_eq!(guides[19]["programs"], json!([]));
+
+    let (_, later) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids": ["iptv:1:18"], "from": now + 20 * 3600, "to": now + 22 * 3600})).await;
+    assert_eq!(later["guides"][0]["reason"], "Nothing scheduled");
 
     for bad in [json!({"channel_ids": [], "from": now, "to": now + 60}),
         json!({"channel_ids": ["iptv:1:1"], "from": now, "to": now}),
         json!({"channel_ids": ["iptv:1:1"], "from": now, "to": now + 49 * 3600}),
         json!({"channel_ids": (0..61).map(|i| format!("iptv:1:{i}")).collect::<Vec<_>>(), "from": now, "to": now + 60}),
         json!({"channel_ids": "iptv:1:1"})] {
-        let (status, body) = request(&app, "member-token-1", "POST", "/api/iptv/guides", bad).await;
+        let (status, body) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides", bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body["error_code"], "invalid_guide_request");
     }
 }

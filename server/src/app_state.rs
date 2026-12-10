@@ -461,6 +461,7 @@ impl App {
         let mut providers = ProviderService::new(db.clone(), client);
         providers.vault = secret_vault.clone();
         provider::refresh_v2::start(&providers);
+        provider::start_schedules(&providers);
         let gateway_playbacks = gateway::playback::Registry::new(db.clone());
         Ok(Self {
             db,

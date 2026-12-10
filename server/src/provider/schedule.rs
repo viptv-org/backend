@@ -132,7 +132,52 @@ fn record(db: &Connection, provider: i64, now: i64, failure: Option<&str>) {
     );
 }
 
+pub(crate) fn start(service: &ProviderService) {
+    if service.vault.is_none() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let db = Arc::downgrade(&service.db);
+    let (client, vault, network) = (service.client.clone(), service.vault.clone(), service.semaphore.clone());
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let Some(db) = db.upgrade() else { break };
+            let mut service = ProviderService::new(db, client.clone());
+            service.vault = vault.clone();
+            service.semaphore = network.clone();
+            service.refresh_due_schedules();
+            drop(service);
+            tokio::time::sleep(std::time::Duration::from_secs(14 * 60)).await;
+        }
+    });
+}
+
 impl ProviderService {
+    fn refresh_due_schedules(&self) {
+        let ids: Vec<i64> = self
+            .lock()
+            .and_then(|db| {
+                let mut statement = db
+                    .prepare("SELECT id FROM providers WHERE enabled=1 AND enable_live=1")
+                    .map_err(db_error)?;
+                let ids = statement
+                    .query_map([], |r| r.get(0))
+                    .map_err(db_error)?
+                    .filter_map(Result::ok)
+                    .collect();
+                Ok(ids)
+            })
+            .unwrap_or_default();
+        for id in ids {
+            if let Ok(provider) = self.provider(id) {
+                self.refresh_schedule_if_due(&provider);
+            }
+        }
+    }
+
     pub(super) fn refresh_schedule_if_due(&self, provider: &Provider) {
         let now = crate::util::now();
         let Ok(true) = self.lock().and_then(|db| due(&db, provider.id, now)) else {

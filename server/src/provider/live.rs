@@ -74,45 +74,13 @@ impl ProviderService {
     }
 
     pub async fn guide(&self, channel_id: String) -> Result<Value, String> {
-        let row = self.guide_row(channel_id).await?;
-        self.refresh_schedule_if_due(&row.provider);
-        let now = crate::util::now();
-        self.guide_between(&row, now - schedule::PAST_SECONDS, i64::MAX).await
+        self.guide_window(channel_id, crate::util::now() - schedule::PAST_SECONDS, i64::MAX).await
     }
 
-    pub async fn guides(&self, channel_ids: Vec<String>, from: i64, to: i64) -> Vec<Value> {
-        let mut rows = Vec::new();
-        for id in channel_ids {
-            if let Ok(row) = self.guide_row(id).await {
-                rows.push(row);
-            }
-        }
-        let mut refreshed = HashSet::new();
-        for row in &rows {
-            if refreshed.insert(row.provider.id) {
-                self.refresh_schedule_if_due(&row.provider);
-            }
-        }
-        let now = crate::util::now();
-        stream::iter(rows)
-            .map(|row| async move {
-                let mut guide = self
-                    .guide_between(&row, from, to)
-                    .await
-                    .unwrap_or_else(|_| json!({"programs":[]}));
-                if let Some(programs) = guide["programs"].as_array_mut() {
-                    for program in programs {
-                        let live = program["start"].as_i64().is_some_and(|start| start <= now)
-                            && program["end"].as_i64().is_some_and(|end| end > now);
-                        program["live"] = json!(live);
-                    }
-                }
-                guide["channel_id"] = json!(row.channel_id);
-                guide
-            })
-            .buffered(4)
-            .collect()
-            .await
+    pub async fn guide_window(&self, channel_id: String, from: i64, to: i64) -> Result<Value, String> {
+        let row = self.guide_row(channel_id).await?;
+        self.refresh_schedule_if_due(&row.provider);
+        self.guide_between(&row, from, to).await
     }
 
     async fn guide_row(&self, channel_id: String) -> Result<GuideRow, String> {
@@ -155,12 +123,15 @@ impl ProviderService {
                 })
                 .await?;
             if let Some(programs) = stored {
-                return Ok(json!({"programs":programs,"source":"provider_guide"}));
+                return Ok(json!({"nothing_scheduled":programs.is_empty(),"programs":programs,"source":"provider_guide"}));
             }
         }
         if let Some(mut guide) = event_guide(&row.channel_id, &row.name, now) {
             if let Some(programs) = guide["programs"].as_array_mut() {
                 programs.retain(|p| overlaps(p));
+                if programs.is_empty() {
+                    guide["nothing_scheduled"] = json!(true);
+                }
             }
             return Ok(guide);
         }

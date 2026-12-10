@@ -92,8 +92,14 @@ impl ProviderService {
             let (a, b, c, d) = tokio::try_join!(fetch(0), fetch(1), fetch(2), fetch(3))?;
             [a, b, c, d]
         };
-        self.blocking(move |s| s.store_index_guarded(id, index, Some(&provider), guard.as_ref()))
-            .await
+        let snapshot = provider.clone();
+        let counts = self
+            .blocking(move |s| s.store_index_guarded(id, index, Some(&provider), guard.as_ref()))
+            .await?;
+        if scopes[0] {
+            self.refresh_schedule_if_due(&snapshot);
+        }
+        Ok(counts)
     }
 
     fn store_index_guarded(
