@@ -3,67 +3,75 @@ use std::sync::Arc;
 use viptv_engine::presentation::{Card, DetailSnapshot};
 #[path = "runtime_projection.rs"]
 mod projection;
-pub(crate) async fn start(
-    app: &App,
-    value: &Value,
-) -> Vec<(String, Value, VsourcesConfiguration, [u8; 32], u64)> {
+pub(crate) type Ready = (String, Value, VsourcesConfiguration, [u8; 32], u64);
+pub(crate) async fn start(app: &App, value: &Value) -> (Vec<Ready>, Option<String>) {
     let lease = app.request_lease();
     let auth::Principal::Account {
         profile_id: Some(profile),
         ..
     } = lease.principal
     else {
-        return vec![];
+        return (vec![], None);
     };
     let Ok((configuration, connections)) = configuration::read(app, &lease, profile) else {
-        return vec![];
+        return (vec![], None);
     };
     let Ok(allowed) = viptv_engine::registry::Registry::builtin().connections_for(
         &configuration,
         &connections,
         Capability::Sources,
     ) else {
-        return vec![];
+        return (vec![], None);
     };
     let Some(connection) = allowed.iter().find(|c| c.plugin_id == "vsources") else {
-        return vec![];
+        return (vec![], None);
     };
     let source = connection.id.clone();
-    let Some(id) = source
+    let revision = configuration.scope.revision;
+    match ready(app, &lease, profile, &source) {
+        Ok((config, proof)) => (vec![(source, value.clone(), config, proof, revision)], None),
+        Err(Some(stage)) => {
+            tracing::warn!(source = %source, stage, "VIPTV Sources could not run");
+            (vec![], Some(source))
+        }
+        Err(None) => (vec![], None),
+    }
+}
+fn ready(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    source: &str,
+) -> Result<(VsourcesConfiguration, [u8; 32]), Option<&'static str>> {
+    let id = source
         .strip_prefix("vsources:")
         .and_then(|id| id.parse::<i64>().ok())
-    else {
-        return vec![];
-    };
-    let Some(vault) = &app.secret_vault else {
-        return vec![];
-    };
-    let db = app.db.lock().unwrap();
-    if lease.validate(&db).is_err() {
-        return vec![];
-    }
-    let Ok(envelope)=db.query_row("SELECT secret FROM engine_source_integrations WHERE id=?1 AND account_id=?2 AND profile_id=?3 AND enabled=1",params![id,lease.principal.account_id(),profile],|r|r.get::<_,String>(0))else{return vec![]};
-    let Ok(secret) = vault.open(
-        lease.principal.account_id().unwrap(),
-        "vsources",
-        &format!("{profile}:{id}"),
-        &envelope,
-    ) else {
-        return vec![];
-    };
-    let Ok(config) = serde_json::from_slice::<VsourcesConfiguration>(secret.expose()) else {
-        return vec![];
-    };
-    let Ok(Some(proof)) = crate::sources::source_configuration(&db, &source) else {
-        return vec![];
-    };
-    vec![(
-        source,
-        value.clone(),
-        config,
-        proof,
-        configuration.scope.revision,
-    )]
+        .ok_or(Some("connection_id"))?;
+    let vault = app.secret_vault.as_ref().ok_or(Some("vault_unavailable"))?;
+    let db = app.db.lock().map_err(|_| Some("database_unavailable"))?;
+    lease.validate(&db).map_err(|_| None)?;
+    let envelope = db
+        .query_row(
+            "SELECT secret FROM engine_source_integrations WHERE id=?1 AND account_id=?2 AND profile_id=?3 AND enabled=1",
+            params![id, lease.principal.account_id(), profile],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|_| Some("integration_missing"))?;
+    let secret = vault
+        .open(
+            lease.principal.account_id().ok_or(None)?,
+            "vsources",
+            &format!("{profile}:{id}"),
+            &envelope,
+        )
+        .map_err(|_| Some("vault_open_failed"))?;
+    let config = serde_json::from_slice::<VsourcesConfiguration>(secret.expose())
+        .map_err(|_| Some("configuration_invalid"))?;
+    let proof = crate::sources::source_configuration(&db, source)
+        .ok()
+        .flatten()
+        .ok_or(Some("configuration_proof_missing"))?;
+    Ok((config, proof))
 }
 pub(crate) async fn canonical_card(
     app: &App,
@@ -258,7 +266,8 @@ pub(crate) fn spawn(
     tokio::spawn(async move {
         let authorize = authorization(&app, &job, &source, proof, revision);
         let Some(card) = canonical_card(&app, &value, &app.request_lease(), revision, job.metadata_proof.as_ref()).await else {
-            crate::handlers_media::emit(&app, &job, &source, Err("source_unresolved".into()));
+            tracing::warn!(source = %source, "VIPTV Sources could not resolve the title");
+            crate::handlers_media::emit(&app, &job, &source, Err("vsources_title_unresolved".into()));
             return;
         };
         let media = viptv_engine::vsources_runtime::media_ref(
@@ -274,13 +283,20 @@ pub(crate) fn spawn(
         } else {
             Err(viptv_engine::Error::Unresolved)
         };
+        match &result {
+            Ok(()) | Err(viptv_engine::Error::Forbidden) => {}
+            Err(error) => tracing::warn!(source = %source, error = ?error, "VIPTV Sources discovery failed"),
+        }
         crate::handlers_media::emit(
             &app,
             &job,
             &source,
             result
                 .map(|_| vec![])
-                .map_err(|_| "source_unavailable".into()),
+                .map_err(|error| match error {
+                    viptv_engine::Error::Unresolved => "vsources_title_unresolved".into(),
+                    _ => "vsources_unavailable".into(),
+                }),
         );
     });
 }

@@ -136,14 +136,40 @@ pub(crate) async fn configure(
         )
         .await;
     }
-    let credentials: VsourcesConfiguration = serde_json::from_value(update.configuration)
-        .map_err(|_| ApiError::from("Invalid integration configuration"))?;
     if !cfg!(feature = "vsources-runtime") || update.plugin_id != "vsources" {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "Integration runtime unavailable".into(),
         ));
     }
+    let requested: VsourcesUpdate = serde_json::from_value(update.configuration)
+        .map_err(|_| ApiError::from("Invalid integration configuration"))?;
+    let app = app.with_lease(lease.clone());
+    let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
+    let vault = app
+        .secret_vault
+        .as_ref()
+        .ok_or("Credential vault unavailable")?;
+    let new_key = requested
+        .tmdb_api_key
+        .filter(|key| !key.trim().is_empty());
+    let tmdb_api_key = {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        app.require_profile(&db, profile)?;
+        kids::require_parent(&db, &lease.principal)?;
+        match &new_key {
+            Some(key) => key.clone(),
+            None => saved_key(&db, vault, account, profile)
+                .ok_or_else(|| ApiError::from("Invalid integration configuration"))?,
+        }
+    };
+    let credentials = VsourcesConfiguration {
+        tmdb_api_key,
+        providers: requested.providers,
+    };
     credentials
         .validate()
         .map_err(|_| ApiError::from("Invalid integration configuration"))?;
@@ -155,12 +181,13 @@ pub(crate) async fn configure(
         )),
     )
     .map_err(|_| ApiError::from("Invalid provider selection"))?;
-    let app = app.with_lease(lease.clone());
-    let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-    let vault = app
-        .secret_vault
-        .as_ref()
-        .ok_or("Credential vault unavailable")?;
+    if new_key.is_some() {
+        match app.tmdb_keys.check(&credentials.tmdb_api_key).await {
+            Verdict::Accepted => {}
+            Verdict::Rejected => return Err(coded("tmdb_key_rejected")),
+            Verdict::Unreachable => return Err(coded("tmdb_unavailable")),
+        }
+    }
     let (mut config, _) = configuration::read(&app, &lease, profile)?;
     let mut db = app
         .db
@@ -230,6 +257,38 @@ pub(crate) async fn configure(
     save_revision(&tx, &mut config, account)?;
     tx.commit().map_err(db_error)?;
     Ok(axum::Json(json!({"configuration":config})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VsourcesUpdate {
+    #[serde(default)]
+    tmdb_api_key: Option<String>,
+    #[serde(default)]
+    providers: Vec<String>,
+}
+fn saved_key(
+    db: &Connection,
+    vault: &crate::secret_store::Vault,
+    account: i64,
+    profile: i64,
+) -> Option<String> {
+    let (id, envelope): (i64, String) = db
+        .query_row(
+            "SELECT id,secret FROM engine_source_integrations WHERE account_id=?1 AND profile_id=?2",
+            params![account, profile],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let secret = vault
+        .open(account, "vsources", &format!("{profile}:{id}"), &envelope)
+        .ok()?;
+    serde_json::from_slice::<VsourcesConfiguration>(secret.expose())
+        .ok()
+        .map(|saved| saved.tmdb_api_key)
+}
+fn coded(code: &'static str) -> ApiError {
+    let (status, message) = crate::account_api::details(code);
+    ApiError::structured(status, json!({"error":message,"error_code":code}))
 }
 pub(crate) fn save_revision(
     tx: &Connection,
@@ -319,6 +378,9 @@ pub(crate) fn available(app: &App, id: i64) -> bool {
         .connections_for(&configuration, &connections, Capability::Sources)
         .is_ok_and(|connections| connections.iter().any(|c| c.id == format!("vsources:{id}")))
 }
+mod tmdb_key;
+pub(crate) use tmdb_key::TmdbKeys;
+use tmdb_key::Verdict;
 #[cfg(feature = "vsources-runtime")]
 mod runtime;
 #[cfg(feature = "vsources-runtime")]
@@ -327,14 +389,17 @@ pub(crate) use runtime::start;
 pub(crate) async fn start(
     _app: &App,
     _value: &Value,
-) -> Vec<(
-    String,
-    viptv_engine::presentation::Card,
-    viptv_engine::source_integration::VsourcesConfiguration,
-    [u8; 32],
-    u64,
-)> {
-    vec![]
+) -> (
+    Vec<(
+        String,
+        Value,
+        viptv_engine::source_integration::VsourcesConfiguration,
+        [u8; 32],
+        u64,
+    )>,
+    Option<String>,
+) {
+    (vec![], None)
 }
 pub(crate) fn available_db(db: &Connection, lease: &ResourceLease, id: i64) -> bool {
     let auth::Principal::Account {
