@@ -557,7 +557,7 @@ fn lookup_raw_channel(
                  FROM provider_live l
                  JOIN providers p ON p.id=l.provider_id
                  JOIN provider_ownership o ON o.provider_id=p.id
-                 WHERE l.provider_id=?1 AND l.id=?2 AND o.account_id=?3 AND p.enabled=1 AND p.enable_live=1",
+                 WHERE l.provider_id=?1 AND l.id=?2 AND o.account_id=?3 AND p.enabled=1 AND p.enable_live=1 AND (p.filter_adult=0 OR l.is_adult=0)",
                 params![pid, raw_channel_id, account_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -634,7 +634,7 @@ fn collect_stream_candidates(
              FROM provider_live l
              JOIN providers p ON p.id=l.provider_id
              JOIN provider_ownership o ON o.provider_id=p.id
-             WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1
+             WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1 AND (p.filter_adult=0 OR l.is_adult=0)
              ORDER BY l.provider_id, l.ordinal, l.id",
         )
         .map_err(db_error)?;
@@ -1663,14 +1663,17 @@ pub(crate) async fn serve_raw_multi_source_page(
             .and_then(|s| s.parse::<i64>().ok())
         {
             rev_parts.push(snapshot::catalog_revision(&db, pid)?);
+            let filter_adult: bool = db
+                .query_row("SELECT filter_adult FROM providers WHERE id=?1", [pid], |r| r.get(0))
+                .unwrap_or(true);
             let mut g_stmt = db
                 .prepare(
                     "SELECT id, name, ordinal FROM provider_live_categories_v2
-                     WHERE provider_id=?1 ORDER BY ordinal LIMIT 1000",
+                     WHERE provider_id=?1 AND (?2=0 OR is_adult=0) ORDER BY ordinal LIMIT 1000",
                 )
                 .map_err(db_error)?;
             let raw_groups = g_stmt
-                .query_map([pid], |r| {
+                .query_map(params![pid, filter_adult], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -1702,12 +1705,12 @@ pub(crate) async fn serve_raw_multi_source_page(
                 .prepare(
                     "SELECT id, name, logo, category_id, category, COALESCE(number, ordinal+1)
                      FROM provider_live
-                     WHERE provider_id=?1
+                     WHERE provider_id=?1 AND (?2=0 OR is_adult=0)
                      ORDER BY ordinal, id",
                 )
                 .map_err(db_error)?;
             let raw_channels = c_stmt
-                .query_map([pid], |r| {
+                .query_map(params![pid, filter_adult], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,

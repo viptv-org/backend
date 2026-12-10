@@ -48,7 +48,7 @@ impl ProviderService {
         let mut stmt = db.prepare(&format!("SELECT v.id,v.provider_id,v.stream_id,v.kind,v.name,v.normalized,v.year,v.imdb_id,v.tmdb_id,v.extension,v.poster,v.alternates,m.metadata_id
             FROM provider_vod v JOIN providers p ON p.id=v.provider_id
             LEFT JOIN provider_matches m ON m.vod_id=v.id AND m.kind=v.kind
-            WHERE p.enabled=1 AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1)) AND (?1 IS NULL OR v.kind=?1) AND (?2 IS NULL OR v.id IN (
+            WHERE p.enabled=1 AND (p.filter_adult=0 OR v.is_adult=0) AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1)) AND (?1 IS NULL OR v.kind=?1) AND (?2 IS NULL OR v.id IN (
                 SELECT id FROM provider_vod WHERE imdb_id IN (SELECT value FROM json_each(?2))
                 UNION SELECT id FROM provider_vod WHERE tmdb_id IN (SELECT value FROM json_each(?2))
                 UNION SELECT vod_id FROM provider_matches WHERE metadata_id IN (SELECT value FROM json_each(?2))
@@ -76,7 +76,7 @@ impl ProviderService {
         let owner = self.ownership_predicate();
         let mut stmt = db.prepare(&format!("SELECT v.id,v.provider_id,v.stream_id,v.kind,v.name,v.normalized,v.year,v.imdb_id,v.tmdb_id,v.extension,v.poster,v.alternates
             FROM provider_vod v JOIN providers p ON p.id=v.provider_id
-            WHERE v.kind=?1 AND (v.normalized=?2 OR alternates LIKE '%\"' || ?2 || '\"%') AND p.enabled=1 AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1))
+            WHERE v.kind=?1 AND (v.normalized=?2 OR alternates LIKE '%\"' || ?2 || '\"%') AND p.enabled=1 AND (p.filter_adult=0 OR v.is_adult=0) AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1))
             AND (v.year IS NULL OR (?3 IS NULL AND (v.imdb_id IS NULL OR v.tmdb_id IS NULL)))
             AND NOT EXISTS(SELECT 1 FROM provider_matches m WHERE m.vod_id=v.id)
             AND (?5 IS NULL OR v.provider_id=?5)

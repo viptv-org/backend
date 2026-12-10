@@ -382,7 +382,7 @@ pub(crate) fn list_categories(
 
         let mut cat_stmt = db
             .prepare(
-                "SELECT id, name, ordinal
+                "SELECT id, name, ordinal, is_adult
                  FROM provider_live_categories_v2
                  WHERE provider_id=?1
                  ORDER BY ordinal, id",
@@ -394,20 +394,21 @@ pub(crate) fn list_categories(
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3).unwrap_or(false),
                 ))
             })
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)?;
 
-        for (cat_id, name, ordinal) in cats {
+        for (cat_id, name, ordinal, db_adult) in cats {
             let key = (source_id.clone(), cat_id.clone());
             if !seen.insert(key.clone()) {
                 continue;
             }
             let rule = rules.get(&key);
             let channel_count = counts.get(&cat_id).copied().unwrap_or(0);
-            let is_adult = is_adult_category(&name);
+            let is_adult = db_adult || crate::provider::adult_filter::is_adult_category(&name) || is_adult_category(&name);
             rows.push(CategoryRowInternal {
                 ordinal,
                 item: AggregatedCategory {
