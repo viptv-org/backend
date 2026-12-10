@@ -168,7 +168,8 @@ pub(crate) async fn bytes_with_content_type(
     fixture: bool,
     redirects: bool,
 ) -> Result<ResponseBytes, Failure> {
-    match fetch(target, limit, timeout, fixture, redirects, None).await? {
+    let max_redirects = if redirects { 10 } else { 0 };
+    match fetch(target, limit, timeout, fixture, max_redirects, None).await? {
         Fetched::Body(body) => Ok(body.response),
         Fetched::NotModified => Err(Failure::Protocol),
     }
@@ -191,9 +192,10 @@ pub(crate) async fn conditional_bytes(
     limit: usize,
     timeout: Duration,
     fixture: bool,
+    max_redirects: usize,
     validators: &Validators,
 ) -> Result<Fetched, Failure> {
-    fetch(target, limit, timeout, fixture, false, Some(validators)).await
+    fetch(target, limit, timeout, fixture, max_redirects, Some(validators)).await
 }
 fn validator(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
     response
@@ -208,11 +210,11 @@ async fn fetch(
     limit: usize,
     timeout: Duration,
     fixture: bool,
-    redirects: bool,
+    max_redirects: usize,
     conditional: Option<&Validators>,
 ) -> Result<Fetched, Failure> {
     tokio::time::timeout(timeout + Duration::from_secs(5), async {
-        for hop in 0..=10 {
+        for hop in 0..=max_redirects {
             validate(&target, fixture)?;
             let host = match target.host().ok_or(Failure::InvalidEndpoint)? {
                 Host::Domain(v) => v.to_owned(),
@@ -265,7 +267,7 @@ async fn fetch(
                 200..=299 => {}
                 304 if conditional.is_some() => return Ok(Fetched::NotModified),
                 301 | 302 | 303 | 307 | 308 => {
-                    if !redirects || hop == 10 {
+                    if hop == max_redirects {
                         return Err(Failure::Redirect);
                     }
                     let location = response
