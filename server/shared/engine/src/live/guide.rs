@@ -31,6 +31,7 @@ fn program(
         description,
         start_millis: start,
         end_millis: end,
+        new: false,
     })
 }
 pub fn parse_xtream_guide(value: &serde_json::Value, channel: &str) -> Vec<LiveProgram> {

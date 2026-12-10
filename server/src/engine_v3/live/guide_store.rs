@@ -26,6 +26,7 @@ pub(super) struct Row {
     stop: i64,
     title: String,
     description: Option<String>,
+    new: bool,
 }
 
 pub(super) fn index(app: &App, source: &str, channels: &[PrivateChannel]) {
@@ -62,6 +63,7 @@ fn programme(value: &Value) -> Option<LiveProgram> {
         description: value["description"].as_str().map(str::to_owned),
         start_millis: u64::try_from(value["start"].as_i64()?).ok()?.checked_mul(1000)?,
         end_millis: u64::try_from(value["end"].as_i64()?).ok()?.checked_mul(1000)?,
+        new: value["new"].as_bool().unwrap_or(false),
     })
 }
 
@@ -120,13 +122,13 @@ fn stored(db: &Connection, source: &str, epg: &str, from: i64) -> Result<Option<
         return Ok(None);
     }
     let mut statement = db
-        .prepare("SELECT start,stop,title,description FROM live_source_schedule_v1 WHERE source=?1 AND epg_id=?2 AND stop>?3 ORDER BY start LIMIT 200")
+        .prepare("SELECT start,stop,title,description,is_new FROM live_source_schedule_v1 WHERE source=?1 AND epg_id=?2 AND stop>?3 ORDER BY start LIMIT 200")
         .map_err(db_error)?;
     let rows = statement
         .query_map(params![source, epg, from], |r| {
             let start: i64 = r.get(0)?;
             Ok(json!({"id":format!("{epg}:{start}"),"title":r.get::<_,String>(2)?,
-                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?}))
+                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?,"new":r.get::<_,bool>(4)?}))
         })
         .map_err(db_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -197,6 +199,7 @@ pub(super) fn parse(body: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result<
             stop: stop.timestamp(),
             title: p.title,
             description: p.description,
+            new: p.new,
         });
     }
     Ok(rows)
@@ -376,11 +379,11 @@ async fn refresh_inner(
             .map_err(|_| "database_unavailable")?;
         {
             let mut insert = tx
-                .prepare("INSERT OR IGNORE INTO live_source_schedule_v1(source,epg_id,start,stop,title,description) VALUES(?1,?2,?3,?4,?5,?6)")
+                .prepare("INSERT OR IGNORE INTO live_source_schedule_v1(source,epg_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
                 .map_err(|_| "database_unavailable")?;
             for row in &rows {
                 insert
-                    .execute(params![source, row.epg_id, row.start, row.stop, row.title, row.description])
+                    .execute(params![source, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
                     .map_err(|_| "database_unavailable")?;
             }
         }

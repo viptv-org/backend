@@ -31,6 +31,7 @@ pub struct GuideProgramme {
     pub episode: Option<String>,
     pub categories: Vec<String>,
     pub icon: Option<String>,
+    pub new: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,12 +166,16 @@ impl<R: BufRead> Items<R> {
                         if name == b"icon" {
                             set_icon(&mut open, &e)?;
                         }
+                        if name == b"new" {
+                            mark_new(&mut open);
+                        }
                     }
                     _ => {}
                 },
                 Event::Empty(e) => match (&mut open, e.local_name().as_ref()) {
                     (None, b"channel") => return Ok(Some(Item::Channel(channel(&e)?))),
                     (Some(_), b"icon") => set_icon(&mut open, &e)?,
+                    (Some(_), b"new") => mark_new(&mut open),
                     _ => {}
                 },
                 Event::Text(e) if field.is_some() => {
@@ -259,6 +264,7 @@ fn programme(
                 episode: None,
                 categories: Vec::new(),
                 icon: None,
+                new: false,
             }))
         }
         _ => Open::Skipped,
@@ -326,6 +332,12 @@ fn set_icon(open: &mut Option<Open>, e: &BytesStart<'_>) -> Result<(), Error> {
         _ => {}
     }
     Ok(())
+}
+
+fn mark_new(open: &mut Option<Open>) {
+    if let Some(Open::Programme(p)) = open {
+        p.new = true;
+    }
 }
 
 fn store(open: &mut Open, field: &Field, text: &str) {

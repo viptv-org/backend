@@ -60,7 +60,10 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             source TEXT PRIMARY KEY, checked_at INTEGER NOT NULL, fetched_at INTEGER,
             etag TEXT, last_modified TEXT, failure TEXT
         );",
-    )
+    )?;
+    super::schedule::ensure_new_column(db, "public_guide_programme_v1")?;
+    super::schedule::ensure_new_column(db, "live_source_schedule_v1")?;
+    Ok(())
 }
 
 pub(super) fn feeds() -> Vec<(String, String)> {
@@ -118,6 +121,7 @@ pub(super) fn parse(body: &[u8], now: i64) -> Result<Parsed, String> {
                     stop: stop.timestamp(),
                     title: p.title,
                     description: p.description,
+                    new: p.new,
                 });
             }
         }
@@ -144,13 +148,13 @@ pub(crate) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Resu
         return Ok(None);
     };
     let mut statement = db
-        .prepare("SELECT start+?3,stop+?3,title,description FROM public_guide_programme_v1 WHERE feed=?1 AND guide_id=?2 AND stop+?3>?4 AND start+?3<?5 ORDER BY start LIMIT 200")
+        .prepare("SELECT start+?3,stop+?3,title,description,is_new FROM public_guide_programme_v1 WHERE feed=?1 AND guide_id=?2 AND stop+?3>?4 AND start+?3<?5 ORDER BY start LIMIT 200")
         .map_err(db_error)?;
     let rows = statement
         .query_map(params![feed, guide_id, shift, from, to], |r| {
             let start: i64 = r.get(0)?;
             Ok(json!({"id":format!("{live_id}:public:{start}"),"title":r.get::<_,String>(2)?,
-                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?}))
+                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?,"new":r.get::<_,bool>(4)?}))
         })
         .map_err(db_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -383,11 +387,11 @@ impl ProviderService {
             tx.execute("DELETE FROM public_guide_programme_v1 WHERE feed=?1", [&feed]).map_err(db_error)?;
             {
                 let mut insert = tx
-                    .prepare("INSERT OR IGNORE INTO public_guide_programme_v1(feed,guide_id,start,stop,title,description) VALUES(?1,?2,?3,?4,?5,?6)")
+                    .prepare("INSERT OR IGNORE INTO public_guide_programme_v1(feed,guide_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
                     .map_err(db_error)?;
                 for row in parsed.rows.iter().filter(|row| wanted.contains(&row.epg_id)) {
                     insert
-                        .execute(params![feed, row.epg_id, row.start, row.stop, row.title, row.description])
+                        .execute(params![feed, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
                         .map_err(db_error)?;
                 }
             }
