@@ -6,7 +6,7 @@ const MAX_XMLTV: usize = 96 * 1024 * 1024;
 const MAX_ROWS: usize = 400_000;
 const REFRESH_SECONDS: i64 = 24 * 60 * 60;
 const RETRY_SECONDS: i64 = 60 * 60;
-const PAST_SECONDS: i64 = 2 * 60 * 60;
+pub(super) const PAST_SECONDS: i64 = 2 * 60 * 60;
 const AHEAD_SECONDS: i64 = 36 * 60 * 60;
 
 static REFRESHING: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Default::default);
@@ -67,12 +67,21 @@ pub(super) fn parse(xmltv: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result
     Ok(rows)
 }
 
-pub(super) fn stored(db: &Connection, provider: i64, epg_id: &str, now: i64) -> Result<Vec<Value>, String> {
+pub(super) fn has(db: &Connection, provider: i64, epg_id: &str) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2)",
+        params![provider, epg_id.to_lowercase()],
+        |r| r.get(0),
+    )
+    .map_err(db_error)
+}
+
+pub(super) fn stored(db: &Connection, provider: i64, epg_id: &str, from: i64, to: i64) -> Result<Vec<Value>, String> {
     let mut statement = db
-        .prepare("SELECT start,stop,title,description FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 ORDER BY start LIMIT 100")
+        .prepare("SELECT start,stop,title,description FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 AND start<?4 ORDER BY start LIMIT 200")
         .map_err(db_error)?;
     let rows = statement
-        .query_map(params![provider, epg_id.to_lowercase(), now - PAST_SECONDS], |r| {
+        .query_map(params![provider, epg_id.to_lowercase(), from, to], |r| {
             let start: i64 = r.get(0)?;
             Ok(json!({"id":format!("{epg_id}:{start}"),"title":r.get::<_,String>(2)?,
                 "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?}))
@@ -123,7 +132,52 @@ fn record(db: &Connection, provider: i64, now: i64, failure: Option<&str>) {
     );
 }
 
+pub(crate) fn start(service: &ProviderService) {
+    if service.vault.is_none() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let db = Arc::downgrade(&service.db);
+    let (client, vault, network) = (service.client.clone(), service.vault.clone(), service.semaphore.clone());
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let Some(db) = db.upgrade() else { break };
+            let mut service = ProviderService::new(db, client.clone());
+            service.vault = vault.clone();
+            service.semaphore = network.clone();
+            service.refresh_due_schedules();
+            drop(service);
+            tokio::time::sleep(std::time::Duration::from_secs(14 * 60)).await;
+        }
+    });
+}
+
 impl ProviderService {
+    fn refresh_due_schedules(&self) {
+        let ids: Vec<i64> = self
+            .lock()
+            .and_then(|db| {
+                let mut statement = db
+                    .prepare("SELECT id FROM providers WHERE enabled=1 AND enable_live=1")
+                    .map_err(db_error)?;
+                let ids = statement
+                    .query_map([], |r| r.get(0))
+                    .map_err(db_error)?
+                    .filter_map(Result::ok)
+                    .collect();
+                Ok(ids)
+            })
+            .unwrap_or_default();
+        for id in ids {
+            if let Ok(provider) = self.provider(id) {
+                self.refresh_schedule_if_due(&provider);
+            }
+        }
+    }
+
     pub(super) fn refresh_schedule_if_due(&self, provider: &Provider) {
         let now = crate::util::now();
         let Ok(true) = self.lock().and_then(|db| due(&db, provider.id, now)) else {

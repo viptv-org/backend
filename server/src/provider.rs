@@ -20,6 +20,7 @@ mod http;
 mod live;
 mod normalize;
 mod schedule;
+pub(crate) use schedule::start as start_schedules;
 pub(crate) mod refresh_v2;
 mod service;
 mod streams;

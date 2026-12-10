@@ -211,7 +211,90 @@ async fn guide_inner(
     Extension(lease): Extension<ResourceLease>,
     Path((profile, channel)): Path<(i64, String)>,
 ) -> ApiResult {
+    live_guide(app.with_lease(lease.clone()), lease, profile, channel, None).await
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GuidesRequest {
+    channel_ids: Vec<String>,
+    from: i64,
+    to: i64,
+}
+const MAX_GUIDE_CHANNELS: usize = 60;
+const MAX_GUIDE_WINDOW_SECONDS: i64 = 48 * 60 * 60;
+pub(crate) async fn guides(
+    State(app): State<App>,
+    Extension(lease): Extension<ResourceLease>,
+    Path(profile): Path<i64>,
+    request: Result<axum::Json<GuidesRequest>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let invalid = || {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "Choose 1 to 60 live channels and a guide window of at most 48 hours.".into(),
+        )
+    };
+    let axum::Json(request) = request.map_err(|_| invalid())?;
+    let (from, to) = (request.from, request.to);
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = request
+        .channel_ids
+        .into_iter()
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    if ids.is_empty()
+        || ids.len() > MAX_GUIDE_CHANNELS
+        || to <= from
+        || to - from > MAX_GUIDE_WINDOW_SECONDS
+    {
+        return Err(invalid());
+    }
     let app = app.with_lease(lease.clone());
+    scope(&app, &lease, profile)?;
+    use futures::StreamExt;
+    let guides: Vec<Option<LiveGuide>> = futures::stream::iter(ids)
+        .map(|channel| {
+            let (app, lease) = (app.clone(), lease.clone());
+            async move {
+                match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
+                    Ok(axum::Json(value)) => serde_json::from_value(value)
+                        .ok()
+                        .map(|guide| windowed(guide, from, to)),
+                    Err(error) if error.0 == StatusCode::FORBIDDEN => None,
+                    Err(_) => Some(LiveGuide {
+                        channel_id: channel,
+                        programs: vec![],
+                        availability: Availability::TemporarilyUnavailable,
+                        reason: Some("Guide temporarily unavailable".into()),
+                    }),
+                }
+            }
+        })
+        .buffered(4)
+        .collect()
+        .await;
+    Ok(axum::Json(json!({"guides": guides.into_iter().flatten().collect::<Vec<_>>()})))
+}
+fn windowed(mut guide: LiveGuide, from: i64, to: i64) -> LiveGuide {
+    let (from, to) = (from.max(0) as u64 * 1000, to.max(0) as u64 * 1000);
+    let had = !guide.programs.is_empty();
+    guide
+        .programs
+        .retain(|p| p.start_millis < to && p.end_millis > from);
+    if had && guide.programs.is_empty() {
+        guide.availability = Availability::Unsupported;
+        guide.reason = Some("No programme guide for this channel".into());
+    }
+    guide
+}
+async fn live_guide(
+    app: App,
+    lease: ResourceLease,
+    profile: i64,
+    channel: String,
+    window: Option<(i64, i64)>,
+) -> ApiResult {
     let (revision, connection) = connection_for(&app, &lease, profile, &channel).await?;
     if connection.plugin_id == "m3u" || connection.id.starts_with("xtream:") {
         #[cfg(feature = "live-runtime")]
@@ -224,7 +307,12 @@ async fn guide_inner(
     }
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        app.providers.guide(channel.clone()),
+        async {
+            match window {
+                Some((from, to)) => app.providers.guide_window(channel.clone(), from, to).await,
+                None => app.providers.guide(channel.clone()).await,
+            }
+        },
     )
     .await;
     super::configuration::validate_revision(&app, profile, revision)?;

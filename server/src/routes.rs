@@ -76,6 +76,10 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
                 .delete(engine_v3::live::favorites::remove),
         )
         .route(
+            "/profiles/:id/live/guides",
+            post(engine_v3::live::guides),
+        )
+        .route(
             "/profiles/:id/live/:channel/guide",
             get(engine_v3::live::guide),
         )
