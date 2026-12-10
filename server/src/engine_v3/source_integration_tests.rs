@@ -98,3 +98,30 @@ async fn discovery_reports_vsources_that_cannot_run_instead_of_dropping_them(){
     assert_eq!(event["error"],"VIPTV Sources could not run. Check its TMDB key in Source integrations.");
     assert_eq!(poll["done"],true,"{poll}");
 }
+#[cfg(feature="vsources-runtime")]
+#[tokio::test]
+async fn reconfiguring_vsources_without_a_key_keeps_the_saved_key(){
+    let (app,keys)=tmdb_fixture().await;
+    let (status,body)=request(&app,"member-token-1","PUT","/api/profiles/1/source-integrations",json!({"revision":0,"plugin_id":"vsources","configuration":{"providers":[]}})).await;
+    assert_eq!(status,StatusCode::BAD_REQUEST,"{body}");
+    assert_eq!(body["error"],"Invalid integration configuration");
+    let (status,body)=request(&app,"member-token-1","PUT","/api/profiles/1/source-integrations",vsources_save("accepted-key")).await;
+    assert_eq!(status,StatusCode::OK,"{body}");
+    let (_,schemas)=request(&app,"member-token-1","GET","/api/profiles/1/source-integrations",Value::Null).await;
+    let choices:Vec<String>=schemas["schemas"][0]["provider_choices"].as_array().unwrap().iter().take(2).map(|c|c["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(choices.len(),2,"{schemas}");
+    let mut revision=schemas["revision"].as_u64().unwrap();
+    for configuration in [json!({"providers":[choices[0]]}),json!({"tmdb_api_key":"  ","providers":choices})]{
+        let (status,body)=request(&app,"member-token-1","PUT","/api/profiles/1/source-integrations",json!({"revision":revision,"plugin_id":"vsources","configuration":configuration})).await;
+        assert_eq!(status,StatusCode::OK,"{body}");
+        revision=body["configuration"]["scope"]["revision"].as_u64().unwrap();
+    }
+    let (_,schemas)=request(&app,"member-token-1","GET","/api/profiles/1/source-integrations",Value::Null).await;
+    assert_eq!(schemas["schemas"][0]["saved_providers"],json!(choices),"{schemas}");
+    assert_eq!(*keys.lock().unwrap(),vec!["accepted-key".to_string()]);
+    let (id,envelope):(i64,String)=app.db.lock().unwrap().query_row("SELECT id,secret FROM engine_source_integrations",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let secret=app.secret_vault.as_ref().unwrap().open(1,"vsources",&format!("1:{id}"),&envelope).unwrap();
+    let saved:viptv_engine::source_integration::VsourcesConfiguration=serde_json::from_slice(secret.expose()).unwrap();
+    assert_eq!(saved.tmdb_api_key,"accepted-key");
+    assert_eq!(saved.providers,choices);
+}
