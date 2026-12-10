@@ -28,7 +28,7 @@ fn feed(now: i64, channels: &[(&str, &str)]) -> String {
         }
         out += &format!(
             r#"<programme channel="{id}" start="{}" stop="{}"><title>{name} Now</title><desc>On {name}</desc></programme>
-            <programme channel="{id}" start="{}" stop="{}"><title>{name} Later</title></programme>
+            <programme channel="{id}" start="{}" stop="{}"><title>{name} Later</title><new/></programme>
             <programme channel="{id}" start="{}" stop="{}"><title>Too Far</title></programme>"#,
             stamp(now - 600),
             stamp(now + 3000),
@@ -104,7 +104,7 @@ async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
             db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name,epg_channel_id) VALUES(?1,1,?2,?3,?4)", params![id, &id[7..], name, epg]).unwrap();
         }
         db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
-        db.execute("INSERT INTO provider_schedule_v1 VALUES(1,'news.us',?1,?2,'Provider News',NULL)", [now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title,description) VALUES(1,'news.us',?1,?2,'Provider News',NULL)", [now - 60, now + 3600]).unwrap();
         db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:5',?1,?2)", params![now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
     }
     crate::test_support::encrypt_fixture_sources(&app);
@@ -145,6 +145,7 @@ async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["guides"][0]["programs"][0]["title"], "Discovery Channel Now");
     assert_eq!(body["guides"][1]["programs"][1]["title"], "FOX 5 Atlanta Later");
+    assert_eq!((body["guides"][1]["programs"][0]["new"].as_bool(), body["guides"][1]["programs"][1]["new"].as_bool()), (Some(false), Some(true)));
 
     let age = |feed: &str| {
         let db = app.db.lock().unwrap();

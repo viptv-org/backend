@@ -334,6 +334,7 @@ async fn live_guide(
                         description: p["description"].as_str().map(str::to_owned),
                         start_millis: p["start"].as_u64()?.checked_mul(1000)?,
                         end_millis: p["end"].as_u64()?.checked_mul(1000)?,
+                        new: p["new"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect();

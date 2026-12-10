@@ -91,11 +91,11 @@ async fn native_xtream_uses_stored_schedule_public_matches_and_event_names() {
     {
         let db = app.db.lock().unwrap();
         db.execute("INSERT INTO public_guide_channel_v1 VALUES('test/a','WAGA.us','[\"FOX 5 Atlanta\"]',1)", []).unwrap();
-        db.execute("INSERT INTO public_guide_programme_v1 VALUES('test/a','WAGA.us',?1,?2,'Public Show',NULL)", [now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO public_guide_programme_v1(feed,guide_id,start,stop,title,description) VALUES('test/a','WAGA.us',?1,?2,'Public Show',NULL)", [now - 60, now + 3600]).unwrap();
     }
     crate::provider::public_guide::rematch(&app.providers, Some(&connection)).unwrap();
     let xmltv = format!(
-        r#"<tv><programme channel="News.us" start="{}" stop="{}"><title>Provider News</title></programme>
+        r#"<tv><programme channel="News.us" start="{}" stop="{}"><title>Provider News</title><new/></programme>
         <programme channel="Other.us" start="{}" stop="{}"><title>Not Ours</title></programme></tv>"#,
         stamp(now - 600), stamp(now + 3000), stamp(now), stamp(now + 3600),
     );
@@ -107,6 +107,8 @@ async fn native_xtream_uses_stored_schedule_public_matches_and_event_names() {
     let stored = guide(&app, &ids[0]).await;
     assert_eq!(stored["programs"][0]["title"], "Provider News", "{stored}");
     assert_eq!(stored["availability"], "Available");
+    assert_eq!(stored["programs"][0]["new"], true);
+    assert_eq!(public["programs"][0]["new"], false);
     assert_eq!(guide(&app, &ids[2]).await["programs"][0]["title"], "NHL: A vs. B");
     let empty = guide(&app, &ids[3]).await;
     assert_eq!((empty["availability"].as_str(), empty["reason"].as_str()), (Some("Unsupported"), Some("Nothing scheduled")));
@@ -173,14 +175,14 @@ async fn legacy_provider_guides_are_unchanged_by_native_sources() {
             INSERT INTO provider_ownership VALUES(10,1);
             INSERT INTO provider_live(id,provider_id,stream_id,name,epg_channel_id) VALUES('iptv:10:1',10,'1','US| News','News.us');").unwrap();
         db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(10,?1,?1)", [now]).unwrap();
-        db.execute("INSERT INTO provider_schedule_v1 VALUES(10,'news.us',?1,?2,'Legacy News','Desk')", [now - 60, now + 3600]).unwrap();
-        db.execute("INSERT INTO live_source_schedule_v1 VALUES(?1,'news.us',?2,?3,'Native News',NULL)", params![connection, now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title,description) VALUES(10,'news.us',?1,?2,'Legacy News','Desk')", [now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO live_source_schedule_v1(source,epg_id,start,stop,title,description) VALUES(?1,'news.us',?2,?3,'Native News',NULL)", params![connection, now - 60, now + 3600]).unwrap();
         db.execute("INSERT INTO live_source_fetch_v1(source,checked_at,fetched_at) VALUES(?1,?2,?2)", params![connection, now]).unwrap();
     }
     crate::test_support::encrypt_fixture_sources(&app);
     crate::provider::public_guide::rematch(&app.providers, None).unwrap();
     assert_eq!(
         app.providers.guide("iptv:10:1".into()).await.unwrap(),
-        json!({"programs":[{"id":format!("News.us:{}", now - 60),"title":"Legacy News","description":"Desk","start":now - 60,"end":now + 3600}],"source":"provider_guide"})
+        json!({"programs":[{"id":format!("News.us:{}", now - 60),"title":"Legacy News","description":"Desk","start":now - 60,"end":now + 3600,"new":false}],"source":"provider_guide"})
     );
 }

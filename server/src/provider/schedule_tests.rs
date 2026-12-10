@@ -21,7 +21,7 @@ fn xmltv(now: i64) -> String {
         r#"<?xml version="1.0"?><!DOCTYPE tv SYSTEM "xmltv.dtd"><tv>
         <channel id="News.us"><display-name>News</display-name></channel>
         <programme channel="News.us" start="{}" stop="{}"><title>Morning News</title><desc>Headlines</desc></programme>
-        <programme channel="News.us" start="{}" stop="{}"><title>Late News</title></programme>
+        <programme channel="News.us" start="{}" stop="{}"><title>Late News</title><new/></programme>
         <programme channel="News.us" start="{}" stop="{}"><title>Too Far</title></programme>
         <programme channel="Other.us" start="{}" stop="{}"><title>Not Ours</title></programme>
         <programme channel="NEWS.US" start="{}"><title>No Stop</title></programme>
@@ -48,6 +48,7 @@ fn parse_keeps_known_channels_inside_the_window() {
     assert_eq!(rows[0].epg_id, "news.us");
     assert_eq!((rows[0].start, rows[0].stop), (now - 600, now + 3000));
     assert_eq!(rows[0].description.as_deref(), Some("Headlines"));
+    assert_eq!((rows[0].new, rows[1].new), (false, true));
 }
 
 #[test]
@@ -132,6 +133,7 @@ async fn provider_xmltv_feeds_the_guide_with_revalidation_and_last_good_fallback
     assert_eq!(guide["source"], "provider_guide");
     assert_eq!(guide["programs"][0]["title"], "Morning News");
     assert_eq!(guide["programs"][1]["title"], "Late News");
+    assert_eq!((guide["programs"][0]["new"].as_bool(), guide["programs"][1]["new"].as_bool()), (Some(false), Some(true)));
     let (_, event_guide) = request(&app, "member-token-1", "GET", "/api/iptv/guide/iptv:1:2", Value::Null).await;
     assert_eq!(event_guide["programs"][0]["title"], "NHL: A vs. B", "{event_guide}");
     assert_eq!(event_guide["programs"][0]["start"], now + 3600);
@@ -161,7 +163,7 @@ async fn batched_guides_answer_each_visible_row_in_one_request() {
         db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
         for i in 1..18 {
             for (start, stop, title) in [(now - 1800, now + 1800, "Before"), (now + 3600, now + 7200, "Inside"), (now + 9000, now + 10800, "After")] {
-                db.execute("INSERT INTO provider_schedule_v1 VALUES(1,?1,?2,?3,?4,NULL)", params![format!("ch{i}.us"), start, stop, title]).unwrap();
+                db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title,description) VALUES(1,?1,?2,?3,?4,NULL)", params![format!("ch{i}.us"), start, stop, title]).unwrap();
             }
         }
         db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:19',?1,?2)", params![now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
@@ -198,4 +200,14 @@ async fn batched_guides_answer_each_visible_row_in_one_request() {
         let (status, body) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides", bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
+}
+
+#[test]
+fn existing_schedule_tables_gain_the_new_flag_once() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE provider_schedule_v1(provider_id INTEGER, epg_id TEXT, start INTEGER, stop INTEGER, title TEXT, description TEXT);
+        INSERT INTO provider_schedule_v1 VALUES(1,'a',1,2,'Old',NULL);").unwrap();
+    ensure_new_column(&db, "provider_schedule_v1").unwrap();
+    ensure_new_column(&db, "provider_schedule_v1").unwrap();
+    assert!(!db.query_row("SELECT is_new FROM provider_schedule_v1", [], |r| r.get::<_, bool>(0)).unwrap());
 }

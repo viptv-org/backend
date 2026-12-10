@@ -24,7 +24,9 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             etag TEXT, last_modified TEXT, failure TEXT,
             FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
         );",
-    )
+    )?;
+    ensure_new_column(db, "provider_schedule_v1")?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +36,7 @@ pub(super) struct Row {
     pub(super) stop: i64,
     pub(super) title: String,
     pub(super) description: Option<String>,
+    pub(super) new: bool,
 }
 
 pub(super) fn parse(xmltv: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result<Vec<Row>, String> {
@@ -62,6 +65,7 @@ pub(super) fn parse(xmltv: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result
             stop: stop.timestamp(),
             title: p.title,
             description: p.description,
+            new: p.new,
         });
     }
     Ok(rows)
@@ -78,13 +82,13 @@ pub(super) fn has(db: &Connection, provider: i64, epg_id: &str) -> Result<bool, 
 
 pub(super) fn stored(db: &Connection, provider: i64, epg_id: &str, from: i64, to: i64) -> Result<Vec<Value>, String> {
     let mut statement = db
-        .prepare("SELECT start,stop,title,description FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 AND start<?4 ORDER BY start LIMIT 200")
+        .prepare("SELECT start,stop,title,description,is_new FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 AND start<?4 ORDER BY start LIMIT 200")
         .map_err(db_error)?;
     let rows = statement
         .query_map(params![provider, epg_id.to_lowercase(), from, to], |r| {
             let start: i64 = r.get(0)?;
             Ok(json!({"id":format!("{epg_id}:{start}"),"title":r.get::<_,String>(2)?,
-                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?}))
+                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?,"new":r.get::<_,bool>(4)?}))
         })
         .map_err(db_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -275,11 +279,11 @@ impl ProviderService {
                 .map_err(db_error)?;
             {
                 let mut insert = tx
-                    .prepare("INSERT OR IGNORE INTO provider_schedule_v1(provider_id,epg_id,start,stop,title,description) VALUES(?1,?2,?3,?4,?5,?6)")
+                    .prepare("INSERT OR IGNORE INTO provider_schedule_v1(provider_id,epg_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
                     .map_err(db_error)?;
                 for row in &rows {
                     insert
-                        .execute(params![id, row.epg_id, row.start, row.stop, row.title, row.description])
+                        .execute(params![id, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
                         .map_err(db_error)?;
                 }
             }
@@ -299,3 +303,15 @@ impl ProviderService {
 #[cfg(test)]
 #[path = "schedule_tests.rs"]
 mod tests;
+
+pub(crate) fn ensure_new_column(db: &Connection, table: &str) -> rusqlite::Result<()> {
+    let present: bool = db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='is_new')"),
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        db.execute(&format!("ALTER TABLE {table} ADD COLUMN is_new INTEGER NOT NULL DEFAULT 0"), [])?;
+    }
+    Ok(())
+}
