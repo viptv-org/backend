@@ -192,3 +192,27 @@ fn nonexistent_local_time_stays_untimed() {
         })
     );
 }
+
+#[test]
+fn event_segment_slots_parse_like_numbered_slots() {
+    assert_eq!(parse("XX+ | Event 45"), Some(Slot::Empty));
+    assert_eq!(parse("Event 45"), Some(Slot::Empty));
+    assert_eq!(
+        parse("XX+ | Event 6 | 6PM NCAA Hockey: A vs. B"),
+        scheduled("NCAA Hockey: A vs. B", Some(clock(18, 0, None)))
+    );
+    assert_eq!(
+        parse("XX+ | Event 3 | 1:48PM League: A vs. B"),
+        scheduled("League: A vs. B", Some(clock(13, 48, None)))
+    );
+    assert_eq!(
+        parse("XX+ | Event 2 | Studio Show"),
+        scheduled("Studio Show", None)
+    );
+}
+
+#[test]
+fn event_words_in_linear_names_are_not_slots() {
+    assert_eq!(parse("US | Events TV"), None);
+    assert_eq!(parse("US | Event 6 Network | News"), None);
+}

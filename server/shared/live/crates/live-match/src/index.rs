@@ -11,6 +11,7 @@ pub struct GuideRef {
     pub feed: String,
     pub id: String,
     pub country: Option<String>,
+    pub fast: bool,
 }
 
 #[derive(Default)]
@@ -25,6 +26,14 @@ pub struct GuideIndex {
 
 impl GuideIndex {
     pub fn add(&mut self, feed: &str, channel: &GuideChannel) {
+        self.insert(feed, channel, false);
+    }
+
+    pub fn add_fast(&mut self, feed: &str, channel: &GuideChannel) {
+        self.insert(feed, channel, true);
+    }
+
+    fn insert(&mut self, feed: &str, channel: &GuideChannel, fast: bool) {
         let id_key = id_key(&channel.id);
         if id_key.is_empty() || self.ids.contains_key(&id_key) {
             return;
@@ -34,6 +43,7 @@ impl GuideIndex {
             feed: feed.to_owned(),
             id: channel.id.clone(),
             country: guide_country(&channel.id),
+            fast,
         });
         self.ids.insert(id_key, at);
         if let Some(loose) = loose_id(&channel.id) {

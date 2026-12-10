@@ -195,3 +195,20 @@ async fn public_feeds_follow_up_to_three_redirects_to_public_hosts_only() {
     assert_eq!(service.refresh_feed("test/four", &format!("{base}/4")).await, Err("provider_redirect_rejected".into()));
     assert_eq!(service.refresh_feed("test/private", &format!("{base}/private")).await, Err("provider_private_destination".into()));
 }
+
+#[tokio::test]
+async fn fast_feed_names_match_us_relays_but_not_the_providers_own_loops() {
+    let app = fixture();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series) VALUES(1,'Fixture','https://provider.invalid','private-user','private-password',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('iptv:1:1',1,'1','US | Music Hits'),('iptv:1:2',1,'2','Music Hits'),('iptv:1:3',1,'3','24/7 | Music Hits');
+            INSERT INTO public_guide_channel_v1(feed,guide_id,names,scheduled) VALUES('imjh/Fast/us','fast-1','[\"Music Hits\"]',1);").unwrap();
+    }
+    assert_eq!(rematch(&app.providers, None), Ok(1));
+    let db = app.db.lock().unwrap();
+    let matched: Vec<(String, String)> = db.prepare("SELECT live_id,guide_id FROM public_guide_match_v2").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(matched, [("iptv:1:1".to_owned(), "fast-1".to_owned())]);
+}
