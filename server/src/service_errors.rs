@@ -87,6 +87,13 @@ pub(crate) fn discovery(source: &str, raw: &str) -> &'static str {
     if raw == "source_not_found" {
         return "source_not_found";
     }
+    if source.starts_with("vsources:") {
+        return if raw == "vsources_title_unresolved" {
+            "vsources_title_unresolved"
+        } else {
+            "vsources_unavailable"
+        };
+    }
     if source == "addon" || source.starts_with("addon:") {
         addon(raw).unwrap_or("addon_unavailable")
     } else {
@@ -103,6 +110,11 @@ mod tests {
         assert_eq!(provider(raw), None);
         assert_eq!(discovery("iptv:1", raw), "provider_discovery_failed");
         assert_eq!(discovery("addon:1", raw), "addon_unavailable");
+        assert_eq!(discovery("vsources:1", raw), "vsources_unavailable");
+        assert_eq!(
+            discovery("vsources:1", "vsources_title_unresolved"),
+            "vsources_title_unresolved"
+        );
         assert_eq!(
             discovery("iptv:1", "provider_rate_limited"),
             "provider_rate_limited"

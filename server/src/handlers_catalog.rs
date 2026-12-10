@@ -262,10 +262,10 @@ pub(crate) async fn start_streams(
         },
         _ => None,
     };
-    let sdk_sources = if only_provider.is_none() {
+    let (sdk_sources, sdk_failure) = if only_provider.is_none() {
         crate::engine_v3::source_integrations::start(&a, &v).await
     } else {
-        vec![]
+        (vec![], None)
     };
     let lease = a.request_lease();
     let configuration_revision = match lease.principal {
@@ -289,6 +289,7 @@ pub(crate) async fn start_streams(
         state: Mutex::new(JobState {
             events: vec![],
             pending: sdk_sources.len()
+                + usize::from(sdk_failure.is_some())
                 + sources.len()
                 + usize::from(!only_addons && allow_iptv)
                 + if only_provider.is_none() {
@@ -344,6 +345,9 @@ pub(crate) async fn start_streams(
             revision,
             excluded,
         );
+    }
+    if let Some(source) = sdk_failure {
+        emit(&a, &job, &source, Err("vsources_unavailable".into()));
     }
     if only_provider.is_none() {
         for (id, error) in source_errors {

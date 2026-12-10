@@ -154,6 +154,19 @@ pub(crate) async fn configure(
         .secret_vault
         .as_ref()
         .ok_or("Credential vault unavailable")?;
+    {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        app.require_profile(&db, profile)?;
+        kids::require_parent(&db, &lease.principal)?;
+    }
+    match app.tmdb_keys.check(&credentials.tmdb_api_key).await {
+        Verdict::Accepted => {}
+        Verdict::Rejected => return Err(coded("tmdb_key_rejected")),
+        Verdict::Unreachable => return Err(coded("tmdb_unavailable")),
+    }
     let (mut config, _) = configuration::read(&app, &lease, profile)?;
     let mut db = app
         .db
@@ -223,6 +236,10 @@ pub(crate) async fn configure(
     save_revision(&tx, &mut config, account)?;
     tx.commit().map_err(db_error)?;
     Ok(axum::Json(json!({"configuration":config})))
+}
+fn coded(code: &'static str) -> ApiError {
+    let (status, message) = crate::account_api::details(code);
+    ApiError::structured(status, json!({"error":message,"error_code":code}))
 }
 pub(crate) fn save_revision(
     tx: &Connection,
@@ -312,6 +329,9 @@ pub(crate) fn available(app: &App, id: i64) -> bool {
         .connections_for(&configuration, &connections, Capability::Sources)
         .is_ok_and(|connections| connections.iter().any(|c| c.id == format!("vsources:{id}")))
 }
+mod tmdb_key;
+pub(crate) use tmdb_key::TmdbKeys;
+use tmdb_key::Verdict;
 #[cfg(feature = "vsources-runtime")]
 mod runtime;
 #[cfg(feature = "vsources-runtime")]
@@ -320,14 +340,17 @@ pub(crate) use runtime::start;
 pub(crate) async fn start(
     _app: &App,
     _value: &Value,
-) -> Vec<(
-    String,
-    viptv_engine::presentation::Card,
-    viptv_engine::source_integration::VsourcesConfiguration,
-    [u8; 32],
-    u64,
-)> {
-    vec![]
+) -> (
+    Vec<(
+        String,
+        Value,
+        viptv_engine::source_integration::VsourcesConfiguration,
+        [u8; 32],
+        u64,
+    )>,
+    Option<String>,
+) {
+    (vec![], None)
 }
 pub(crate) fn available_db(db: &Connection, lease: &ResourceLease, id: i64) -> bool {
     let auth::Principal::Account {
