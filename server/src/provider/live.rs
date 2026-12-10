@@ -126,6 +126,13 @@ impl ProviderService {
                 return Ok(json!({"programs":programs,"source":"provider_guide"}));
             }
         }
+        let live_id = row.channel_id.clone();
+        if let Some(programs) = self
+            .blocking(move |s| super::public_guide::stored(&*s.lock()?, &live_id, from, to))
+            .await?
+        {
+            return Ok(json!({"programs":programs,"source":"public_guide"}));
+        }
         if let Some(mut guide) = event_guide(&row.channel_id, &row.name, now) {
             if let Some(programs) = guide["programs"].as_array_mut() {
                 programs.retain(|p| overlaps(p));

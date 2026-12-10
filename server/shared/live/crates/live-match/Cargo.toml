@@ -1,0 +1,21 @@
+[package]
+name = "live-match"
+description = "Channel-to-guide matching: normaliser, country prefixes, call signs, matcher chain and overrides"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+live-model.workspace = true
+live-xmltv.workspace = true
+regex.workspace = true
+serde.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,171 @@
+use super::*;
+use crate::{auth_integration_tests::fixture, test_support::request};
+use axum::{
+    extract::Path,
+    http::{HeaderMap, Method, StatusCode},
+    response::IntoResponse,
+    routing::any,
+    Router,
+};
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn stamp(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .unwrap()
+        .format("%Y%m%d%H%M%S +0000")
+        .to_string()
+}
+
+fn feed(now: i64, channels: &[(&str, &str)]) -> String {
+    let mut out = String::from(r#"<?xml version="1.0"?><!DOCTYPE tv SYSTEM "xmltv.dtd"><tv>"#);
+    for (id, name) in channels {
+        out += &format!(r#"<channel id="{id}"><display-name>{name}</display-name></channel>"#);
+    }
+    for (id, name) in channels {
+        if *id == "Quiet.us" {
+            continue;
+        }
+        out += &format!(
+            r#"<programme channel="{id}" start="{}" stop="{}"><title>{name} Now</title><desc>On {name}</desc></programme>
+            <programme channel="{id}" start="{}" stop="{}"><title>{name} Later</title></programme>
+            <programme channel="{id}" start="{}" stop="{}"><title>Too Far</title></programme>"#,
+            stamp(now - 600),
+            stamp(now + 3000),
+            stamp(now + 3000),
+            stamp(now + 6600),
+            stamp(now + 40 * 3600),
+            stamp(now + 41 * 3600),
+        );
+    }
+    out + "</tv>"
+}
+
+fn gzip(text: &str) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(text.as_bytes()).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn parse_reads_gzip_channels_and_marks_scheduled_ones() {
+    let now = 1_800_000_000;
+    let parsed = parse(&gzip(&feed(now, &[("Alpha.us", "Alpha"), ("Quiet.us", "Quiet")])), now).unwrap();
+    let channels: Vec<(&str, bool)> = parsed.channels.iter().map(|(c, s)| (c.id.as_str(), *s)).collect();
+    assert_eq!(channels, [("Alpha.us", true), ("Quiet.us", false)]);
+    let titles: Vec<&str> = parsed.rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, ["Alpha Now", "Alpha Later"]);
+}
+
+#[tokio::test]
+async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
+    let mut app = fixture();
+    app.providers.allow_test_loopback = true;
+    let now = crate::util::now();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (served_mode, served_hits) = (mode.clone(), hits.clone());
+    let _task = crate::test_support::spawn(async move {
+        axum::serve(listener, Router::new().route("/:file", any(move |method: Method, headers: HeaderMap, Path(file): Path<String>| {
+            let (mode, hits) = (served_mode.clone(), served_hits.clone());
+            async move {
+                if method != Method::GET {
+                    return StatusCode::OK.into_response();
+                }
+                hits.fetch_add(1, Ordering::Relaxed);
+                match mode.load(Ordering::Relaxed) {
+                    0 if headers.get("if-none-match").is_some_and(|v| v == "\"v1\"") => StatusCode::NOT_MODIFIED.into_response(),
+                    0 if file == "a.xml.gz" => ([("etag", "\"v1\"")], gzip(&feed(now, &[
+                        ("WAGA.us", "FOX 5 Atlanta"),
+                        ("News.us", "Public News"),
+                        ("DiscoveryChannel.us", "Discovery Channel"),
+                        ("Quiet.us", "Quiet"),
+                    ]))).into_response(),
+                    0 => ([("etag", "\"v1\"")], feed(now, &[("Later.us", "Later Channel")])).into_response(),
+                    _ => (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response(),
+                }
+            }
+        }))).await.unwrap();
+    });
+    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series) VALUES(1,'Fixture','https://provider.invalid','private-user','private-password',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);").unwrap();
+        for (id, name, epg) in [
+            ("iptv:1:1", "US| FOX 5 Atlanta".to_owned(), Some("WAGA.us")),
+            ("iptv:1:2", "US| News".to_owned(), Some("News.us")),
+            ("iptv:1:3", format!("US (Sports+ 214) | NHL: A vs. B ({})", event.format("%Y-%m-%d %H:%M:%S")), None),
+            ("iptv:1:4", "US| Discovery Channel HD".to_owned(), None),
+            ("iptv:1:5", "Unknown thing".to_owned(), None),
+        ] {
+            db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name,epg_channel_id) VALUES(?1,1,?2,?3,?4)", params![id, &id[7..], name, epg]).unwrap();
+        }
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+        db.execute("INSERT INTO provider_schedule_v1 VALUES(1,'news.us',?1,?2,'Provider News',NULL)", [now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:5',?1,?2)", params![now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let feeds = vec![("test/a".to_owned(), format!("{base}/a.xml.gz")), ("test/b".to_owned(), format!("{base}/b.xml"))];
+    TEST_FEEDS.with(|f| *f.borrow_mut() = feeds.clone());
+    let service = app.providers.clone();
+    for (feed, url) in &feeds {
+        assert_eq!(service.refresh_feed(feed, url).await, Ok(true));
+    }
+    assert_eq!(service.refresh_feed(&feeds[0].0, &feeds[0].1).await, Ok(false), "not due again");
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+    let matched = |live: &str| {
+        let db = app.db.lock().unwrap();
+        rusqlite::OptionalExtension::optional(db.query_row("SELECT guide_id FROM public_guide_match_v1 WHERE live_id=?1", [live], |r| r.get::<_, String>(0))).unwrap()
+    };
+    assert_eq!(matched("iptv:1:1").as_deref(), Some("WAGA.us"));
+    assert_eq!(matched("iptv:1:4").as_deref(), Some("DiscoveryChannel.us"));
+    assert_eq!(matched("iptv:1:3"), None, "event slots are not matched");
+    assert_eq!(matched("iptv:1:5"), None);
+    {
+        let db = app.db.lock().unwrap();
+        let stored: i64 = db.query_row("SELECT COUNT(*) FROM public_guide_programme_v1", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 6, "only matched channels keep programmes, inside the window");
+    }
+
+    let guide = service.guide("iptv:1:1".into()).await.unwrap();
+    assert_eq!(guide["source"], "public_guide");
+    assert_eq!(guide["programs"][0]["title"], "FOX 5 Atlanta Now");
+    assert_eq!(guide["programs"][0]["description"], "On FOX 5 Atlanta");
+    let provider = service.guide("iptv:1:2".into()).await.unwrap();
+    assert_eq!((provider["source"].as_str(), provider["programs"][0]["title"].as_str()), (Some("provider_guide"), Some("Provider News")));
+    assert_eq!(service.guide("iptv:1:3".into()).await.unwrap()["source"], "event_name");
+    assert_eq!(service.guide("iptv:1:5".into()).await.unwrap()["programs"], json!([]));
+
+    let (status, body) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids": ["iptv:1:4", "iptv:1:1"], "from": now, "to": now + 3600})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["guides"][0]["programs"][0]["title"], "Discovery Channel Now");
+    assert_eq!(body["guides"][1]["programs"][1]["title"], "FOX 5 Atlanta Later");
+
+    let age = |feed: &str| {
+        let db = app.db.lock().unwrap();
+        db.execute("UPDATE public_guide_feed_v1 SET checked_at=checked_at-?2 WHERE feed=?1", params![feed, REFRESH_SECONDS]).unwrap();
+    };
+    age("test/a");
+    assert_eq!(service.refresh_feed("test/a", &feeds[0].1).await, Ok(false), "304 keeps the stored guide");
+    age("test/a");
+    mode.store(1, Ordering::Relaxed);
+    assert_eq!(service.refresh_feed("test/a", &feeds[0].1).await, Err("provider_unavailable".into()));
+    assert_eq!(service.guide("iptv:1:1".into()).await.unwrap()["source"], "public_guide", "last good feed kept");
+    assert_eq!(hits.load(Ordering::Relaxed), 4);
+
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("UPDATE public_guide_feed_v1 SET failure=NULL,checked_at=?1 WHERE feed='test/a'", [now]).unwrap();
+        db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('iptv:1:6',1,'6','US| Quiet')", []).unwrap();
+        db.execute("INSERT INTO provider_live(id,provider_id,stream_id,name,epg_channel_id) VALUES('iptv:1:7',1,'7','US| Later Channel','Later.us')", []).unwrap();
+    }
+    assert_eq!(rematch(&service, Some(1)), Ok(5));
+    let db = app.db.lock().unwrap();
+    assert!(!due(&db, "test/a", now).unwrap(), "a matched channel without programmes needs no refetch");
+    assert!(due(&db, "test/b", now).unwrap(), "a new match with programmes refetches its feed");
+}

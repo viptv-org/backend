@@ -19,6 +19,7 @@ pub(crate) mod discovery_v2;
 mod http;
 mod live;
 mod normalize;
+mod public_guide;
 mod schedule;
 pub(crate) use schedule::start as start_schedules;
 pub(crate) mod refresh_v2;
@@ -109,5 +110,6 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
     credentials_v2::init(db)?;
     refresh_v2::init(db)?;
     schedule::init(db)?;
+    public_guide::init(db)?;
     Ok(())
 }

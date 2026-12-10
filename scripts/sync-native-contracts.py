@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
     'core': ((ROOT / 'CORE_REF').read_text().strip(), ['Cargo.toml', 'crates/viptv-core', 'LICENSE']),
     'playback-gateway': ('f318d6df9bb3d4d03a4c81c3ea2e524e6f5405d1', ['torrent-policy', 'LICENSE']),
-    'live': ('fd3c10ddd501c4a1c9d75baf02c9b5f73c327039', ['Cargo.toml', 'crates/live-model', 'crates/live-events', 'crates/live-xmltv']),
+    'live': ('fd3c10ddd501c4a1c9d75baf02c9b5f73c327039', ['Cargo.toml', 'crates/live-model', 'crates/live-events', 'crates/live-match', 'crates/live-xmltv']),
 }
 LICENSES = {'core': ['GPL-2.0-only'], 'playback-gateway': ['GPL-2.0-only', 'Apache-2.0'], 'live': ['MIT']}
 def prepare(name, revision, paths, stage):
@@ -50,7 +50,7 @@ def prepare(name, revision, paths, stage):
         library.write_text(text.replace(before, 'viptv-engine = { path = "../../../engine" }'))
     if name == 'live':
         workspace = destination / 'Cargo.toml'
-        members = 'members = [\n    "crates/live-model",\n    "crates/live-events",\n    "crates/live-xmltv",\n]'
+        members = 'members = [\n    "crates/live-model",\n    "crates/live-events",\n    "crates/live-match",\n    "crates/live-xmltv",\n]'
         text, count = re.subn(r'^members = \[[^\]]*\]', members, workspace.read_text(), flags=re.M)
         if count != 1:
             raise SystemExit('Unexpected live workspace members; review the manifest transform')
