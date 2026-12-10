@@ -552,20 +552,19 @@ fn load_working_epg_pool(
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
     // 1. Working provider_schedule_v1 entries across all enabled providers
-    let mut p_stmt = db
+    let mut live_names: HashMap<(i64, String), String> = HashMap::new();
+    let mut ln_stmt = db
         .prepare(
-            "SELECT DISTINCT s.provider_id, s.epg_id, COALESCE(l.name, s.epg_id)
-             FROM provider_schedule_v1 s
-             JOIN providers p ON p.id=s.provider_id
+            "SELECT l.provider_id, l.epg_channel_id, l.name
+             FROM provider_live l
+             JOIN providers p ON p.id=l.provider_id
              JOIN provider_ownership o ON o.provider_id=p.id
-             LEFT JOIN provider_live l ON l.provider_id=s.provider_id AND lower(l.epg_channel_id)=lower(s.epg_id)
              WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1
-               AND s.stop>?2 AND s.start<?3
-             ORDER BY s.provider_id, s.epg_id",
+               AND l.epg_channel_id IS NOT NULL AND trim(l.epg_channel_id) != ''",
         )
         .map_err(db_error)?;
-    for row in p_stmt
-        .query_map(params![account_id, now, until], |r| {
+    for row in ln_stmt
+        .query_map([account_id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -574,8 +573,36 @@ fn load_working_epg_pool(
         })
         .map_err(db_error)?
     {
-        let (provider_id, epg_id, name) = row.map_err(db_error)?;
-        let key = (epg_id.to_ascii_lowercase(), name.to_ascii_lowercase());
+        let (pid, epg_id, name) = row.map_err(db_error)?;
+        live_names
+            .entry((pid, epg_id.to_ascii_lowercase()))
+            .or_insert(name);
+    }
+
+    let mut p_stmt = db
+        .prepare(
+            "SELECT DISTINCT s.provider_id, s.epg_id
+             FROM provider_schedule_v1 s
+             JOIN providers p ON p.id=s.provider_id
+             JOIN provider_ownership o ON o.provider_id=p.id
+             WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1
+               AND s.stop>?2 AND s.start<?3
+             ORDER BY s.provider_id, s.epg_id",
+        )
+        .map_err(db_error)?;
+    for row in p_stmt
+        .query_map(params![account_id, now, until], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(db_error)?
+    {
+        let (provider_id, epg_id) = row.map_err(db_error)?;
+        let lower_epg = epg_id.to_ascii_lowercase();
+        let name = live_names
+            .get(&(provider_id, lower_epg.clone()))
+            .cloned()
+            .unwrap_or_else(|| epg_id.clone());
+        let key = (lower_epg, name.to_ascii_lowercase());
         if seen.insert(key) {
             entries.push(WorkingEpgEntry {
                 epg_id,
@@ -773,6 +800,30 @@ pub(crate) fn scan_and_heal(
     }
 
     let pool = load_working_epg_pool(db, account_id, now, until)?;
+    let working_epg_ids: HashSet<String> = pool
+        .iter()
+        .map(|e| e.epg_id.to_ascii_lowercase())
+        .collect();
+    let pinned_channels: HashSet<String> = db
+        .prepare("SELECT channel_id FROM live_epg_pins WHERE account_id=?1")
+        .map_err(db_error)?
+        .query_map([account_id], |r| r.get::<_, String>(0))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .map_err(db_error)?;
+    let working_public_live_ids: HashSet<String> = db
+        .prepare(
+            "SELECT DISTINCT m.live_id
+             FROM public_guide_match_v2 m
+             JOIN public_guide_programme_v1 p
+               ON p.feed=m.feed AND p.guide_id=m.guide_id
+             WHERE p.stop+m.shift_seconds>?1 AND p.start+m.shift_seconds<?2",
+        )
+        .map_err(db_error)?
+        .query_map(params![now, until], |r| r.get::<_, String>(0))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .map_err(db_error)?;
     let candidates: Vec<StreamCandidate> = pool
         .iter()
         .enumerate()
@@ -785,7 +836,11 @@ pub(crate) fn scan_and_heal(
             epg_id: Some(e.epg_id.clone()),
         })
         .collect();
-    let index = MatcherIndex::build(&candidates);
+    let index = if candidates.is_empty() {
+        None
+    } else {
+        Some(MatcherIndex::build(&candidates))
+    };
 
     let scanned = targets.len();
     let mut missing_before = 0usize;
@@ -794,15 +849,24 @@ pub(crate) fn scan_and_heal(
     let mut updates: Vec<(TargetKind, String, String, Option<String>)> = Vec::new();
 
     for ch in &targets {
-        if pinned_epg_id(db, account_id, &ch.channel_id)?.is_some() {
+        if pinned_channels.contains(&ch.channel_id) {
             continue;
         }
-        if has_working_guide(db, account_id, ch, now, until)? {
+        let has_current = ch
+            .current_epg_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|id| working_epg_ids.contains(&id.to_ascii_lowercase()));
+        if has_current || working_public_live_ids.contains(&ch.channel_id) {
             continue;
         }
         missing_before += 1;
 
-        let matches = index.match_channel(
+        let Some(ref idx) = index else {
+            continue;
+        };
+        let matches = idx.match_channel(
             &ch.name,
             None,
             &[],
