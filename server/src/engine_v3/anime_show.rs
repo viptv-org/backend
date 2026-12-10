@@ -1032,7 +1032,7 @@ async fn simkl_lookup(app: &App, identity: &MediaIdentity) -> Option<(u64, Arc<V
         let Some([hit]) = document.as_array().map(Vec::as_slice) else {
             continue;
         };
-        let Some(id) = viptv_engine::simkl::id(hit) else {
+        let Some(id) = crate::simkl::json_id(hit) else {
             continue;
         };
         let Some(record) = simkl_record(app, id).await else {
@@ -1050,7 +1050,7 @@ async fn simkl_lookup(app: &App, identity: &MediaIdentity) -> Option<(u64, Arc<V
 
 async fn simkl_record(app: &App, id: u64) -> Option<Arc<Value>> {
     let document = public_lookup(app, &format!("/anime/{id}?extended=full")).await?;
-    (viptv_engine::simkl::id(&document) == Some(id)).then_some(document)
+    (crate::simkl::json_id(&document) == Some(id)).then_some(document)
 }
 
 async fn simkl_episodes(app: &App, id: u64) -> Option<Vec<Value>> {

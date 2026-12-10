@@ -33,7 +33,7 @@ pub(in crate::simkl) fn entries(value: &Value) -> Result<Vec<Entry>, ApiError> {
             if category == "anime" && item["anime_type"].is_string() {
                 title["anime_type"] = item["anime_type"].clone();
             }
-            let Ok(mut card) = viptv_engine::simkl::card(&title, category) else {
+            let Ok(mut card) = crate::simkl::projection::card(&title, category) else {
                 continue;
             };
             if !seen.insert((card.identity.kind.clone(), card.identity.id.clone())) {

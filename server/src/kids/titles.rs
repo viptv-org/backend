@@ -106,7 +106,6 @@ pub(crate) async fn approve(
     }
     let (config, _) = crate::engine_v3::configuration::read_parent(&app, &parent_scope)?;
     let addon_revision = app.addons.revision()?;
-    let mut simkl_revision = None;
     let meta = if request.approved {
         let provider = provider.as_deref().ok_or("Metadata provider is required")?;
         if !canonical(provider, &request.kind, &request.id) && origin.is_none() {
@@ -122,22 +121,8 @@ pub(crate) async fn approve(
             addon,
         )?;
         let fetched = tokio::time::timeout(Duration::from_secs(15), async {
-            if provider == "simkl" {
-                {
-                    let (meta, revision) = crate::simkl::parent_metadata(
-                        &scoped,
-                        &parent_scope,
-                        &request.kind,
-                        &request.id,
-                    )
-                    .await?;
-                    simkl_revision = Some(revision);
-                    Ok(meta)
-                }
-            } else {
-                let value = scoped.addons.meta(&request.kind, &request.id).await?;
-                Ok::<_, ApiError>(value["meta"].clone())
-            }
+            let value = scoped.addons.meta(&request.kind, &request.id).await?;
+            Ok::<_, ApiError>(value["meta"].clone())
         })
         .await
         .map_err(|_| ApiError::from("Metadata timed out"))??;
@@ -156,7 +141,7 @@ pub(crate) async fn approve(
     let scoped_document = if let (Some(origin), Some(meta)) = (&origin, &meta) {
         let mut detail = viptv_engine::stremio::detail_page(
             &json!({"meta":meta}).to_string(),
-            origin.connection_id.as_deref().unwrap_or("simkl"),
+            origin.connection_id.as_deref().unwrap_or("stremio"),
             &request.kind,
             &request.id,
             0,
@@ -174,7 +159,7 @@ pub(crate) async fn approve(
         crate::engine_v3::origins::check_expected_at(&app, expected, &detail.item)?;
         let mut episodes = viptv_engine::stremio::episode_cards(
             meta,
-            origin.connection_id.as_deref().unwrap_or("simkl"),
+            origin.connection_id.as_deref().unwrap_or("stremio"),
             &detail.item,
         )
         .map_err(|_| ApiError::from("Invalid approval episode metadata"))?;
@@ -218,12 +203,6 @@ pub(crate) async fn approve(
             StatusCode::CONFLICT,
             "Metadata integrations changed. Try again.".into(),
         ));
-    }
-    if let Some(expected) = simkl_revision {
-        let current:Option<u64>=tx.query_row("SELECT revision FROM simkl_links WHERE profile_id=?1 AND account_id=?2 AND credential IS NOT NULL",params![profile,lease.principal.account_id()],|r|r.get(0)).optional().map_err(db_error)?;
-        if current != expected {
-            return Err(ApiError(StatusCode::CONFLICT, "Simkl link changed".into()));
-        }
     }
     let value = if let Some(origin) = &origin {
         if request.approved {

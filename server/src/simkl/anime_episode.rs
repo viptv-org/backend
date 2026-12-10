@@ -14,8 +14,8 @@ pub(super) fn select(
     let mut matches = rows.iter().filter(|row| {
         row["type"] == "episode"
             && row["aired"] != false
-            && viptv_engine::simkl::id(row).is_some()
-            && id.is_none_or(|id| viptv_engine::simkl::id(row) == Some(id))
+            && crate::simkl::json_id(row).is_some()
+            && id.is_none_or(|id| crate::simkl::json_id(row) == Some(id))
             && absolute.is_none_or(|n| row["episode"].as_u64() == Some(u64::from(n)))
             && season.is_none_or(|s| row["tvdb"]["season"].as_u64() == Some(u64::from(s)))
             && episode.is_none_or(|n| row["tvdb"]["episode"].as_u64() == Some(u64::from(n)))
@@ -24,10 +24,10 @@ pub(super) fn select(
     if matches.next().is_some() {
         return None;
     }
-    let selected_id = viptv_engine::simkl::id(selected)?;
+    let selected_id = crate::simkl::json_id(selected)?;
     if rows
         .iter()
-        .filter(|row| viptv_engine::simkl::id(row) == Some(selected_id))
+        .filter(|row| crate::simkl::json_id(row) == Some(selected_id))
         .count()
         != 1
     {
@@ -76,7 +76,7 @@ mod tests {
             (None, None, Some(2), Some(1)),
         ] {
             assert_eq!(
-                viptv_engine::simkl::id(select(&doc, hints.0, hints.1, hints.2, hints.3).unwrap()),
+                crate::simkl::json_id(select(&doc, hints.0, hints.1, hints.2, hints.3).unwrap()),
                 Some(303)
             );
         }

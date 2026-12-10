@@ -34,7 +34,7 @@ pub(crate) async fn authorize(
 ) -> ApiResult {
     let app = app.with_lease(lease.clone());
     require_edit(&app, &lease, profile)?;
-    let config = app.simkl.config.as_ref().ok_or_else(unavailable)?;
+    let (client_id, oauth) = app.simkl.oauth_config().ok_or_else(unavailable)?;
     if app.secret_vault.is_none() {
         return Err(unavailable());
     }
@@ -93,8 +93,8 @@ pub(crate) async fn authorize(
         url::Url::parse("https://simkl.com/oauth2/authorize").map_err(|_| unavailable())?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
-        .append_pair("client_id", &config.client_id)
-        .append_pair("redirect_uri", &config.redirect)
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", &oauth.redirect)
         .append_pair("state", &state)
         .append_pair("scope", "media:read media:write")
         .append_pair("code_challenge", &challenge)
@@ -119,7 +119,7 @@ pub(crate) async fn callback(
     if query.iss.as_deref()!=Some("https://simkl.com") || query.state.is_empty() || query.state.len() > 256 {
         return Err(auth::forbidden());
     }
-    let config = app.simkl.config.as_ref().ok_or_else(unavailable)?;
+    let (client_id, oauth) = app.simkl.oauth_config().ok_or_else(unavailable)?;
     let (lease, profile, revision, sealed_verifier) = {
         let mut db = app
             .db
@@ -168,7 +168,7 @@ pub(crate) async fn callback(
         .map_err(|_| auth::forbidden())?;
     let verifier = std::str::from_utf8(verifier.expose()).map_err(|_| auth::forbidden())?;
     let scoped = app.clone().with_lease(lease.clone());
-    let response = app.simkl.request_checked("/oauth2/token", None, Some(json!({"code":code,"client_id":config.client_id,"client_secret":config.secret.as_str(),"redirect_uri":config.redirect,"grant_type":"authorization_code","code_verifier":verifier})), || {
+    let response = app.simkl.request_checked("/oauth2/token", None, Some(json!({"code":code,"client_id":client_id,"client_secret":oauth.secret.as_str(),"redirect_uri":oauth.redirect,"grant_type":"authorization_code","code_verifier":verifier})), || {
         require_edit(&scoped, &lease, profile)?;
         let db = app.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
         lease.validate(&db)?;

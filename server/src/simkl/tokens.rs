@@ -50,7 +50,6 @@ pub(super) async fn access(
     let capability = credential.capability;
     let revision = credential.revision;
     let configuration_revision = credential.configuration_revision;
-    let parent_scope = credential.parent_scope.clone();
     tokio::spawn(async move {
         let _gate = tokio::time::timeout(Duration::from_secs(15), app.simkl.refresh_gate.lock())
             .await
@@ -60,7 +59,7 @@ pub(super) async fn access(
                     "Simkl refresh is busy".into(),
                 )
             })?;
-        let current = store::credential_access(&app, profile, capability, parent_scope.as_ref())?;
+        let current = store::credential(&app, profile, capability)?;
         if current.configuration_revision != configuration_revision {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -105,8 +104,8 @@ async fn refresh_locked(
     }
     let rotation = Rotation::capture(app, profile, &current)?;
     let refresh = token["refresh_token"].as_str().ok_or_else(unavailable)?;
-    let config = app.simkl.config.as_ref().ok_or_else(unavailable)?;
-    let response=app.simkl.request_checked("/oauth2/token",None,Some(json!({"grant_type":"refresh_token","refresh_token":refresh,"client_id":config.client_id,"client_secret":config.secret.as_str()})),||{store::validate(app,profile,credential)?;rotation.validate_app(app)}).await?;
+    let (client_id, oauth) = app.simkl.oauth_config().ok_or_else(unavailable)?;
+    let response=app.simkl.request_checked("/oauth2/token",None,Some(json!({"grant_type":"refresh_token","refresh_token":refresh,"client_id":client_id,"client_secret":oauth.secret.as_str()})),||{store::validate(app,profile,credential)?;rotation.validate_app(app)}).await?;
     let document = document(&response)?;
     rotation.validate_app(app)?;
     let account = rotation.account;

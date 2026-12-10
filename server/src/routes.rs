@@ -170,7 +170,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .route("/discover", get(engine_v3::discover))
         .route("/search", get(engine_v3::search::get))
         .route("/search/stream", get(engine_v3::search::get_stream))
-        .route("/calendar", get(simkl::calendar::get))
+        .route("/calendar", get(engine_v3::calendar::get))
         .route("/discovery-controls", get(engine_v3::discovery_controls))
         .route("/meta/:kind/:id", get(engine_v3::detail))
         .route(
@@ -186,11 +186,6 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             get(simkl::status).delete(simkl::disconnect),
         )
         .route("/profiles/:id/simkl/authorize", post(simkl::authorize))
-        .route("/profiles/:id/simkl/search", get(simkl::search))
-        .route(
-            "/profiles/:id/simkl/meta/:category/:title",
-            get(simkl::detail),
-        )
         .route("/profiles/:id/simkl/watched", post(simkl::watched))
         .route("/profiles/:id/playback-events", post(simkl::playback))
         .route(

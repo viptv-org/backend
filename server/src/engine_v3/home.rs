@@ -57,8 +57,7 @@ pub(super) async fn load(
             configuration_revision.saturating_add(super::history::revision(&db, profile)?),
         )
     };
-    let (configuration, _) = configuration::read(&app, &lease, profile)?;
-    let simkl = configuration.browsing_plugin == "simkl";
+    let (_configuration, _) = configuration::read(&app, &lease, profile)?;
     let catalogs = app.addons.catalogs()?;
     let mut browse_actions = HashMap::from([
         (
@@ -84,30 +83,6 @@ pub(super) async fn load(
             load: Box::pin(async move { Ok(favorites) }),
         },
     ];
-    if simkl {
-        for (category, title) in [
-            ("movie", "Simkl Trending Movies"),
-            ("tv", "Simkl Trending TV Shows"),
-            ("anime", "Simkl Trending Anime"),
-        ] {
-            let task_app = app.clone();
-            let row_id = format!("simkl:{category}:trending");
-            browse_actions.insert(
-                row_id.clone(),
-                viptv_engine::home_browse::HomeBrowseAction::discover(
-                    if category == "tv" { "series" } else { category },
-                    "simkl-trending",
-                    None,
-                ),
-            );
-            requests.push(RowRequest {
-                id: row_id,
-                title: title.into(),
-                provider_id: "simkl".into(),
-                load: Box::pin(crate::simkl::home_cards(task_app, profile, category)),
-            });
-        }
-    }
     let catalogs = catalogs
         .as_array()
         .into_iter()
@@ -182,11 +157,7 @@ pub(super) async fn load(
     let mut snapshot = assemble(
         scope(&lease, profile, configuration_revision),
         requests,
-        if simkl {
-            app.simkl.home_budget()
-        } else {
-            Duration::from_secs(2)
-        },
+        Duration::from_secs(2),
     )
     .await;
     if let Ok((metadata_app, _)) = configuration::apply(
@@ -349,69 +320,42 @@ async fn enrich(app: &App, profile: i64, snapshot: &mut HomeSnapshot) {
     let mut tasks = futures::stream::iter(candidates.into_iter().map(|card| {
         let app = app.clone();
         async move {
-            let simkl_origin = card
-                .metadata_origin
-                .as_ref()
-                .map(|origin| origin.provider_id == "simkl");
-            let result = if simkl_origin == Some(true)
-                || simkl_origin.is_none()
-                    && (card
-                        .parent_identity
-                        .as_ref()
-                        .unwrap_or(&card.identity)
-                        .id
-                        .starts_with("simkl:")
-                        || crate::simkl::imports::remote_identity(
-                            &app,
+            let identity = card.parent_identity.as_ref().unwrap_or(&card.identity);
+            let metadata = if let Some(origin) = &card.metadata_origin {
+                let selected = super::origins::selectors(&app, None, None, Some(origin));
+                selected
+                    .and_then(|(provider, addon)| {
+                        super::search::metadata_scope(
+                            app.clone(),
+                            &app.request_lease(),
                             profile,
-                            &card.parent_identity.as_ref().unwrap_or(&card.identity).kind,
-                            &card.parent_identity.as_ref().unwrap_or(&card.identity).id,
+                            provider.as_deref().ok_or_else(auth::forbidden)?,
+                            addon,
                         )
-                        .ok()
-                        .flatten()
-                        .is_some())
-            {
-                crate::simkl::home_metadata(&app, profile, card.clone())
-                    .await
-                    .ok()
+                    })
+                    .map(|(app, _, _)| app)
             } else {
-                let identity = card.parent_identity.as_ref().unwrap_or(&card.identity);
-                let metadata = if let Some(origin) = &card.metadata_origin {
-                    let selected = super::origins::selectors(&app, None, None, Some(origin));
-                    selected
-                        .and_then(|(provider, addon)| {
-                            super::search::metadata_scope(
-                                app.clone(),
-                                &app.request_lease(),
-                                profile,
-                                provider.as_deref().ok_or_else(auth::forbidden)?,
-                                addon,
-                            )
-                        })
-                        .map(|(app, _, _)| app)
-                } else {
-                    Ok(app.clone())
-                };
-                let fetched = match metadata {
-                    Ok(host) => host.addons.meta(&identity.kind, &identity.id).await,
-                    Err(_) => Err("Metadata scope unavailable".into()),
-                };
-                match fetched {
-                    Ok(raw) => viptv_engine::stremio::detail(
-                        &raw.to_string(),
-                        &card.provider_id,
-                        &identity.kind,
-                        &identity.id,
-                        0,
-                    )
-                    .ok()
-                    .map(|detail| {
-                        let mut item = detail.item;
-                        item.metadata_origin = card.metadata_origin.clone();
-                        item
-                    }),
-                    Err(_) => None,
-                }
+                Ok(app.clone())
+            };
+            let fetched = match metadata {
+                Ok(host) => host.addons.meta(&identity.kind, &identity.id).await,
+                Err(_) => Err("Metadata scope unavailable".into()),
+            };
+            let result = match fetched {
+                Ok(raw) => viptv_engine::stremio::detail(
+                    &raw.to_string(),
+                    &card.provider_id,
+                    &identity.kind,
+                    &identity.id,
+                    0,
+                )
+                .ok()
+                .map(|detail| {
+                    let mut item = detail.item;
+                    item.metadata_origin = card.metadata_origin.clone();
+                    item
+                }),
+                Err(_) => None,
             };
             (card, result)
         }
@@ -440,31 +384,6 @@ async fn enrich(app: &App, profile: i64, snapshot: &mut HomeSnapshot) {
         );
         apply_metadata(snapshot, &original, &metadata);
         presented.push((original, metadata));
-    }
-    let mut logos = futures::stream::iter(
-        presented
-            .into_iter()
-            .filter(|(_, card)| card.provider_id == "simkl")
-            .map(|(original, mut metadata)| {
-                let app = app.clone();
-                async move {
-                    crate::simkl::enrich_artwork(&app, &mut metadata).await;
-                    (original, metadata)
-                }
-            }),
-    )
-    .buffer_unordered(3);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while let Ok(Some((original, metadata))) = tokio::time::timeout_at(deadline, logos.next()).await
-    {
-        super::source_integrations::cache_card_at(
-            app,
-            &app.request_lease(),
-            snapshot.scope.revision,
-            &addon_revision,
-            metadata.clone(),
-        );
-        apply_metadata(snapshot, &original, &metadata);
     }
 }
 fn apply_metadata(

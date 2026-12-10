@@ -247,7 +247,7 @@ async fn an_episode_outside_the_opened_simkl_cour_scrobbles_path_a() {
 }
 
 #[tokio::test]
-async fn a_show_identity_episode_without_an_anime_mapping_stays_local() {
+async fn a_show_identity_episode_scrobbles_with_its_imdb_id() {
     let (app, task, writes) = stack().await;
     let mut body = cour_episode();
     body["record"]["identity"] = episode_identity("tt0944947:1:1", 1, 1);
@@ -260,7 +260,20 @@ async fn a_show_identity_episode_without_an_anime_mapping_stays_local() {
     );
     let (status, result) = request(&app, "member-token-1", "PUT", "/api/profiles/1/progress", body).await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(app.simkl.tracking.pending_count(), 0);
-    assert!(writes.lock().unwrap().is_empty());
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if !writes.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let write = writes.lock().unwrap()[0].clone();
+    assert_eq!(write["path"], "history");
+    assert_eq!(write["body"]["shows"][0]["ids"]["imdb"], "tt0944947");
+    assert_eq!(write["body"]["shows"][0]["seasons"][0]["number"], 1);
+    assert_eq!(write["body"]["shows"][0]["seasons"][0]["episodes"][0]["number"], 1);
     task.abort();
 }

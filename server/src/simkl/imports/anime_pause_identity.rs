@@ -23,7 +23,7 @@ pub(super) fn select(episode: &Value, document: &Value, cards: Vec<Card>) -> Opt
         .iter()
         .any(|key| !episode["ids"][key].is_null())
     {
-        Some(viptv_engine::simkl::id(episode)?)
+        Some(crate::simkl::json_id(episode)?)
     } else {
         None
     };
@@ -34,7 +34,7 @@ pub(super) fn select(episode: &Value, document: &Value, cards: Vec<Card>) -> Opt
     }
     let row = super::super::super::anime_episode::select(document, id, absolute, season, aired)?;
     super::identity::select(
-        &json!({"ids":{"simkl":viptv_engine::simkl::id(row)?},"tvdb_season":row["tvdb"]["season"],"tvdb_number":row["tvdb"]["episode"]}),
+        &json!({"ids":{"simkl":crate::simkl::json_id(row)?},"tvdb_season":row["tvdb"]["season"],"tvdb_number":row["tvdb"]["episode"]}),
         cards,
         true,
     )

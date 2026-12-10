@@ -83,7 +83,11 @@ pub(crate) async fn channels(
             next_cursor: None,
             complete: true,
             availability: Availability::NeedsConfiguration,
-            reason: Some("Assign a live TV connection".into())
+            reason: Some("Assign a live TV connection".into()),
+            mode: None,
+            lineup_id: None,
+            hidden_group_count: None,
+            adult_filtered: None,
         });
     };
     if connection.plugin_id == "m3u" || connection.id.starts_with("xtream:") {
@@ -116,6 +120,10 @@ pub(crate) async fn channels(
             Ok(LiveGroup {
                 id: r.get(0)?,
                 label: r.get(1)?,
+                hidden: None,
+                is_adult: None,
+                connection_id: None,
+                channel_count: None,
             })
         })
         .map_err(db_error)?
@@ -144,6 +152,10 @@ pub(crate) async fn channels(
                     group_ids: r.get::<_, Option<String>>(3)?.into_iter().collect(),
                     number: r.get(5)?,
                     display_name: None,
+                    source_count: None,
+                    health: None,
+                    quality_label: None,
+                    epg_source: None,
                 })
             },
         )
@@ -159,7 +171,11 @@ pub(crate) async fn channels(
         next_cursor: (next < total).then(|| next.to_string()),
         complete: next >= total,
         availability: Availability::Available,
-        reason: None
+        reason: None,
+        mode: None,
+        lineup_id: None,
+        hidden_group_count: None,
+        adult_filtered: None,
     })
 }
 async fn connection_for(

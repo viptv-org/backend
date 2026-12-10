@@ -24,7 +24,7 @@ pub(crate) fn connections(
     let supported = if revision.is_some() {
         capabilities()
     } else {
-        public_capabilities()
+        vec![]
     };
     Ok(vec![IntegrationConnection {
         id: format!("simkl:{profile}"),
@@ -36,25 +36,6 @@ pub(crate) fn connections(
         revision: revision.unwrap_or(0),
         capabilities: supported,
     }])
-}
-
-pub(crate) fn linked(app: &App, profile: i64) -> Result<bool, ApiError> {
-    let account = app.identity().account_id().ok_or_else(auth::forbidden)?;
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    app.require_profile(&db, profile)?;
-    linked_db(&db, account, profile)
-}
-
-pub(crate) fn linked_db(db: &Connection, account: i64, profile: i64) -> Result<bool, ApiError> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM simkl_links WHERE profile_id=?1 AND account_id=?2 AND credential IS NOT NULL)",
-        params![profile, account],
-        |row| row.get(0),
-    )
-    .map_err(db_error)
 }
 
 pub(crate) fn retain_unlinked_capabilities(
@@ -118,7 +99,6 @@ pub(super) fn save_token(
 }
 
 pub(super) struct Credential {
-    pub parent_scope: Option<crate::kids::parent_scope::ParentScope>,
     pub revision: Option<u64>,
     pub capability: Capability,
     pub configuration_revision: u64,
@@ -130,48 +110,11 @@ pub(super) fn credential(
     profile: i64,
     capability: Capability,
 ) -> Result<Credential, ApiError> {
-    credential_access(app, profile, capability, None)
-}
-pub(super) fn credential_parent(
-    app: &App,
-    parent: &crate::kids::parent_scope::ParentScope,
-    capability: Capability,
-) -> Result<Credential, ApiError> {
-    if !matches!(capability, Capability::Search | Capability::Metadata) {
-        return Err(auth::forbidden());
-    }
-    credential_access(app, parent.profile(), capability, Some(parent))
-}
-pub(super) fn reload_credential(
-    app: &App,
-    profile: i64,
-    credential: &Credential,
-) -> Result<Credential, ApiError> {
-    credential_access(
-        app,
-        profile,
-        credential.capability,
-        credential.parent_scope.as_ref(),
-    )
-}
-pub(super) fn credential_access(
-    app: &App,
-    profile: i64,
-    capability: Capability,
-    parent: Option<&crate::kids::parent_scope::ParentScope>,
-) -> Result<Credential, ApiError> {
     let db = app
         .db
         .lock()
         .map_err(|_| ApiError::from("Database unavailable"))?;
-    if let Some(parent) = parent {
-        if parent.profile() != profile {
-            return Err(auth::forbidden());
-        }
-        parent.validate(&db)?;
-    } else {
-        app.require_profile(&db, profile)?;
-    }
+    app.require_profile(&db, profile)?;
     assigned(&db, profile, capability)?;
     let account = app.identity().account_id().ok_or_else(auth::forbidden)?;
     if !app.simkl.configured() || app.secret_vault.is_none() {
@@ -197,12 +140,19 @@ pub(super) fn credential_access(
         })
         .transpose()?;
     Ok(Credential {
-        parent_scope: parent.cloned(),
         revision,
         configuration_revision: configuration_revision(&db, profile)?,
         capability,
         token,
     })
+}
+
+pub(super) fn reload_credential(
+    app: &App,
+    profile: i64,
+    credential: &Credential,
+) -> Result<Credential, ApiError> {
+    self::credential(app, profile, credential.capability)
 }
 
 pub(super) fn validate(app: &App, profile: i64, credential: &Credential) -> Result<(), ApiError> {
@@ -229,16 +179,9 @@ pub(super) fn require_scope(
     db: &Connection,
     app: &App,
     profile: i64,
-    credential: &Credential,
+    _credential: &Credential,
 ) -> Result<(), ApiError> {
-    if let Some(parent) = &credential.parent_scope {
-        if parent.profile() != profile {
-            return Err(auth::forbidden());
-        }
-        parent.validate(db)
-    } else {
-        app.require_profile(db, profile)
-    }
+    app.require_profile(db, profile)
 }
 
 pub(super) async fn request(

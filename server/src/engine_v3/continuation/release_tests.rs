@@ -667,7 +667,7 @@ async fn an_imported_series_simkl_cannot_map_still_gets_release_facts_on_a_simkl
     let (status, integrations) =
         request(app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{integrations}");
-    assert_eq!(integrations["configuration"]["browsing_plugin"], "simkl");
+    assert_eq!(integrations["configuration"]["browsing_plugin"], "stremio");
     import(app, "tt100", start - 10 * DAY);
     request(app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
     until(|| verdict(app, "tt100").is_some()).await;
@@ -675,24 +675,6 @@ async fn an_imported_series_simkl_cannot_map_still_gets_release_facts_on_a_simkl
     let failures: i64 = app.db.lock().unwrap().query_row("SELECT failures FROM continuation_releases WHERE series_id='tt100'", [], |r| r.get(0)).unwrap();
     assert_eq!(failures, 0);
     assert_eq!(show_entry(&queue(app).await)["card"]["badges"], json!(["+1"]));
-}
-
-#[tokio::test]
-async fn a_series_simkl_maps_backs_off_while_simkl_fails_instead_of_using_the_add_ons() {
-    let start = now();
-    let mut show = show(vec![(1, start - 30 * DAY), (2, start - DAY)]).await;
-    show.app.simkl = Arc::new(crate::simkl::Service::fixture("http://127.0.0.1:9"));
-    let app = &show.app;
-    select_simkl(app).await;
-    import(app, "tt100", start - 10 * DAY);
-    app.db.lock().unwrap().execute("INSERT INTO simkl_import_entries(profile_id,remote_id,remote_kind,local_id,local_kind,card,statistics,link_revision) VALUES(1,'simkl:tv:20','series','tt100','series','{}','{}',0)", []).unwrap();
-    request(app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
-    let row = || -> Option<(Option<String>, i64)> {
-        app.db.lock().unwrap().query_row("SELECT document,failures FROM continuation_releases WHERE series_id='tt100'", [], |r| Ok((r.get(0)?, r.get(1)?))).ok()
-    };
-    until(|| row().is_some_and(|(_, failures)| failures > 0)).await;
-    assert_eq!(row(), Some((None, 1)));
-    assert_eq!(verdict(app, "tt100"), None);
 }
 
 async fn next(app: &App, from: u32) -> Value {
@@ -719,7 +701,7 @@ async fn next_episode_of_an_imported_series_simkl_cannot_map_comes_from_the_add_
     let (status, integrations) =
         request(app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{integrations}");
-    assert_eq!(integrations["configuration"]["browsing_plugin"], "simkl");
+    assert_eq!(integrations["configuration"]["browsing_plugin"], "stremio");
     watch(app, episode(1), Some(series()), true, start - 10 * DAY).await;
     let resolved = next(app, 1).await;
     assert_eq!(resolved["status"], "Next", "{resolved}");
@@ -727,30 +709,6 @@ async fn next_episode_of_an_imported_series_simkl_cannot_map_comes_from_the_add_
     assert_eq!(resolved["item"]["parent_identity"]["id"], "tt100");
     assert_eq!(show.calls.load(Ordering::SeqCst), 1);
     assert_eq!(show_entry(&queue(app).await)["card"]["badges"], json!(["+1"]));
-}
-
-#[tokio::test]
-async fn next_episode_of_a_series_simkl_maps_still_comes_from_simkl() {
-    let start = now();
-    let mut show = show(vec![(1, start - 30 * DAY), (2, start - DAY)]).await;
-    let routes = Router::new()
-        .route("/tv/20", axum::routing::get(|| async { axum::Json(json!({"title":"Fixture Show","ids":{"simkl":20,"imdb":"tt100"}})) }))
-        .route("/tv/episodes/20", axum::routing::get(|| async { axum::Json(json!([
-            {"title":"Chapter 1","season":1,"episode":1,"aired":true,"ids":{"simkl":30}},
-            {"title":"Chapter 2","season":1,"episode":2,"aired":false,"date":"2100-01-01","ids":{"simkl":31}}
-        ])) }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let simkl = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    show.app.simkl = Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
-    let app = &show.app;
-    select_simkl(app).await;
-    app.db.lock().unwrap().execute("INSERT INTO simkl_import_entries(profile_id,remote_id,remote_kind,local_id,local_kind,card,statistics,link_revision) VALUES(1,'simkl:tv:20','series','tt100','series','{}','{}',0)", []).unwrap();
-    watch(app, episode(1), Some(series()), true, start - 10 * DAY).await;
-    let resolved = next(app, 1).await;
-    assert_eq!(resolved["status"], "Upcoming", "{resolved}");
-    assert_eq!(show.calls.load(Ordering::SeqCst), 0);
-    simkl.abort();
 }
 
 #[tokio::test]
@@ -895,35 +853,6 @@ async fn the_up_next_entry_carries_the_documents_origin() {
     assert_eq!(entry["card"]["metadata_origin"]["provider_id"], "stremio", "{entry}");
     assert_eq!(entry["card"]["metadata_origin"]["connection_id"], "addon:1", "{entry}");
     assert_eq!(entry["card"]["provider_id"], "addon:1", "{entry}");
-}
-
-#[tokio::test]
-async fn an_entry_simkl_identifies_carries_the_simkl_origin() {
-    let start = now();
-    let mut show = show(vec![(1, start - 30 * DAY), (2, start - DAY)]).await;
-    show.app.simkl = Arc::new(crate::simkl::Service::fixture("http://127.0.0.1:9"));
-    let app = &show.app;
-    select_simkl(app).await;
-    {
-        let db = app.db.lock().unwrap();
-        db.execute_batch(
-            "INSERT INTO simkl_links(profile_id,account_id,revision,credential) VALUES(1,1,1,'{}');
-             INSERT INTO simkl_import_entries(profile_id,remote_id,remote_kind,local_id,local_kind,card,statistics,link_revision) VALUES(1,'simkl:tv:20','series','tt100','series','{}','{}',1);",
-        ).unwrap();
-        db.execute(
-            "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,'tt100:1:2','series','Fixture Show',NULL,30,100,?1,'{\"season\":1,\"episode\":2,\"series_id\":\"tt100\"}','tt100')",
-            params![(start / 1000) as i64],
-        ).unwrap();
-    }
-    let entries = queue(app).await;
-    let entry = entries
-        .iter()
-        .find(|entry| entry["card"]["identity"]["id"] == "tt100:1:2")
-        .unwrap_or_else(|| panic!("no resumed entry: {entries:?}"));
-    assert_eq!(entry["status"], "Resume", "{entry}");
-    assert_eq!(entry["card"]["metadata_origin"]["provider_id"], "simkl", "{entry}");
-    assert!(entry["card"]["metadata_origin"]["connection_id"].is_null(), "{entry}");
-    assert_eq!(entry["card"]["provider_id"], "simkl", "{entry}");
 }
 
 #[tokio::test]

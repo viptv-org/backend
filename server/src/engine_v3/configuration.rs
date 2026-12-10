@@ -158,6 +158,10 @@ fn read_inner(
         .map_err(db_error)?;
     let avatar = super::profiles::avatar_record(&db, profile)?.ok_or_else(auth::forbidden)?;
     avatar.project_into(&mut configuration);
+    // Legacy profiles selecting Simkl as the browsing plugin now browse stremio.
+    if configuration.browsing_plugin == "simkl" {
+        configuration.browsing_plugin = "stremio".into();
+    }
     Ok((configuration, connections))
 }
 
@@ -210,19 +214,11 @@ pub(crate) async fn update(
     {
         return Err("Integration is not available".into());
     }
-    if update.browsing_plugin == "simkl"
-        && !connections.iter().any(|c| {
-            c.plugin_id == "simkl"
-                && update.assignments.iter().any(|a| {
-                    a.connection_id == c.id
-                        && a.enabled
-                            .contains(&viptv_engine::capabilities::Capability::Discovery)
-                })
-        })
-    {
-        return Err("Enable Simkl discovery for this profile first".into());
-    }
-    configuration.browsing_plugin = update.browsing_plugin;
+    configuration.browsing_plugin = if update.browsing_plugin == "simkl" {
+        "stremio".into()
+    } else {
+        update.browsing_plugin
+    };
     configuration.assignments = update.assignments;
     clamp_assignments(&mut configuration, &connections);
     Registry::builtin()

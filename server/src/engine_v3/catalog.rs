@@ -45,11 +45,8 @@ async fn discover_cards(
         return Err(auth::forbidden());
     };
     let scoped = app.clone().with_lease(lease.clone());
-    let (configuration, connections) = configuration::read(&scoped, &lease, profile)?;
-    let simkl = configuration.browsing_plugin == "simkl";
-    let kinds = if simkl && simkl_searches(&configuration, &connections)? {
-        vec!["movie".to_owned(), "series".to_owned(), "anime".to_owned()]
-    } else {
+    let (configuration, _connections) = configuration::read(&scoped, &lease, profile)?;
+    let kinds = {
         let (selected, _) = configuration::apply(
             scoped.clone(),
             &lease,
@@ -75,7 +72,7 @@ async fn discover_cards(
         kinds
     };
     if kinds.is_empty() {
-        return Err(search_unavailable(simkl, simkl_linked(&connections)));
+        return Err(search_unavailable());
     }
     let tasks = kinds.into_iter().take(16).map(|kind| {
         let mut query = q.clone();
@@ -139,37 +136,10 @@ async fn discover_one(
     let auth::Principal::Account { profile_id, .. } = &lease.principal;
     let profile = profile_id.ok_or_else(auth::forbidden)?;
     let scoped = app.with_lease(lease.clone());
-    let (configuration, connections) = configuration::read(&scoped, &lease, profile)?;
-    let simkl = configuration.browsing_plugin == "simkl";
-    let simkl_kind = matches!(q.kind.as_str(), "movie" | "series" | "anime");
-    let simkl_selected = q.addon_id.is_none()
-        && match q.catalog.as_deref() {
-            Some("simkl-trending" | "trending") => true,
-            Some(_) => false,
-            None => simkl_kind,
-        };
-    let simkl_search = simkl_selected
-        && simkl
-        && q.is_search()
-        && simkl_searches(&configuration, &connections)?;
-    if simkl && simkl_selected && (simkl_search || !q.is_search()) {
-        let result = super::simkl_catalog::discover(scoped.clone(), lease, profile, q).await?;
-        configuration::validate_revision(&scoped, profile, configuration.scope.revision)?;
-        return Ok(result);
-    }
-    let mut q = q;
-    if simkl && simkl_selected {
-        q.catalog = None;
-        q.genre = None;
-        q.extras = None;
-        q.values = None;
-    }
+    let (_configuration, _connections) = configuration::read(&scoped, &lease, profile)?;
     let (scoped, revision) = configuration::apply(scoped, &lease, profile, capability)?;
     if q.is_search() && !searchable(&scoped, &q)? {
-        return Err(search_unavailable(
-            simkl && simkl_selected,
-            simkl_linked(&connections),
-        ));
+        return Err(search_unavailable());
     }
     let addon_revision = scoped.addons.revision()?;
     let restricted = {
@@ -279,28 +249,6 @@ async fn discover_one(
     Ok(axum::Json(result))
 }
 
-fn simkl_searches(
-    configuration: &viptv_engine::profile::ProfileConfiguration,
-    connections: &[viptv_engine::profile::IntegrationConnection],
-) -> Result<bool, ApiError> {
-    Ok(viptv_engine::registry::Registry::builtin()
-        .connections_for(
-            configuration,
-            connections,
-            viptv_engine::capabilities::Capability::Search,
-        )
-        .map_err(|_| ApiError::from("Integration unavailable"))?
-        .iter()
-        .any(|connection| connection.plugin_id == "simkl"))
-}
-
-fn simkl_linked(connections: &[viptv_engine::profile::IntegrationConnection]) -> bool {
-    connections
-        .iter()
-        .find(|connection| connection.plugin_id == "simkl")
-        .is_some_and(|connection| connection.revision > 0)
-}
-
 fn searchable(scoped: &App, q: &crate::handlers_catalog::Discover) -> Result<bool, ApiError> {
     Ok(scoped
         .addons
@@ -319,17 +267,10 @@ fn searchable(scoped: &App, q: &crate::handlers_catalog::Discover) -> Result<boo
         }))
 }
 
-fn search_unavailable(simkl: bool, linked: bool) -> ApiError {
+fn search_unavailable() -> ApiError {
     ApiError(
         StatusCode::UNPROCESSABLE_ENTITY,
-        if simkl && !linked {
-            "Link Simkl for authenticated search"
-        } else if simkl {
-            "Enable search for this profile"
-        } else {
-            "Search is not configured for this profile"
-        }
-        .into(),
+        "Search is not configured for this profile".into(),
     )
 }
 
@@ -435,7 +376,7 @@ async fn resolve(
         page.addon_id,
         requested_origin.as_ref(),
     )?;
-    let (configuration, _) = configuration::read(&app, &lease, profile)?;
+    let (_configuration, _) = configuration::read(&app, &lease, profile)?;
     let addon_revision = app.addons.revision()?;
     if page.provider_id.is_none() && page.addon_id.is_some() {
         return Err("Metadata provider is required".into());
@@ -507,85 +448,13 @@ async fn resolve(
             })
             .transpose()?
     };
-    let simkl = page
-        .provider_id
-        .as_deref()
-        .unwrap_or(&configuration.browsing_plugin)
-        == "simkl";
-    let stremio_fallback = simkl
-        && page.provider_id.is_none()
-        && !id.starts_with("simkl:")
-        && !crate::simkl::linked(&app, profile)?;
     let scoped_policy = if let Some(origin) = &requested_origin {
         kids::scoped::require(&app, origin, &kind, &id, expected.as_ref())?
     } else {
-        kids::consumers::require(
-            &app,
-            &kind,
-            &id,
-            if simkl { "simkl" } else { "stremio" },
-            true,
-        )?;
+        kids::consumers::require(&app, &kind, &id, "stremio", true)?;
         None
     };
     let expected = expected.or(scoped_policy);
-    if simkl && !stremio_fallback {
-        let mut result = timed(
-            "simkl_detail",
-            super::simkl_catalog::detail(
-                app.clone(),
-                lease.clone(),
-                profile,
-                kind,
-                id,
-                page.offset,
-                page.limit,
-            ),
-        )
-        .await?;
-        let mut detail: DetailSnapshot =
-            serde_json::from_value(result.0).map_err(|_| ApiError::from("Metadata unavailable"))?;
-        let show = timed(
-            "anime_show",
-            super::anime_show::detail(
-                &app,
-                &lease,
-                profile,
-                &detail.item,
-                "simkl",
-                page.offset,
-                page.limit.unwrap_or(24),
-            ),
-        )
-        .await;
-        if let Some(show) = show {
-            detail = show;
-        }
-        super::origins::stamp(&app, std::slice::from_mut(&mut detail.item), "simkl")?;
-        super::origins::stamp(&app, &mut detail.episodes, "simkl")?;
-        super::origins::stamp(&app, &mut detail.recommendations, "simkl")?;
-        crate::simkl::key::card(&mut detail.item);
-        for episode in &mut detail.episodes {
-            crate::simkl::key::identity(&mut episode.identity);
-        }
-        for card in &mut detail.recommendations {
-            crate::simkl::key::card(card);
-        }
-        super::origins::check_expected_at(&app, expected.as_ref(), &detail.item)?;
-        result.0 =
-            serde_json::to_value(detail).map_err(|_| ApiError::from("Metadata unavailable"))?;
-        configuration::validate_revision(&app, profile, configuration.scope.revision)?;
-        super::source_integrations::cache_detail(
-            &app,
-            &lease,
-            configuration.scope.revision,
-            &addon_revision,
-            &result.0,
-        );
-        // Private watch state goes in after the shared verified-card cache.
-        super::episode_progress::mark(&app, profile, &mut result.0);
-        return Ok(result);
-    }
     let (app, origin, revision) = if is_canonical {
         let (app, _, revision) =
             super::search::metadata_scope(app, &lease, profile, "stremio", None)?;
@@ -596,8 +465,6 @@ async fn resolve(
         )
     } else if let Some(explicit) = explicit {
         explicit
-    } else if stremio_fallback {
-        super::search::metadata_scope(app, &lease, profile, "stremio", None)?
     } else {
         let (app, revision) = configuration::apply(
             app,
@@ -770,6 +637,27 @@ async fn resolve(
     let mut recommendations = recommendations;
     super::origins::stamp(&app, &mut recommendations, &origin)?;
     let mut recommendations = super::projection::allowed_cards(&app, recommendations)?;
+    if with_recommendations && recommendations.is_empty() {
+        let imdb = item
+            .identity
+            .ids
+            .iter()
+            .find(|id| id.namespace == "imdb" && id.value.starts_with("tt"))
+            .map(|id| id.value.clone())
+            .or_else(|| item.identity.id.starts_with("tt").then(|| item.identity.id.clone()));
+        if let Some(imdb) = imdb {
+            if let Some(kind) = crate::simkl::enrichment::MediaKind::from_stremio(&item.identity.kind)
+            {
+                let enriched = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    app.simkl.recommendations_for_imdb(kind, &imdb, 24),
+                )
+                .await
+                .unwrap_or_default();
+                recommendations = super::projection::allowed_cards(&app, enriched)?;
+            }
+        }
+    }
     if with_recommendations && recommendations.is_empty() {
         if let Some(genre) = item
             .metadata

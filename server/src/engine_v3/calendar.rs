@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 use chrono::{DateTime, NaiveDate};
 use serde::Serialize;
 use viptv_engine::presentation::Card;
@@ -70,7 +70,7 @@ pub(crate) async fn get(
     Extension(lease): Extension<ResourceLease>,
     Query(q): Query<CalendarQuery>,
 ) -> ApiResult {
-    use crate::engine_v3::continuation::calendar as your_shows;
+    use super::continuation::calendar as your_shows;
     let auth::Principal::Account {
         profile_id: Some(profile),
         ..
@@ -79,8 +79,7 @@ pub(crate) async fn get(
         return Err(auth::forbidden());
     };
     let app = app.with_lease(lease.clone());
-    let (configuration, _) = crate::engine_v3::configuration::read(&app, &lease, profile)?;
-    let public = configuration.browsing_plugin == "simkl";
+    let (configuration, _) = super::configuration::read(&app, &lease, profile)?;
     let library_series = {
         let db = app
             .db
@@ -89,10 +88,10 @@ pub(crate) async fn get(
         lease.validate(&db)?;
         !crate::kids::restricted(&db, &lease.principal)? && your_shows::has_series_db(&db, profile)?
     };
-    if !public && !library_series {
+    if !library_series {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Calendar is unavailable for this browsing integration".into(),
+            "Calendar needs series in the library".into(),
         ));
     }
     let kind = match q.kind.as_deref() {
@@ -143,80 +142,26 @@ pub(crate) async fn get(
     }
     let mut library = Vec::new();
     let mut pending = false;
-    let mut library_answered = false;
-    if library_series && categories.iter().any(|(category, _)| *category != "movie") {
-        match your_shows::episodes(&app, &lease, profile, public, start, end).await {
-            Ok(found) => {
-                library_answered = true;
-                pending = found.pending;
-                for episode in &found.episodes {
-                    if let Some(entry) = library_entry(episode, start, end)? {
-                        library.push(entry);
-                    }
-                }
+    if categories.iter().any(|(category, _)| *category != "movie") {
+        let found = your_shows::episodes(&app, &lease, profile, start, end).await?;
+        pending = found.pending;
+        for episode in &found.episodes {
+            if let Some(entry) = library_entry(episode, start, end)? {
+                library.push(entry);
             }
-            Err(error) if public && !fatal(&error) => {}
-            Err(error) => return Err(error),
         }
     }
-    let mut public_answered = false;
-    let schedules: Vec<Option<Result<Vec<Entry>, ApiError>>> = if public {
-        futures::future::join_all(
-            categories
-                .iter()
-                .map(|(category, file)| public_entries(&app, profile, category, file, start, end)),
-        )
-        .await
-        .into_iter()
-        .map(Some)
-        .collect()
-    } else {
-        categories.iter().map(|_| None).collect()
-    };
-    let mut failure = None;
     let mut entries = Vec::new();
-    for ((category, _), schedule) in categories.iter().zip(schedules) {
-        let (matching, own): (Vec<&Entry>, Vec<&Entry>) = if *category == "movie" {
-            (Vec::new(), Vec::new())
+    for (category, _) in categories {
+        let matching: Vec<&Entry> = if *category == "movie" {
+            Vec::new()
         } else {
             library
                 .iter()
-                .partition(|entry| is_anime(&entry.card) == (*category == "anime"))
+                .filter(|entry| is_anime(&entry.card) == (*category == "anime"))
+                .collect()
         };
-        let shown = matching.len();
-        let mut found: Vec<Entry> = matching.into_iter().cloned().collect();
-        match schedule {
-            None => {}
-            Some(Ok(schedule)) => {
-                public_answered = true;
-                for entry in schedule {
-                    let duplicate = found[..shown]
-                        .iter()
-                        .chain(own.iter().copied())
-                        .any(|library| same_episode(library, &entry));
-                    if !duplicate {
-                        found.push(entry);
-                    }
-                }
-            }
-            Some(Err(error)) if fatal(&error) => return Err(error),
-            Some(Err(error)) => {
-                failure.get_or_insert(error);
-            }
-        }
-        entries.extend(found);
-    }
-    if !library_answered && !public_answered {
-        if let Some(error) = failure {
-            return Err(error);
-        }
-    }
-    let mut sources = Vec::new();
-    if library_answered {
-        sources.push("library");
-    }
-    if public_answered {
-        sources.push("public");
+        entries.extend(matching.into_iter().cloned());
     }
     let mut seen = std::collections::HashSet::new();
     entries.retain(|entry| seen.insert(entry.id.clone()));
@@ -227,14 +172,14 @@ pub(crate) async fn get(
     let total = entries.len();
     let mut entries: Vec<_> = entries.into_iter().skip(q.skip).take(limit).collect();
     let next = q.skip + entries.len();
-    crate::engine_v3::configuration::validate_revision(&app, profile, configuration.scope.revision)?;
+    super::configuration::validate_revision(&app, profile, configuration.scope.revision)?;
     {
         let db = app
             .db
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         lease.validate(&db)?;
-        let watched = crate::engine_v3::watched::CalendarWatched::load(&db, profile)?;
+        let watched = super::watched::CalendarWatched::load(&db, profile)?;
         for entry in &mut entries {
             entry.watched = watched.is_watched(
                 &entry.card,
@@ -245,6 +190,7 @@ pub(crate) async fn get(
             );
         }
     }
+    let sources = vec!["library"];
     let mut page = json!({"entries":entries,"next_cursor":(next<total).then(||next.to_string()),"complete":next>=total,"sources":sources});
     if pending {
         page["refresh_after_millis"] = json!(your_shows::PARTIAL_TTL.as_millis() as u64);
@@ -268,16 +214,9 @@ fn distinct_releases(entries: Vec<Entry>) -> Vec<Entry> {
         .collect()
 }
 
-fn fatal(error: &ApiError) -> bool {
-    matches!(
-        error.0,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::CONFLICT
-    )
-}
-
 fn stable_id(value: impl Serialize) -> Result<String, ApiError> {
     let stable = serde_json::to_vec(&value).map_err(|_| ApiError::from("Calendar unavailable"))?;
-    Ok(sha2::Sha256::digest(stable)
+    Ok(Sha256::digest(stable)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
@@ -313,7 +252,7 @@ fn library_media_type(card: &Card) -> String {
 }
 
 fn library_entry(
-    found: &crate::engine_v3::continuation::calendar::Episode,
+    found: &super::continuation::calendar::Episode,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Option<Entry>, ApiError> {
@@ -366,132 +305,6 @@ fn library_entry(
     }))
 }
 
-fn same_episode(library: &Entry, public: &Entry) -> bool {
-    library.keys.iter().any(|key| public.keys.contains(key))
-        && match (
-            library.season.zip(library.episode),
-            public.season.zip(public.episode),
-        ) {
-            (Some(a), Some(b)) => a == b,
-            _ => library.date.get(..10) == public.date.get(..10),
-        }
-}
-
-async fn public_entries(
-    app: &App,
-    profile: i64,
-    category: &str,
-    file: &str,
-    start: NaiveDate,
-    end: NaiveDate,
-) -> Result<Vec<Entry>, ApiError> {
-    let app = app.clone();
-    let access = store::credential(&app, profile, Capability::Discovery)?;
-    let doc = app
-        .simkl
-        .public_document(
-            &format!("/calendar/v2/{file}.json"),
-            Duration::from_secs(5 * 3600),
-            || store::validate(&app, profile, &access),
-        )
-        .await?;
-    store::validate(&app, profile, &access)?;
-    let events = doc["calendar"]
-        .as_array()
-        .filter(|v| v.len() <= 10_000)
-        .ok_or("Simkl calendar was invalid")?;
-    let metadata = doc["metadata"]
-        .as_object()
-        .filter(|v| v.len() <= 10_000)
-        .ok_or("Simkl calendar was invalid")?;
-    let media_type = match category {
-        "tv" => "series",
-        other => other,
-    };
-    let mut entries = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut permitted = std::collections::HashMap::new();
-    for event in events {
-        let Some(id) = event["simkl_id"].as_u64().filter(|id| *id > 0) else {
-            continue;
-        };
-        let Some(raw_date) = event["date"].as_str().filter(|s| s.len() <= 64) else {
-            continue;
-        };
-        let Ok(timestamp) = DateTime::parse_from_rfc3339(raw_date) else {
-            continue;
-        };
-        let day = timestamp.with_timezone(&chrono::Utc).date_naive();
-        if day < start || day > end {
-            continue;
-        }
-        let Some(value) = metadata.get(&id.to_string()) else {
-            continue;
-        };
-        if viptv_engine::simkl::id(value) != Some(id) {
-            return Err("Simkl calendar identity mismatch".into());
-        }
-        let Ok(mut card) = viptv_engine::simkl::card(value, category) else {
-            continue;
-        };
-        card.metadata_origin = Some(viptv_engine::origin::MetadataOrigin {
-            provider_id: "simkl".into(),
-            connection_id: None,
-            incarnation: None,
-        });
-        let allowed = match permitted.get(&id) {
-            Some(allowed) => *allowed,
-            None => {
-                let allowed = !metadata::allowed(&app, vec![card.clone()])?.is_empty();
-                permitted.insert(id, allowed);
-                allowed
-            }
-        };
-        if !allowed {
-            continue;
-        }
-        let season = event["episode"]["season"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok());
-        let episode = event["episode"]["episode"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n > 0);
-        let episode_title = event["episode"]["title"]
-            .as_str()
-            .filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
-            .map(str::to_owned);
-        let date = timestamp
-            .with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let stable = stable_id((category, id, &date, season, episode))?;
-        if !seen.insert(stable.clone()) {
-            continue;
-        }
-        let keys = crate::engine_v3::continuation::calendar::identity_keys([&card]);
-        entries.push(Entry {
-            id: stable,
-            item_id: card.identity.id.clone(),
-            media_type: media_type.to_owned(),
-            title: card.title.clone(),
-            poster: card.poster.clone(),
-            video_id: None,
-            released: date.clone(),
-            watched: false,
-            card,
-            date,
-            episode_title,
-            season,
-            episode,
-            source: "public",
-            episode_card: None,
-            keys,
-        });
-    }
-    store::validate(&app, profile, &access)?;
-    Ok(entries)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,8 +316,8 @@ mod tests {
         season: Option<u32>,
         episode: Option<u32>,
     ) -> Entry {
-        let card = viptv_engine::simkl::card(
-            &serde_json::json!({"title":"Shared title","ids":{"simkl_id":20}}),
+        let card = crate::simkl::projection::card(
+            &json!({"title":"Shared title","ids":{"simkl_id":20}}),
             "tv",
         )
         .unwrap();
@@ -531,10 +344,10 @@ mod tests {
     #[test]
     fn a_release_listed_under_more_than_one_type_appears_once() {
         let releases = distinct_releases(vec![
-            entry("series", "public", "2026-10-13T04:00:00Z", Some(2), Some(3)),
+            entry("series", "library", "2026-10-13T04:00:00Z", Some(2), Some(3)),
             entry("anime", "library", "2026-10-13T04:00:00Z", Some(2), Some(3)),
-            entry("other", "public", "2026-10-13T04:00:00Z", Some(2), Some(4)),
-            entry("day", "public", "2026-10-14T04:00:00Z", Some(2), Some(3)),
+            entry("other", "library", "2026-10-13T04:00:00Z", Some(2), Some(4)),
+            entry("day", "library", "2026-10-14T04:00:00Z", Some(2), Some(3)),
         ]);
         assert_eq!(
             releases
@@ -543,6 +356,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["series", "other", "day"]
         );
-        assert_eq!(releases[0].source, "public");
+        assert_eq!(releases[0].source, "library");
     }
 }

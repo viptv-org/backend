@@ -113,15 +113,7 @@ pub(crate) async fn discover(
     if metadata_proof.is_none() {
         kids::consumers::require(&app, &kind, &id, &metadata_provider, true)?;
     }
-    let mapped = if origin
-        .as_ref()
-        .is_some_and(|(provider, _, _)| provider == "stremio")
-    {
-        None
-    } else {
-        crate::simkl::resolve_id(&app, &kind, &id).await?
-    };
-    let lookup_id = mapped.as_ref().map(|m| m.target.id.as_str()).unwrap_or(&id);
+    let lookup_id = id.as_str();
     let addon_revision = app.addons.revision()?;
     let subtitle_addons = if let Some(proof) = &metadata_proof {
         if !viptv_engine::origin::shared_identity(&proof.card.identity) {
