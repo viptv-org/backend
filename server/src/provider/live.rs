@@ -165,8 +165,10 @@ struct GuideRow {
     epg: Option<String>,
 }
 
+pub(crate) const EVENT_ZONE: chrono_tz::Tz = chrono_tz::America::New_York;
+
 pub(crate) fn event_guide(channel_id: &str, name: &str, now: i64) -> Option<Value> {
-    let clock = live_events::EventClock::new(chrono_tz::UTC, chrono::DateTime::from_timestamp(now, 0)?);
+    let clock = live_events::EventClock::new(EVENT_ZONE, chrono::DateTime::from_timestamp(now, 0)?);
     match live_events::guide(&live_model::Channel::named(channel_id, name), &clock)? {
         live_events::EventGuide::Programme(p) => Some(json!({"programs":[{
             "id":format!("{channel_id}:event:{}",p.start.timestamp()),"title":p.title,"description":null,

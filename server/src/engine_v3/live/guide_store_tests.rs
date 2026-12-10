@@ -73,7 +73,7 @@ async fn native_xtream_uses_stored_schedule_public_matches_and_event_names() {
     let app = fixture();
     let connection = connect(&app, "xtream", json!({"server_url":"https://provider.example","username":"fixture-user","password":"fixture-password"})).await;
     let now = util::now();
-    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap();
+    let event = chrono::DateTime::from_timestamp(now + 3600, 0).unwrap().with_timezone(&crate::provider::EVENT_ZONE);
     let streams = json!([
         {"stream_id": 1, "name": "US| News", "epg_channel_id": "News.us"},
         {"stream_id": 2, "name": "US| FOX 5 Atlanta", "epg_channel_id": "WAGA.us"},
