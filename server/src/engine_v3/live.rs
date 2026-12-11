@@ -9,6 +9,10 @@ mod configuration;
 pub(crate) mod epg_janitor;
 pub(crate) mod favorites;
 mod fetch_gates;
+mod guide_fetches;
+#[cfg(test)]
+#[path = "live/guide_fetches_tests.rs"]
+mod guide_fetches_tests;
 pub(crate) mod health;
 pub(crate) mod lineup;
 pub(crate) mod lineup_presets;
@@ -21,6 +25,8 @@ mod xtream;
 mod xtream_configuration;
 pub(crate) use configuration::{available_m3u, configure, connections, remove};
 pub(crate) use fetch_gates::FetchGates;
+pub(crate) use guide_fetches::GuideFetches;
+use guide_fetches::{GuideKey, GUIDE_BUDGET};
 pub(crate) use lineup::LiveChannelEnrichment;
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     configuration::init(db)?;
@@ -521,28 +527,40 @@ pub(crate) async fn guides(
         .filter(|id| !id.starts_with("lineup:") && !id.starts_with("combined:"))
         .cloned()
         .collect();
-    use futures::StreamExt;
-    let raw_guides: Vec<(String, Option<LiveGuide>)> = futures::stream::iter(raw_ids)
-        .map(|channel| {
+    let sources = guide_sources(&app, &raw_ids)?;
+    let deadline = tokio::time::Instant::now() + GUIDE_BUDGET;
+    let account = lease.principal.account_id().unwrap_or(-1);
+    let raw_guides: Vec<(String, Option<LiveGuide>)> =
+        futures::future::join_all(raw_ids.into_iter().map(|channel| {
+            let key = GuideKey {
+                account,
+                profile,
+                revision: config.scope.revision,
+                channel: channel.clone(),
+                from,
+                to,
+            };
+            let source = sources.get(&channel).cloned().unwrap_or_default();
             let (app, lease) = (app.clone(), lease.clone());
+            let fetch = app.live_guide_fetches.clone().start(key, &source, {
+                let channel = channel.clone();
+                async move {
+                    match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
+                        Ok(axum::Json(value)) => serde_json::from_value(value)
+                            .ok()
+                            .map(|guide| windowed(guide, from, to)),
+                        Err(error) if error.0 == StatusCode::FORBIDDEN => None,
+                        Err(_) => Some(unavailable_guide(&channel)),
+                    }
+                }
+            });
             async move {
-                let res = match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
-                    Ok(axum::Json(value)) => serde_json::from_value(value)
-                        .ok()
-                        .map(|guide| windowed(guide, from, to)),
-                    Err(error) if error.0 == StatusCode::FORBIDDEN => None,
-                    Err(_) => Some(LiveGuide {
-                        channel_id: channel.clone(),
-                        programs: vec![],
-                        availability: Availability::TemporarilyUnavailable,
-                        reason: Some("Guide temporarily unavailable".into()),
-                    }),
-                };
-                (channel, res)
+                let guide = tokio::time::timeout_at(deadline, fetch)
+                    .await
+                    .unwrap_or_else(|_| Some(unavailable_guide(&channel)));
+                (channel, guide)
             }
-        })
-        .buffered(4)
-        .collect()
+        }))
         .await;
     let mut raw_map: std::collections::HashMap<String, LiveGuide> = raw_guides
         .into_iter()
@@ -560,6 +578,36 @@ pub(crate) async fn guides(
         })
         .collect();
     Ok(axum::Json(json!({"guides": ordered})))
+}
+fn unavailable_guide(channel: &str) -> LiveGuide {
+    LiveGuide {
+        channel_id: channel.to_owned(),
+        programs: vec![],
+        availability: Availability::TemporarilyUnavailable,
+        reason: Some("Guide temporarily unavailable".into()),
+    }
+}
+fn guide_sources(app: &App, channels: &[String]) -> Result<HashMap<String, String>, ApiError> {
+    let db = app
+        .db
+        .lock()
+        .map_err(|_| ApiError::from("Database unavailable"))?;
+    let mut query = db
+        .prepare_cached("SELECT provider_id FROM provider_live WHERE id=?1")
+        .map_err(db_error)?;
+    let mut sources = HashMap::with_capacity(channels.len());
+    for channel in channels {
+        let provider: Option<i64> = query
+            .query_row([channel], |r| r.get(0))
+            .optional()
+            .map_err(db_error)?;
+        let source = match provider {
+            Some(id) => format!("iptv:{id}"),
+            None => channel.rsplit_once(':').map_or("", |(source, _)| source).to_owned(),
+        };
+        sources.insert(channel.clone(), source);
+    }
+    Ok(sources)
 }
 fn windowed(mut guide: LiveGuide, from: i64, to: i64) -> LiveGuide {
     let (from, to) = (from.max(0) as u64 * 1000, to.max(0) as u64 * 1000);

@@ -224,6 +224,7 @@ pub struct App {
     pub(crate) jobs: Arc<Mutex<HashMap<String, Arc<Job>>>>,
     pub(crate) pin_cpu_gate: Arc<tokio::sync::Semaphore>,
     pub(crate) live_fetch_gates: Arc<engine_v3::live::FetchGates>,
+    pub(crate) live_guide_fetches: Arc<engine_v3::live::GuideFetches>,
     pub(crate) live_cache: Arc<tokio::sync::Mutex<HashMap<String, engine_v3::live::Cache>>>,
     pub(crate) live_health_jobs: Arc<engine_v3::live::health::Jobs>,
     pub(crate) verified_cards: Arc<
@@ -500,6 +501,7 @@ impl App {
             resume_lookup_limits: Arc::new(engine_v3::resume::limiter()),
             live_cache: Default::default(),
             live_fetch_gates: Default::default(),
+            live_guide_fetches: Default::default(),
             live_health_jobs: Default::default(),
             streams: Default::default(),
             principal: None,
