@@ -237,6 +237,23 @@ async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams(
         "movie",
     );
     assert!(err.is_none(), "{err:?}");
+    let mut app = app;
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_containers(
+            [
+                "https://source.fixture.invalid/avc-eac3.mp4",
+                "https://source.fixture.invalid/dv-p5.mp4",
+            ]
+            .into_iter()
+            .map(|url| {
+                (
+                    url.to_owned(),
+                    crate::gateway::direct_probe::SniffedContainer::Mp4,
+                )
+            })
+            .collect(),
+        ),
+    );
     let id_of = |idx: usize| streams[idx]["id"].as_str().unwrap().to_owned();
 
     // Tizen with MKV container + h264/hevc + aac/ac3/eac3 (NO dts/truehd, NO dolby_vision):
@@ -329,4 +346,226 @@ async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams(
     let ready = settled(&app, gw_dts["id"].as_str().unwrap()).await;
     assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
     assert_eq!(peer.outputs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
+    let (mut app, _peer) = setup().await;
+    let _ = source(&app);
+    let scoped = app.clone().with_lease(lease());
+    let (streams, err) = scoped.register(
+        "addon:1",
+        vec![
+            json!({
+                "url": "https://source.fixture.invalid/primary-truehd.mp4",
+                "name": "Primary TrueHD",
+                "audio_codecs": ["truehd", "ac3"],
+                "title": "Movie.2024.1080p.WEB-DL.H.264-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/primary-ac3.mp4",
+                "name": "Primary AC3",
+                "audio_codecs": ["ac3", "truehd"],
+                "title": "Movie.2024.1080p.WEB-DL.H.264-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/uhd.mp4",
+                "name": "UHD",
+                "quality_height": 2160,
+                "title": "Movie.2024.2160p.WEB-DL.H.264-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/hevc10.mp4",
+                "name": "HEVC 10-bit",
+                "quality_height": 1080,
+                "video_codec": "hevc",
+                "video_ten_bit": true,
+                "title": "Movie.2024.1080p.WEB-DL.HEVC-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/hdr10.mp4",
+                "name": "HDR10",
+                "quality_height": 1080,
+                "video_codec": "hevc",
+                "video_ten_bit": true,
+                "dynamic_range": ["hdr10"],
+                "title": "Movie.2024.1080p.WEB-DL.HEVC.HDR10-GRP.mp4"
+            }),
+            json!({
+                "url": "https://source.fixture.invalid/hlg.mp4",
+                "name": "HLG",
+                "quality_height": 1080,
+                "video_codec": "hevc",
+                "video_ten_bit": true,
+                "dynamic_range": ["hlg"],
+                "title": "Show.S01E01.1080p.WEB-DL.HEVC.HLG-GRP.mp4"
+            }),
+        ],
+        "movie",
+    );
+    assert!(err.is_none(), "{err:?}");
+    let id_of = |idx: usize| streams[idx]["id"].as_str().unwrap().to_owned();
+    let probe_urls = [
+        "https://source.fixture.invalid/primary-truehd.mp4",
+        "https://source.fixture.invalid/primary-ac3.mp4",
+        "https://source.fixture.invalid/uhd.mp4",
+        "https://source.fixture.invalid/hevc10.mp4",
+        "https://source.fixture.invalid/hdr10.mp4",
+        "https://source.fixture.invalid/hlg.mp4",
+    ]
+    .into_iter()
+    .map(|url| {
+        (
+            url.to_owned(),
+            crate::gateway::direct_probe::SniffedContainer::Mp4,
+        )
+    })
+    .collect();
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_containers(probe_urls),
+    );
+
+    let client = |video: Value, hdr_mode: Option<&str>| {
+        let mut client = json!({
+            "platform": "tizen",
+            "can_play_direct": true,
+            "max_width": 3840,
+            "max_height": 2160,
+            "video_codecs": ["h264", "hevc"],
+            "audio_codecs": ["aac", "ac3", "eac3"],
+            "containers": ["hls_fmp4", "mp4"],
+            "video": video
+        });
+        if let Some(mode) = hdr_mode {
+            client["hdr_mode"] = json!(mode);
+        }
+        client
+    };
+    let hd_video = || {
+        json!([
+            {"codec": "h264", "max_height": 1080},
+            {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": ["hdr10", "hlg"]}
+        ])
+    };
+
+    // Track 0 TrueHD + commentary AC-3 must NOT direct play on an AC-3-only TV.
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "primary_truehd", "stream_id": id_of(0), "client": client(hd_video(), None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error_code"], "gateway_required", "{rejected}");
+
+    // The same track list is fine when AC-3 is the primary track.
+    let (status, accepted) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "primary_ac3", "stream_id": id_of(1), "client": client(hd_video(), None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let ready = settled(&app, accepted["id"].as_str().unwrap()).await;
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+
+    // 2160p source on a 1080p client must not direct play.
+    let mut limited = client(hd_video(), None);
+    limited["max_height"] = json!(1080);
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "too_tall", "stream_id": id_of(2), "client": limited, "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error_code"], "gateway_required", "{rejected}");
+
+    // 10-bit HEVC needs a 10-bit-capable client fact.
+    let eight_bit = json!([
+        {"codec": "h264", "max_height": 1080},
+        {"codec": "hevc", "max_height": 2160, "ten_bit": false}
+    ]);
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "ten_bit_reject", "stream_id": id_of(3), "client": client(eight_bit, None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    let (status, accepted) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "ten_bit_ok", "stream_id": id_of(3), "client": client(hd_video(), None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+
+    // HDR10 source requires the matching client HDR format.
+    let sdr_video = json!([
+        {"codec": "h264", "max_height": 1080},
+        {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": []}
+    ]);
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "hdr10_reject", "stream_id": id_of(4), "client": client(sdr_video, None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    let (status, accepted) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "hdr10_ok", "stream_id": id_of(4), "client": client(hd_video(), None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    // hdr_mode: off overrides an otherwise capable display.
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "hdr_off", "stream_id": id_of(4), "client": client(hd_video(), Some("off")), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+
+    // HLG needs an explicit HLG client fact (hdr10 alone is not enough).
+    let hdr10_only = json!([
+        {"codec": "h264", "max_height": 1080},
+        {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": ["hdr10"]}
+    ]);
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "hlg_reject", "stream_id": id_of(5), "client": client(hdr10_only, None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    let (status, accepted) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({"request_id": "hlg_ok", "stream_id": id_of(5), "client": client(hd_video(), None), "position": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
 }

@@ -50,6 +50,8 @@ async fn external_caption_attach_requires_exact_media_scope_and_an_advertised_ga
     assert_eq!(ready["delivery"]["provider_subtitles_version"], 1);
     assert_eq!(ready["delivery"]["subtitles_supported"], false);
     assert_eq!(ready["actions"]["tracks"], true);
+    // Roku implements native captionStyle, so subtitle styling is advertised.
+    assert_eq!(ready["actions"]["subtitle_style"], true);
     let endpoint = format!("/api/playback/{id}/subtitles");
     let wrong = subtitles(&app, "tt2").await;
     assert_eq!(

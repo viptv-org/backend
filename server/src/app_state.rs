@@ -349,14 +349,23 @@ pub(crate) struct StreamMediaFacts {
     pub(crate) dv_only: bool,
     pub(crate) audio_codecs: Vec<String>,
     pub(crate) container: Option<String>,
+    pub(crate) height: Option<u32>,
+    pub(crate) hdr_formats: Vec<String>,
 }
 impl StreamMediaFacts {
     pub(crate) fn from_card(card: &Value) -> Self {
         let video_codec = card["video_codec"].as_str().map(str::to_owned);
         let video_ten_bit = card["video_ten_bit"].as_bool().unwrap_or(false);
-        let has_dv = card["dynamic_range"]
-            .as_array()
-            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("dv")));
+        let dynamic_range = card["dynamic_range"].as_array().map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+        let has_dv = dynamic_range
+            .as_ref()
+            .is_some_and(|values| values.iter().any(|value| value == "dv"));
         let dv_only = has_dv && !matches!(card["dv_base_layer"].as_str(), Some("hdr10" | "sdr"));
         let audio_codecs = card["audio_codecs"]
             .as_array()
@@ -372,14 +381,69 @@ impl StreamMediaFacts {
             .or_else(|| card["source_container"].as_str())
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty());
+        let height = card_height(card);
+        let hdr_formats = dynamic_range
+            .map(|values| normalize_hdr_formats(&values))
+            .unwrap_or_default();
         Self {
             video_codec,
             video_ten_bit,
             dv_only,
             audio_codecs,
             container,
+            height,
+            hdr_formats,
         }
     }
+}
+
+/// Height from explicit metadata, the ranked `quality_height`, or a `2160p` /
+/// `1080p` style token in the release name. Unknown stays `None`.
+fn card_height(card: &Value) -> Option<u32> {
+    for field in ["height", "quality_height", "resolution"] {
+        if let Some(height) = card[field].as_u64().and_then(|value| u32::try_from(value).ok()) {
+            return (height > 0).then_some(height);
+        }
+        if let Some(height) = card[field].as_str().and_then(parse_height) {
+            return Some(height);
+        }
+    }
+    ["name", "title", "description", "detail"]
+        .into_iter()
+        .filter_map(|field| card[field].as_str())
+        .find_map(parse_height)
+}
+
+fn parse_height(value: &str) -> Option<u32> {
+    let lower = value.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(digits) = token.strip_suffix('p') {
+            if let Ok(height) = digits.parse::<u32>() {
+                if (144..=4320).contains(&height) {
+                    return Some(height);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Collapse the release-fact vocabulary into the formats Direct Play gates on:
+/// `hdr10` (including `hdr10_plus` / `hdr`), `hlg`, and `dv`.
+fn normalize_hdr_formats(values: &[String]) -> Vec<String> {
+    let mut formats = Vec::new();
+    for value in values {
+        let format = match value.trim().to_ascii_lowercase().as_str() {
+            "dv" | "dolby_vision" => "dv",
+            "hlg" => "hlg",
+            "hdr10" | "hdr10_plus" | "hdr" => "hdr10",
+            _ => continue,
+        };
+        if !formats.iter().any(|known| known == format) {
+            formats.push(format.to_owned());
+        }
+    }
+    formats
 }
 pub(crate) struct StreamEntry {
     pub(crate) metadata_proof: Option<engine_v3::origins::MetadataProof>,
@@ -681,5 +745,50 @@ impl Job {
                 Err(next) => current = next,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_media_facts_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn media_facts_capture_height_and_normalized_hdr_formats() {
+        let facts = StreamMediaFacts::from_card(&json!({
+            "quality_height": 2160,
+            "dynamic_range": ["dv", "hdr10_plus", "hdr", "hlg"],
+            "video_codec": "hevc",
+            "video_ten_bit": true,
+            "dv_base_layer": "hdr10"
+        }));
+        assert_eq!(facts.height, Some(2160));
+        // `dv` is kept because the base layer is HDR10; `hdr10_plus`/`hdr`
+        // collapse into `hdr10`; duplicates are dropped.
+        assert_eq!(facts.hdr_formats, vec!["dv", "hdr10", "hlg"]);
+        assert!(facts.video_ten_bit);
+        assert!(!facts.dv_only, "HDR10 base layer keeps DV non-exclusive");
+    }
+
+    #[test]
+    fn media_facts_parse_height_from_release_text_and_resolution_strings() {
+        for (card, expected) in [
+            (json!({"title": "Movie.2024.2160p.WEB-DL.HEVC.AAC-GRP.mp4"}), Some(2160)),
+            (json!({"name": "Show 1080p"}), Some(1080)),
+            (json!({"resolution": "720p"}), Some(720)),
+            (json!({"height": 1440}), Some(1440)),
+            (json!({"title": "Unknown release"}), None),
+        ] {
+            assert_eq!(StreamMediaFacts::from_card(&card).height, expected, "{card}");
+        }
+    }
+
+    #[test]
+    fn media_facts_defaults_stay_backwards_compatible() {
+        let facts = StreamMediaFacts::from_card(&json!({"url": "https://media.example/movie.mp4"}));
+        assert_eq!(facts.height, None);
+        assert!(facts.hdr_formats.is_empty());
+        assert!(facts.audio_codecs.is_empty());
+        assert_eq!(facts.container, None);
     }
 }
