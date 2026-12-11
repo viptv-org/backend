@@ -458,7 +458,7 @@ async fn setup() -> (App, Peer) {
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
-        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)

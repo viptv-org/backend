@@ -42,6 +42,8 @@ struct ReceiverPayload<'a> {
     ten_bit: bool,
     hdr: bool,
     video: Vec<ReceiverVideoPayload<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    demuxed_audio: bool,
 }
 
 #[derive(Serialize)]
@@ -174,7 +176,7 @@ pub(super) fn supports_dolby_vision(client: &Facts) -> bool {
     })
 }
 
-pub(super) fn receiver(client: &Facts) -> Option<Value> {
+pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
     if client.video.is_empty() || !client.containers.iter().any(|c| c == "hls_fmp4") {
         return None;
     }
@@ -196,7 +198,13 @@ pub(super) fn receiver(client: &Facts) -> Option<Value> {
             hdr_formats: &fact.hdr,
         })
         .collect();
-    serde_json::to_value(ReceiverPayload { ten_bit, hdr, video }).ok()
+    serde_json::to_value(ReceiverPayload {
+        ten_bit,
+        hdr,
+        video,
+        demuxed_audio,
+    })
+    .ok()
 }
 
 pub(super) fn core_facts(fields: &mut serde_json::Map<String, Value>) {

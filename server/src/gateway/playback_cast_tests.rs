@@ -296,7 +296,40 @@ async fn unified_capabilities_forward_full_receiver_for_all_non_cast_platforms()
         assert_eq!(output["audio_codecs"], json!(["aac", "ac3", "eac3"]), "{platform}");
         assert_eq!(output["max_width"], 3840, "{platform}");
         assert_eq!(output["max_height"], 2160, "{platform}");
-        assert_eq!(output["receiver"], expected_receiver, "{platform}");
+        let mut expected = expected_receiver.clone();
+        if platform == "roku" {
+            expected["demuxed_audio"] = json!(true);
+        }
+        assert_eq!(output["receiver"], expected, "{platform}");
+    }
+
+    // Legacy gateways that do not advertise demuxed_receiver_audio must not receive demuxed_audio.
+    {
+        let (legacy_app, legacy_peer) = setup().await;
+        gateway(&legacy_app, "first", 1);
+        legacy_peer.mode.store(11, Ordering::SeqCst);
+        let legacy_source = super::source(&legacy_app);
+        let start = admit(
+            &legacy_app,
+            json!({
+                "request_id": "roku-legacy-gateway",
+                "stream_id": legacy_source,
+                "force_gateway": true,
+                "client": {
+                    "platform": "roku",
+                    "can_play_direct": false,
+                    "containers": ["hls_fmp4", "hls_ts"],
+                    "video": video,
+                    "audio_codecs": ["aac", "ac3", "eac3"]
+                },
+                "position": 0
+            }),
+        )
+        .await;
+        let ready = settled(&legacy_app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        let output = legacy_peer.outputs.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(output["receiver"], expected_receiver);
     }
 
     // Without hls_fmp4 in containers, output.receiver is omitted even when video facts are present.
@@ -662,6 +695,9 @@ async fn roku_direct_plays_clean_https_and_falls_back_to_gateway_with_receiver_o
         json!({"url":"magnet:?xt=urn:btih:1111111111111111111111111111111111111111","name":"Raw Torrent"}),
     );
 
+    let mut expected_roku_receiver = expected_receiver.clone();
+    expected_roku_receiver["demuxed_audio"] = json!(true);
+
     for (req_id, stream_id, force_gateway) in [
         ("roku-http-fallback", http_source.as_str(), false),
         ("roku-headers-fallback", headers_source.as_str(), false),
@@ -691,6 +727,77 @@ async fn roku_direct_plays_clean_https_and_falls_back_to_gateway_with_receiver_o
         assert_eq!(outputs.len(), before + 1, "{req_id}");
         let output = outputs.last().unwrap();
         assert_eq!(output["protocol"], "hls", "{req_id}");
-        assert_eq!(output["receiver"], expected_receiver, "{req_id}");
+        assert_eq!(output["receiver"], expected_roku_receiver, "{req_id}");
     }
+}
+
+#[tokio::test]
+async fn roku_mkv_direct_play_exposes_sniffed_container_and_rejects_avi() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let mkv_source = register_fixture_source(
+        &app,
+        json!({"url":"https://source.fixture.invalid/stream/opaque-id","name":"Home Alone 4K HEVC EAC3"}),
+    );
+    let mut app = app;
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_containers(
+            std::collections::HashMap::from([
+                (
+                    "https://source.fixture.invalid/stream/opaque-id".to_owned(),
+                    crate::gateway::direct_probe::SniffedContainer::Matroska,
+                ),
+                (
+                    "https://source.fixture.invalid/stream/legacy.avi".to_owned(),
+                    crate::gateway::direct_probe::SniffedContainer::Avi,
+                ),
+            ]),
+        ),
+    );
+    let roku_mkv_client = json!({
+        "platform": "roku",
+        "can_play_direct": true,
+        "containers": ["hls_fmp4", "hls_ts", "mp4", "mkv"],
+        "video": [
+            {"codec":"h264","max_width":1920,"max_height":1080,"max_level":41},
+            {"codec":"hevc","max_width":3840,"max_height":2160,"max_level":153,"ten_bit":true,"hdr":["hdr10","hlg"]}
+        ],
+        "audio_codecs": ["aac", "ac3", "eac3"]
+    });
+
+    let start = admit(
+        &app,
+        json!({
+            "request_id": "roku-direct-mkv",
+            "stream_id": mkv_source,
+            "client": roku_mkv_client,
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["container"], "mkv", "{ready}");
+    assert!(peer.outputs.lock().unwrap().is_empty());
+
+    // Sniffed AVI still falls back to gateway on Roku even when "mkv" is declared.
+    let avi_source = register_fixture_source(
+        &app,
+        json!({"url":"https://source.fixture.invalid/stream/legacy.avi","name":"Legacy AVI"}),
+    );
+    let start = admit(
+        &app,
+        json!({
+            "request_id": "roku-avi-gateway",
+            "stream_id": avi_source,
+            "client": roku_mkv_client,
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+    assert_eq!(peer.outputs.lock().unwrap().len(), 1);
 }
