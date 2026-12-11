@@ -1993,25 +1993,28 @@ async fn prepare(
     let mut resolved_gateway_url: Option<String> = None;
     let mut sniffed_non_mp4 = false;
     if let Some(dest) = &destination {
-        if matches!(
-            dest.container,
-            super::direct_probe::SniffedContainer::Matroska
-                | super::direct_probe::SniffedContainer::Avi
-        ) {
-            let mkv_ok = matches!(
+        let container_ok = match dest.container {
+            super::direct_probe::SniffedContainer::Matroska => {
+                matches!(
+                    request.client.platform,
+                    Platform::Desktop | Platform::Android | Platform::AndroidTv
+                ) || request.client.containers.iter().any(|c| c == "mkv")
+            }
+            super::direct_probe::SniffedContainer::Avi => matches!(
                 request.client.platform,
                 Platform::Desktop | Platform::Android | Platform::AndroidTv
-            ) || request.client.containers.iter().any(|c| c == "mkv");
-            if !mkv_ok {
-                if source.headers.is_empty()
-                    && dest.headers.is_empty()
-                    && dest.url.starts_with("https://")
-                {
-                    resolved_gateway_url = Some(dest.url.clone());
-                }
-                sniffed_non_mp4 = true;
-                destination = None;
+            ),
+            _ => true,
+        };
+        if !container_ok {
+            if source.headers.is_empty()
+                && dest.headers.is_empty()
+                && dest.url.starts_with("https://")
+            {
+                resolved_gateway_url = Some(dest.url.clone());
             }
+            sniffed_non_mp4 = true;
+            destination = None;
         }
     }
     let mut delivery = if let Some(destination) = destination {
@@ -2031,6 +2034,15 @@ async fn prepare(
             .then_some(request.preferred_subtitle_language.as_deref())
             .flatten();
         let mut delivery = json!({"kind":"direct","url":destination.url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":audio_pref,"subtitle_language":subtitle_pref,"subtitles_enabled":subtitle_pref.is_some()}});
+        let sniffed_container = match destination.container {
+            super::direct_probe::SniffedContainer::Matroska => Some("mkv"),
+            super::direct_probe::SniffedContainer::Mp4 => Some("mp4"),
+            super::direct_probe::SniffedContainer::Hls => Some("hls"),
+            _ => None,
+        };
+        if let Some(container) = sniffed_container {
+            delivery["container"] = json!(container);
+        }
         if let Some(index) = source.required_audio_index { delivery["required_audio_index"] = json!(index); }
         delivery
     } else {
@@ -2077,7 +2089,10 @@ async fn prepare(
             && request.conversion == Conversion::Auto
             && !source.live
             && !source.requires_torrent_gateway;
-        let capabilities = if requires_audio || native_mp4_candidate {
+        let wants_demuxed_audio = matches!(request.client.platform, Platform::Roku)
+            && !request.client.video.is_empty()
+            && request.client.containers.iter().any(|c| c == "hls_fmp4");
+        let capabilities = if requires_audio || native_mp4_candidate || wants_demuxed_audio {
             Some(
                 app.gateway_client
                     .cached_capabilities(
@@ -2094,6 +2109,10 @@ async fn prepare(
             return Err(Error::Code("delivery_unsupported"));
         }
         let native_mp4 = native_mp4_candidate && capabilities.as_ref().is_some_and(|caps|caps.protocols.iter().any(|p|p=="native_mp4"));
+        let demuxed_audio = wants_demuxed_audio
+            && capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.demuxed_receiver_audio);
         if source.requires_torrent_gateway {
             entry.state.lock().unwrap().preparing_gateway = Some(GatewayPreparation {
                 target: target.clone(),
@@ -2108,7 +2127,7 @@ async fn prepare(
             input["trackers"] = json!(source.trackers);
         }
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off},"position_seconds":request.position});
-        if let Some(receiver) = cast::receiver(&request.client) {
+        if let Some(receiver) = cast::receiver(&request.client, demuxed_audio) {
             body["output"]["receiver"] = receiver;
         }
         if request.audio_track.is_none() {

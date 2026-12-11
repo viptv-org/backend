@@ -76,6 +76,8 @@ pub(crate) struct Capabilities {
     pub torrent: bool,
     #[serde(default)]
     pub required_audio_index: bool,
+    #[serde(default)]
+    pub demuxed_receiver_audio: bool,
     pub protocols: Vec<String>,
     pub namespaces: Vec<String>,
     #[serde(default)]

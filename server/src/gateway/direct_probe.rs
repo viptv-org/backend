@@ -24,6 +24,8 @@ pub(crate) struct Probe {
     #[cfg(test)]
     pub fixture_stub: bool,
     #[cfg(test)]
+    pub fixture_containers: std::collections::HashMap<String, SniffedContainer>,
+    #[cfg(test)]
     pub resolves: std::sync::atomic::AtomicUsize,
 }
 impl Default for Probe {
@@ -32,6 +34,8 @@ impl Default for Probe {
             slots: tokio::sync::Semaphore::new(32),
             #[cfg(test)]
             fixture_stub: false,
+            #[cfg(test)]
+            fixture_containers: std::collections::HashMap::new(),
             #[cfg(test)]
             resolves: Default::default(),
         }
@@ -42,6 +46,16 @@ impl Probe {
     pub(crate) fn protocol_fixture() -> Self {
         Self {
             fixture_stub: true,
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_with_containers(
+        containers: std::collections::HashMap<String, SniffedContainer>,
+    ) -> Self {
+        Self {
+            fixture_stub: true,
+            fixture_containers: containers,
             ..Self::default()
         }
     }
@@ -79,7 +93,11 @@ impl Probe {
                 url: raw.into(),
                 headers: headers.clone(),
                 size: None,
-                container: SniffedContainer::Unknown,
+                container: self
+                    .fixture_containers
+                    .get(raw)
+                    .copied()
+                    .unwrap_or(SniffedContainer::Unknown),
             }));
         }
         match tokio::time::timeout(Duration::from_secs(8), async {
@@ -122,7 +140,11 @@ impl Probe {
                 url: raw.into(),
                 headers: headers.clone(),
                 size: None,
-                container: SniffedContainer::Unknown,
+                container: self
+                    .fixture_containers
+                    .get(raw)
+                    .copied()
+                    .unwrap_or(SniffedContainer::Unknown),
             }));
         }
         let Ok(target) = Url::parse(raw) else {
