@@ -37,6 +37,20 @@ pub(crate) struct VideoFact {
     hdr: Vec<String>,
 }
 
+impl VideoFact {
+    pub(super) fn codec(&self) -> &str {
+        &self.codec
+    }
+
+    pub(super) fn ten_bit(&self) -> bool {
+        self.ten_bit
+    }
+
+    pub(super) fn hdr(&self) -> &[String] {
+        &self.hdr
+    }
+}
+
 #[derive(Serialize)]
 struct ReceiverPayload<'a> {
     ten_bit: bool,
@@ -208,7 +222,7 @@ pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
 }
 
 pub(super) fn core_facts(fields: &mut serde_json::Map<String, Value>) {
-    for field in ["kind", "containers", "video", "text_formats"] {
+    for field in ["kind", "containers", "video", "text_formats", "hdr_mode"] {
         fields.remove(field);
     }
     if matches!(

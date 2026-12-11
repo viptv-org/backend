@@ -383,7 +383,15 @@ async fn unified_capabilities_forward_full_receiver_for_all_non_cast_platforms()
 
 #[tokio::test]
 async fn unified_capabilities_preserve_direct_playback_on_android_and_desktop() {
-    let (app, peer) = setup().await;
+    let (mut app, peer) = setup().await;
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_containers(
+            std::collections::HashMap::from([(
+                "http://source.fixture.invalid/movie.mp4".to_owned(),
+                crate::gateway::direct_probe::SniffedContainer::Mp4,
+            )]),
+        ),
+    );
     gateway(&app, "first", 1);
     let source = source(&app);
     for platform in ["android", "desktop"] {
@@ -606,7 +614,15 @@ fn register_fixture_source(app: &App, stream: Value) -> String {
 
 #[tokio::test]
 async fn roku_direct_plays_clean_https_and_falls_back_to_gateway_with_receiver_otherwise() {
-    let (app, peer) = setup().await;
+    let (mut app, peer) = setup().await;
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_containers(
+            std::collections::HashMap::from([(
+                "https://source.fixture.invalid/clean-4k.mp4".to_owned(),
+                crate::gateway::direct_probe::SniffedContainer::Mp4,
+            )]),
+        ),
+    );
     gateway(&app, "first", 1);
 
     let video = json!([
@@ -800,4 +816,148 @@ async fn roku_mkv_direct_play_exposes_sniffed_container_and_rejects_avi() {
     assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
     assert_eq!(peer.outputs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn direct_https_delivery_keeps_the_original_url_after_a_server_side_redirect() {
+    let (mut app, peer) = setup().await;
+    let original = "https://source.fixture.invalid/play/locked-opaque";
+    let redirected = "https://cdn.fixture.invalid/signed/locked-opaque.mp4";
+    let header_original = "http://source.fixture.invalid/play/locked-header";
+    let header_redirected = "http://cdn.fixture.invalid/signed/locked-header.mp4";
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_mapping(
+            std::collections::HashMap::from([
+                (
+                    original.to_owned(),
+                    crate::gateway::direct_probe::SniffedContainer::Mp4,
+                ),
+                (
+                    header_original.to_owned(),
+                    crate::gateway::direct_probe::SniffedContainer::Mp4,
+                ),
+            ]),
+            std::collections::HashMap::from([
+                (original.to_owned(), redirected.to_owned()),
+                (header_original.to_owned(), header_redirected.to_owned()),
+            ]),
+        ),
+    );
+
+    let roku_source = register_fixture_source(
+        &app,
+        json!({"url": original, "name": "IP-locked debrid"}),
+    );
+    let roku_start = admit(
+        &app,
+        json!({
+            "request_id": "roku-redirect-direct",
+            "stream_id": roku_source,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": true,
+                "containers": ["hls_fmp4", "mp4"],
+                "video": [{"codec": "h264", "max_height": 1080}],
+                "audio_codecs": ["aac", "ac3", "eac3"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, roku_start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    // The client follows the redirect itself so its own residential IP stays
+    // authorized; the server only used the resolved URL for sniffing.
+    assert_eq!(ready["delivery"]["url"], original, "{ready}");
+    assert!(peer.outputs.lock().unwrap().is_empty());
+
+    let header_source = register_fixture_source(
+        &app,
+        json!({
+            "url": header_original,
+            "name": "Header-gated debrid",
+            "behaviorHints": {"proxyHeaders": {"request": {"Authorization": "Bearer fixture-token"}}}
+        }),
+    );
+    let desktop_start = admit(
+        &app,
+        json!({
+            "request_id": "desktop-redirect-headers",
+            "stream_id": header_source,
+            "client": {
+                "platform": "desktop",
+                "can_play_direct": true,
+                "max_width": 1920,
+                "max_height": 1080,
+                "video_codecs": ["h264"],
+                "audio_codecs": ["aac"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, desktop_start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    // Custom headers must accompany the resolved URL; the original would 403.
+    assert_eq!(ready["delivery"]["url"], header_redirected, "{ready}");
+    assert_eq!(
+        ready["delivery"]["headers"]["authorization"],
+        "Bearer fixture-token",
+        "{ready}"
+    );
+    assert!(peer.outputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn declared_containers_never_accept_an_unknown_sniffed_container() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = register_fixture_source(
+        &app,
+        json!({"url": "https://source.fixture.invalid/opaque-no-extension", "name": "Opaque"}),
+    );
+    let start = admit(
+        &app,
+        json!({
+            "request_id": "roku-unknown-container",
+            "stream_id": source,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": true,
+                "containers": ["hls_fmp4", "mp4"],
+                "video": [{"codec": "h264", "max_height": 1080}],
+                "audio_codecs": ["aac"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+    assert_eq!(peer.outputs.lock().unwrap().len(), 1);
+
+    // A client that declared no containers may still use the probed URL.
+    let start = admit(
+        &app,
+        json!({
+            "request_id": "desktop-unknown-container",
+            "stream_id": source,
+            "client": {
+                "platform": "desktop",
+                "can_play_direct": true,
+                "max_width": 1920,
+                "max_height": 1080,
+                "video_codecs": ["h264"],
+                "audio_codecs": ["aac"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
 }

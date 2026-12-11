@@ -162,6 +162,8 @@ pub(crate) struct Facts {
     containers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     video: Vec<cast::VideoFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hdr_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     text_formats: Vec<String>,
     #[serde(
@@ -1555,16 +1557,28 @@ fn canonical_video_codec(codec: &str) -> String {
 }
 
 fn direct_codecs_compatible(facts: &crate::app_state::StreamMediaFacts, client: &Facts) -> bool {
-    if !facts.audio_codecs.is_empty() {
-        let audio_match = facts.audio_codecs.iter().any(|stream_codec| {
-            client
-                .audio_codecs
-                .iter()
-                .any(|client_codec| client_codec.eq_ignore_ascii_case(stream_codec))
-        });
-        if !audio_match {
+    // Only the primary (first) audio track decides Direct Play. A commentary
+    // AC-3 track must not approve a stream whose default track is TrueHD/DTS.
+    if let Some(stream_codec) = facts.audio_codecs.first() {
+        if !client
+            .audio_codecs
+            .iter()
+            .any(|client_codec| client_codec.eq_ignore_ascii_case(stream_codec))
+        {
             return false;
         }
+    }
+    if let Some(height) = facts.height.filter(|height| *height > 0) {
+        if client.max_height > 0 && height > client.max_height {
+            return false;
+        }
+    }
+    let hdr_off = client
+        .hdr_mode
+        .as_deref()
+        .is_some_and(|mode| matches!(mode.trim().to_ascii_lowercase().as_str(), "off" | "sdr" | "none"));
+    if hdr_off && !facts.hdr_formats.is_empty() {
+        return false;
     }
     if let Some(video_codec) = facts.video_codec.as_deref() {
         let stream_video = canonical_video_codec(video_codec);
@@ -1577,6 +1591,34 @@ fn direct_codecs_compatible(facts: &crate::app_state::StreamMediaFacts, client: 
             .any(|client_codec| canonical_video_codec(client_codec) == stream_video);
         if !video_match {
             return false;
+        }
+        if stream_video == "hevc" && facts.video_ten_bit && !client.video.is_empty() {
+            let Some(fact) = client
+                .video
+                .iter()
+                .find(|fact| canonical_video_codec(fact.codec()) == stream_video)
+            else {
+                return false;
+            };
+            if !fact.ten_bit() {
+                return false;
+            }
+        }
+        if !facts.hdr_formats.is_empty() && !client.video.is_empty() {
+            let Some(fact) = client
+                .video
+                .iter()
+                .find(|fact| canonical_video_codec(fact.codec()) == stream_video)
+            else {
+                return false;
+            };
+            for format in &facts.hdr_formats {
+                if matches!(format.as_str(), "hdr10" | "hlg")
+                    && !fact.hdr().iter().any(|hdr| hdr.eq_ignore_ascii_case(format))
+                {
+                    return false;
+                }
+            }
         }
     }
     if facts.dv_only && !cast::supports_dolby_vision(client) {
@@ -1802,7 +1844,7 @@ async fn start_mode(
         };
         let entry = Arc::new(Entry {
             live: input.live,
-            caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos | Platform::CastReceiver),
+            caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos | Platform::Roku | Platform::CastReceiver),
             next_episode_button,
             id: id.clone(),
             scope,
@@ -1963,13 +2005,32 @@ async fn prepare(
     app: App,
     entry: Arc<Entry>,
     source: Source,
-    request: Start,
+    mut request: Start,
     direct: bool,
     native_candidate: bool,
 ) -> Result<(), Error> {
     validate_entry(&app, &entry).await?;
     if native_candidate {
         return prepare_native(&app, &entry, &source, &request).await;
+    }
+    // Gateway planning always has H.264/AAC as its safe baseline output. A
+    // client that omitted them is not unsupported; add them rather than
+    // failing admission with a dead-end `delivery_unsupported`.
+    if !request
+        .client
+        .video_codecs
+        .iter()
+        .any(|codec| codec == "h264")
+    {
+        request.client.video_codecs.push("h264".into());
+    }
+    if !request
+        .client
+        .audio_codecs
+        .iter()
+        .any(|codec| codec == "aac")
+    {
+        request.client.audio_codecs.push("aac".into());
     }
     let allow_http = matches!(
         request.client.platform,
@@ -2004,6 +2065,13 @@ async fn prepare(
                 request.client.platform,
                 Platform::Desktop | Platform::Android | Platform::AndroidTv
             ),
+            // A client that declared its containers cannot be handed an
+            // unidentified binary VOD stream: fall back to gateway HLS instead.
+            // Live direct URLs are validated without byte sniffing, so their
+            // Unknown container means "unprobed", not "unrecognized".
+            super::direct_probe::SniffedContainer::Unknown => {
+                source.live || request.client.containers.is_empty()
+            }
             _ => true,
         };
         if !container_ok {
@@ -2026,6 +2094,14 @@ async fn prepare(
                 .map_err(ApiError::from)?;
             *entry.permit.lock().unwrap() = Some(permit);
         }
+        // Debrid CDNs pin the signed URL to the requesting IP. A server-side
+        // probe may follow a redirect, but the client must keep requesting the
+        // original URL so its own residential IP stays authorized.
+        let direct_url = if source.headers.is_empty() && source.url.starts_with("https://") {
+            source.url.clone()
+        } else {
+            destination.url.clone()
+        };
         let audio_pref = request
             .audio_language
             .as_deref()
@@ -2033,7 +2109,7 @@ async fn prepare(
         let subtitle_pref = (!request.subtitles_off)
             .then_some(request.preferred_subtitle_language.as_deref())
             .flatten();
-        let mut delivery = json!({"kind":"direct","url":destination.url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":audio_pref,"subtitle_language":subtitle_pref,"subtitles_enabled":subtitle_pref.is_some()}});
+        let mut delivery = json!({"kind":"direct","url":direct_url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":audio_pref,"subtitle_language":subtitle_pref,"subtitles_enabled":subtitle_pref.is_some()}});
         let sniffed_container = match destination.container {
             super::direct_probe::SniffedContainer::Matroska => Some("mkv"),
             super::direct_probe::SniffedContainer::Mp4 => Some("mp4"),
@@ -2046,19 +2122,6 @@ async fn prepare(
         if let Some(index) = source.required_audio_index { delivery["required_audio_index"] = json!(index); }
         delivery
     } else {
-        if !request
-            .client
-            .video_codecs
-            .iter()
-            .any(|codec| codec == "h264")
-            || !request
-                .client
-                .audio_codecs
-                .iter()
-                .any(|codec| codec == "aac")
-        {
-            return Err(Error::Code("delivery_unsupported"));
-        }
         let gateway_url = resolved_gateway_url.as_deref().unwrap_or(&source.url);
         let client_frame_ack = request.decoder_start
             && source.requires_torrent_gateway
@@ -2090,6 +2153,7 @@ async fn prepare(
             && !source.live
             && !source.requires_torrent_gateway;
         let wants_demuxed_audio = matches!(request.client.platform, Platform::Roku)
+            && !source.live
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
         let capabilities = if requires_audio || native_mp4_candidate || wants_demuxed_audio {

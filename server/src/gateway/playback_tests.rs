@@ -2600,3 +2600,103 @@ async fn an_abandoned_preparation_is_expired_by_the_lease_sweep() {
     assert_eq!(state, ("expired", false));
     assert!(peer.events().is_empty());
 }
+
+#[tokio::test]
+async fn roku_live_never_requests_demuxed_receiver_audio() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = live_source_fixture(&app).await;
+    let (status, start) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({
+            "request_id": "roku-live-demux",
+            "stream_id": source,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": true,
+                "containers": ["hls_fmp4", "mp4"],
+                "video": [
+                    {"codec": "h264", "max_height": 1080},
+                    {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": ["hdr10"]}
+                ],
+                "audio_codecs": ["aac", "ac3", "eac3"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+    let outputs = peer.outputs.lock().unwrap();
+    let output = outputs.last().unwrap();
+    assert!(
+        output.get("receiver").is_none() || output["receiver"]["demuxed_audio"] != true,
+        "live streams must stay on the standard gateway HLS: {output}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_fallback_adds_missing_h264_and_aac_baseline_instead_of_failing() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 0);
+    let source = source(&app);
+    let mut input = body(&source, "baseline-normalize", "android");
+    input["force_gateway"] = json!(true);
+    input["client"]["video_codecs"] = json!(["hevc"]);
+    input["client"]["audio_codecs"] = json!(["ac3"]);
+    let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+    let outputs = peer.outputs.lock().unwrap();
+    let output = outputs.last().unwrap();
+    assert_eq!(output["video_codecs"], json!(["hevc", "h264"]), "{output}");
+    assert_eq!(output["audio_codecs"], json!(["ac3", "aac"]), "{output}");
+}
+
+#[tokio::test]
+async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
+    let (app, peer) = setup().await;
+    let source = live_source_fixture(&app).await;
+    app.streams
+        .lock()
+        .unwrap()
+        .get_mut(&source)
+        .unwrap()
+        .url = "https://fixture.invalid/live.m3u8".into();
+    let (status, start) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        json!({
+            "request_id": "roku-live-direct-https",
+            "stream_id": source,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": true,
+                "containers": ["hls_fmp4", "hls_ts", "mp4"],
+                "video": [{"codec": "h264", "max_height": 1080}],
+                "audio_codecs": ["aac", "ac3"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(
+        ready["delivery"]["url"],
+        "https://fixture.invalid/live.m3u8",
+        "{ready}"
+    );
+    assert!(peer.outputs.lock().unwrap().is_empty());
+}
