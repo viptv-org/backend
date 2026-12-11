@@ -961,3 +961,36 @@ async fn declared_containers_never_accept_an_unknown_sniffed_container() {
     assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
 }
+
+#[tokio::test]
+async fn roku_receiver_forwards_eac3_channels_to_gateway() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = register_fixture_source(
+        &app,
+        json!({"url": "https://source.fixture.invalid/movie.mkv", "name": "Atmos Movie"}),
+    );
+    let start = admit(
+        &app,
+        json!({
+            "request_id": "roku-eac3-8ch",
+            "stream_id": source,
+            "force_gateway": true,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": false,
+                "containers": ["hls_fmp4", "mp4"],
+                "video": [{"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": ["hdr10"]}],
+                "audio_codecs": ["aac", "ac3", "eac3"],
+                "eac3_channels": 8
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    let outputs = peer.outputs.lock().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["receiver"]["eac3_channels"], 8);
+}

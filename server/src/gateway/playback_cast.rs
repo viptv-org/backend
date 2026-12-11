@@ -58,6 +58,8 @@ struct ReceiverPayload<'a> {
     video: Vec<ReceiverVideoPayload<'a>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     demuxed_audio: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eac3_channels: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -212,17 +214,28 @@ pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
             hdr_formats: &fact.hdr,
         })
         .collect();
+    let eac3_channels = client
+        .eac3_channels
+        .filter(|channels| (1..=8).contains(channels));
     serde_json::to_value(ReceiverPayload {
         ten_bit,
         hdr,
         video,
         demuxed_audio,
+        eac3_channels,
     })
     .ok()
 }
 
 pub(super) fn core_facts(fields: &mut serde_json::Map<String, Value>) {
-    for field in ["kind", "containers", "video", "text_formats", "hdr_mode"] {
+    for field in [
+        "kind",
+        "containers",
+        "video",
+        "text_formats",
+        "hdr_mode",
+        "eac3_channels",
+    ] {
         fields.remove(field);
     }
     if matches!(

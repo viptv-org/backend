@@ -164,6 +164,8 @@ pub(crate) struct Facts {
     video: Vec<cast::VideoFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hdr_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eac3_channels: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     text_formats: Vec<String>,
     #[serde(
