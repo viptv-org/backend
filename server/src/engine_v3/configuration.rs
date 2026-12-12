@@ -16,21 +16,17 @@ pub(crate) fn apply(
     cap: viptv_engine::capabilities::Capability,
 ) -> Result<(App, u64), ApiError> {
     let (configuration, connections) = read(&app, lease, profile)?;
-    let mut effective = configuration.clone();
-    effective
-        .assignments
-        .retain(|a| connections.iter().any(|c| c.id == a.connection_id));
     // Discovery adds add-on rows to the browsing plugin's own; it never replaces them.
     let allowed: Vec<&IntegrationConnection> =
         if cap == viptv_engine::capabilities::Capability::Discovery {
             Registry::builtin()
-                .validate(&effective, &connections)
+                .validate(&configuration, &connections)
                 .map_err(|_| ApiError::from("Integration unavailable"))?;
             connections
                 .iter()
                 .filter(|c| {
                     c.enabled
-                        && effective
+                        && configuration
                             .assignments
                             .iter()
                             .any(|a| a.connection_id == c.id && a.enabled.contains(&cap))
@@ -38,7 +34,7 @@ pub(crate) fn apply(
                 .collect()
         } else {
             Registry::builtin()
-                .connections_for(&effective, &connections, cap)
+                .connections_for(&configuration, &connections, cap)
                 .map_err(|_| ApiError::from("Integration unavailable"))?
         };
     let mut ids: Vec<i64> = allowed
@@ -110,24 +106,47 @@ fn read_inner(
     } else {
         app.require_profile(&db, profile)?;
     }
-    if app.simkl.configured() && app.secret_vault.is_some() {
+    let simkl_listed = app.simkl.configured() && app.secret_vault.is_some();
+    if simkl_listed {
         connections.extend(crate::simkl::connections(&db, account, profile)?);
     }
     connections.extend(super::source_integrations::connections(
         &db, account, profile,
     )?);
     connections.extend(super::live::connections(&db, account, profile)?);
-    let stored: Option<String> = db
+    let stored: Option<(u64, String)> = db
         .query_row(
-            "SELECT value FROM engine_profile_configuration WHERE profile_id=?1 AND account_id=?2",
+            "SELECT revision,value FROM engine_profile_configuration WHERE profile_id=?1 AND account_id=?2",
             params![profile, account],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(db_error)?;
-    let mut configuration: ProfileConfiguration = if let Some(value) = stored {
-        serde_json::from_str(&value)
-            .map_err(|_| ApiError::from("Profile configuration unavailable"))?
+    let mut configuration: ProfileConfiguration = if let Some((revision, value)) = stored {
+        let mut configuration: ProfileConfiguration = serde_json::from_str(&value)
+            .map_err(|_| ApiError::from("Profile configuration unavailable"))?;
+        let listed = configuration.assignments.len();
+        configuration.assignments.retain(|assignment| {
+            !listed_by_this_server(&assignment.connection_id, simkl_listed)
+                || connections.iter().any(|c| c.id == assignment.connection_id)
+        });
+        // A parent scope pins the configuration revision it was opened at.
+        if parent.is_none() && configuration.assignments.len() != listed {
+            configuration.scope.revision = revision
+                .checked_add(1)
+                .ok_or_else(|| ApiError::from("Configuration revision unavailable"))?;
+            let pruned = serde_json::to_string(&configuration)
+                .map_err(|_| ApiError::from("Invalid profile configuration"))?;
+            db.execute(
+                "UPDATE engine_profile_configuration SET revision=?3,value=?4 WHERE profile_id=?1 AND account_id=?2 AND revision=?5",
+                params![profile, account, configuration.scope.revision, pruned, revision],
+            )
+            .map_err(db_error)?;
+        }
+        configuration
+            .assignments
+            .retain(|assignment| connections.iter().any(|c| c.id == assignment.connection_id));
+        configuration
     } else {
         ProfileConfiguration {
             scope: scope(lease, profile, 0),
@@ -163,6 +182,57 @@ fn read_inner(
         configuration.browsing_plugin = "stremio".into();
     }
     Ok((configuration, connections))
+}
+
+fn listed_by_this_server(connection: &str, simkl_listed: bool) -> bool {
+    match connection.split_once(':').map(|(kind, _)| kind) {
+        Some("simkl") => simkl_listed,
+        Some("xtream" | "m3u") => cfg!(feature = "live-runtime"),
+        Some("vsources") => cfg!(feature = "vsources-runtime"),
+        _ => true,
+    }
+}
+
+pub(crate) fn unassign_everywhere(
+    db: &Connection,
+    account: i64,
+    connection: &str,
+) -> rusqlite::Result<()> {
+    let present: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_profile_configuration')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(());
+    }
+    let profiles = db
+        .prepare("SELECT profile_id,revision,value FROM engine_profile_configuration WHERE account_id=?1")?
+        .query_map([account], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (profile, revision, value) in profiles {
+        let Ok(mut configuration) = serde_json::from_str::<ProfileConfiguration>(&value) else {
+            continue;
+        };
+        let listed = configuration.assignments.len();
+        configuration
+            .assignments
+            .retain(|assignment| assignment.connection_id != connection);
+        if configuration.assignments.len() == listed {
+            continue;
+        }
+        configuration.scope.revision = revision.saturating_add(1);
+        let Ok(value) = serde_json::to_string(&configuration) else {
+            continue;
+        };
+        db.execute(
+            "UPDATE engine_profile_configuration SET revision=?3,value=?4 WHERE profile_id=?1 AND account_id=?2",
+            params![profile, account, configuration.scope.revision, value],
+        )?;
+    }
+    Ok(())
 }
 
 fn clamp_assignments(

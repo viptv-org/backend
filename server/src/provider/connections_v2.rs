@@ -131,7 +131,7 @@ fn update_profile_assignments(
     db: &Connection,
     account: i64,
     connection: &str,
-    capabilities: Option<Vec<viptv_engine::capabilities::Capability>>,
+    capabilities: Vec<viptv_engine::capabilities::Capability>,
 ) -> Result<(), Error> {
     let present: bool = db
         .query_row(
@@ -162,26 +162,19 @@ fn update_profile_assignments(
         else {
             continue;
         };
-        match &capabilities {
-            Some(enabled) => {
-                if let Some(assignment) = configuration
-                    .assignments
-                    .iter_mut()
-                    .find(|assignment| assignment.connection_id == connection)
-                {
-                    assignment.enabled = enabled.clone();
-                } else {
-                    configuration
-                        .assignments
-                        .push(viptv_engine::profile::ProfileAssignment {
-                            connection_id: connection.to_owned(),
-                            enabled: enabled.clone(),
-                        });
-                }
-            }
-            None => configuration
+        if let Some(assignment) = configuration
+            .assignments
+            .iter_mut()
+            .find(|assignment| assignment.connection_id == connection)
+        {
+            assignment.enabled = capabilities.clone();
+        } else {
+            configuration
                 .assignments
-                .retain(|assignment| assignment.connection_id != connection),
+                .push(viptv_engine::profile::ProfileAssignment {
+                    connection_id: connection.to_owned(),
+                    enabled: capabilities.clone(),
+                });
         }
         configuration.scope.revision = (revision as u64).saturating_add(1);
         db.execute(
@@ -209,12 +202,13 @@ fn assign_provider(
         db,
         account,
         &format!("iptv:{provider}"),
-        Some(provider_capabilities(live)),
+        provider_capabilities(live),
     )
 }
 
 fn unassign_provider(db: &Connection, account: i64, provider: i64) -> Result<(), Error> {
-    update_profile_assignments(db, account, &format!("iptv:{provider}"), None)
+    crate::engine_v3::configuration::unassign_everywhere(db, account, &format!("iptv:{provider}"))
+        .map_err(storage)
 }
 
 #[derive(Clone, Debug, Default)]
