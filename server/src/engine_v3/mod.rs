@@ -325,6 +325,9 @@ fn scope(lease: &ResourceLease, profile: i64, revision: u64) -> Scope {
 mod source_ranking_tests;
 
 #[cfg(test)]
+mod configuration_tests;
+
+#[cfg(test)]
 mod live_tests;
 
 #[cfg(test)]

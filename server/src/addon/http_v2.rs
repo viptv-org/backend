@@ -341,6 +341,8 @@ pub(crate) async fn delete(
             params![id, account],
         )
         .map_err(storage)?;
+        crate::engine_v3::configuration::unassign_everywhere(&tx, account, &format!("addon:{id}"))
+            .map_err(storage)?;
         tx.commit().map_err(storage)?;
         Ok(json!({"ok":true}))
     })
