@@ -109,6 +109,8 @@ pub(crate) async fn configure(
             .map_err(db_error)?
             .unwrap_or(0);
         if current != revision {
+            crate::engine_v3::configuration::unassign_everywhere(&tx, account, &format!("iptv:{id}"))
+                .map_err(db_error)?;
             tx.execute("DELETE FROM providers WHERE id=?1", [id])
                 .map_err(db_error)?;
             tx.commit().map_err(db_error)?;
