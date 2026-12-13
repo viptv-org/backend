@@ -23,7 +23,7 @@ mod normalize;
 pub(crate) mod public_guide;
 pub(crate) use live::{event_guide, EVENT_ZONE};
 mod schedule;
-pub(crate) use schedule::start as start_schedules;
+pub(crate) use schedule::{start as start_schedules, xmltv_items};
 pub(crate) mod refresh_v2;
 mod service;
 mod streams;

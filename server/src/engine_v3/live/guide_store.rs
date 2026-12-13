@@ -1,7 +1,6 @@
 use super::*;
 use crate::provider::public_guide;
 use std::collections::HashSet;
-use std::io::Read;
 use std::sync::LazyLock;
 
 #[cfg_attr(test, allow(dead_code))]
@@ -169,18 +168,13 @@ fn record(db: &Connection, source: &str, now: i64, failure: Option<&str>) {
 }
 
 pub(super) fn parse(body: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result<Vec<Row>, String> {
-    let reader: Box<dyn Read + '_> = if body.starts_with(&[0x1f, 0x8b]) {
-        Box::new(flate2::read::GzDecoder::new(body))
-    } else {
-        Box::new(body)
-    };
     let window = live_xmltv::Window {
         from: chrono::DateTime::from_timestamp(now - PAST_SECONDS, 0).ok_or("clock_unavailable")?,
         to: chrono::DateTime::from_timestamp(now + AHEAD_SECONDS, 0).ok_or("clock_unavailable")?,
     };
     let wanted = epg_ids.clone();
     let mut rows = Vec::new();
-    for item in live_xmltv::from_reader(reader)
+    for item in crate::provider::xmltv_items(body)
         .programmes_for(move |id| wanted.contains(&id.to_lowercase()))
         .within(window)
     {
