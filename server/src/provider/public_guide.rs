@@ -1,6 +1,5 @@
 use super::*;
 use crate::source_http::{Fetched, Validators};
-use std::io::Read;
 use std::sync::LazyLock;
 
 #[cfg_attr(test, allow(dead_code))]
@@ -97,11 +96,6 @@ pub(super) struct Parsed {
 }
 
 pub(super) fn parse(body: &[u8], now: i64) -> Result<Parsed, String> {
-    let reader: Box<dyn Read + '_> = if body.starts_with(&[0x1f, 0x8b]) {
-        Box::new(flate2::read::GzDecoder::new(body))
-    } else {
-        Box::new(body)
-    };
     let window = live_xmltv::Window {
         from: chrono::DateTime::from_timestamp(now - PAST_SECONDS, 0).ok_or("clock_unavailable")?,
         to: chrono::DateTime::from_timestamp(now + AHEAD_SECONDS, 0).ok_or("clock_unavailable")?,
@@ -109,7 +103,7 @@ pub(super) fn parse(body: &[u8], now: i64) -> Result<Parsed, String> {
     let mut channels = Vec::new();
     let mut scheduled = HashSet::new();
     let mut rows = Vec::new();
-    for item in live_xmltv::from_reader(reader).within(window) {
+    for item in super::xmltv_items(body).within(window) {
         match item.map_err(|_| "public_guide_invalid")? {
             live_xmltv::Item::Channel(channel) => channels.push(channel),
             live_xmltv::Item::Programme(p) => {

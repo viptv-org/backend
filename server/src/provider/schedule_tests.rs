@@ -51,6 +51,45 @@ fn parse_keeps_known_channels_inside_the_window() {
     assert_eq!((rows[0].new, rows[1].new), (false, true));
 }
 
+fn guide_with_many_channels(now: i64) -> (String, HashSet<String>) {
+    let mut channels = String::new();
+    let mut programmes = String::new();
+    let mut ids = HashSet::new();
+    for c in 0..1100 {
+        let id = format!("Canal.Show{c}.Pais.cl");
+        channels.push_str(&format!(r#"<channel id="{id}"><display-name>Show {c}</display-name><icon src="https://img.invalid/{c}.png"/></channel>"#));
+        if c % 2 == 0 {
+            ids.insert(id.to_lowercase());
+        }
+        for slot in -4..60 {
+            let start = now + slot * 3600;
+            programmes.push_str(&format!(
+                r#"<programme start="{}" stop="{}" start_timestamp="{start}" stop_timestamp="{}" channel="{id}" ><title>Show &amp; Tell {slot}</title><desc>Episode</desc></programme>"#,
+                stamp(start),
+                stamp(start + 3600),
+                start + 3600,
+            ));
+        }
+    }
+    (format!(r#"<?xml version="1.0" encoding="utf-8" ?><!DOCTYPE tv SYSTEM "xmltv.dtd"><tv generator-info-name="panel">{channels}{programmes}</tv>"#), ids)
+}
+
+#[test]
+fn parse_keeps_every_tagged_channel_of_a_large_multi_day_feed() {
+    let now = 1_800_000_000;
+    let (feed, ids) = guide_with_many_channels(now);
+    let rows = parse(feed.as_bytes(), &ids, now).unwrap();
+    let channels: HashSet<&str> = rows.iter().map(|r| r.epg_id.as_str()).collect();
+    assert_eq!(channels.len(), 550);
+    assert!(channels.iter().all(|id| ids.contains(*id)));
+    assert!(rows.iter().all(|r| r.stop >= now - PAST_SECONDS && r.start < now + AHEAD_SECONDS));
+    assert_eq!(rows[0].title, "Show & Tell -3");
+
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gzip, feed.as_bytes()).unwrap();
+    assert_eq!(parse(&gzip.finish().unwrap(), &ids, now).unwrap(), rows);
+}
+
 #[test]
 fn event_slot_names_become_a_programme_or_nothing_scheduled() {
     let now = 1_800_000_000;
@@ -86,6 +125,7 @@ async fn provider_xmltv_feeds_the_guide_with_revalidation_and_last_good_fallback
                 match mode.load(Ordering::Relaxed) {
                     0 if headers.get("if-none-match").is_some_and(|v| v == "\"v1\"") => StatusCode::NOT_MODIFIED.into_response(),
                     0 => ([("etag", "\"v1\"")], xmltv(now)).into_response(),
+                    2 => ([("etag", "\"v2\"")], "<?xml version=\"1.0\"?><tv></tv>".to_owned()).into_response(),
                     _ => (StatusCode::INTERNAL_SERVER_ERROR, "private-password").into_response(),
                 }
             }
@@ -121,7 +161,10 @@ async fn provider_xmltv_feeds_the_guide_with_revalidation_and_last_good_fallback
     assert_eq!(error, "provider_unavailable");
     assert!(!error.contains("private") && !error.contains(&base));
     assert_eq!(stored(), 2);
-    assert_eq!(hits.load(Ordering::Relaxed), 3);
+    mode.store(2, Ordering::Relaxed);
+    assert_eq!(service.refresh_schedule(&provider).await, Err("provider_guide_empty".into()));
+    assert_eq!(stored(), 2, "an empty feed keeps the last good guide");
+    assert_eq!(hits.load(Ordering::Relaxed), 4);
     {
         let db = app.db.lock().unwrap();
         assert!(!due(&db, 1, now).unwrap());
@@ -139,7 +182,7 @@ async fn provider_xmltv_feeds_the_guide_with_revalidation_and_last_good_fallback
     assert_eq!(event_guide["programs"][0]["start"], now + 3600);
     let (_, empty) = request(&app, "member-token-1", "GET", "/api/iptv/guide/iptv:1:3", Value::Null).await;
     assert_eq!(empty["nothing_scheduled"], true, "{empty}");
-    assert_eq!(hits.load(Ordering::Relaxed), 3);
+    assert_eq!(hits.load(Ordering::Relaxed), 4);
 }
 
 #[tokio::test]

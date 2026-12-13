@@ -41,6 +41,15 @@ pub(super) struct Row {
     pub(super) new: bool,
 }
 
+pub(crate) fn xmltv_items(body: &[u8]) -> live_xmltv::Items<std::io::BufReader<Box<dyn std::io::Read + '_>>> {
+    let reader: Box<dyn std::io::Read + '_> = if body.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::read::GzDecoder::new(body))
+    } else {
+        Box::new(body)
+    };
+    live_xmltv::from_reader(reader)
+}
+
 pub(super) fn parse(xmltv: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result<Vec<Row>, String> {
     let window = live_xmltv::Window {
         from: chrono::DateTime::from_timestamp(now - PAST_SECONDS, 0).ok_or("clock_unavailable")?,
@@ -48,7 +57,7 @@ pub(super) fn parse(xmltv: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result
     };
     let wanted = epg_ids.clone();
     let mut rows = Vec::new();
-    for item in live_xmltv::from_reader(xmltv)
+    for item in xmltv_items(xmltv)
         .programmes_for(move |id| wanted.contains(&id.to_lowercase()))
         .within(window)
     {
@@ -271,6 +280,9 @@ impl ProviderService {
         let rows = tokio::task::spawn_blocking(move || parse(&body.response.body, &ids, now))
             .await
             .map_err(|_| "provider_guide_invalid")??;
+        if rows.is_empty() {
+            return Err("provider_guide_empty".into());
+        }
         let count = rows.len();
         let snapshot = provider.clone();
         self.blocking(move |s| {
