@@ -247,67 +247,6 @@ async fn enforce_limits(
     }
 }
 
-fn step_up_fail_bucket(account_id: i64) -> String {
-    format!("auth:stepup:fail:{account_id}")
-}
-
-fn check_step_up_lockout(db: &Connection, account_id: i64) -> Result<(), (ApiError, Option<i64>)> {
-    let bucket = step_up_fail_bucket(account_id);
-    let ts = now();
-    let row = db
-        .query_row(
-            "SELECT count,expires FROM auth_limits WHERE bucket=?1 AND expires>?2",
-            params![bucket, ts],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .optional()
-        .map_err(|e| (crate::db_error(e), None))?;
-    if let Some((count, expires)) = row {
-        if count >= STEP_UP_MAX_FAILURES {
-            return Err((
-                ApiError(StatusCode::TOO_MANY_REQUESTS, "Try again later".into()),
-                Some((expires - ts).max(1)),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn record_step_up_failure(db: &Connection, account_id: i64) -> Result<Option<i64>, ApiError> {
-    let bucket = step_up_fail_bucket(account_id);
-    let ts = now();
-    db.execute("DELETE FROM auth_limits WHERE expires<=?1", [ts])
-        .map_err(crate::db_error)?;
-    db.execute(
-        "INSERT INTO auth_limits(bucket,count,expires) VALUES(?1,1,?2)
-         ON CONFLICT(bucket) DO UPDATE SET count=count+1,expires=excluded.expires",
-        params![bucket, ts + STEP_UP_FAIL_WINDOW_SECS],
-    )
-    .map_err(crate::db_error)?;
-    let count: i64 = db
-        .query_row(
-            "SELECT count FROM auth_limits WHERE bucket=?1",
-            [&bucket],
-            |r| r.get(0),
-        )
-        .map_err(crate::db_error)?;
-    event(db, "step_up_failed", Some(account_id))?;
-    if count >= STEP_UP_MAX_FAILURES {
-        Ok(Some(STEP_UP_FAIL_WINDOW_SECS))
-    } else {
-        Ok(None)
-    }
-}
-
-fn clear_step_up_failures(db: &Connection, account_id: i64) -> Result<(), ApiError> {
-    db.execute(
-        "DELETE FROM auth_limits WHERE bucket=?1",
-        [step_up_fail_bucket(account_id)],
-    )
-    .map_err(crate::db_error)?;
-    Ok(())
-}
-
 fn account_and_session(principal: &Principal) -> Result<(i64, String), ApiError> {
     let account_id = principal.account_id().ok_or_else(unauthorized)?;
     let session_id = principal
@@ -464,7 +403,7 @@ async fn step_up_password(
             if password_login_disabled {
                 return Err((ApiError(StatusCode::FORBIDDEN, MSG_PASSKEY_ONLY.into()), None));
             }
-            check_step_up_lockout(&db, account_id)?;
+            super::lockout::check(&db, &super::lockout::account_bucket(account_id))?;
             Ok(password_hash)
         })
         .await
@@ -504,32 +443,7 @@ async fn step_up_password(
     };
     let commit = tokio::task::spawn_blocking(move || {
         let mut db = app.db.lock().map_err(|_| (unauthorized(), None))?;
-        let tx = db.transaction().map_err(|e| (crate::db_error(e), None))?;
-        principal.validate_scope(&tx).map_err(|e| (e, None))?;
-        crate::kids::require_parent(&tx, &principal).map_err(|e| (e, None))?;
-        if !matches {
-            let locked_retry = record_step_up_failure(&tx, account_id).map_err(|e| (e, None))?;
-            tx.commit().map_err(|e| (crate::db_error(e), None))?;
-            if let Some(retry) = locked_retry {
-                return Err((
-                    ApiError(StatusCode::TOO_MANY_REQUESTS, "Try again later".into()),
-                    Some(retry),
-                ));
-            }
-            return Err((
-                ApiError(StatusCode::BAD_REQUEST, MSG_PASSWORD_INCORRECT.into()),
-                None,
-            ));
-        }
-        clear_step_up_failures(&tx, account_id).map_err(|e| (e, None))?;
-        let expires_at =
-            record_step_up(&tx, &session_id, "password").map_err(|e| (e, None))?;
-        event(&tx, "step_up_verified", Some(account_id)).map_err(|e| (e, None))?;
-        tx.commit().map_err(|e| (crate::db_error(e), None))?;
-        Ok(json!({
-            "step_up_until": expires_at,
-            "method": "password",
-        }))
+        commit_step_up_password(&mut db, &principal, account_id, &session_id, matches)
     })
     .await;
     match commit {
@@ -540,6 +454,40 @@ async fn step_up_password(
             "Authentication worker failed".into(),
         )),
     }
+}
+
+pub(crate) fn commit_step_up_password(
+    db: &mut Connection,
+    principal: &Principal,
+    account_id: i64,
+    session_id: &str,
+    matches: bool,
+) -> Result<Value, (ApiError, Option<i64>)> {
+    let tx = db.transaction().map_err(|e| (crate::db_error(e), None))?;
+    principal.validate_scope(&tx).map_err(|e| (e, None))?;
+    crate::kids::require_parent(&tx, principal).map_err(|e| (e, None))?;
+    let bucket = super::lockout::account_bucket(account_id);
+    super::lockout::check(&tx, &bucket)?;
+    if !matches {
+        let locked_retry = super::lockout::record_failure(&tx, &bucket).map_err(|e| (e, None))?;
+        event(&tx, "step_up_failed", Some(account_id)).map_err(|e| (e, None))?;
+        tx.commit().map_err(|e| (crate::db_error(e), None))?;
+        if let Some(retry) = locked_retry {
+            return Err((super::lockout::locked(), Some(retry)));
+        }
+        return Err((
+            ApiError(StatusCode::BAD_REQUEST, MSG_PASSWORD_INCORRECT.into()),
+            None,
+        ));
+    }
+    super::lockout::clear(&tx, &bucket).map_err(|e| (e, None))?;
+    let expires_at = record_step_up(&tx, session_id, "password").map_err(|e| (e, None))?;
+    event(&tx, "step_up_verified", Some(account_id)).map_err(|e| (e, None))?;
+    tx.commit().map_err(|e| (crate::db_error(e), None))?;
+    Ok(json!({
+        "step_up_until": expires_at,
+        "method": "password",
+    }))
 }
 
 async fn step_up_start(

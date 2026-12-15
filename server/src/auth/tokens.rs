@@ -125,7 +125,7 @@ pub(crate) fn rate(db: &Connection, bucket: &str, limit: i64) -> Result<(), ApiE
             .map_err(crate::db_error)?;
         if count >= MAX_AUTH_BUCKETS {
             db.execute(
-                "DELETE FROM auth_limits WHERE bucket=(SELECT bucket FROM auth_limits WHERE bucket NOT LIKE 'auth:global:%' ORDER BY expires,bucket LIMIT 1)",
+                "DELETE FROM auth_limits WHERE bucket=(SELECT bucket FROM auth_limits WHERE bucket NOT LIKE 'auth:global:%' AND bucket NOT LIKE 'auth:fail:account:%' ORDER BY expires,bucket LIMIT 1)",
                 [],
             )
             .map_err(crate::db_error)?;
