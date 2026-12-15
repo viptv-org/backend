@@ -750,6 +750,14 @@ fn response(entry: &Entry) -> Value {
     response_with(entry, None)
 }
 fn response_with(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value {
+    let value = lease_body(entry, stats);
+    if value["status"].as_str().is_some_and(holds_lease) {
+        cast::admission(entry, value)
+    } else {
+        value
+    }
+}
+fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value {
     let stats = stats.unwrap_or(&buffering::BufferingStats::EMPTY);
     let mut state = entry.state.lock().unwrap();
     if state.status == "ready" {
@@ -1707,7 +1715,7 @@ async fn start_mode(
         &request_identity,
     )? {
         inspect_entry(&app, &entry).await?;
-        return Ok((StatusCode::OK, Json(cast::admission(&entry, response(&entry)))));
+        return Ok((StatusCode::OK, Json(response(&entry))));
     }
     let input = source(&app, &lease, request.stream_id.clone()).await?;
     viewing::replace(&app, &lease, &input, &mut request).await?;
@@ -1770,7 +1778,7 @@ async fn start_mode(
             &hash,
             &request_identity,
         )? {
-            return Ok((StatusCode::OK, Json(cast::admission(&entry, response(&entry)))));
+            return Ok((StatusCode::OK, Json(response(&entry))));
         }
         let mut entries = app.gateway_playbacks.entries.lock().unwrap();
         if let Some(entry) = entries.values().find(|entry| {
@@ -1781,7 +1789,7 @@ async fn start_mode(
             if entry.request_hash != hash {
                 return Err(Error::Code("playback_conflict"));
             }
-            return Ok((StatusCode::OK, Json(cast::admission(entry, response(entry)))));
+            return Ok((StatusCode::OK, Json(response(entry))));
         }
         if entries.len() >= 4096 {
             return Err(Error::Code("playback_capacity"));
@@ -1909,11 +1917,11 @@ async fn start_mode(
     };
     if request.prepare {
         tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), direct, position_seconds = request.position, "Playback delivery prepared");
-        return Ok((StatusCode::CREATED, Json(cast::admission(&entry, response(&entry)))));
+        return Ok((StatusCode::CREATED, Json(response(&entry))));
     }
     tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), direct, position_seconds = request.position, "Playback admission accepted");
     schedule_preparation(app, entry.clone(), input, request, direct, native_candidate);
-    Ok((StatusCode::ACCEPTED, Json(cast::admission(&entry, response(&entry)))))
+    Ok((StatusCode::ACCEPTED, Json(response(&entry))))
 }
 fn schedule_preparation(
     app: App,
