@@ -101,6 +101,24 @@ impl ProviderService {
             .collect())
     }
 
+    pub(crate) async fn title_info(
+        &self,
+        provider_id: i64,
+        kind: &str,
+        stream_id: &str,
+    ) -> Result<Value, String> {
+        let action = match kind {
+            "movie" => "get_vod_info",
+            "series" => "get_series_info",
+            _ => return Err("Unsupported provider title kind".into()),
+        };
+        let owned_kind = kind.to_owned();
+        let provider = self
+            .blocking(move |s| s.provider_for_kind(provider_id, &owned_kind))
+            .await?;
+        self.cached_api(&provider, action, stream_id).await
+    }
+
     pub(super) async fn enrich_candidate(&self, c: Candidate) -> Result<Option<Candidate>, String> {
         let provider_id = c.provider_id;
         let kind = c.kind.clone();

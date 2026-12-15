@@ -134,6 +134,12 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE provider_vod ADD COLUMN alternates TEXT NOT NULL DEFAULT '[]';",
         )?;
     }
+    if !vod_columns.iter().any(|name| name == "details") {
+        db.execute_batch("ALTER TABLE provider_vod ADD COLUMN details TEXT NOT NULL DEFAULT '{}';")?;
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS provider_vod_browse ON provider_vod(provider_id,kind,normalized,id);",
+    )?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS provider_vod_categories_v2(
             provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
@@ -293,10 +299,7 @@ fn assign_migrated_profile(
         .assignments
         .retain(|assignment| assignment.connection_id != format!("xtream:{legacy_id}"));
     let connection_id = format!("iptv:{provider}");
-    let enabled = vec![
-        viptv_engine::capabilities::Capability::LiveTv,
-        viptv_engine::capabilities::Capability::Sources,
-    ];
+    let enabled = crate::engine_v3::iptv_catalog::capabilities(true, true);
     if let Some(assignment) = configuration
         .assignments
         .iter_mut()

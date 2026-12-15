@@ -55,6 +55,7 @@ impl PlaybackRecord {
         };
         let mut card = self.presentation.clone().unwrap_or_else(|| Card {
             metadata_origin:self.metadata_origin.clone(),
+            direct_play: false,
             identity: self.identity.clone(),
             provider_id: self.provider_id.clone(),
             title: self.title.clone(),

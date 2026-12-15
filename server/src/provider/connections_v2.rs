@@ -119,14 +119,6 @@ fn seal(
     Ok(vault.seal(account, "xtream", &id.to_string(), &bytes)?)
 }
 
-fn provider_capabilities(live: bool) -> Vec<viptv_engine::capabilities::Capability> {
-    let mut capabilities = vec![viptv_engine::capabilities::Capability::Sources];
-    if live {
-        capabilities.insert(0, viptv_engine::capabilities::Capability::LiveTv);
-    }
-    capabilities
-}
-
 fn update_profile_assignments(
     db: &Connection,
     account: i64,
@@ -192,17 +184,19 @@ fn update_profile_assignments(
     Ok(())
 }
 
-fn assign_provider(
-    db: &Connection,
-    account: i64,
-    provider: i64,
-    live: bool,
-) -> Result<(), Error> {
+fn assign_provider(db: &Connection, account: i64, provider: i64) -> Result<(), Error> {
+    let (live, vod): (bool, bool) = db
+        .query_row(
+            "SELECT enabled=1 AND enable_live=1,enabled=1 AND (enable_movies=1 OR enable_series=1) FROM providers WHERE id=?1",
+            [provider],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(storage)?;
     update_profile_assignments(
         db,
         account,
         &format!("iptv:{provider}"),
-        provider_capabilities(live),
+        crate::engine_v3::iptv_catalog::capabilities(live, vod),
     )
 }
 
@@ -425,7 +419,7 @@ pub(crate) async fn create(
         tx.execute("INSERT INTO provider_credentials_v2 VALUES(?1,?2,?3)",params![id,account,seal(&vault,account,id,&credentials)?]).map_err(storage)?;
         store_account_info(&tx,id,&connection_limit)?;
         if value.enabled {
-            assign_provider(&tx,account,id,value.enable_live)?;
+            assign_provider(&tx,account,id)?;
         }
         v2::live_catalog(&tx,account,None)?;
         refresh_v2::enqueue(&tx,account,id,false)?;
@@ -524,9 +518,8 @@ pub(crate) async fn update(
         let tx=db.unchecked_transaction().map_err(storage)?;
         managed(&tx,account,id)?;
         tx.execute("UPDATE providers SET name=COALESCE(?2,name),enabled=COALESCE(?3,enabled),enable_live=COALESCE(?4,enable_live),enable_movies=COALESCE(?5,enable_movies),enable_series=COALESCE(?6,enable_series),filter_adult=COALESCE(?7,filter_adult) WHERE id=?1",params![id,p.name,p.enabled,p.enable_live,p.enable_movies,p.enable_series,p.filter_adult]).map_err(storage)?;
-        if p.enabled == Some(true) || p.enable_live == Some(true) {
-            let live:bool=tx.query_row("SELECT enabled=1 AND enable_live=1 FROM providers WHERE id=?1",[id],|r|r.get(0)).map_err(storage)?;
-            assign_provider(&tx,account,id,live)?;
+        if p.enabled == Some(true) || p.enable_live == Some(true) || p.enable_movies == Some(true) || p.enable_series == Some(true) {
+            assign_provider(&tx,account,id)?;
         }
         v2::live_catalog(&tx,account,None)?;
         if p.enabled.is_some() || p.enable_live.is_some() || p.enable_movies.is_some() || p.enable_series.is_some() {refresh_v2::enqueue(&tx,account,id,true)?;}
