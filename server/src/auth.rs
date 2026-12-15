@@ -5,9 +5,12 @@ mod avatars;
 mod device_actions;
 mod device_pairing;
 mod handlers;
+pub(crate) mod lockout;
 mod middleware;
 pub(crate) mod passkeys;
 mod passkeys_crypto;
+#[cfg(test)]
+mod lockout_tests;
 #[cfg(test)]
 mod passkeys_tests;
 mod principal;

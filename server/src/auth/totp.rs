@@ -1,4 +1,5 @@
-use super::passkeys::{check_step_up_lockout, record_step_up_failure, require_step_up};
+use super::lockout::{account_bucket, record_failure};
+use super::passkeys::require_step_up;
 use super::security::{transact, Reply};
 use super::*;
 use axum::{http::HeaderMap, Json};
@@ -137,7 +138,7 @@ pub(crate) fn second_factor(db: &Connection, app: &App, account: i64, v: &Value)
         Check::Unavailable(reply) => Ok(Some(reply)),
         Check::Rejected => {
             event(db, "totp_rejected", Some(account))?;
-            if let Some(retry) = record_step_up_failure(db, account)? {
+            if let Some(retry) = record_failure(db, &account_bucket(account))? {
                 return Ok(Some(Reply::locked(Some(retry))));
             }
             Ok(Some(incorrect(StatusCode::BAD_REQUEST)))
@@ -467,13 +468,13 @@ pub(crate) async fn login(State(app): State<App>, h: HeaderMap, Json(v): Json<Va
             end(db)?;
             return Ok(challenge_expired());
         }
-        if let Err((_, retry)) = check_step_up_lockout(db, account) {
+        if let Err((_, retry)) = super::lockout::check(db, &account_bucket(account)) {
             return Ok(Reply::locked(retry));
         }
         match check_active(db, app, account, &totp, code)? {
             Check::Unavailable(reply) => Ok(reply),
             Check::Rejected => {
-                record_step_up_failure(db, account)?;
+                record_failure(db, &account_bucket(account))?;
                 event(db, "totp_rejected", Some(account))?;
                 if failures + 1 >= MAX_CODE_FAILURES {
                     end(db)?;
@@ -493,6 +494,7 @@ pub(crate) async fn login(State(app): State<App>, h: HeaderMap, Json(v): Json<Va
             }
             Check::Accepted => {
                 end(db)?;
+                super::lockout::clear(db, &account_bucket(account))?;
                 event(db, "login", Some(account))?;
                 let native = kind == "device";
                 let (out, cookies) = session_from(

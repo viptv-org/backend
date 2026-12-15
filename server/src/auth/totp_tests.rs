@@ -395,9 +395,7 @@ async fn five_wrong_codes_end_the_challenge_and_lock_codes_for_the_account() {
     }
     let (status, _, out) = call(&app, "POST", "/auth/login/totp", None, json!({"challenge_token": challenge, "code": current_code(&secret)})).await;
     assert_eq!((status, out["error_code"].clone()), (StatusCode::GONE, json!("challenge_expired")));
-    let (_, _, out) = password_login(&app, "/auth/login", "ana").await;
-    let challenge = out["challenge_token"].as_str().unwrap().to_owned();
-    let (status, headers, out) = call(&app, "POST", "/auth/login/totp", None, json!({"challenge_token": challenge, "code": current_code(&secret)})).await;
+    let (status, headers, out) = password_login(&app, "/auth/login", "ana").await;
     assert_eq!((status, out["error_code"].clone()), (StatusCode::TOO_MANY_REQUESTS, json!("rate_limited")));
     let retry: i64 = headers[header::RETRY_AFTER].to_str().unwrap().parse().unwrap();
     assert!(retry > 800 && retry <= 900);
@@ -408,8 +406,10 @@ async fn five_wrong_codes_end_the_challenge_and_lock_codes_for_the_account() {
     app.db
         .lock()
         .unwrap()
-        .execute("DELETE FROM auth_limits WHERE bucket LIKE 'auth:stepup:fail:%'", [])
+        .execute("DELETE FROM auth_limits WHERE bucket LIKE 'auth:fail:%'", [])
         .unwrap();
+    let (_, _, out) = password_login(&app, "/auth/login", "ana").await;
+    let challenge = out["challenge_token"].as_str().unwrap().to_owned();
     let (status, _, out) = call(&app, "POST", "/auth/login/totp", None, json!({"challenge_token": challenge, "code": current_code(&secret)})).await;
     assert_eq!(status, StatusCode::OK, "{out}");
 }
@@ -508,7 +508,7 @@ async fn wrong_step_up_codes_and_passwords_share_one_lock() {
     assert_eq!((status, out["error_code"].clone()), (StatusCode::TOO_MANY_REQUESTS, json!("rate_limited")));
     let (_, _, me) = call(&app, "GET", "/auth/me", Some(&token), Value::Null).await;
     assert!(me["security"].get("step_up_until").is_none());
-    app.db.lock().unwrap().execute("DELETE FROM auth_limits WHERE bucket LIKE 'auth:stepup:fail:%'", []).unwrap();
+    app.db.lock().unwrap().execute("DELETE FROM auth_limits WHERE bucket LIKE 'auth:fail:%'", []).unwrap();
     let secret = enroll(&app, &token).await;
     new_window(&app, 1);
     end_step_up(&app);
