@@ -48,6 +48,72 @@ pub(crate) fn capabilities(live: bool, vod: bool) -> Vec<Capability> {
     capabilities
 }
 
+const CATALOG_CAPABILITIES_MIGRATION: i64 = 5;
+
+pub(crate) fn migrate_catalog_capabilities(db: &Connection) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let done: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+        [CATALOG_CAPABILITIES_MIGRATION],
+        |row| row.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    let serving = tx
+        .prepare(
+            "SELECT o.account_id,'iptv:'||p.id FROM providers p JOIN provider_ownership o ON o.provider_id=p.id
+            WHERE p.enable_movies=1 OR p.enable_series=1",
+        )?
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let profiles = tx
+        .prepare("SELECT profile_id,account_id,revision,value FROM engine_profile_configuration")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (profile, account, revision, value) in profiles {
+        let Ok(mut configuration) =
+            serde_json::from_str::<viptv_engine::profile::ProfileConfiguration>(&value)
+        else {
+            continue;
+        };
+        let mut changed = false;
+        for assignment in &mut configuration.assignments {
+            if !serving.contains(&(account, assignment.connection_id.clone())) {
+                continue;
+            }
+            for capability in [Capability::Search, Capability::Discovery] {
+                if !assignment.enabled.contains(&capability) {
+                    assignment.enabled.push(capability);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            continue;
+        }
+        configuration.scope.revision = (revision as u64).saturating_add(1);
+        let value = serde_json::to_string(&configuration)
+            .map_err(|_| rusqlite::Error::InvalidParameterName("profile_configuration".into()))?;
+        tx.execute(
+            "UPDATE engine_profile_configuration SET revision=?3,value=?4 WHERE profile_id=?1 AND account_id=?2",
+            params![profile, account, configuration.scope.revision as i64, value],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations(version,applied_at) VALUES(?1,?2)",
+        params![CATALOG_CAPABILITIES_MIGRATION, util::now()],
+    )?;
+    tx.commit()
+}
+
 pub(crate) fn kind_label(kind: &str) -> &'static str {
     if kind == "series" {
         "Series"

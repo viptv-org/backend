@@ -256,3 +256,67 @@ fn list_details_keep_xtream_list_metadata() {
     }));
     assert_eq!(details, json!({"plot":"Plot","genre":"Drama","cast":"A, B","director":"D","rating":8.1,"backdrop":"https://img.example/b.jpg","runtime":45,"added":"1700000000"}));
 }
+
+fn stored(revision: i64, assignments: Value) -> String {
+    json!({
+        "scope":{"connection_id":"server","account_id":"1","profile_id":"1","revision":revision},
+        "mode":"Server","name":"Profile","avatar_id":null,"browsing_plugin":"stremio",
+        "assignments":assignments
+    })
+    .to_string()
+}
+
+fn stored_assignments(app: &App) -> (i64, Value) {
+    let (revision, value): (i64, String) = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT revision,value FROM engine_profile_configuration WHERE profile_id=1", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    (revision, serde_json::from_str::<Value>(&value).unwrap()["assignments"].clone())
+}
+
+#[tokio::test]
+async fn existing_profiles_gain_catalog_capabilities_once() {
+    let app = fixture();
+    seed(&app);
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch(
+            "INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(12,'Live only','http://127.0.0.1:9','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(12,1);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO engine_profile_configuration VALUES(1,1,4,?1)",
+            [stored(4, json!([
+                {"connection_id":"iptv:10","enabled":["LiveTv","Sources"]},
+                {"connection_id":"iptv:12","enabled":["LiveTv","Sources"]}
+            ]))],
+        )
+        .unwrap();
+        db.execute("DELETE FROM schema_migrations WHERE version=5", []).unwrap();
+        engine_v3::iptv_catalog::migrate_catalog_capabilities(&db).unwrap();
+    }
+    let (revision, assignments) = stored_assignments(&app);
+    assert_eq!(revision, 5);
+    assert_eq!(assignments[0]["enabled"], json!(["LiveTv", "Sources", "Search", "Discovery"]));
+    assert_eq!(assignments[1]["enabled"], json!(["LiveTv", "Sources"]), "providers without movies or series gain nothing");
+
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "UPDATE engine_profile_configuration SET revision=6,value=?1 WHERE profile_id=1",
+            [stored(6, json!([
+                {"connection_id":"iptv:10","enabled":["LiveTv","Sources"]},
+                {"connection_id":"iptv:12","enabled":["LiveTv","Sources"]}
+            ]))],
+        )
+        .unwrap();
+        engine_v3::iptv_catalog::migrate_catalog_capabilities(&db).unwrap();
+    }
+    let (revision, assignments) = stored_assignments(&app);
+    assert_eq!(revision, 6, "the recorded migration never runs again");
+    assert_eq!(assignments[0]["enabled"], json!(["LiveTv", "Sources"]), "capabilities a user removed stay removed");
+}
