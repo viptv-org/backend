@@ -721,8 +721,8 @@ async fn gateway_keys_are_encrypted_and_family_gateway_has_no_implicit_public_gr
         json!({"enabled":false}),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "owner_required");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error_code"], "gateway_not_found");
     app.db
         .lock()
         .unwrap()
