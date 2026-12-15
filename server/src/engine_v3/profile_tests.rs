@@ -562,6 +562,54 @@ fn profile_card(list: &Value, id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn incomplete_profile_setup_shows_in_cards_and_clears_once_completed() {
+    let app = fixture();
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE profiles SET presentation_complete=0 WHERE id=1;
+             UPDATE auth_sessions SET profile_id=NULL WHERE id='s1';",
+        )
+        .unwrap();
+    let (status, list) =
+        request(&app, "member-token-1", "GET", "/api/profiles", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(profile_card(&list, "1")["setup_complete"], false);
+    let (_, me) = request(&app, "member-token-1", "GET", "/api/auth/me", Value::Null).await;
+    assert_eq!(me["profile_setup_required"], true);
+    let (status, updated) = request(
+        &app,
+        "member-token-1",
+        "PATCH",
+        "/api/profiles/1",
+        json!({"name":"Owned","avatar_style":"critters","avatar_choice":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["setup_complete"], true);
+    let (_, list) =
+        request(&app, "member-token-1", "GET", "/api/profiles", Value::Null).await;
+    assert_eq!(profile_card(&list, "1")["setup_complete"], true);
+    let (_, me) = request(&app, "member-token-1", "GET", "/api/auth/me", Value::Null).await;
+    assert_eq!(me["profile_setup_required"], false);
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE auth_sessions SET profile_id=1 WHERE id='s1'", [])
+        .unwrap();
+    let (_, config) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/integrations",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(config["configuration"]["setup_complete"], true);
+}
+
+#[tokio::test]
 async fn engine_catalog_choice_round_trips_to_the_account_api() {
     let app = fixture();
     let (status, created) = request(

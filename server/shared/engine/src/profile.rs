@@ -65,6 +65,17 @@ pub fn normalize_browsing_plugin(plugin: &str) -> &str {
     }
 }
 
+pub const PROFILE_NAME_MAX_CHARS: usize = 80;
+
+pub fn valid_profile_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.chars().count() <= PROFILE_NAME_MAX_CHARS).then_some(name)
+}
+
+fn setup_complete_default() -> bool {
+    true
+}
+
 fn default_browsing_plugin() -> String {
     DEFAULT_BROWSING_PLUGIN.into()
 }
@@ -109,6 +120,9 @@ pub struct ProfileConfiguration {
     /// precedence over `avatar_id`.
     #[serde(default)]
     pub avatar_choice: Option<u16>,
+    /// The backend's `presentation_complete`; configurations saved without it are complete.
+    #[serde(default = "setup_complete_default")]
+    pub setup_complete: bool,
     #[serde(
         default = "default_browsing_plugin",
         deserialize_with = "deserialize_browsing_plugin"
@@ -131,6 +145,7 @@ impl ProfileConfiguration {
             avatar_id: None,
             avatar_style: Some(DEFAULT_AVATAR_STYLE.into()),
             avatar_choice: None,
+            setup_complete: true,
             browsing_plugin: DEFAULT_BROWSING_PLUGIN.into(),
             assignments: vec![],
         }
