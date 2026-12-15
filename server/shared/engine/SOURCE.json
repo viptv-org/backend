@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/viptv-org/core",
-  "revision": "1b1b094921f31d93c479d16eb6d6a46d60b7b1b9",
+  "revision": "93a5e94827cbe1dee449f851eb4aaca54ff429eb",
   "path": "crates/viptv-engine",
   "manifest_transform": "viptv-provider path ../../provider",
-  "archive_sha256": "7d00fee40330ec4b26569f8152a8e02d3a55707b9a0795cab9ffe117ab4c0b52",
+  "archive_sha256": "3ca8f52121674957b7359f822770159a3e2f2cda777aa1e270e6271384e06b46",
   "files": {
     "Cargo.toml": "d5e9426a6c1f172936b2f5783a6a4d2ce9ab2de11f9fa187e8d36947bb64d6d0",
     "src/capabilities.rs": "07c8eb1aa58cb2d3bed42e56dc72bd3589d29489f1c5f43eeef8d432c9b183d9",
@@ -48,7 +48,7 @@
     "src/stremio/browse.rs": "36fd85002b5478634d5c754651caa7827e755228c9c2619e20d2427e782a0c61",
     "src/stremio/manifest.rs": "efeb9d6ab2a21304ac328752b39a7ca2bba9ce1c72e70970ae974d532438c762",
     "src/stremio/media.rs": "6a55eaa3e96a2de16fd640a1b0ab9a8c50772c2184a31170a13a651979dbe835",
-    "src/stremio/release_facts.rs": "d2c59c9101165a1fe150f073aad8492ac88a288129b97d2f3989f28baa0da5f5",
+    "src/stremio/release_facts.rs": "a6c36270bd04ae40f8235d5046d7101a9ca1a5cc743f75e3b3ea3022c270511c",
     "src/stremio/source_metadata.rs": "f346ac5f4f2a106dca9c4621f6f04d3644c6aa8ed182181976739201aecf94e0",
     "src/stremio/streams.rs": "53624e41b0d766232388bf73850cc78fdc91f08eae84d6239f1f66ff61aa4b30",
     "src/stremio/subtitle_encoding.rs": "29db716fe3e105cc3400e7d2b977c1e880796f6953281740c215819845bb8a72",

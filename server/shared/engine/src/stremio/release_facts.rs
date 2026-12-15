@@ -105,6 +105,10 @@ const STATS: [&str; 3] = ["👤", "💾", "⚙️"];
 /// Release-name lines in evidence order: filename, then title, name and
 /// description lines. Torrentio's seeders/size/site line is excluded.
 fn release_lines(source: &Value) -> Vec<String> {
+    text_lines(source, false)
+}
+
+fn text_lines(source: &Value, with_stats: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for value in [
         source.get("filename"),
@@ -124,7 +128,7 @@ fn release_lines(source: &Value) -> Vec<String> {
             .lines()
             .take(32)
         {
-            if STATS.iter().any(|marker| line.contains(marker)) {
+            if !with_stats && STATS.iter().any(|marker| line.contains(marker)) {
                 continue;
             }
             let line: String = line
@@ -458,6 +462,12 @@ fn canonical_audio_codec(value: &str) -> Option<&'static str> {
 
 fn audio_codecs_from_line(line: &str, out: &mut Vec<String>) {
     let normalized = pattern!(r"(?i)\bdd\+").replace_all(line, "DDP");
+    let normalized = pattern!(
+        r"(?i)(\d)x((?:e[ ._-]?)?ac[ ._-]?3|ddp|dd|dts|true[ ._-]?hd|aac|flac|opus|mp3)"
+    )
+    .replace_all(&normalized, "${1}x ${2}");
+    let normalized = pattern!(r"(?i)(e?ac3|ddp|dts|truehd|aac|flac|opus|mp3)([257][.][01]|x\d)")
+        .replace_all(&normalized, "${1} ${2}");
     for captures in pattern!(
         r"(?i)(?:^|[^a-z0-9])(e[ ._-]?ac[ ._-]?3|ddp(?:[ ._-]?[257][.]1)?|dd[ ._-]?[257][.][01]|ac[ ._-]?3|dts(?:[ ._-]?hd(?:[ ._-]?ma)?|[ ._-]?:?x)?|true[ ._-]?hd|(?:he[ ._-]?)?aac(?:[ ._-]?[257][.][01])?|flac(?:[ ._-]?[257][.][01])?|opus|mp3)\b"
     )
@@ -471,7 +481,7 @@ fn audio_codecs_from_line(line: &str, out: &mut Vec<String>) {
     }
 }
 
-fn audio_codecs(source: &Value, lines: &[String]) -> Vec<String> {
+fn audio_codecs(source: &Value) -> Vec<String> {
     if let Some(values) = source["audio_codecs"].as_array() {
         let mut declared = Vec::new();
         for value in values.iter().take(16) {
@@ -486,8 +496,8 @@ fn audio_codecs(source: &Value, lines: &[String]) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    for line in lines {
-        audio_codecs_from_line(line, &mut out);
+    for line in text_lines(source, true) {
+        audio_codecs_from_line(&line, &mut out);
     }
     if out.is_empty() {
         if let Some(presentation) = super::streams::SourcePresentation::from_stream(source) {
@@ -627,7 +637,7 @@ pub fn source_release_facts(source: &Value) -> ReleaseFacts {
         debrid_cached: debrid_cached(source),
         container: container(source, &lines),
         not_web_ready: not_web_ready(source),
-        audio_codecs: audio_codecs(source, &lines),
+        audio_codecs: audio_codecs(source),
         video_ten_bit: video_ten_bit(source, &lines),
         size_bytes: super::source_metadata::source_size_bytes(source),
     }

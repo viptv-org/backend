@@ -149,6 +149,7 @@ async fn unmatched_series_details_come_from_the_provider() {
             params![util::now() + 600, info.to_string()],
         )
         .unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
     let (status, detail) = request(&app, TOKEN, "GET", "/api/meta/series/iptv:10:series:77", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["item"]["title"], "Hidden Valley");
