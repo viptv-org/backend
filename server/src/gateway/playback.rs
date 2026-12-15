@@ -2161,7 +2161,7 @@ async fn prepare(
             && !source.live
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
-        let capabilities = if requires_audio || native_mp4_candidate || wants_demuxed_audio || request.foreign_subtitles {
+        let capabilities = if requires_audio || native_mp4_candidate || wants_demuxed_audio {
             Some(
                 app.gateway_client
                     .cached_capabilities(
@@ -2171,6 +2171,15 @@ async fn prepare(
                     )
                     .await?,
             )
+        } else if request.foreign_subtitles {
+            app.gateway_client
+                .cached_capabilities(
+                    &target.gateway.endpoint,
+                    target.key.expose(),
+                    &target.gateway.namespace,
+                )
+                .await
+                .ok()
         } else {
             None
         };
