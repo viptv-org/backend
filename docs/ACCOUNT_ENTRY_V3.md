@@ -13,6 +13,7 @@ Use the browser's Secure/HttpOnly/SameSite session cookies. Public register/logi
 | Operation | Request | Result |
 | --- | --- | --- |
 | `POST /api/auth/register` | `{username,name?,password}` | New member browser session, `profile_id:null`, `profiles:[]`, one-time `recovery_code` and single-element `recovery_codes` |
+| `POST /api/auth/device/register` | `{username,display_name?,password,device_name,client_device_id?}` | New member native session, answered like `/api/auth/device/login` (`access_token`, `refresh_token`), plus `profile_id:null`, `profiles:[]`, `recovery_code` and `recovery_codes` |
 | `POST /api/auth/login` | `{username,password}` | Browser session; no recovery code is disclosed |
 | `POST /api/auth/recover` | `{username,recovery_code,password}` | Replaces the password and recovery code, revokes old account sessions and approved pairings, creates a new browser session |
 | `POST /api/auth/password` | `{current_password,new_password}` | Verifies the current password, replaces the hash after the register length rule, keeps this session and the other sessions signed in, and returns a fresh `csrf_token`; a wrong current password is 400 `password_incorrect`, a short new password 400 `password_too_short` |
@@ -33,7 +34,7 @@ A normalized response example uses synthetic values only:
 
 The exact response also includes session metadata. Access/refresh cookies belong to the browser; do not persist them in JavaScript storage.
 
-Usernames are trimmed/lowercased ASCII alphanumeric strings with `.`, `_`, `-`, or `@`, bounded to 80 bytes. Display names are nonblank and bounded to 80 bytes. Current password validation bounds the UTF-8 value to 12–256 bytes; the existing short-password response says “12 characters.” Do not silently introduce a different client policy. Unknown usernames, incorrect passwords and invalid/used recovery codes are refused; duplicate registration returns 409.
+Usernames are trimmed/lowercased ASCII alphanumeric strings with `.`, `_`, `-`, or `@`, bounded to 80 bytes. Display names are nonblank and bounded to 80 bytes. Current password validation bounds the UTF-8 value to 12–256 bytes; the existing short-password response says “12 characters.” Do not silently introduce a different client policy. Unknown usernames, incorrect passwords and invalid/used recovery codes are refused. A taken username answers both register routes with 409 `username_taken`. While `registration_enabled` is false both answer 403 `registration_disabled`. Auth errors carry the code in both `code` and `error_code`.
 
 Capture and present the replacement recovery kit immediately after a successful register/recover response, before optional bootstrap requests. If bootstrap fails, retain the one-time kit in memory and retry bootstrap, rather than replaying the account mutation. Passwords and recovery codes must not enter preference/session storage, logs, analytics or diagnostic `toString()` output. Acknowledge the recovery kit before moving on.
 

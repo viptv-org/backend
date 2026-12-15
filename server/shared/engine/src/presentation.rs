@@ -45,6 +45,9 @@ pub struct Card {
     pub released_at_date: Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub metadata_origin:Option<crate::origin::MetadataOrigin>,
+    /// Plays straight from the provider that owns this card, without source discovery or a picker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_play: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Facet)]

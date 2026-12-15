@@ -41,9 +41,15 @@ impl IntoResponse for Error {
         (status, Json(json!({"error":message,"error_code":code}))).into_response()
     }
 }
-pub(crate) async fn run<T: Send + 'static>(
+#[derive(Clone, Copy)]
+enum Gate {
+    Read,
+    OwnAccount,
+}
+async fn gated<T: Send + 'static>(
     app: App,
     lease: ResourceLease,
+    gate: Gate,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     crate::app_state::spawn_blocking(move || {
@@ -52,7 +58,9 @@ pub(crate) async fn run<T: Send + 'static>(
             .lock()
             .map_err(|_| Error::Code("provider_storage_unavailable"))?;
         lease.validate(&db)?;
-        kids::require_parent(&db, &lease.principal)?;
+        if !matches!(gate, Gate::Read) {
+            kids::require_parent(&db, &lease.principal)?;
+        }
         action(
             &db,
             lease
@@ -63,6 +71,20 @@ pub(crate) async fn run<T: Send + 'static>(
     })
     .await
     .map_err(|_| Error::Code("provider_storage_unavailable"))?
+}
+pub(crate) async fn read<T: Send + 'static>(
+    app: App,
+    lease: ResourceLease,
+    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    gated(app, lease, Gate::Read, action).await
+}
+pub(crate) async fn run<T: Send + 'static>(
+    app: App,
+    lease: ResourceLease,
+    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    gated(app, lease, Gate::OwnAccount, action).await
 }
 pub(crate) async fn work(
     app: App,
@@ -94,6 +116,7 @@ pub(crate) fn details(code: &str) -> (StatusCode, &'static str) {
         "invalid_addon_endpoint" => (StatusCode::BAD_REQUEST,"Use a valid HTTP or HTTPS addon manifest URL without embedded user credentials or fragments."),
         "addon_private_destination" => (StatusCode::BAD_REQUEST,"The addon uses a private or reserved network address, which the server's source policy does not allow."),
         "invalid_addon_configuration" => (StatusCode::BAD_REQUEST,"Use a valid addon manifest and supported settings."),
+        "invalid_addon_order" => (StatusCode::BAD_REQUEST,"List each of your addon IDs at most once to set their order."),
         "addon_not_found" => (StatusCode::NOT_FOUND,"This addon is unavailable in your account."),
         "addon_configure_unavailable" => (StatusCode::NOT_FOUND,"This addon configuration link is unavailable or expired. Open the addon again and request a new link."),
         "addon_logo_unavailable" => (StatusCode::NOT_FOUND,"This addon has no logo to show."),

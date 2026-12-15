@@ -69,7 +69,7 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             "xtream",
             "Xtream",
             vec![Local, Server],
-            vec![LiveTv, Sources, Metadata],
+            vec![LiveTv, Sources, Metadata, Discovery, Search],
         ),
         (
             "m3u",

@@ -7,7 +7,7 @@ pub(crate) fn connections(
     account: i64,
     profile: i64,
 ) -> Result<Vec<IntegrationConnection>, ApiError> {
-    let mut statement=db.prepare("SELECT p.id,p.name,p.enabled,p.enable_live FROM providers p JOIN provider_ownership o ON o.provider_id=p.id WHERE o.account_id=?1 ORDER BY p.id LIMIT 64").map_err(db_error)?;
+    let mut statement=db.prepare("SELECT p.id,p.name,p.enabled,p.enable_live,p.enable_movies=1 OR p.enable_series=1 FROM providers p JOIN provider_ownership o ON o.provider_id=p.id WHERE o.account_id=?1 ORDER BY p.id LIMIT 64").map_err(db_error)?;
     let mut connections = statement
         .query_map([account], |r| {
             Ok(IntegrationConnection {
@@ -18,11 +18,10 @@ pub(crate) fn connections(
                 name: r.get(1)?,
                 enabled: r.get(2)?,
                 revision: 0,
-                capabilities: if r.get::<_, bool>(3)? {
-                    vec![Capability::LiveTv, Capability::Sources]
-                } else {
-                    vec![Capability::Sources]
-                },
+                capabilities: crate::engine_v3::iptv_catalog::capabilities(
+                    r.get(3)?,
+                    r.get(4)?,
+                ),
             })
         })
         .map_err(db_error)?

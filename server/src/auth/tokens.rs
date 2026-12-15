@@ -42,8 +42,35 @@ fn new_password(v: &Value) -> Result<String, ApiError> {
     }
     hash_password(p)
 }
+pub(crate) fn seed_cinemeta(
+    db: &Connection,
+    vault: Option<&crate::secret_store::Vault>,
+    account: i64,
+) -> Result<(), ApiError> {
+    crate::addon::cinemeta::seed(db, vault, account).map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Default add-on installation failed".into(),
+        )
+    })
+}
 pub fn create_owner_offline(
     db: &mut Connection,
+    username_value: &str,
+    name_value: &str,
+    password_value: &str,
+) -> Result<String, ApiError> {
+    let vault = crate::secret_store::Vault::from_environment().map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Secret store unavailable".into(),
+        )
+    })?;
+    create_owner(db, vault.as_ref(), username_value, name_value, password_value)
+}
+pub(crate) fn create_owner(
+    db: &mut Connection,
+    vault: Option<&crate::secret_store::Vault>,
     username_value: &str,
     name_value: &str,
     password_value: &str,
@@ -73,6 +100,7 @@ pub fn create_owner_offline(
     tx.execute("INSERT INTO auth_accounts(username,name,password_hash,role,recovery_hash,created_at) VALUES(?1,?2,?3,'owner',?4,?5)",params![username,name,password_hash,hash(&recovery),now()]).map_err(crate::db_error)?;
     let account_id = tx.last_insert_rowid();
     tx.execute("INSERT OR IGNORE INTO profile_owners(profile_id,account_id,created_at) SELECT id,?1,?2 FROM profiles WHERE id NOT IN(SELECT profile_id FROM profile_owners)",params![account_id,now()]).map_err(crate::db_error)?;
+    seed_cinemeta(&tx, vault, account_id)?;
     event(&tx, "owner_created_offline", Some(account_id))?;
     tx.commit().map_err(crate::db_error)?;
     Ok(recovery)
@@ -125,7 +153,7 @@ pub(crate) fn rate(db: &Connection, bucket: &str, limit: i64) -> Result<(), ApiE
             .map_err(crate::db_error)?;
         if count >= MAX_AUTH_BUCKETS {
             db.execute(
-                "DELETE FROM auth_limits WHERE bucket=(SELECT bucket FROM auth_limits WHERE bucket NOT LIKE 'auth:global:%' ORDER BY expires,bucket LIMIT 1)",
+                "DELETE FROM auth_limits WHERE bucket=(SELECT bucket FROM auth_limits WHERE bucket NOT LIKE 'auth:global:%' AND bucket NOT LIKE 'auth:fail:account:%' ORDER BY expires,bucket LIMIT 1)",
                 [],
             )
             .map_err(crate::db_error)?;
@@ -157,6 +185,7 @@ pub(crate) fn retry_after(db: &Connection, bucket: &str) -> i64 {
     .map(|expires| (expires - now()).max(1))
     .unwrap_or(300)
 }
+#[cfg(test)]
 pub(crate) fn session(
     db: &Connection,
     id: i64,
@@ -164,7 +193,7 @@ pub(crate) fn session(
     kind: &str,
     name: &str,
 ) -> Result<(Value, Option<(String, String)>), ApiError> {
-    session_from(db, id, profile, kind, name, if kind == "device" { Some("tv") } else { None })
+    session_from(db, id, profile, kind, name, if kind == "device" { Some("tv") } else { None }, None)
 }
 pub(crate) fn refresh_expiry(kind: &str, origin: Option<&str>, issued: i64) -> i64 {
     if kind == "device" && origin != Some("native") {
@@ -180,14 +209,10 @@ pub(crate) fn session_from(
     kind: &str,
     name: &str,
     origin: Option<&str>,
+    installation: Option<&str>,
 ) -> Result<(Value, Option<(String, String)>), ApiError> {
     let (a, r, c) = (token(), token(), token());
     let sid = Uuid::new_v4().to_string();
-    db.execute(
-        "DELETE FROM auth_sessions WHERE refresh_expires<=?1",
-        [now()],
-    )
-    .map_err(crate::db_error)?;
     let role: String = db
         .query_row(
             "SELECT role FROM auth_accounts WHERE id=?1 AND disabled=0",
@@ -195,6 +220,15 @@ pub(crate) fn session_from(
             |row| row.get(0),
         )
         .map_err(crate::db_error)?;
+    let (name, name_custom) = match installation {
+        Some(installation) => super::installations::replace(db, id, installation, name)?,
+        None => (name.to_owned(), false),
+    };
+    db.execute(
+        "DELETE FROM auth_sessions WHERE refresh_expires<=?1",
+        [now()],
+    )
+    .map_err(crate::db_error)?;
     let account_count: i64 = db
         .query_row(
             "SELECT count(*) FROM auth_sessions WHERE account_id=?1",
@@ -250,7 +284,7 @@ pub(crate) fn session_from(
         ));
     }
     db.execute(
-        "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,origin,device_name,access_expires,refresh_expires,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,origin,device_name,access_expires,refresh_expires,created_at,client_device_id,name_custom) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
         params![
             sid,
             id,
@@ -263,7 +297,9 @@ pub(crate) fn session_from(
             name,
             now() + ACCESS,
             refresh_expiry(kind, origin, now()),
-            now()
+            now(),
+            installation,
+            name_custom
         ],
     )
     .map_err(crate::db_error)?;
@@ -376,7 +412,7 @@ pub(crate) fn prepare_auth(
     login_hash: Option<String>,
 ) -> Result<PreparedAuth, ApiError> {
     let new_hash = match path {
-        "/auth/register" | "/auth/recover" => Some(password(v)?),
+        "/auth/register" | "/auth/device/register" | "/auth/recover" => Some(password(v)?),
         "/auth/password" => Some(new_password(v)?),
         _ => None,
     };
@@ -412,7 +448,7 @@ pub(crate) fn prepare_auth(
 }
 pub(crate) fn endpoint_global_limit(path: &str) -> i64 {
     match path {
-        "/auth/register" => 100,
+        "/auth/register" | "/auth/device/register" => 100,
         "/auth/login" | "/auth/device/login" => 600,
         "/auth/recover" => 100,
         "/auth/password" => 100,

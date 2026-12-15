@@ -152,6 +152,18 @@ pub(crate) async fn get(
             push_kind(kind);
         }
     }
+    let iptv = {
+        let (providers, _) =
+            super::iptv_catalog::assigned(&app, &lease, profile, Capability::Discovery)?;
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        super::iptv_catalog::catalogs(&db, providers)?
+    };
+    for catalog in &iptv {
+        push_kind(catalog.kind);
+    }
     let selected_kind = match q.kind {
         Some(requested) => {
             if !valid_catalog_type(&requested) {
@@ -204,6 +216,25 @@ pub(crate) async fn get(
                 .filter(|c| c.id != "search")
                 .collect::<Vec<_>>();
             catalogs.push(json!({"id":catalog["id"],"name":catalog["name"],"title":title,"type":catalog["type"],"addon_id":catalog["addon_id"],"connection_name":catalog["addon_name"],"connection_id":catalog["addon_id"].as_i64().map(|id|format!("addon:{id}")),"supports_search":catalog["supports_search"],"supports_skip":catalog["supports_skip"],"controls":options}));
+        }
+        for catalog in iptv.iter().filter(|catalog| catalog.kind == kind) {
+            let options = if catalog.categories.is_empty() {
+                vec![]
+            } else {
+                vec![choice(
+                    "genre",
+                    "Category",
+                    catalog
+                        .categories
+                        .iter()
+                        .map(|(value, label)| Choice {
+                            value: value.clone(),
+                            label: label.clone(),
+                        })
+                        .collect(),
+                )]
+            };
+            catalogs.push(json!({"id":catalog.id(),"name":super::iptv_catalog::kind_label(catalog.kind),"title":catalog.provider.row_title(catalog.kind),"type":catalog.kind,"addon_id":null,"connection_name":catalog.provider.name,"connection_id":format!("iptv:{}",catalog.provider.id),"supports_search":false,"supports_skip":true,"controls":options}));
         }
     }
     if !catalogs.is_empty() {

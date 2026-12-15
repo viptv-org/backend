@@ -121,6 +121,8 @@ async fn a_locked_kids_profile_gets_parent_required_on_every_own_account_write()
         ("GET", "/api/gateways/unknown/grants", Value::Null),
         ("PUT", "/api/gateways/unknown/grants", json!({"account_id":1,"enabled":true})),
     ];
+    let own: crate::gateway::registry::Registration = serde_json::from_value(json!({"name":"Kids","endpoint":"https://gateway.example","namespace":"kids","integration_key":format!("pgk_{}", "b".repeat(64))})).unwrap();
+    crate::gateway::registry::register(&app.db.lock().unwrap(), app.secret_vault.as_ref().unwrap(), 2, own).unwrap();
     lock_member_on_kids_profile(&app, false);
     let before = sessions(&app, 2);
     for (method, path, body) in writes.clone() {
@@ -130,8 +132,16 @@ async fn a_locked_kids_profile_gets_parent_required_on_every_own_account_write()
     }
     assert_eq!(sessions(&app, 2), before);
     assert!(!pin_configured(&app, 2));
-    assert_eq!(request(&app, "member-token-2", "GET", "/api/parent/status", Value::Null).await.0, StatusCode::OK);
+    for path in ["/api/parent/status", "/api/account/devices"] {
+        assert_eq!(request(&app, "member-token-2", "GET", path, Value::Null).await.0, StatusCode::OK, "{path}");
+    }
+    let (status, listed) = request(&app, "member-token-2", "GET", "/api/gateways", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["can_manage"], false, "a locked kids profile reads its gateways without managing them");
     lock_member_on_kids_profile(&app, true);
+    let (_, listed) = request(&app, "member-token-2", "GET", "/api/gateways", Value::Null).await;
+    assert_eq!(listed["items"][0]["can_manage"], true);
     let (status, reply) = request(&app, "member-token-2", "PUT", "/api/parent/pin", json!({"pin":"7248"})).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     lock_member_on_kids_profile(&app, true);

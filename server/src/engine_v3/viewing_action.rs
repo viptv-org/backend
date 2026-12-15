@@ -129,30 +129,25 @@ pub(crate) async fn resolve(
     let detail: DetailSnapshot =
         serde_json::from_value(value).map_err(|_| ApiError::from("Metadata unavailable"))?;
     let mut target = if selected.identity.episode.is_some() {
-        let mut window = detail.clone();
-        loop {
-            if let Some(episode) = window.episodes.iter().find(|card| {
-                card.identity == selected.identity
-                    && card.parent_identity == selected.parent_identity
-            }) {
-                break episode.clone();
-            }
-            let offset: usize = window
-                .next_cursor
-                .as_ref()
-                .and_then(|cursor| cursor.parse().ok())
-                .ok_or("This episode is unavailable")?;
-            let value = catalog::action_detail(
-                State(app.clone()),
-                Extension(lease.clone()),
-                Path((identity.kind.clone(), identity.id.clone())),
-                axum::extract::Query(make_page(offset)?),
-            )
-            .await?
-            .0;
-            window = serde_json::from_value(value)
-                .map_err(|_| ApiError::from("Metadata unavailable"))?;
-        }
+        find_episode(
+            &app,
+            &lease,
+            identity,
+            &make_page,
+            &detail,
+            |card| {
+                (card.identity == selected.identity
+                    && card.parent_identity == selected.parent_identity)
+                    || (card.metadata_origin == selected.metadata_origin
+                        && card.identity.kind == selected.identity.kind
+                        && card.identity.id == selected.identity.id
+                        && card.identity.episode == selected.identity.episode
+                        && card.parent_identity.as_ref().map(|p| (&p.kind, &p.id))
+                            == selected.parent_identity.as_ref().map(|p| (&p.kind, &p.id)))
+            },
+        )
+        .await?
+        .ok_or("This episode is unavailable")?
     } else {
         detail.item.clone()
     };
@@ -161,18 +156,31 @@ pub(crate) async fn resolve(
     let mut resume_position_millis = None;
     if !request.restart {
         let mut offset = 0;
+        let mut matched: Option<ContinuationEntry> = None;
+        let mut shared_match: Option<ContinuationEntry> = None;
+        let shared_parent = detail.item.direct_play.then(|| {
+            let verified = viptv_engine::origin::verified_storage_identity(&detail.item);
+            viptv_engine::origin::shared_identity(&verified).then_some(verified)
+        }).flatten();
         loop {
             let page = continuation::snapshot(&scoped, &lease, profile, offset, 100)?;
-            if let Some(entry) = page
-                .entries
-                .iter()
-                .find(|entry| entry_matches(entry, selected))
-            {
-                target = entry.card.clone();
-                resume = entry.status == ContinuationStatus::Resume;
-                progress = continuation_progress(entry);
-                resume_position_millis = resume_position(entry);
+            if let Some(entry) = page.entries.iter().find(|entry| {
+                entry_matches(entry, selected)
+                    || same_origin_entry(entry, selected, &detail.item)
+            }) {
+                matched = Some(entry.clone());
                 break;
+            }
+            if shared_match.is_none() {
+                if let Some(shared) = &shared_parent {
+                    if let Some(entry) = page
+                        .entries
+                        .iter()
+                        .find(|entry| shared_entry_matches(entry, selected, shared))
+                    {
+                        shared_match = Some(entry.clone());
+                    }
+                }
             }
             if page.complete {
                 break;
@@ -182,6 +190,49 @@ pub(crate) async fn resolve(
                 .and_then(|s| s.parse().ok())
                 .ok_or("Invalid continuation cursor")?;
         }
+        if let Some(entry) = matched {
+            if detail.item.direct_play {
+                if let Some(ep) = &entry.card.identity.episode {
+                    target = find_episode(&app, &lease, identity, &make_page, &detail, |card| {
+                        card.identity.episode.as_ref() == Some(ep)
+                    })
+                    .await?
+                    .unwrap_or_else(|| entry.card.clone());
+                } else {
+                    target = detail.item.clone();
+                }
+            } else {
+                target = entry.card.clone();
+            }
+            resume = entry.status == ContinuationStatus::Resume;
+            progress = continuation_progress(&entry);
+            resume_position_millis = resume_position(&entry);
+        } else if let Some(entry) = shared_match {
+            if let Some(ep) = &entry.card.identity.episode {
+                if selected.identity.episode.is_none() {
+                    if let Some(matched_ep) =
+                        find_episode(&app, &lease, identity, &make_page, &detail, |card| {
+                            card.identity.episode.as_ref() == Some(ep)
+                        })
+                        .await?
+                    {
+                        target = matched_ep;
+                        resume = entry.status == ContinuationStatus::Resume;
+                        progress = continuation_progress(&entry);
+                        resume_position_millis = resume_position(&entry);
+                    }
+                } else if selected.identity.episode.as_ref() == Some(ep) {
+                    resume = entry.status == ContinuationStatus::Resume;
+                    progress = continuation_progress(&entry);
+                    resume_position_millis = resume_position(&entry);
+                }
+            } else if selected.identity.episode.is_none() {
+                target = detail.item.clone();
+                resume = entry.status == ContinuationStatus::Resume;
+                progress = continuation_progress(&entry);
+                resume_position_millis = resume_position(&entry);
+            }
+        }
     }
     if target.identity.kind == "series" && target.identity.episode.is_none() {
         target = detail
@@ -190,13 +241,111 @@ pub(crate) async fn resolve(
             .cloned()
             .ok_or("No episodes are available for this title")?;
     }
+    if target
+        .metadata_origin
+        .as_ref()
+        .is_some_and(|origin| origin.provider_id == "iptv")
+    {
+        target.direct_play = true;
+    }
     let preferences = preferences::get(State(app.clone()), Extension(lease.clone()), Path(profile))
         .await?
         .0;
     let label = action_label(&target, resume_position_millis);
-    let mut value = json!({"card":target,"label":label,"resume":resume,"resume_position_millis":resume_position_millis,"progress":progress,"remaining_label":null,"source_selection":preferences["preferences"]["source_selection"]});
+    let source_selection = if target.direct_play {
+        json!("best")
+    } else {
+        preferences["preferences"]["source_selection"].clone()
+    };
+    let mut value = json!({"card":target,"label":label,"resume":resume,"resume_position_millis":resume_position_millis,"progress":progress,"remaining_label":null,"source_selection":source_selection});
+    if target.direct_play {
+        value["direct_play"] = json!(true);
+    }
     viewing_presentation::for_profile(&app, &lease, profile, &mut value)?;
     Ok(axum::Json(value))
+}
+
+fn same_origin_entry(entry: &ContinuationEntry, selected: &Card, item: &Card) -> bool {
+    entry.card.metadata_origin == item.metadata_origin
+        && matches!(
+            entry.status,
+            ContinuationStatus::Resume | ContinuationStatus::Next
+        )
+        && ((entry.card.identity.kind == selected.identity.kind
+            && entry.card.identity.id == selected.identity.id
+            && entry.card.identity.episode == selected.identity.episode)
+            || (selected.identity.episode.is_none()
+                && entry
+                    .card
+                    .parent_identity
+                    .as_ref()
+                    .is_some_and(|parent| parent.kind == item.identity.kind && parent.id == item.identity.id)))
+}
+
+fn shared_entry_matches(
+    entry: &ContinuationEntry,
+    selected: &Card,
+    shared: &viptv_engine::identity::MediaIdentity,
+) -> bool {
+    if !matches!(
+        entry.status,
+        ContinuationStatus::Resume | ContinuationStatus::Next
+    ) {
+        return false;
+    }
+    let verified = viptv_engine::origin::verified_storage_identity(&entry.card);
+    if shared.kind == "movie" {
+        return selected.identity.episode.is_none()
+            && verified.kind == "movie"
+            && verified.id == shared.id;
+    }
+    if shared.kind != "series" || entry.card.identity.kind != "series" {
+        return false;
+    }
+    let entry_parent = entry.card.parent_identity.as_ref().map(|parent| {
+        let mut parent_card = entry.card.clone();
+        parent_card.identity = parent.clone();
+        parent_card.parent_identity = None;
+        viptv_engine::origin::verified_storage_identity(&parent_card).id
+    });
+    let parent_matches = entry_parent.as_deref() == Some(shared.id.as_str())
+        || verified.id.starts_with(&format!("{}:", shared.id));
+    parent_matches
+        && (selected.identity.episode.is_none()
+            || entry.card.identity.episode == selected.identity.episode)
+}
+
+async fn find_episode(
+    app: &App,
+    lease: &ResourceLease,
+    identity: &viptv_engine::identity::MediaIdentity,
+    make_page: &impl Fn(usize) -> Result<catalog::DetailPage, ApiError>,
+    detail: &DetailSnapshot,
+    matches: impl Fn(&Card) -> bool,
+) -> Result<Option<Card>, ApiError> {
+    let mut window = detail.clone();
+    loop {
+        if let Some(episode) = window.episodes.iter().find(|card| matches(card)) {
+            return Ok(Some(episode.clone()));
+        }
+        let Some(offset) = window
+            .next_cursor
+            .as_ref()
+            .and_then(|cursor| cursor.parse::<usize>().ok())
+        else {
+            return Ok(None);
+        };
+        let value = catalog::action_detail(
+            State(app.clone()),
+            Extension(lease.clone()),
+            Path((identity.kind.clone(), identity.id.clone())),
+            axum::extract::Query(make_page(offset)?),
+        )
+        .await?
+        .0;
+        window = serde_json::from_value(value)
+            .map_err(|_| ApiError::from("Metadata unavailable"))?;
+    }
 }
 
 #[derive(Deserialize)]

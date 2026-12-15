@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "worlds": [
+    {
+      "id": "disney",
+      "name": "Disney favorites",
+      "count": 14,
+      "generated": false
+    },
+    {
+      "id": "princesses",
+      "name": "Princesses",
+      "count": 10,
+      "generated": false
+    },
+    {
+      "id": "animal-friends",
+      "name": "Animal friends",
+      "count": 12,
+      "generated": false
+    },
+    {
+      "id": "villains",
+      "name": "Villains",
+      "count": 12,
+      "generated": false
+    },
+    {
+      "id": "critters",
+      "name": "Creatures",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "pixelbot",
+      "name": "Robots",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "voxel-bot",
+      "name": "Block bots",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "pixel-art",
+      "name": "Pixel heroes",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "pixel-art-neutral",
+      "name": "Pixel pals",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "sprouts",
+      "name": "Sprouts",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "planets",
+      "name": "Space",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "clay",
+      "name": "Clay friends",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "moods",
+      "name": "Moods",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "thumbs",
+      "name": "Thumb buddies",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "lorelei",
+      "name": "People",
+      "count": 48,
+      "generated": true
+    },
+    {
+      "id": "notionists",
+      "name": "Doodles",
+      "count": 48,
+      "generated": true
+    }
+  ]
+}

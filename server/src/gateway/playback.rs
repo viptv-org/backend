@@ -197,6 +197,10 @@ pub(crate) struct Start {
     #[serde(skip)]
     subtitle_appearance: Option<Value>,
     #[serde(skip)]
+    foreign_subtitles: bool,
+    #[serde(skip)]
+    foreign_subtitle_language: Option<String>,
+    #[serde(skip)]
     decoder_start: bool,
     #[serde(default)]
     conversion: Conversion,
@@ -750,6 +754,14 @@ fn response(entry: &Entry) -> Value {
     response_with(entry, None)
 }
 fn response_with(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value {
+    let value = lease_body(entry, stats);
+    if value["status"].as_str().is_some_and(holds_lease) {
+        cast::admission(entry, value)
+    } else {
+        value
+    }
+}
+fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value {
     let stats = stats.unwrap_or(&buffering::BufferingStats::EMPTY);
     let mut state = entry.state.lock().unwrap();
     if state.status == "ready" {
@@ -1707,7 +1719,7 @@ async fn start_mode(
         &request_identity,
     )? {
         inspect_entry(&app, &entry).await?;
-        return Ok((StatusCode::OK, Json(cast::admission(&entry, response(&entry)))));
+        return Ok((StatusCode::OK, Json(response(&entry))));
     }
     let input = source(&app, &lease, request.stream_id.clone()).await?;
     viewing::replace(&app, &lease, &input, &mut request).await?;
@@ -1770,7 +1782,7 @@ async fn start_mode(
             &hash,
             &request_identity,
         )? {
-            return Ok((StatusCode::OK, Json(cast::admission(&entry, response(&entry)))));
+            return Ok((StatusCode::OK, Json(response(&entry))));
         }
         let mut entries = app.gateway_playbacks.entries.lock().unwrap();
         if let Some(entry) = entries.values().find(|entry| {
@@ -1781,7 +1793,7 @@ async fn start_mode(
             if entry.request_hash != hash {
                 return Err(Error::Code("playback_conflict"));
             }
-            return Ok((StatusCode::OK, Json(cast::admission(entry, response(entry)))));
+            return Ok((StatusCode::OK, Json(response(entry))));
         }
         if entries.len() >= 4096 {
             return Err(Error::Code("playback_capacity"));
@@ -1909,11 +1921,11 @@ async fn start_mode(
     };
     if request.prepare {
         tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), direct, position_seconds = request.position, "Playback delivery prepared");
-        return Ok((StatusCode::CREATED, Json(cast::admission(&entry, response(&entry)))));
+        return Ok((StatusCode::CREATED, Json(response(&entry))));
     }
     tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), direct, position_seconds = request.position, "Playback admission accepted");
     schedule_preparation(app, entry.clone(), input, request, direct, native_candidate);
-    Ok((StatusCode::ACCEPTED, Json(cast::admission(&entry, response(&entry)))))
+    Ok((StatusCode::ACCEPTED, Json(response(&entry))))
 }
 fn schedule_preparation(
     app: App,
@@ -2167,6 +2179,15 @@ async fn prepare(
                     )
                     .await?,
             )
+        } else if request.foreign_subtitles {
+            app.gateway_client
+                .cached_capabilities(
+                    &target.gateway.endpoint,
+                    target.key.expose(),
+                    &target.gateway.namespace,
+                )
+                .await
+                .ok()
         } else {
             None
         };
@@ -2194,6 +2215,12 @@ async fn prepare(
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off},"position_seconds":request.position});
         if let Some(receiver) = cast::receiver(&request.client, demuxed_audio) {
             body["output"]["receiver"] = receiver;
+        }
+        if request.foreign_subtitles && capabilities.as_ref().is_some_and(|caps| caps.subtitle_mode) {
+            body["output"]["subtitle_mode"] = json!("foreign");
+            if request.preferred_subtitle_language.is_none() {
+                body["output"]["preferred_subtitle_language"] = json!(request.foreign_subtitle_language);
+            }
         }
         if request.audio_track.is_none() {
             if let Some(index) = source.required_audio_index {

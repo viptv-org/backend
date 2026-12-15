@@ -43,7 +43,11 @@ pub(crate) async fn action(
     };
     if matches!(
         path.as_str(),
-        "/auth/register" | "/auth/login" | "/auth/device/login" | "/auth/recover"
+        "/auth/register"
+            | "/auth/device/register"
+            | "/auth/login"
+            | "/auth/device/login"
+            | "/auth/recover"
     ) && !h.contains_key(header::ORIGIN)
     {
         return auth_error(forbidden());
@@ -64,7 +68,11 @@ pub(crate) async fn action(
     }
     let subject = if matches!(
         path.as_str(),
-        "/auth/login" | "/auth/device/login" | "/auth/recover" | "/auth/register"
+        "/auth/login"
+            | "/auth/device/login"
+            | "/auth/recover"
+            | "/auth/register"
+            | "/auth/device/register"
     ) {
         username(&v).unwrap_or_else(|_| "invalid-user".into())
     } else if path.contains("device/token") {
@@ -89,7 +97,7 @@ pub(crate) async fn action(
         "anonymous".into()
     };
     let bucket = format!("auth:subject:{}:{}", path, hash(&subject));
-    let subject_limit = if path == "/auth/register" {
+    let subject_limit = if registers(&path) {
         5
     } else if path.contains("lookup") || path.contains("token") {
         120
@@ -104,60 +112,107 @@ pub(crate) async fn action(
     }
     let expensive = matches!(
         path.as_str(),
-        "/auth/register" | "/auth/login" | "/auth/device/login" | "/auth/recover" | "/auth/password"
+        "/auth/register"
+            | "/auth/device/register"
+            | "/auth/login"
+            | "/auth/device/login"
+            | "/auth/recover"
+            | "/auth/password"
     );
     let permit =
         match acquire_auth_cpu(expensive, &AUTH_CPU, std::time::Duration::from_secs(2)).await {
             Ok(permit) => permit,
             Err(error) => return auth_error(error),
         };
+    let sign_in = matches!(path.as_str(), "/auth/login" | "/auth/device/login");
     let result = tokio::task::spawn_blocking(move || {
         let snapshot = {
-            let db = app.db.lock().map_err(|_| unauthorized())?;
-            login_snapshot(&db, &path, &v, p.as_ref().and_then(|value| value.0.account_id()))?
+            let db = app.db.lock().map_err(|_| (unauthorized(), None))?;
+            if sign_in {
+                if let Some(bucket) = sign_in_bucket(&db, &v).map_err(|e| (e, None))? {
+                    super::lockout::check(&db, &bucket)?;
+                }
+            }
+            login_snapshot(&db, &path, &v, p.as_ref().and_then(|value| value.0.account_id()))
+                .map_err(|e| (e, None))?
         };
-        let prepared = prepare_auth(&path, &v, snapshot)?;
+        let prepared = prepare_auth(&path, &v, snapshot).map_err(|e| (e, None))?;
         if path == "/auth/profile" {
             if let Some(principal) = p.as_ref() {
-                crate::kids::profile_pin::leave_gate(&app, &principal.0, &v)?;
+                crate::kids::profile_pin::leave_gate(&app, &principal.0, &v).map_err(|e| (e, None))?;
             }
         }
         drop(permit);
-        let mut db = app.db.lock().map_err(|_| unauthorized())?;
-        let tx = db.transaction().map_err(crate::db_error)?;
+        let mut db = app.db.lock().map_err(|_| (unauthorized(), None))?;
+        let tx = db.transaction().map_err(|e| (crate::db_error(e), None))?;
+        let lock_bucket = if sign_in {
+            sign_in_bucket(&tx, &v).map_err(|e| (e, None))?
+        } else {
+            None
+        };
+        if let Some(bucket) = &lock_bucket {
+            super::lockout::check(&tx, bucket)?;
+        }
         let authority = match p.as_ref() {
             Some(principal) => principal.0.validate_scope(&tx),
             None => Ok(()),
         };
-        let result = authority.and_then(|()| {
-            dispatch_prepared(&tx, &path, p.map(|p| p.0), &h, &v, &prepared)
-        });
+        let result = authority
+            .and_then(|()| dispatch_prepared(&tx, &path, p.map(|p| p.0), &h, &v, &prepared))
+            .and_then(|result| {
+                if registers(&path) {
+                    let account = result.0["account_id"].as_i64().ok_or_else(unauthorized)?;
+                    seed_cinemeta(&tx, app.secret_vault.as_deref(), account)?;
+                }
+                Ok(result)
+            });
         match result {
             Ok(result) => {
-                tx.commit().map_err(crate::db_error)?;
+                if let Some(bucket) = &lock_bucket {
+                    super::lockout::clear(&tx, bucket).map_err(|e| (e, None))?;
+                }
+                tx.commit().map_err(|e| (crate::db_error(e), None))?;
                 Ok(result)
+            }
+            Err(e) if super::totp::is_challenge(&e) => {
+                tx.commit().map_err(|e| (crate::db_error(e), None))?;
+                Err((e, None))
             }
             Err(e) => {
                 if e.1 == "Refresh token reuse detected" {
-                    tx.commit().map_err(crate::db_error)?;
+                    tx.commit().map_err(|e| (crate::db_error(e), None))?;
                 } else {
                     drop(tx);
                 }
-                event(&db, "auth_rejected", None)?;
-                Err(e)
+                event(&db, "auth_rejected", None).map_err(|e| (e, None))?;
+                if let Some(bucket) = lock_bucket.filter(|_| e.0 == StatusCode::UNAUTHORIZED) {
+                    if let Some(retry) =
+                        super::lockout::record_failure(&db, &bucket).map_err(|e| (e, None))?
+                    {
+                        return Err((super::lockout::locked(retry), Some(retry)));
+                    }
+                }
+                Err((e, None))
             }
         }
     })
     .await;
     match result {
         Ok(Ok((v, c))) => response(v, c),
-        Ok(Err(e)) => auth_error(e),
+        Ok(Err((e, retry))) => auth_error_with_retry(e, retry),
         Err(_) => ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Authentication worker failed".into(),
         )
         .into_response(),
     }
+}
+
+fn sign_in_bucket(db: &Connection, v: &Value) -> Result<Option<String>, ApiError> {
+    username(v)
+        .ok()
+        .map(|name| super::lockout::sign_in_bucket(db, &name))
+        .transpose()
 }
 #[cfg(test)]
 pub(crate) fn dispatch(
@@ -176,6 +231,9 @@ pub(crate) fn dispatch(
     dispatch_prepared(db, path, p, h, v, &prepared)
 }
 
+fn registers(path: &str) -> bool {
+    matches!(path, "/auth/register" | "/auth/device/register")
+}
 fn ends_only_the_callers_session(path: &str, principal: &Principal, v: &Value) -> bool {
     match path {
         "/auth/logout" => true,
@@ -269,16 +327,34 @@ pub(crate) fn dispatch_prepared(
             event(db, "recovery_codes_regenerated", Some(account_id))?;
             Ok((json!({"recovery_codes": [recovery]}), None))
         }
-        "/auth/register" => {
+        "/auth/register" | "/auth/device/register" => {
+            if !registration_enabled(db)? {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    MSG_REGISTRATION_DISABLED.into(),
+                ));
+            }
+            let native = path == "/auth/device/register";
             let username = username(v)?;
             let display_name = v
-                .get("name")
+                .get("display_name")
+                .or_else(|| v.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or(&username)
                 .trim();
             if display_name.is_empty() || display_name.len() > 80 {
                 return Err("Invalid name".into());
             }
+            let installation = super::installations::client_device_id(v)?;
+            let device_name = if native {
+                let name = v["device_name"].as_str().unwrap_or("VIPTV").trim();
+                if name.is_empty() || name.len() > 100 {
+                    return Err("Invalid device name".into());
+                }
+                name.to_owned()
+            } else {
+                super::installations::browser_name(v)?
+            };
             let password_hash = prepared.new_hash.as_ref().ok_or_else(unauthorized)?;
             let recovery = token();
             let inserted = db.execute(
@@ -286,22 +362,32 @@ pub(crate) fn dispatch_prepared(
                 params![username,display_name,password_hash,hash(&recovery),now()],
             ).map_err(crate::db_error)?;
             if inserted != 1 {
-                return Err(ApiError(
-                    StatusCode::CONFLICT,
-                    "Username unavailable".into(),
-                ));
+                return Err(ApiError(StatusCode::CONFLICT, MSG_USERNAME_TAKEN.into()));
             }
             let id = db.last_insert_rowid();
             event(db, "account_registered", Some(id))?;
-            let (mut out, cookies) = session(db, id, None, "browser", "")?;
+            let (mut out, cookies) = session_from(
+                db,
+                id,
+                None,
+                if native { "device" } else { "browser" },
+                &device_name,
+                if native { Some("native") } else { None },
+                installation.as_deref(),
+            )?;
             out["recovery_code"] = json!(recovery);
             out["recovery_codes"] = json!([out["recovery_code"].clone()]);
             out["profile_id"] = Value::Null;
             out["profiles"] = json!([]);
             Ok((out, cookies))
         }
+        "/auth/admin/settings" => {
+            p.as_ref().ok_or_else(unauthorized)?.require_owner()?;
+            Ok((update_server_settings(db, v)?, None))
+        }
         "/auth/login" | "/auth/device/login" | "/auth/recover" => {
             let name = username(v)?;
+            let installation = super::installations::client_device_id(v)?;
             let row = db
                 .query_row(
                     "SELECT id,password_hash,recovery_hash,password_login_disabled<>0 FROM auth_accounts WHERE username=?1 AND disabled=0",
@@ -333,7 +419,27 @@ pub(crate) fn dispatch_prepared(
             if !valid {
                 return Err(unauthorized());
             }
-            let id = row.unwrap().0;
+            let (id, password_hash, _, _) = row.unwrap();
+            let native = path == "/auth/device/login";
+            let device_name = if native {
+                let name = v["device_name"].as_str().unwrap_or("VIPTV Android").trim();
+                if name.is_empty() || name.len() > 100 {
+                    return Err("Invalid device name".into());
+                }
+                name.to_owned()
+            } else {
+                super::installations::browser_name(v)?
+            };
+            if !recover {
+                super::totp::challenge(
+                    db,
+                    id,
+                    &password_hash,
+                    if native { "device" } else { "browser" },
+                    &device_name,
+                    installation.as_deref(),
+                )?;
+            }
             let recovery = if recover {
                 let pass = prepared.new_hash.as_ref().ok_or_else(unauthorized)?;
                 let rc = token();
@@ -347,6 +453,7 @@ pub(crate) fn dispatch_prepared(
                     .map_err(crate::db_error)?;
                 db.execute("DELETE FROM auth_pairings WHERE account_id=?1", [id])
                     .map_err(crate::db_error)?;
+                super::totp::clear(db, id)?;
                 Some(rc)
             } else {
                 None
@@ -360,23 +467,14 @@ pub(crate) fn dispatch_prepared(
                 },
                 Some(id),
             )?;
-            let native = path == "/auth/device/login";
-            let device_name = if native {
-                let name = v["device_name"].as_str().unwrap_or("VIPTV Android").trim();
-                if name.is_empty() || name.len() > 100 {
-                    return Err("Invalid device name".into());
-                }
-                name
-            } else {
-                ""
-            };
             let (mut out, c) = session_from(
                 db,
                 id,
                 None,
                 if native { "device" } else { "browser" },
-                device_name,
+                &device_name,
                 if native { Some("native") } else { None },
+                installation.as_deref(),
             )?;
             if let Some(rc) = recovery {
                 out["recovery_code"] = json!(rc);

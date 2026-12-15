@@ -10,6 +10,11 @@ fn legacy() -> App {
 const COLLECTION: &str = "/api/profiles/1/live/favorites";
 const OWN: &str = "/api/profiles/1/live/opaque-live/favorite";
 
+fn assert_not_found((status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error_code"], "channel_not_found", "{body}");
+}
+
 #[tokio::test]
 async fn live_favorites_are_idempotent_profile_owned_and_separate_from_vod_library() {
     let app = legacy();
@@ -51,17 +56,15 @@ async fn live_favorites_are_idempotent_profile_owned_and_separate_from_vod_libra
         StatusCode::FORBIDDEN
     );
     for channel in ["foreign-live", "unknown"] {
-        assert_eq!(
+        assert_not_found(
             request(
                 &app,
                 "member-token-1",
                 "PUT",
                 &format!("/api/profiles/1/live/{channel}/favorite"),
-                json!({})
+                json!({}),
             )
-            .await
-            .0,
-            StatusCode::FORBIDDEN
+            .await,
         );
     }
     app.db.lock().unwrap().execute_batch("INSERT INTO profiles(id,name,avatar_seed,presentation_complete)VALUES(3,'Other account','fixture-other',1);INSERT INTO profile_owners(profile_id,account_id,created_at)VALUES(3,2,0);UPDATE auth_sessions SET profile_id=3 WHERE id='s2';").unwrap();
@@ -75,17 +78,15 @@ async fn live_favorites_are_idempotent_profile_owned_and_separate_from_vod_libra
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(other, json!({"channel_ids":[]}));
-    assert_eq!(
+    assert_not_found(
         request(
             &app,
             "member-token-2",
             "PUT",
             "/api/profiles/3/live/opaque-live/favorite",
-            json!({})
+            json!({}),
         )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
+        .await,
     );
     let (status, value) = request(&app, "member-token-1", "DELETE", OWN, json!({})).await;
     assert_eq!(status, StatusCode::OK);
@@ -118,12 +119,7 @@ async fn disabled_unassigned_or_removed_channels_are_hidden_but_saved_rows_can_b
             .1,
         json!({"channel_ids":[]})
     );
-    assert_eq!(
-        request(&app, "member-token-1", "PUT", OWN, json!({}))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    assert_not_found(request(&app, "member-token-1", "PUT", OWN, json!({})).await);
     assert_eq!(
         request(&app, "member-token-1", "DELETE", OWN, json!({}))
             .await
@@ -183,12 +179,7 @@ async fn disabled_unassigned_or_removed_channels_are_hidden_but_saved_rows_can_b
             .1,
         json!({"channel_ids":[]})
     );
-    assert_eq!(
-        request(&app, "member-token-1", "PUT", OWN, json!({}))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    assert_not_found(request(&app, "member-token-1", "PUT", OWN, json!({})).await);
     assert_eq!(
         request(&app, "member-token-1", "DELETE", OWN, json!({}))
             .await
@@ -199,7 +190,7 @@ async fn disabled_unassigned_or_removed_channels_are_hidden_but_saved_rows_can_b
 
 #[cfg(feature = "live-runtime")]
 #[tokio::test]
-async fn native_live_favorites_require_current_host_registry_and_connection_revision() {
+async fn native_live_favorites_survive_stale_and_cold_caches_but_follow_the_playlist() {
     let app = fixture();
     let credentials = json!({"playlist_url":"https://provider.example/list.m3u?private"});
     let (status, created) = request(
@@ -257,43 +248,28 @@ async fn native_live_favorites_require_current_host_registry_and_connection_revi
         .0,
         StatusCode::OK
     );
+    let (status, saved) = request(&app, "member-token-1", "PUT", &path, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "stale cache revision: {saved}");
+    assert_eq!(saved["channel_ids"], json!([id]));
+    let cached = app.live_cache.lock().await.remove(&connection).unwrap();
     assert_eq!(
         request(&app, "member-token-1", "GET", COLLECTION, json!({}))
             .await
             .1,
-        json!({"channel_ids":[]})
+        json!({"channel_ids":[id]}),
+        "cold cache keeps saved favorites of a current connection"
     );
-    assert_eq!(
-        request(&app, "member-token-1", "PUT", &path, json!({}))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
+    assert_not_found(
+        request(
+            &app,
+            "member-token-1",
+            "PUT",
+            "/api/profiles/1/live/live:unknown/favorite",
+            json!({}),
+        )
+        .await,
     );
-    app.live_cache
-        .lock()
-        .await
-        .get_mut(&connection)
-        .unwrap()
-        .revision = 2;
-    assert_eq!(
-        request(&app, "member-token-1", "GET", COLLECTION, json!({}))
-            .await
-            .1,
-        json!({"channel_ids":[]})
-    );
-    assert_eq!(
-        request(&app, "member-token-1", "PUT", &path, json!({}))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    app.live_cache
-        .lock()
-        .await
-        .get_mut(&connection)
-        .unwrap()
-        .channels
-        .clear();
+    app.live_cache.lock().await.insert(connection.clone(), Cache { channels: vec![], ..cached });
     assert_eq!(
         request(&app, "member-token-1", "GET", COLLECTION, json!({}))
             .await
@@ -373,12 +349,12 @@ async fn favorites_cookie_mutations_require_csrf_and_restricted_profiles_require
             .0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        request(&app, "member-token-1", "DELETE", OWN, json!({}))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    let (status, body) = request(&app, "member-token-1", "DELETE", OWN, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error_code"], "parent_required", "{body}");
+    let (status, body) = request(&app, "member-token-1", "PUT", OWN, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error_code"], "parent_required", "{body}");
 }
 
 #[tokio::test]
@@ -408,4 +384,94 @@ async fn favorites_are_bounded_without_deleting_existing_preferences() {
             .unwrap(),
         MAX_FAVORITES
     );
+}
+
+fn set_mode(app: &App, mode: &str, lineup: Option<&str>) {
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO live_view_settings(account_id,mode,active_lineup_id)VALUES(1,?1,?2) ON CONFLICT(account_id) DO UPDATE SET mode=excluded.mode,active_lineup_id=excluded.active_lineup_id",
+            params![mode, lineup],
+        )
+        .unwrap();
+}
+
+async fn first_visible(app: &App) -> String {
+    let (status, page) = request(app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["channels"][0]["id"].as_str().unwrap().to_owned()
+}
+
+async fn favorite_round_trip(app: &App, id: &str) {
+    let path = format!("/api/profiles/1/live/{id}/favorite");
+    for _ in 0..2 {
+        let (status, value) = request(app, "member-token-1", "PUT", &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, json!({"channel_ids":[id]}));
+    }
+    assert_eq!(
+        request(app, "member-token-1", "GET", COLLECTION, json!({})).await.1,
+        json!({"channel_ids":[id]})
+    );
+    for _ in 0..2 {
+        let (status, value) = request(app, "member-token-1", "DELETE", &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, json!({"channel_ids":[]}));
+    }
+}
+
+#[tokio::test]
+async fn combined_channels_can_be_favorited_and_unknown_ones_are_not_found() {
+    let app = legacy();
+    set_mode(&app, "combined", None);
+    let id = first_visible(&app).await;
+    assert!(id.starts_with("combined:"), "{id}");
+    favorite_round_trip(&app, &id).await;
+    assert_not_found(
+        request(&app, "member-token-1", "PUT", "/api/profiles/1/live/combined:0000000000000000/favorite", json!({})).await,
+    );
+}
+
+#[tokio::test]
+async fn lineup_channels_can_be_favorited_and_follow_their_backing_sources() {
+    let app = legacy();
+    app.db.lock().unwrap().execute_batch("INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number)VALUES(5,1,'us','News','News',1),(6,2,'us','News','Foreign',1);INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)VALUES(5,'iptv:10','opaque-live','News','exact',100,0),(6,'iptv:20','foreign-live','Foreign','exact',100,0);").unwrap();
+    set_mode(&app, "lineup", Some("us"));
+    let id = first_visible(&app).await;
+    assert_eq!(id, "lineup:5");
+    favorite_round_trip(&app, &id).await;
+    for missing in ["lineup:6", "lineup:404"] {
+        assert_not_found(
+            request(&app, "member-token-1", "PUT", &format!("/api/profiles/1/live/{missing}/favorite"), json!({})).await,
+        );
+    }
+    let path = format!("/api/profiles/1/live/{id}/favorite");
+    assert_eq!(request(&app, "member-token-1", "PUT", &path, json!({})).await.0, StatusCode::OK);
+    app.db.lock().unwrap().execute("UPDATE providers SET enabled=0 WHERE id=10", []).unwrap();
+    assert_eq!(
+        request(&app, "member-token-1", "GET", COLLECTION, json!({})).await.1,
+        json!({"channel_ids":[]})
+    );
+}
+
+#[tokio::test]
+async fn raw_channels_stay_favoritable_after_the_configuration_revision_changes() {
+    let app = legacy();
+    let (_, snapshot) = request(&app, "member-token-1", "GET", "/api/profiles/1/integrations", Value::Null).await;
+    let current = &snapshot["configuration"];
+    let body = json!({"revision":current["scope"]["revision"].as_u64().unwrap_or(0),"browsing_plugin":current["browsing_plugin"],"assignments":current["assignments"]});
+    let (status, updated) = request(&app, "member-token-1", "PUT", "/api/profiles/1/integrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(
+        app.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT revision FROM engine_profile_configuration WHERE profile_id=1", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+            > 0
+    );
+    let (status, value) = request(&app, "member-token-1", "PUT", OWN, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!({"channel_ids":["opaque-live"]}));
 }

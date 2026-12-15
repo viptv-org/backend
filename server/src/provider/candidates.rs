@@ -101,6 +101,131 @@ impl ProviderService {
             .collect())
     }
 
+    pub(crate) async fn title_info(
+        &self,
+        provider_id: i64,
+        kind: &str,
+        stream_id: &str,
+    ) -> Result<Value, String> {
+        let action = match kind {
+            "movie" => "get_vod_info",
+            "series" => "get_series_info",
+            _ => return Err("Unsupported provider title kind".into()),
+        };
+        let owned_kind = kind.to_owned();
+        let provider = self
+            .blocking(move |s| s.provider_for_kind(provider_id, &owned_kind))
+            .await?;
+        self.cached_api(&provider, action, stream_id).await
+    }
+
+    pub(crate) fn cached_title_info(
+        &self,
+        provider_id: i64,
+        kind: &str,
+        stream_id: &str,
+    ) -> Option<Value> {
+        let action = match kind {
+            "movie" => "get_vod_info",
+            "series" => "get_series_info",
+            _ => return None,
+        };
+        let db = self.lock().ok()?;
+        self.require_owner(&db, provider_id).ok()?;
+        let raw: String = db
+            .query_row(
+                "SELECT payload FROM provider_cache WHERE provider_id=?1 AND cache_key=?2 AND expires_at>?3",
+                params![provider_id, format!("{action}:{stream_id}"), crate::util::now()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub(crate) async fn direct_movie_stream(
+        &self,
+        provider_id: i64,
+        vod_id: &str,
+    ) -> Result<Value, String> {
+        let vod_id = vod_id.to_owned();
+        self.blocking(move |s| {
+            let provider = s.provider_for_kind(provider_id, "movie")?;
+            let candidate = s.direct_candidate(provider_id, "movie", &vod_id)?;
+            movie_stream(&provider, &candidate, format!("iptv:{provider_id}"))
+        })
+        .await
+    }
+
+    pub(crate) async fn direct_series_episode_stream(
+        &self,
+        provider_id: i64,
+        vod_id: &str,
+        season: u32,
+        episode: u32,
+        expected_episode_id: Option<String>,
+        info: Value,
+    ) -> Result<Value, String> {
+        let vod_id = vod_id.to_owned();
+        self.blocking(move |s| {
+            let provider = s.provider_for_kind(provider_id, "series")?;
+            let candidate = s.direct_candidate(provider_id, "series", &vod_id)?;
+            let (row, id) =
+                find_exact_episode(&info, season, episode, expected_episode_id.as_deref())
+                    .ok_or_else(|| "direct_item_not_found".to_string())?;
+            let ext = episode_extension(row.get("container_extension"));
+            let facts = episode_facts(row, &candidate_facts(&candidate));
+            let label = format!("{} · {} S{:02}E{:02}", provider.name, candidate.name, season, episode);
+            let source = format!("iptv:{}", provider.id);
+            Ok(stream_json(
+                media_url(
+                    &provider.url,
+                    &provider.username,
+                    &provider.password,
+                    "series",
+                    &id,
+                    &ext,
+                )?,
+                &label,
+                &facts,
+                &provider.name,
+                &source,
+            ))
+        })
+        .await
+    }
+
+    fn direct_candidate(
+        &self,
+        provider_id: i64,
+        kind: &str,
+        vod_id: &str,
+    ) -> Result<Candidate, String> {
+        let db = self.lock()?;
+        self.require_owner(&db, provider_id)?;
+        let row = db
+            .query_row(
+                "SELECT v.id,v.provider_id,v.stream_id,v.kind,v.name,v.normalized,v.year,v.imdb_id,v.tmdb_id,v.extension,v.poster,v.alternates,
+                        (v.is_adult=1 OR COALESCE(c.is_adult,0)=1),p.filter_adult
+                 FROM provider_vod v
+                 JOIN providers p ON p.id=v.provider_id
+                 LEFT JOIN provider_vod_categories_v2 c ON c.provider_id=v.provider_id AND c.kind=v.kind AND c.id=v.category_id
+                 WHERE v.id=?1 AND v.provider_id=?2 AND v.kind=?3 AND p.enabled=1
+                 AND ((v.kind='movie' AND p.enable_movies=1) OR (v.kind='series' AND p.enable_series=1))",
+                params![vod_id, provider_id, kind],
+                |r| Ok((candidate_row(r, None)?, r.get::<_, bool>(12)?, r.get::<_, bool>(13)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((candidate, is_adult, filter_adult)) = row else {
+            return Err("direct_item_not_found".into());
+        };
+        if filter_adult && is_adult {
+            return Err("direct_item_not_found".into());
+        }
+        Ok(candidate)
+    }
+
     pub(super) async fn enrich_candidate(&self, c: Candidate) -> Result<Option<Candidate>, String> {
         let provider_id = c.provider_id;
         let kind = c.kind.clone();
@@ -244,6 +369,47 @@ impl ProviderService {
         }
         Ok(streams)
     }
+}
+
+fn find_exact_episode<'a>(
+    info: &'a Value,
+    target_season: u32,
+    target_episode: u32,
+    expected_id: Option<&str>,
+) -> Option<(&'a Value, String)> {
+    let groups: Vec<(Option<u32>, &Vec<Value>)> = match &info["episodes"] {
+        Value::Object(seasons) => seasons
+            .iter()
+            .filter_map(|(season, list)| Some((season.parse().ok(), list.as_array()?)))
+            .collect(),
+        Value::Array(seasons) => seasons
+            .iter()
+            .filter_map(|list| Some((None, list.as_array()?)))
+            .collect(),
+        _ => vec![],
+    };
+    for (season_key, list) in groups {
+        for row in list.iter().take(2000) {
+            let number = |value: &Value| scalar(value).and_then(|raw| raw.parse::<u32>().ok());
+            let Some(season) = number(&row["season"]).or(season_key) else {
+                continue;
+            };
+            let Some(episode) = number(&row["episode_num"]).or_else(|| number(&row["episode"])) else {
+                continue;
+            };
+            if season != target_season || episode != target_episode {
+                continue;
+            }
+            let Some(id) = stream_id(row, "id") else {
+                continue;
+            };
+            if expected_id.is_some_and(|expected| expected != id) {
+                continue;
+            }
+            return Some((row, id));
+        }
+    }
+    None
 }
 
 fn movie_stream(provider: &Provider, c: &Candidate, source: String) -> Result<Value, String> {

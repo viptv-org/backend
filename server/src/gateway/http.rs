@@ -19,8 +19,14 @@ pub(crate) async fn list(
     Extension(lease): Extension<ResourceLease>,
 ) -> Result<Json<Value>, Error> {
     let configured = app.secret_vault.is_some();
-    account_api::work(app, lease, move |db, account| {
-        Ok(json!({"items":registry::list(db,account)?,"secret_storage_configured":configured}))
+    let principal = lease.principal.clone();
+    account_api::read(app, lease, move |db, account| {
+        let manages = crate::auth::manages_own_account(db, &principal);
+        let mut items = registry::list(db, account)?;
+        for gateway in &mut items {
+            gateway.can_manage &= manages;
+        }
+        Ok(Json(json!({"items":items,"secret_storage_configured":configured})))
     })
     .await
 }

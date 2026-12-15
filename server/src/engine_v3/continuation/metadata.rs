@@ -34,6 +34,18 @@ pub(super) async fn document(
         .parent_identity
         .as_ref()
         .ok_or_else(|| ApiError::from("An explicit parent identity is required"))?;
+    if parent.id.starts_with("iptv:")
+        || metadata_origin.is_some_and(|origin| origin.provider_id == "iptv")
+    {
+        return super::super::iptv_catalog::continuation_document(
+            app,
+            lease,
+            profile,
+            &parent.id,
+            metadata_origin,
+        )
+        .await;
+    }
     let (host, origin, revision) = if let Some((provider, addon, _)) = explicit {
         super::super::search::metadata_scope(app.clone(), lease, profile, provider, *addon)?
     } else {

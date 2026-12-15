@@ -4,6 +4,7 @@ pub(super) struct Image {
     pub folder: String,
     pub asset: String,
 }
+pub(super) const MAX_WIDTH: u32 = 3840;
 impl Image {
     pub fn clearlogo(id: &str) -> Option<Self> {
         let digits = id.strip_prefix("tt")?;
@@ -46,6 +47,23 @@ impl Image {
             asset: format!("{path}_{size}.{extension}"),
         })
     }
+    pub fn fitting(self, width: u32) -> Self {
+        let Some((stem, extension)) = self.asset.rsplit_once('.') else { return self };
+        let Some((path, size)) = stem.rsplit_once('_') else { return self };
+        let ladder: &[(&str, u32)] = match self.folder.as_str() {
+            "posters" => &[("s", 40), ("cm", 84), ("c", 170), ("ca", 190), ("m", 340)],
+            "episodes" => &[("m", 112), ("c", 210), ("w", 600)],
+            "fanart" => &[("s48", 48), ("mobile", 960), ("medium", 1920), ("d", 3840)],
+            _ => return self,
+        };
+        let Some(ceiling) = ladder.iter().position(|(name, _)| *name == size) else { return self };
+        let chosen = ladder[..=ceiling]
+            .iter()
+            .find(|(_, w)| *w >= width)
+            .unwrap_or(&ladder[ceiling])
+            .0;
+        Self { folder: self.folder.clone(), asset: format!("{path}_{chosen}.{extension}") }
+    }
     pub fn href(href: &str) -> Option<Self> {
         let source = if href.starts_with("/api/images/simkl/") {
             href.strip_prefix("/api/images/simkl/")?.to_owned()
@@ -86,6 +104,9 @@ impl Image {
         };
         let (folder, asset) = source.split_once('/')?;
         Self::parts(folder, asset)
+    }
+    pub fn host(&self) -> &'static str {
+        if self.folder == "clearlogo" { "images.metahub.space" } else { "simkl.in" }
     }
     pub fn direct(&self) -> String {
         if self.folder == "clearlogo" { return format!("https://images.metahub.space/logo/medium/{}/img", self.asset); }

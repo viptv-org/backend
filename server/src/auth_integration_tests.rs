@@ -1157,7 +1157,7 @@ async fn addons_are_account_shared_and_cross_account_mutations_are_isolated() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
         assert_eq!(list["items"][0]["id"], owner);
-        assert!(list["items"][0]["priority"].is_null());
+        assert_eq!(list["items"][0]["priority"], 0);
     }
     let (status, error) = request(
         &a,
@@ -3445,7 +3445,7 @@ async fn profile_rows_outside_the_world_size_project_no_choice() {
             [],
         )
         .unwrap();
-    let first = auth::character_avatars()["princesses"][0]["url"].clone();
+    let first = "/api/avatars/1/critters-1.png";
     let (status, list) = request(&a, "member-token-1", "GET", "/api/profiles", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{list}");
     let card = list["profiles"]
@@ -3714,8 +3714,9 @@ async fn a_member_signs_out_only_its_own_sessions() {
     secondary_session(&b, "second-browser", 1, "browser");
     let tv = secondary_session(&b, "tv-one", 1, "device");
     let (status, error) = request(&b, "member-token-2", "DELETE", "/api/account/devices/second-browser", Value::Null).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error["error_code"], "device_not_found");
+    assert_eq!(request(&b, "member-token-2", "DELETE", "/api/account/devices", Value::Null).await.0, StatusCode::OK);
     assert_eq!(b.db.lock().unwrap().query_row("SELECT count(*) FROM auth_sessions WHERE id='second-browser'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(
         request(&b, &tv, "DELETE", "/api/account/devices/second-browser", Value::Null)

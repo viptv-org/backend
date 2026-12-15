@@ -15,7 +15,7 @@ unset OWNER_PASSWORD
 
 Use a private prompt or secret-file descriptor in production rather than exporting a long-lived password. The command refuses to create a second owner and returns one one-time recovery code; store it privately. Existing deployments retain their owner and profile ownership through the additive migration.
 
-`POST /auth/register {username,name,password}` is public and always creates an ordinary member with zero profiles. It can never create or become the administrator. Registration and other authentication work are bounded by persisted global and subject rate limits. `POST /auth/login {username,password}` starts a browser session. `POST /auth/recover {username,recovery_code,password}` revokes prior sessions and rotates recovery material.
+`POST /auth/register {username,name,password}` is public and always creates an ordinary member with zero profiles. `POST /auth/device/register {username,display_name,password,device_name,client_device_id?}` is its native twin: the same rules and rate limits, answered like `/auth/device/login` plus the recovery code. A taken username is `409 username_taken`. The owner turns registration off with `PATCH /auth/admin/settings {registration_enabled:false}` (read with `GET /auth/admin/settings`); it defaults to on, `GET /auth/status` reports it, and while it is off both register routes answer `403 registration_disabled`. It can never create or become the administrator. Registration and other authentication work are bounded by persisted global and subject rate limits. `POST /auth/login {username,password}` starts a browser session. `POST /auth/recover {username,recovery_code,password}` revokes prior sessions and rotates recovery material.
 
 ## Browser sessions and profiles
 
@@ -27,8 +27,8 @@ Browser authentication sets Secure, HttpOnly, SameSite=Strict access and refresh
 - `POST /auth/password {current_password,new_password}` verifies the current password and replaces the hash after the register length rule (at least 12 characters). The current session stays signed in, other sessions are not revoked, and the response carries a fresh CSRF value; a wrong current password returns `400 password_incorrect` and a short new password `400 password_too_short`. Like login and recovery it is rate limited with `429 rate_limited` and `Retry-After`. Neither the password nor its hash appears in a response, request log or telemetry field.
 - `POST /auth/recovery-codes {}` regenerates the account's one-time recovery code and returns it once in `{"recovery_codes":[...]}`, invalidating the previous code. Any account session (owner or member) can call both credential routes for its own account; a paired TV gets `403 account_session_required`.
 - `POST /auth/logout {}` revokes the current browser session.
-- `GET /profiles` lists only profiles owned by the current account.
-- `POST /profiles {name,avatar_style,avatar_choice?}` creates an owned profile atomically. Styles are the closed kid-friendly catalog worlds in `AVATAR_STYLES`; `avatar_choice` is the 1-based position within the world (at most 48, or the character world's size). The server owns the seed (`viptv-{style}-{choice}`, random without a choice) and emits the HTTPS `avatar_url`; profiles project `avatar_choice: null` when no catalog choice was made, and when a stored seed names a position its world does not have (data written before the per-world sizes, or by an import).
+- `GET /profiles` lists only profiles owned by the current account, with `avatar_catalog: {version, worlds:[{id,name,count}]}` so a client can check its bundled catalog matches.
+- `POST /profiles {name,avatar_style,avatar_choice?}` creates an owned, `setup_complete` profile atomically, so `profile_setup_required` clears without a `PATCH`. Styles are the worlds of `server/assets/avatars/catalog.json` (imported from design with `scripts/sync-avatars.py ../design`); `avatar_choice` is the 1-based position within the world. The server owns the seed (`viptv-{style}-{choice}`, random without a choice) and emits a same-origin `avatar_url` (`/api/avatars/{version}/{style}-{choice}.png`, served from the binary with immutable caching). A profile without a choice resolves to the catalog default, the first avatar of the first generated world; profiles project `avatar_choice: null` when no catalog choice was made, and when a stored seed names a position its world does not have (data written before the per-world sizes, or by an import).
 - `PATCH /profiles/:id {name,avatar_style,avatar_choice?,setup_complete:true}` completes or updates presentation without changing the stable profile ID or its history.
 - `POST /auth/profile {profile_id}` selects a completed profile owned by the authenticated account.
 
@@ -37,7 +37,7 @@ Fresh accounts remain at zero profiles until an authenticated household browser 
 ## Device pairing
 
 Pairing keeps the origin check, widened by the origin that served the request:
-`device/code`, `device/login`, `device/token`, `device/refresh`, `device/revoke`,
+`device/code`, `device/login`, `device/register`, `device/token`, `device/refresh`, `device/revoke`,
 `device/revoke-own`, `profile` and `logout` accept any HTTPS origin this server
 answers on as well as the configured `VIPTV_AUTH_ORIGIN`, and refuse cross-site
 requests. A TV loaded from a viewing hostname therefore pairs and claims its own
@@ -92,7 +92,7 @@ Every account session, `owner` or `member`, browser, native or paired, writes th
 - `PUT/DELETE /profiles/:id/source-integrations` — the profile's source wiring.
 - `DELETE /account/devices`, `DELETE /account/devices/:id`, `DELETE /auth/sessions`, `DELETE /devices/:id`, `POST /device/revoke-own {session_id}` — signing the account's other devices out.
 
-On a kids profile the household PIN has not unlocked, each of these answers `403 parent_required`; signing out the presenting session never does. An identifier that belongs to another account answers `404` with the resource's not-found code (`device_not_found`, `gateway_not_found`, …), exactly as one that does not exist. `GET /auth/me` and `/bootstrap` report `capabilities.manage_own_account` and `capabilities.manage_integrations`, true when these writes are allowed.
+On a kids profile the household PIN has not unlocked, each of these answers `403 parent_required`; signing out the presenting session never does. Reads stay open there: `GET /account/devices` and `GET /gateways` answer with every `can_*` false. An identifier that belongs to another account answers `404` with the resource's not-found code (`device_not_found`, `gateway_not_found`, …), exactly as one that does not exist. `GET /auth/me` and `/bootstrap` report `capabilities.manage_own_account` and `capabilities.manage_integrations`, true when these writes are allowed.
 
 The server owner (`role == "owner"`, `capabilities.manage_account`) adds only server administration — the account directory, any account's devices, the audit log — and sharing its own gateways with all accounts. A member calling one answers `403 owner_required`.
 

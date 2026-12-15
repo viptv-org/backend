@@ -233,7 +233,7 @@ async fn registration_profile_avatar_and_history_are_account_isolated() {
     assert_eq!(catalog["avatar_choice"], 5);
     assert_eq!(
         catalog["avatar_url"],
-        "https://api.dicebear.com/10.x/pixel-art/png?seed=viptv-pixel-art-5&size=256"
+        "/api/avatars/1/pixel-art-5.png"
     );
     assert_eq!(catalog["avatar_id"], Value::Null);
     assert_eq!(

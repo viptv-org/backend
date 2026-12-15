@@ -448,7 +448,14 @@ fn seed_migration_and_restarts_never_restore_deleted_addons() {
             .unwrap()
     };
     let addons = open();
-    assert_eq!(saved(&addons).len(), 1);
+    assert!(saved(&addons).is_empty());
+    addons.db.lock().unwrap().execute(
+        "INSERT INTO addons(id,name,manifest_url,manifest) VALUES(1,'Cinemeta',?1,?2)",
+        params![cinemeta::MANIFEST_URL, cinemeta::manifest().to_string()],
+    ).unwrap();
+    drop(addons);
+    let addons = open();
+    assert_eq!(saved(&addons), vec![(1, true)]);
     let baseline = addons.revision().unwrap();
     set_enabled(&addons, 1, false);
     let disabled_revision = addons.revision().unwrap();
@@ -542,7 +549,7 @@ async fn ordered_catalogs_raw_pagination_search_constraints_and_meta() {
         0,
     );
     let slow_url = format!("http://{address}/slow/manifest.json");
-    let slow = insert(&addons, "Slow", &slow_url, manifest, -1);
+    let slow = insert(&addons, "Slow", &slow_url, manifest, 1);
     let page = addons
         .discover("movie".into(), None, None, 0, None, None)
         .await

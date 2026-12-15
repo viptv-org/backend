@@ -699,3 +699,129 @@ async fn encrypted_addon_disable_blocks_late_and_cached_source_publication() {
     assert!(after["events"][0]["streams"].as_array().unwrap().is_empty());
     server.abort();
 }
+
+#[tokio::test]
+async fn discovery_poll_logs_per_producer_outcomes_without_urls_or_secrets() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+        response::IntoResponse,
+    };
+    use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+    let mut app = fixture();
+    app.addons.allow_test_loopback = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let task = crate::test_support::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route(
+                    "/ok/stream/movie/:id",
+                    get(|| async {
+                        axum::Json(json!({"streams":[{"url":"https://media.invalid/ok.mp4","name":"OK"}]}))
+                    }),
+                )
+                .route(
+                    "/empty/stream/movie/:id",
+                    get(|| async { axum::Json(json!({"streams":[]})) }),
+                )
+                .route(
+                    "/bad/stream/movie/:id",
+                    get(|| async {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "https://addon.invalid/private-token?api_key=secret-query",
+                        )
+                            .into_response()
+                    }),
+                ),
+        )
+        .await
+        .unwrap();
+    });
+    {
+        let db = app.db.lock().unwrap();
+        for (id, path) in [(1, "ok"), (2, "empty"), (3, "bad")] {
+            db.execute(
+                "INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(?1,?2,?3,?4,1)",
+                params![
+                    id,
+                    format!("Addon {id}"),
+                    format!("{endpoint}/{path}/manifest.json"),
+                    json!({"id":format!("fixture-{id}"),"name":format!("Addon {id}"),"resources":["stream"],"types":["movie"]}).to_string()
+                ],
+            )
+            .unwrap();
+        }
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, started) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/streams",
+        json!({"type":"movie","id":"tt1234567","only_addons":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let path = format!("/api/streams/{}", started["id"].as_str().unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, poll) = request(&app, "member-token-1", "GET", &path, Value::Null).await;
+            if poll["done"] == true {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let response = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&path)
+                .header("authorization", "Bearer member-token-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let logs = captured.text();
+    let line = logs
+        .lines()
+        .find(|line| line.contains("source_discovery") && line.contains("API request completed"))
+        .expect(&logs);
+    for fact in [
+        "producer_outcomes=",
+        "addon:1=ok(1)",
+        "addon:2=empty(0)",
+        "addon:3=error(0)",
+        "producers_ok=1",
+        "producers_empty=1",
+        "producers_timeout=0",
+        "producers_error=1",
+        "producer_streams=1",
+    ] {
+        assert!(line.contains(fact), "missing {fact} in {line}");
+    }
+    for secret in [
+        "http",
+        "://",
+        "127.0.0.1",
+        "addon.invalid",
+        "private-token",
+        "api_key",
+        "secret-query",
+        "media.invalid",
+    ] {
+        assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+    }
+    task.abort();
+}

@@ -73,6 +73,7 @@ pub(crate) fn card(value: &Value, category: &str) -> Result<Card, viptv_engine::
         });
     }
     Ok(Card {
+        direct_play: false,
         metadata_origin: None,
         identity: MediaIdentity {
             id: format!("simkl:{category}:{id}"),

@@ -1,9 +1,73 @@
 use super::*;
-use viptv_engine::profile::{is_catalog_avatar, DEFAULT_AVATAR_STYLE};
+use viptv_engine::profile::DEFAULT_AVATAR_STYLE;
+
+include!(concat!(env!("OUT_DIR"), "/avatar_images.rs"));
+
+#[derive(Deserialize)]
+pub(crate) struct AvatarWorld {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) count: u16,
+    pub(crate) generated: bool,
+}
+#[derive(Deserialize)]
+pub(crate) struct AvatarCatalog {
+    pub(crate) version: u32,
+    pub(crate) worlds: Vec<AvatarWorld>,
+}
+pub(crate) fn avatar_catalog() -> &'static AvatarCatalog {
+    static CATALOG: std::sync::OnceLock<AvatarCatalog> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("../../assets/avatars/catalog.json"))
+            .expect("bundled avatar catalog")
+    })
+}
+pub(crate) fn avatar_catalog_json() -> Value {
+    let catalog = avatar_catalog();
+    json!({
+        "version":catalog.version,
+        "worlds":catalog.worlds.iter().map(|world| json!({"id":world.id,"name":world.name,"count":world.count})).collect::<Vec<_>>()
+    })
+}
+fn world(style: &str) -> Option<&'static AvatarWorld> {
+    avatar_catalog().worlds.iter().find(|world| world.id == style)
+}
+pub(crate) fn default_avatar() -> (&'static str, u16) {
+    let world = avatar_catalog()
+        .worlds
+        .iter()
+        .find(|world| world.generated)
+        .expect("catalog has a generated world");
+    (&world.id, 1)
+}
+pub(crate) fn avatar_path(style: &str, choice: u16) -> String {
+    format!("/api/avatars/{}/{style}-{choice}.png", avatar_catalog().version)
+}
+pub(crate) async fn avatar_image(Path((version, file)): Path<(String, String)>) -> Response {
+    let current = version == avatar_catalog().version.to_string();
+    let Some(bytes) = AVATAR_IMAGES
+        .binary_search_by(|(name, _)| (*name).cmp(file.as_str()))
+        .ok()
+        .filter(|_| current)
+        .map(|index| AVATAR_IMAGES[index].1)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
 
 pub(crate) fn avatar_style(value: Option<&str>) -> Result<&str, ApiError> {
     let style = value.unwrap_or(DEFAULT_AVATAR_STYLE);
-    if AVATAR_STYLES.contains(&style) {
+    if world(style).is_some() {
         Ok(style)
     } else {
         Err(ApiError(
@@ -12,25 +76,17 @@ pub(crate) fn avatar_style(value: Option<&str>) -> Result<&str, ApiError> {
         ))
     }
 }
-pub(crate) fn character_avatars() -> &'static Value {
-    static CATALOG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    CATALOG.get_or_init(|| {
-        serde_json::from_str(include_str!("../../assets/character-avatars.json"))
-            .expect("bundled character catalog")
-    })
-}
 fn avatar_url(style: &str, seed: &str) -> String {
-    if let Some(items) = character_avatars().get(style).and_then(Value::as_array) {
-        let choice = avatar_choice(style, seed).unwrap_or(1);
-        return items.get(choice as usize - 1).unwrap_or(&items[0])["url"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+    match avatar_choice(style, seed) {
+        Some(choice) => avatar_path(style, choice as u16),
+        None => {
+            let (style, choice) = default_avatar();
+            avatar_path(style, choice)
+        }
     }
-    format!("https://api.dicebear.com/10.x/{style}/png?seed={seed}&size=256")
 }
 fn is_catalog_choice(style: &str, choice: u64) -> bool {
-    u16::try_from(choice).is_ok_and(|choice| is_catalog_avatar(style, choice))
+    world(style).is_some_and(|world| (1..=u64::from(world.count)).contains(&choice))
 }
 fn seed_choice(style: &str, seed: &str) -> Option<u64> {
     seed.strip_prefix(&format!("viptv-{style}-"))
@@ -47,10 +103,7 @@ pub(crate) fn selected_avatar_seed(
         }
         return Ok(format!("viptv-{style}-{choice}"));
     }
-    let bundled = character_avatars()
-        .get(style)
-        .and_then(Value::as_array)
-        .is_some();
+    let bundled = world(style).is_some_and(|world| !world.generated);
     match seed_choice(style, &fallback) {
         Some(choice) if is_catalog_choice(style, choice) => Ok(format!("viptv-{style}-{choice}")),
         Some(_) => Ok(fallback),
