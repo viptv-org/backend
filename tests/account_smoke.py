@@ -102,8 +102,8 @@ def main():
     check(device_me.get("can_create_profile") is True and device_me.get("can_manage_profiles") is True,
           "paired device exposes native profile management capabilities")
     profile = bearer("/profiles", access, "POST", {"name": "Kid", "avatar_style": "critters"})
-    check(profile.get("avatar_url", "").startswith("https://api.dicebear.com/10.x/critters/png?"),
-          "paired device creates an account-owned remote-avatar profile")
+    check(profile.get("avatar_url") == "/api/avatars/1/critters-1.png",
+          "paired device creates an account-owned profile with the default avatar")
     bearer("/auth/profile", access, "POST", {"profile_id": profile["id"]})
     check(bearer("/auth/me", access).get("profile_id") == str(profile["id"]),
           "device explicitly selects its own profile")
