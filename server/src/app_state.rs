@@ -144,6 +144,10 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn is_structured(&self) -> bool {
+        self.1.starts_with(STRUCTURED_PREFIX)
+    }
+
     pub(crate) fn structured(status: StatusCode, body: Value) -> Self {
         ApiError(status, format!("{STRUCTURED_PREFIX}{}", body.to_string()))
     }
@@ -566,6 +570,8 @@ impl App {
         simkl::init(&db).map_err(|_| "Simkl schema initialization failed")?;
         let simkl = Arc::new(simkl::Service::from_env()?);
         provider::v2::init(&db).map_err(|_| "Account IPTV schema initialization failed")?;
+        engine_v3::iptv_catalog::migrate_catalog_capabilities(&db)
+            .map_err(|_| "IPTV catalog capability migration failed")?;
         provider::refresh_v2::prepare(&db).map_err(|_| "IPTV refresh initialization failed")?;
         gateway::playback::init(&db)
             .map_err(|_| "Playback request schema initialization failed")?;

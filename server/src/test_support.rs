@@ -18,7 +18,15 @@ where
     tokio::spawn(future)
 }
 
-pub(crate) fn vault() -> std::sync::Arc<crate::secret_store::Vault> {
+pub(crate) async fn stamped<T>(
+    action: impl std::future::Future<Output = T>,
+) -> (T, std::ops::RangeInclusive<i64>) {
+    let before = crate::util::now();
+    let output = action.await;
+    (output, before..=crate::util::now())
+}
+
+pub(crate) fn vault() ->std::sync::Arc<crate::secret_store::Vault> {
     use base64::Engine;
     std::sync::Arc::new(crate::secret_store::Vault::from_json(
         &serde_json::json!({"active":"fixture","keys":{"fixture":base64::engine::general_purpose::STANDARD.encode([7u8;32])}}).to_string()

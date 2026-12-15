@@ -5,9 +5,12 @@ mod avatars;
 mod device_actions;
 mod device_pairing;
 mod handlers;
+pub(crate) mod lockout;
 mod middleware;
 pub(crate) mod passkeys;
 mod passkeys_crypto;
+#[cfg(test)]
+mod lockout_tests;
 #[cfg(test)]
 mod passkeys_tests;
 mod principal;
@@ -15,6 +18,7 @@ mod profiles_actions;
 #[cfg(test)]
 mod registration_tests;
 mod schema;
+mod security;
 mod server_settings;
 mod session_activity;
 #[cfg(test)]
@@ -22,6 +26,9 @@ mod account_tests;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod totp;
+#[cfg(test)]
+mod totp_tests;
 
 pub use middleware::{authenticate, router, router_with_auth};
 pub use principal::Principal;
@@ -32,8 +39,8 @@ pub use tokens::create_owner_offline;
 pub(crate) use account_actions::delete_account;
 pub(crate) use actions::{action, dispatch_prepared};
 pub(crate) use avatars::{
-    avatar_choice, avatar_style, primary_profile, profile_json, selected_avatar_seed,
-    validate_profile_payload,
+    avatar_catalog_json, avatar_choice, avatar_image, avatar_style, primary_profile, profile_json,
+    selected_avatar_seed, validate_profile_payload,
 };
 pub(crate) use device_actions::dispatch_devices;
 pub(crate) use server_settings::{registration_enabled, server_settings, update_server_settings};
@@ -48,7 +55,7 @@ pub(crate) use profiles_actions::{
     create_profile, dispatch_profiles, list_profiles, update_profile,
 };
 pub(crate) use schema::{
-    hash, now, token, ACCESS, AVATAR_STYLES, DEVICE_EXPIRY, MAX_APPROVED_PAIRINGS_PER_ACCOUNT,
+    hash, now, token, ACCESS, DEVICE_EXPIRY, MAX_APPROVED_PAIRINGS_PER_ACCOUNT,
     MAX_AUTH_BUCKETS, MAX_MEMBER_SESSIONS, MAX_PAIRINGS, MAX_PENDING_PAIRINGS, MAX_PROFILES,
     MAX_REFRESH_TOMBSTONES, MAX_REFRESH_TOMBSTONES_PER_ACCOUNT, MAX_REFRESH_TOMBSTONES_PER_FAMILY,
     MAX_SESSIONS, MAX_SESSIONS_PER_ACCOUNT, PAIRING_TOMBSTONE_SECS, REFRESH,
@@ -64,7 +71,7 @@ pub(crate) use actions::dispatch;
 #[cfg(test)]
 pub(crate) use tokens::create_owner;
 #[cfg(test)]
-pub(crate) use avatars::character_avatars;
+pub(crate) use avatars::{avatar_catalog, avatar_path, default_avatar, AVATAR_IMAGES};
 #[cfg(test)]
 use axum::http::{HeaderMap, HeaderValue, Method};
 #[cfg(test)]

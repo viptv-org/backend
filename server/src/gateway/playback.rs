@@ -197,6 +197,10 @@ pub(crate) struct Start {
     #[serde(skip)]
     subtitle_appearance: Option<Value>,
     #[serde(skip)]
+    foreign_subtitles: bool,
+    #[serde(skip)]
+    foreign_subtitle_language: Option<String>,
+    #[serde(skip)]
     decoder_start: bool,
     #[serde(default)]
     conversion: Conversion,
@@ -2175,6 +2179,15 @@ async fn prepare(
                     )
                     .await?,
             )
+        } else if request.foreign_subtitles {
+            app.gateway_client
+                .cached_capabilities(
+                    &target.gateway.endpoint,
+                    target.key.expose(),
+                    &target.gateway.namespace,
+                )
+                .await
+                .ok()
         } else {
             None
         };
@@ -2202,6 +2215,12 @@ async fn prepare(
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off},"position_seconds":request.position});
         if let Some(receiver) = cast::receiver(&request.client, demuxed_audio) {
             body["output"]["receiver"] = receiver;
+        }
+        if request.foreign_subtitles && capabilities.as_ref().is_some_and(|caps| caps.subtitle_mode) {
+            body["output"]["subtitle_mode"] = json!("foreign");
+            if request.preferred_subtitle_language.is_none() {
+                body["output"]["preferred_subtitle_language"] = json!(request.foreign_subtitle_language);
+            }
         }
         if request.audio_track.is_none() {
             if let Some(index) = source.required_audio_index {

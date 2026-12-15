@@ -134,7 +134,7 @@ pub(crate) async fn list(
         let mut cards=auth::list_profiles(&db,account)?.iter().map(|p|project(&db,p)).collect::<Result<Vec<_>,_>>()?;
         let auth::Principal::Account {profile_id,..}=principal;
         if restricted&&!unlocked {for card in &mut cards {if card["id"].as_str().and_then(|s|s.parse::<i64>().ok())!=profile_id {card["locked"]=json!(true);card["selection_requires_parent"]=json!(true);card["lock_kind"]=json!("parent");}}}
-        Ok(axum::Json(json!({"profiles":cards,"avatar_ids":LEGACY_AVATAR_IDS,"capabilities":{"create":available,"rename":available,"delete":available,"avatar":available,"profile_pin":state(Availability::Available,None),"parent_unlock":state(if configured{Availability::Available}else{Availability::NeedsConfiguration},None)},"parent":{"pin_configured":configured,"unlocked":unlocked,"restricted":restricted}})))
+        Ok(axum::Json(json!({"profiles":cards,"avatar_ids":LEGACY_AVATAR_IDS,"avatar_catalog":auth::avatar_catalog_json(),"capabilities":{"create":available,"rename":available,"delete":available,"avatar":available,"profile_pin":state(Availability::Available,None),"parent_unlock":state(if configured{Availability::Available}else{Availability::NeedsConfiguration},None)},"parent":{"pin_configured":configured,"unlocked":unlocked,"restricted":restricted}})))
     }).await
 }
 pub(crate) async fn create(
