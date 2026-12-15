@@ -125,6 +125,9 @@ pub(crate) async fn start_streams(
     if v.get("metadata_origin").is_none() && v["card"]["metadata_origin"].is_object() {
         return Err("Metadata origin is required".into());
     }
+    if crate::engine_v3::iptv_catalog::is_direct_stream_request(&v) {
+        return crate::engine_v3::iptv_catalog::start_direct_streams(&a, v, only_provider, only_addons).await;
+    }
     let metadata_origin = crate::engine_v3::search::source_origin(&a, &v)?;
     let metadata_proof = if let Some(origin) = v.get("metadata_origin") {
         let origin: viptv_engine::origin::MetadataOrigin =

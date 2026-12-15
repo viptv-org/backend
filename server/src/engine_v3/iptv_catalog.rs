@@ -1,6 +1,7 @@
 use super::*;
 use viptv_engine::{
     capabilities::Capability,
+    continuation::EpisodeAvailability,
     identity::ExternalId,
     origin::MetadataOrigin,
     presentation::{CatalogPage, Card, DetailSnapshot},
@@ -583,6 +584,7 @@ fn cards(provider: i64, kind: &str, rows: &[VodRow]) -> Result<Vec<Card>, ApiErr
                 card.identity.ids = external_ids(row);
             }
             card.metadata_origin = Some(origin(provider));
+            card.direct_play = true;
             cards.push(card);
         }
     }
@@ -723,6 +725,85 @@ async fn external_meta(
     .then_some(external)
 }
 
+fn load_vod_row(
+    db: &Connection,
+    provider_id: i64,
+    kind: &str,
+    parent: &str,
+) -> Result<Option<VodRow>, ApiError> {
+    let sql = format!(
+        "SELECT {VOD_COLUMNS} FROM provider_vod v
+        LEFT JOIN provider_vod_categories_v2 c ON c.provider_id=v.provider_id AND c.kind=v.kind AND c.id=v.category_id
+        WHERE v.id=?1 AND v.provider_id=?2 AND v.kind=?3"
+    );
+    let mut row = db
+        .query_row(&sql, params![parent, provider_id, kind], vod_row)
+        .optional()
+        .map_err(db_error)?;
+    if let Some(row) = row.as_mut() {
+        let matched: Option<String> = db
+            .query_row(
+                "SELECT metadata_id FROM provider_matches WHERE vod_id=?1 AND kind=?2",
+                params![parent, kind],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        match matched {
+            Some(id) if valid_imdb(&id) => row.imdb_id = Some(id),
+            Some(id) => {
+                if let Some(tmdb) = id.strip_prefix("tmdb:").filter(|id| valid_tmdb(id)) {
+                    row.tmdb_id = Some(tmdb.to_owned());
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(row)
+}
+
+fn project_detail(
+    provider_id: i64,
+    kind: &str,
+    parent: &str,
+    document: &Value,
+    episode_streams: &[(u32, u32, String)],
+    offset: usize,
+    limit: usize,
+) -> Result<DetailSnapshot, ApiError> {
+    let connection = format!("iptv:{provider_id}");
+    let mut projected = viptv_engine::stremio::detail_page(
+        &json!({"meta":document}).to_string(),
+        &connection,
+        kind,
+        parent,
+        offset,
+        limit,
+    )
+    .map_err(|_| ApiError::from("Invalid episode metadata"))?;
+    projected.item.metadata_origin = Some(origin(provider_id));
+    projected.item.direct_play = true;
+    for episode in &mut projected.episodes {
+        episode.metadata_origin = Some(origin(provider_id));
+        episode.direct_play = true;
+        episode.parent_identity = Some(projected.item.identity.clone());
+        if let Some(coordinates) = &episode.identity.episode {
+            if let Some((_, _, stream)) = episode_streams
+                .iter()
+                .find(|(season, number, _)| {
+                    Some(*season) == coordinates.season && *number == coordinates.episode
+                })
+            {
+                episode.identity.ids.push(ExternalId {
+                    namespace: EPISODE_STREAM_NAMESPACE.into(),
+                    value: stream.clone(),
+                });
+            }
+        }
+    }
+    Ok(projected)
+}
+
 pub(crate) async fn detail(
     app: App,
     lease: ResourceLease,
@@ -730,12 +811,32 @@ pub(crate) async fn detail(
     kind: String,
     id: String,
     page: &super::catalog::DetailPage,
+    enrich_external: bool,
 ) -> ApiResult {
     let (provider, id_kind, _, parent) = detail_parent(&id).ok_or("Invalid metadata request")?;
     if id_kind != kind {
         return Err("Metadata expectation does not match lookup".into());
     }
+    let expected = super::origins::parse_card(page.card.as_deref())?;
+    if expected
+        .as_ref()
+        .is_some_and(|card| card.identity.kind != kind || card.identity.id != parent)
+    {
+        return Err("Metadata expectation does not match lookup".into());
+    }
     let requested = super::origins::parse_origin(page.metadata_origin.as_deref())?;
+    if requested
+        .as_ref()
+        .zip(expected.as_ref().and_then(|card| card.metadata_origin.as_ref()))
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err("Conflicting metadata origin".into());
+    }
+    let requested = requested.or_else(|| {
+        expected
+            .as_ref()
+            .and_then(|card| card.metadata_origin.clone())
+    });
     if requested.as_ref().is_some_and(|requested| *requested != origin(provider))
         || page.provider_id.as_deref().is_some_and(|selected| selected != "iptv")
         || page.addon_id.is_some()
@@ -745,9 +846,15 @@ pub(crate) async fn detail(
     let app = app.with_lease(lease.clone());
     let (search, revision) = assigned(&app, &lease, profile, Capability::Search)?;
     let (discovery, _) = assigned(&app, &lease, profile, Capability::Discovery)?;
+    let sources = if !enrich_external {
+        assigned(&app, &lease, profile, Capability::Sources)?.0
+    } else {
+        vec![]
+    };
     let provider = search
         .into_iter()
         .chain(discovery)
+        .chain(sources)
         .find(|candidate| candidate.id == provider && candidate.serves(&kind))
         .ok_or_else(auth::forbidden)?;
     let row = {
@@ -756,31 +863,7 @@ pub(crate) async fn detail(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         app.require_media(&db)?;
-        let sql = format!(
-            "SELECT {VOD_COLUMNS} FROM provider_vod v
-            LEFT JOIN provider_vod_categories_v2 c ON c.provider_id=v.provider_id AND c.kind=v.kind AND c.id=v.category_id
-            WHERE v.id=?1 AND v.provider_id=?2 AND v.kind=?3"
-        );
-        let mut row = db
-            .query_row(&sql, params![parent, provider.id, kind], vod_row)
-            .optional()
-            .map_err(db_error)?;
-        if let Some(row) = row.as_mut() {
-            let matched: Option<String> = db
-                .query_row("SELECT metadata_id FROM provider_matches WHERE vod_id=?1 AND kind=?2", params![parent, kind], |r| r.get(0))
-                .optional()
-                .map_err(db_error)?;
-            match matched {
-                Some(id) if valid_imdb(&id) => row.imdb_id = Some(id),
-                Some(id) => {
-                    if let Some(tmdb) = id.strip_prefix("tmdb:").filter(|id| valid_tmdb(id)) {
-                        row.tmdb_id = Some(tmdb.to_owned());
-                    }
-                }
-                None => {}
-            }
-        }
-        row
+        load_vod_row(&db, provider.id, &kind, parent)?
     };
     let row = row
         .filter(|row| !(provider.filter_adult && row.is_adult))
@@ -800,35 +883,21 @@ pub(crate) async fn detail(
         document["videos"] = json!(videos);
         episode_streams = streams;
     }
-    if let Some(external) = external_meta(&app, &lease, profile, &kind, &document).await {
-        enrich(&mut document, &external);
-    }
-    let connection = format!("iptv:{}", provider.id);
-    let mut projected = viptv_engine::stremio::detail_page(
-        &json!({"meta":document}).to_string(),
-        &connection,
-        &kind,
-        parent,
-        page.offset,
-        page.limit.unwrap_or(24),
-    )
-    .map_err(|_| ApiError::from("Invalid episode metadata"))?;
-    projected.item.metadata_origin = Some(origin(provider.id));
-    for episode in &mut projected.episodes {
-        episode.metadata_origin = Some(origin(provider.id));
-        episode.parent_identity = Some(projected.item.identity.clone());
-        if let Some(coordinates) = &episode.identity.episode {
-            if let Some((_, _, stream)) = episode_streams
-                .iter()
-                .find(|(season, number, _)| Some(*season) == coordinates.season && *number == coordinates.episode)
-            {
-                episode.identity.ids.push(ExternalId {
-                    namespace: EPISODE_STREAM_NAMESPACE.into(),
-                    value: stream.clone(),
-                });
-            }
+    if enrich_external {
+        if let Some(external) = external_meta(&app, &lease, profile, &kind, &document).await {
+            enrich(&mut document, &external);
         }
     }
+    let projected = project_detail(
+        provider.id,
+        &kind,
+        parent,
+        &document,
+        &episode_streams,
+        page.offset,
+        page.limit.unwrap_or(24),
+    )?;
+    super::origins::check_expected_at(&app, expected.as_ref(), &projected.item)?;
     configuration::validate_revision(&app, profile, revision)?;
     let mut value = serde_json::to_value(DetailSnapshot {
         item: projected.item,
@@ -841,4 +910,491 @@ pub(crate) async fn detail(
     .map_err(|_| ApiError::from("Title unavailable"))?;
     super::episode_progress::mark(&app, profile, &mut value);
     Ok(axum::Json(value))
+}
+
+pub(crate) async fn continuation_document(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    parent_id: &str,
+    metadata_origin: Option<&MetadataOrigin>,
+) -> Result<(Card, Vec<EpisodeAvailability>), ApiError> {
+    let (provider_id, id_kind, _, parent) =
+        detail_parent(parent_id).ok_or("Invalid metadata request")?;
+    if id_kind != "series" || parent != parent_id {
+        return Err("Invalid continuation parent".into());
+    }
+    if metadata_origin.is_some_and(|requested| *requested != origin(provider_id)) {
+        return Err("Conflicting metadata origin".into());
+    }
+    let (search, revision) = assigned(app, lease, profile, Capability::Search)?;
+    let (discovery, _) = assigned(app, lease, profile, Capability::Discovery)?;
+    let (sources, _) = assigned(app, lease, profile, Capability::Sources)?;
+    let provider = search
+        .into_iter()
+        .chain(discovery)
+        .chain(sources)
+        .find(|candidate| candidate.id == provider_id && candidate.serves("series"))
+        .ok_or_else(auth::forbidden)?;
+    let row = {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        app.require_media(&db)?;
+        load_vod_row(&db, provider.id, "series", parent)?
+    };
+    let row = row
+        .filter(|row| !(provider.filter_adult && row.is_adult))
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "This title is no longer available.".into()))?;
+    let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
+    let info = tokio::time::timeout(
+        INFO_BUDGET,
+        app.providers
+            .for_account(account)
+            .title_info(provider.id, "series", &row.stream_id),
+    )
+    .await
+    .map_err(|_| ApiError::from("Metadata unavailable"))?
+    .map_err(|_| ApiError::from("Metadata unavailable"))?;
+    let mut document = meta("series", &row, Some(&info));
+    let (videos, episode_streams) = episodes(&info, parent);
+    document["videos"] = json!(videos);
+    let connection = format!("iptv:{}", provider.id);
+    let mut detail = viptv_engine::stremio::detail_page(
+        &json!({"meta":document}).to_string(),
+        &connection,
+        "series",
+        parent,
+        0,
+        1,
+    )
+    .map_err(|_| ApiError::from("Parent metadata unavailable"))?;
+    detail.item.metadata_origin = Some(origin(provider.id));
+    detail.item.direct_play = true;
+    let mut cards = viptv_engine::stremio::episode_cards(&document, &connection, &detail.item)
+        .map_err(|_| ApiError::from("Episode metadata unavailable"))?;
+    for card in &mut cards {
+        card.metadata_origin = Some(origin(provider.id));
+        card.direct_play = true;
+        card.parent_identity = Some(detail.item.identity.clone());
+        if let Some(coordinates) = &card.identity.episode {
+            if let Some((_, _, stream)) = episode_streams.iter().find(|(season, number, _)| {
+                Some(*season) == coordinates.season && *number == coordinates.episode
+            }) {
+                card.identity.ids.push(ExternalId {
+                    namespace: EPISODE_STREAM_NAMESPACE.into(),
+                    value: stream.clone(),
+                });
+            }
+        }
+    }
+    configuration::validate_revision(app, profile, revision)?;
+    let by_id = document["videos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect::<HashMap<_, _>>();
+    let entries = cards
+        .into_iter()
+        .filter_map(|mut card| {
+            let row = by_id.get(card.identity.id.as_str())?;
+            let released_at_millis = super::continuation::release_millis(&row["released"]);
+            let released_at_date = super::continuation::release_date(&row["released"]);
+            card.released_at_date = released_at_date.clone();
+            Some(EpisodeAvailability {
+                card,
+                released_at_millis,
+                released_at_date,
+                aired: Some(true),
+            })
+        })
+        .collect();
+    Ok((detail.item, entries))
+}
+
+pub(crate) fn is_direct_stream_request(value: &Value) -> bool {
+    if value["type"].as_str() == Some("live") {
+        return false;
+    }
+    value["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("iptv:"))
+        || value["series_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("iptv:"))
+        || value["metadata_origin"]["provider_id"].as_str() == Some("iptv")
+        || value["metadata_provider_id"].as_str() == Some("iptv")
+}
+
+fn parse_episode_suffix(id: &str, parent: &str) -> Option<(u32, u32)> {
+    let rest = id.strip_prefix(parent)?.strip_prefix(':')?;
+    let (season, episode) = rest.split_once(':')?;
+    Some((season.parse().ok()?, episode.parse().ok()?))
+}
+
+fn parse_u32_field(value: &Value, key: &str) -> Result<Option<u32>, ApiError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| ApiError::from("Invalid episode selection")),
+    }
+}
+
+pub(crate) async fn start_direct_streams(
+    app: &App,
+    v: Value,
+    only_provider: Option<i64>,
+    only_addons: bool,
+) -> ApiResult {
+    let kind = media_type(&v)?.to_owned();
+    if !matches!(kind.as_str(), "movie" | "series") {
+        return Err("Unsupported IPTV stream type".into());
+    }
+    let id = crate::text(&v, "id", 512)?.to_owned();
+    let (provider_id, id_kind, _, parent) =
+        detail_parent(&id).ok_or_else(|| ApiError::from("Invalid IPTV stream identifier"))?;
+    let parent = parent.to_owned();
+    if id_kind != kind {
+        return Err("Conflicting metadata expectation".into());
+    }
+    if only_addons || only_provider.is_some_and(|selected| selected != provider_id) {
+        return Err("Conflicting discovery scopes".into());
+    }
+    if v.get("metadata_provider_id")
+        .is_some_and(|p| p.as_str() != Some("iptv"))
+        || v.get("metadata_addon_id").is_some_and(|a| !a.is_null())
+    {
+        return Err("Conflicting metadata origin".into());
+    }
+    let episode_coords = if kind == "movie" {
+        if id != parent {
+            return Err("Invalid IPTV stream identifier".into());
+        }
+        None
+    } else {
+        if let Some(series_id) = v.get("series_id").filter(|s| !s.is_null()) {
+            if series_id.as_str() != Some(parent.as_str()) {
+                return Err("Conflicting metadata expectation".into());
+            }
+        }
+        let suffix = parse_episode_suffix(&id, &parent);
+        let req_season = parse_u32_field(&v, "season")?;
+        let req_episode = parse_u32_field(&v, "episode")?;
+        match (suffix, req_season, req_episode) {
+            (Some((ss, se)), Some(rs), Some(re)) if ss != rs || se != re => {
+                return Err("Conflicting metadata expectation".into());
+            }
+            (Some((ss, _)), Some(rs), None) if ss != rs => {
+                return Err("Conflicting metadata expectation".into());
+            }
+            (Some((_, se)), None, Some(re)) if se != re => {
+                return Err("Conflicting metadata expectation".into());
+            }
+            (Some((s, e)), _, _) => Some((s, e)),
+            (None, Some(s), Some(e)) => Some((s, e)),
+            _ => return Err("Series streams require season and episode".into()),
+        }
+    };
+    let expected_origin = origin(provider_id);
+    let expected_card = if let Some(raw_origin) = v.get("metadata_origin") {
+        let requested: MetadataOrigin = serde_json::from_value(raw_origin.clone())
+            .map_err(|_| ApiError::from("Invalid metadata origin"))?;
+        requested
+            .validate()
+            .map_err(|_| ApiError::from("Invalid metadata origin"))?;
+        if requested != expected_origin {
+            return Err("Conflicting metadata origin".into());
+        }
+        let expected: Card = serde_json::from_value(v["card"].clone())
+            .map_err(|_| ApiError::from("A scoped title selection is required"))?;
+        expected
+            .validate_library()
+            .map_err(|_| ApiError::from("Invalid metadata expectation"))?;
+        if expected.metadata_origin.as_ref() != Some(&expected_origin)
+            || expected.identity.kind != kind
+            || expected.identity.id != id
+        {
+            return Err("Conflicting metadata expectation".into());
+        }
+        if let Some((season, episode)) = episode_coords {
+            let matches_episode = expected
+                .identity
+                .episode
+                .as_ref()
+                .is_some_and(|e| e.season == Some(season) && e.episode == episode)
+                && expected
+                    .parent_identity
+                    .as_ref()
+                    .is_none_or(|p| p.kind == "series" && p.id == parent);
+            if !matches_episode {
+                return Err("Conflicting metadata expectation".into());
+            }
+        }
+        Some(expected)
+    } else {
+        None
+    };
+
+    let lease = app.request_lease();
+    let auth::Principal::Account {
+        profile_id: Some(profile),
+        ..
+    } = lease.principal
+    else {
+        return Err(auth::forbidden());
+    };
+    let (providers, revision) = assigned(app, &lease, profile, Capability::Sources)?;
+    let provider = providers
+        .into_iter()
+        .find(|candidate| candidate.id == provider_id && candidate.serves(&kind))
+        .ok_or_else(auth::forbidden)?;
+    let producer = format!("iptv:{}", provider.id);
+    let (row, config_hash) = {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        app.require_media(&db)?;
+        if kids::restricted(&db, &lease.principal)? {
+            return Err(auth::forbidden());
+        }
+        let routing = crate::provider::egress::headers(&db, provider.id)
+            .map_err(|_| ApiError(StatusCode::CONFLICT, "source_route_migration_required".into()))?;
+        if !routing.is_empty() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "source_route_migration_required".into(),
+            ));
+        }
+        let config_hash = crate::sources::source_configuration(&db, &producer)?
+            .ok_or_else(auth::forbidden)?;
+        let row = load_vod_row(&db, provider.id, &kind, &parent)?;
+        (row, config_hash)
+    };
+    let row = row
+        .filter(|row| !(provider.filter_adult && row.is_adult))
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "This title is no longer available.".into(),
+            )
+        })?;
+    let expected_episode_stream = expected_card.as_ref().and_then(|card| {
+        card.identity
+            .ids
+            .iter()
+            .find(|id| id.namespace == EPISODE_STREAM_NAMESPACE)
+            .map(|id| id.value.clone())
+    });
+
+    let (actual_card, raw_stream, canonical_id, exact_vod) = if kind == "movie" {
+        let cached_info = app
+            .providers
+            .cached_title_info(provider.id, "movie", &row.stream_id);
+        let document = meta("movie", &row, cached_info.as_ref());
+        let projected = project_detail(provider.id, "movie", &parent, &document, &[], 0, 1)?;
+        let actual_card = projected.item;
+        if let Some(expected) = &expected_card {
+            if !viptv_engine::origin::metadata_assertions_match(expected, &actual_card) {
+                return Err("Conflicting metadata expectation".into());
+            }
+        }
+        let raw_stream = app
+            .providers
+            .direct_movie_stream(provider.id, &parent)
+            .await
+            .map_err(map_direct_stream_error)?;
+        let exact = app_state::ExactVod {
+            title: parent.clone(),
+            series: None,
+            season: None,
+            episode: None,
+        };
+        (actual_card, raw_stream, parent.clone(), exact)
+    } else {
+        let (season, episode) = episode_coords.expect("series episode coordinates");
+        let info = tokio::time::timeout(
+            INFO_BUDGET,
+            app.providers
+                .title_info(provider.id, "series", &row.stream_id),
+        )
+        .await
+        .map_err(|_| ApiError::from("provider_timeout"))?
+        .map_err(map_direct_stream_error)?;
+        let mut document = meta("series", &row, Some(&info));
+        let (videos, episode_streams) = episodes(&info, &parent);
+        document["videos"] = json!(videos);
+        let connection = format!("iptv:{}", provider.id);
+        let mut detail = viptv_engine::stremio::detail_page(
+            &json!({"meta":document}).to_string(),
+            &connection,
+            "series",
+            &parent,
+            0,
+            1,
+        )
+        .map_err(|_| ApiError::from("Invalid episode metadata"))?;
+        detail.item.metadata_origin = Some(origin(provider.id));
+        detail.item.direct_play = true;
+        let all_episodes =
+            viptv_engine::stremio::episode_cards(&document, &connection, &detail.item)
+                .map_err(|_| ApiError::from("Invalid episode metadata"))?;
+        let mut actual_card = all_episodes
+            .into_iter()
+            .find(|card| {
+                card.identity
+                    .episode
+                    .as_ref()
+                    .is_some_and(|e| e.season == Some(season) && e.episode == episode)
+            })
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "This episode is no longer available.".into(),
+                )
+            })?;
+        actual_card.metadata_origin = Some(origin(provider.id));
+        actual_card.direct_play = true;
+        actual_card.parent_identity = Some(detail.item.identity.clone());
+        if let Some((_, _, stream)) = episode_streams
+            .iter()
+            .find(|(s, e, _)| *s == season && *e == episode)
+        {
+            actual_card.identity.ids.push(ExternalId {
+                namespace: EPISODE_STREAM_NAMESPACE.into(),
+                value: stream.clone(),
+            });
+        }
+        if let Some(expected) = &expected_card {
+            if !viptv_engine::origin::metadata_assertions_match(expected, &actual_card) {
+                return Err("Conflicting metadata expectation".into());
+            }
+        }
+        let raw_stream = app
+            .providers
+            .direct_series_episode_stream(
+                provider.id,
+                &parent,
+                season,
+                episode,
+                expected_episode_stream,
+                info,
+            )
+            .await
+            .map_err(map_direct_stream_error)?;
+        let canonical = format!("{parent}:{season}:{episode}");
+        let exact = app_state::ExactVod {
+            title: canonical.clone(),
+            series: Some(parent.clone()),
+            season: Some(season),
+            episode: Some(episode),
+        };
+        (actual_card, raw_stream, canonical, exact)
+    };
+
+    let proof = super::origins::MetadataProof::capture(app, actual_card)?;
+    app.prune();
+    let (mut cards, reg_error) =
+        app.register_with_configuration(&producer, vec![raw_stream], &kind, Some(config_hash));
+    if let Some(error) = reg_error {
+        return Err(map_direct_stream_error(error));
+    }
+    let source_card = cards.pop().ok_or_else(|| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many discovery jobs; retry later".into(),
+        )
+    })?;
+    let stream_id = source_card["id"]
+        .as_str()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "This title is no longer available.".into()))?
+        .to_owned();
+    {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        app.require_media(&db)?;
+        if kids::restricted(&db, &lease.principal)? {
+            return Err(auth::forbidden());
+        }
+        if crate::sources::source_configuration(&db, &producer)? != Some(config_hash) {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "source_configuration_changed".into(),
+            ));
+        }
+        proof.validate(&db, &lease)?;
+    }
+    configuration::validate_revision(app, profile, revision)?;
+    {
+        let mut entries = app.streams.lock().unwrap();
+        let entry = entries.get_mut(&stream_id).ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "This title is no longer available.".into(),
+            )
+        })?;
+        entry.profile_revision = Some((profile, revision));
+        entry.metadata_proof = Some(proof.clone());
+        entry.exact_vod = Some(exact_vod.clone());
+        entry.media_id = Some(canonical_id.clone());
+    }
+    let job = Arc::new(Job {
+        metadata_proof: Some(proof),
+        source_slots: std::sync::atomic::AtomicUsize::new(1),
+        cancelled: std::sync::atomic::AtomicBool::new(false),
+        configuration_revision: Some((profile, revision)),
+        media_id: Some(canonical_id),
+        exact_vod: Some(exact_vod),
+        kind,
+        created: Instant::now(),
+        state: Mutex::new(JobState {
+            events: vec![json!({"seq":1,"source":producer,"streams":[source_card.clone()]})],
+            pending: 0,
+        }),
+        notify: Notify::new(),
+    });
+    let jid = Uuid::new_v4().to_string();
+    {
+        let mut jobs = app.jobs.lock().unwrap();
+        if jobs.len() >= 256 {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many discovery jobs; retry later".into(),
+            ));
+        }
+        jobs.insert(jid.clone(), job);
+        app.own_resource("job", &jid);
+    }
+    Ok(axum::Json(json!({
+        "id": jid,
+        "streams": [source_card],
+        "done": true,
+        "direct_play": true
+    })))
+}
+
+fn map_direct_stream_error(error: String) -> ApiError {
+    if error == "direct_item_not_found" {
+        return ApiError(
+            StatusCode::NOT_FOUND,
+            "This title is no longer available.".into(),
+        );
+    }
+    if error == "Provider unavailable in this account"
+        || error == "Provider not found or disabled"
+        || error == "Provider not found or content scope disabled"
+    {
+        return auth::forbidden();
+    }
+    if let Some(code) = crate::service_errors::provider(&error) {
+        return ApiError::from(code);
+    }
+    ApiError::from("provider_discovery_failed")
 }

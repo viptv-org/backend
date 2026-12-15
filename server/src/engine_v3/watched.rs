@@ -126,8 +126,22 @@ impl Watched {
         {
             return true;
         }
-        identity.kind == "movie"
-            && scoped_library::raw_key(card).is_ok_and(|key| self.scoped.contains(&key))
+        if identity.kind == "movie" {
+            if scoped_library::raw_key(card).is_ok_and(|key| self.scoped.contains(&key)) {
+                return true;
+            }
+            let verified = viptv_engine::origin::verified_storage_identity(card);
+            if viptv_engine::origin::shared_identity(&verified)
+                && self.scoped.contains(&scoped_library::Key(
+                    "shared".into(),
+                    "movie".into(),
+                    verified.id,
+                ))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn mark(&self, card: &mut Card) {
