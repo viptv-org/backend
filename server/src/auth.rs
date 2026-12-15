@@ -5,6 +5,7 @@ mod avatars;
 mod device_actions;
 mod device_pairing;
 mod handlers;
+mod installations;
 pub(crate) mod lockout;
 mod middleware;
 pub(crate) mod passkeys;
@@ -45,7 +46,8 @@ pub(crate) use avatars::{
 pub(crate) use device_actions::dispatch_devices;
 pub(crate) use server_settings::{registration_enabled, server_settings, update_server_settings};
 pub(crate) use device_pairing::device_qr;
-pub(crate) use handlers::{account_capabilities, info, remove, status};
+pub(crate) use handlers::{account_capabilities, info, manages_own_account, remove, status};
+pub(crate) use installations::{clean_name, MAX_DEVICE_NAME};
 pub(crate) use middleware::{
     auth_error, auth_error_with_retry, bearer, canonical_origin, constant_eq, cookie,
     csrf_for_session, device_origin, device_path, forbidden, issue_csrf, origin, parse_origin,
@@ -63,11 +65,13 @@ pub(crate) use schema::{
 pub(crate) use tokens::{
     acquire_auth_cpu, canonical, endpoint_global_limit, event, field, hash_password, identifier,
     login_snapshot, pairing_code, prepare_auth, rate, refresh_expiry, response, retry_after,
-    seed_cinemeta, session, session_from, username, PreparedAuth, AUTH_CPU,
+    seed_cinemeta, session_from, username, PreparedAuth, AUTH_CPU,
 };
 
 #[cfg(test)]
 pub(crate) use actions::dispatch;
+#[cfg(test)]
+pub(crate) use tokens::session;
 #[cfg(test)]
 pub(crate) use tokens::create_owner;
 #[cfg(test)]

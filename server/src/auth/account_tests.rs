@@ -211,7 +211,7 @@ fn seed(app: &App, account: i64) {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO auth_pairings VALUES(?1,?2,'Fixture TV',?3,?4,?5,0)",
+        "INSERT INTO auth_pairings(code_hash,device_hash,device_name,account_id,profile_id,expires,denied) VALUES(?1,?2,'Fixture TV',?3,?4,?5,0)",
         params![pairing, format!("device-{account}"), account, profile, now() + 60],
     )
     .unwrap();

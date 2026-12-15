@@ -345,22 +345,15 @@ pub(crate) fn dispatch_prepared(
             if display_name.is_empty() || display_name.len() > 80 {
                 return Err("Invalid name".into());
             }
+            let installation = super::installations::client_device_id(v)?;
             let device_name = if native {
                 let name = v["device_name"].as_str().unwrap_or("VIPTV").trim();
                 if name.is_empty() || name.len() > 100 {
                     return Err("Invalid device name".into());
                 }
-                if v.get("client_device_id").is_some_and(|id| {
-                    !id.is_null()
-                        && !id
-                            .as_str()
-                            .is_some_and(|id| !id.trim().is_empty() && id.len() <= 128)
-                }) {
-                    return Err("Invalid client_device_id".into());
-                }
-                name
+                name.to_owned()
             } else {
-                ""
+                super::installations::browser_name(v)?
             };
             let password_hash = prepared.new_hash.as_ref().ok_or_else(unauthorized)?;
             let recovery = token();
@@ -373,11 +366,15 @@ pub(crate) fn dispatch_prepared(
             }
             let id = db.last_insert_rowid();
             event(db, "account_registered", Some(id))?;
-            let (mut out, cookies) = if native {
-                session_from(db, id, None, "device", device_name, Some("native"))?
-            } else {
-                session(db, id, None, "browser", "")?
-            };
+            let (mut out, cookies) = session_from(
+                db,
+                id,
+                None,
+                if native { "device" } else { "browser" },
+                &device_name,
+                if native { Some("native") } else { None },
+                installation.as_deref(),
+            )?;
             out["recovery_code"] = json!(recovery);
             out["recovery_codes"] = json!([out["recovery_code"].clone()]);
             out["profile_id"] = Value::Null;
@@ -390,6 +387,7 @@ pub(crate) fn dispatch_prepared(
         }
         "/auth/login" | "/auth/device/login" | "/auth/recover" => {
             let name = username(v)?;
+            let installation = super::installations::client_device_id(v)?;
             let row = db
                 .query_row(
                     "SELECT id,password_hash,recovery_hash,password_login_disabled<>0 FROM auth_accounts WHERE username=?1 AND disabled=0",
@@ -428,9 +426,9 @@ pub(crate) fn dispatch_prepared(
                 if name.is_empty() || name.len() > 100 {
                     return Err("Invalid device name".into());
                 }
-                name
+                name.to_owned()
             } else {
-                ""
+                super::installations::browser_name(v)?
             };
             if !recover {
                 super::totp::challenge(
@@ -438,7 +436,8 @@ pub(crate) fn dispatch_prepared(
                     id,
                     &password_hash,
                     if native { "device" } else { "browser" },
-                    device_name,
+                    &device_name,
+                    installation.as_deref(),
                 )?;
             }
             let recovery = if recover {
@@ -473,8 +472,9 @@ pub(crate) fn dispatch_prepared(
                 id,
                 None,
                 if native { "device" } else { "browser" },
-                device_name,
+                &device_name,
                 if native { Some("native") } else { None },
+                installation.as_deref(),
             )?;
             if let Some(rc) = recovery {
                 out["recovery_code"] = json!(rc);

@@ -173,6 +173,7 @@ pub(crate) fn challenge(
     password_hash: &str,
     kind: &str,
     device_name: &str,
+    installation: Option<&str>,
 ) -> Result<(), ApiError> {
     if !enabled(db, account)? {
         return Ok(());
@@ -191,8 +192,8 @@ pub(crate) fn challenge(
     .map_err(crate::db_error)?;
     let raw = token();
     db.execute(
-        "INSERT INTO auth_totp_challenges(token_hash,account_id,password_digest,kind,device_name,failures,expires,created_at) VALUES(?1,?2,?3,?4,?5,0,?6,?7)",
-        params![hash(&raw), account, hash(password_hash), kind, device_name, now() + CHALLENGE_SECS, now()],
+        "INSERT INTO auth_totp_challenges(token_hash,account_id,password_digest,kind,device_name,failures,expires,created_at,client_device_id) VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8)",
+        params![hash(&raw), account, hash(password_hash), kind, device_name, now() + CHALLENGE_SECS, now(), installation],
     )
     .map_err(crate::db_error)?;
     event(db, "totp_challenged", Some(account))?;
@@ -429,15 +430,15 @@ pub(crate) async fn login(State(app): State<App>, h: HeaderMap, Json(v): Json<Va
         let code = field(&v, "code", 32)?;
         let token_hash = hash(raw);
         rate(db, &format!("auth:subject:/auth/login/totp:{token_hash}"), 30)?;
-        let row: Option<(i64, String, String, String, i64, i64)> = db
+        let row: Option<(i64, String, String, String, i64, i64, Option<String>)> = db
             .query_row(
-                "SELECT account_id,password_digest,kind,device_name,failures,expires FROM auth_totp_challenges WHERE token_hash=?1",
+                "SELECT account_id,password_digest,kind,device_name,failures,expires,client_device_id FROM auth_totp_challenges WHERE token_hash=?1",
                 [&token_hash],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
             )
             .optional()
             .map_err(crate::db_error)?;
-        let Some((account, digest, kind, device_name, failures, expires)) = row else {
+        let Some((account, digest, kind, device_name, failures, expires, installation)) = row else {
             return Ok(challenge_expired());
         };
         let end = |db: &Connection| {
@@ -504,6 +505,7 @@ pub(crate) async fn login(State(app): State<App>, h: HeaderMap, Json(v): Json<Va
                     if native { "device" } else { "browser" },
                     &device_name,
                     if native { Some("native") } else { None },
+                    installation.as_deref(),
                 )?;
                 Ok(Reply::signed_in(out, cookies))
             }

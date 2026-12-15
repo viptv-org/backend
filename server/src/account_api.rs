@@ -41,9 +41,16 @@ impl IntoResponse for Error {
         (status, Json(json!({"error":message,"error_code":code}))).into_response()
     }
 }
-pub(crate) async fn run<T: Send + 'static>(
+#[derive(Clone, Copy)]
+enum Gate {
+    Read,
+    OwnAccount,
+    ServerOwner,
+}
+async fn gated<T: Send + 'static>(
     app: App,
     lease: ResourceLease,
+    gate: Gate,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     crate::app_state::spawn_blocking(move || {
@@ -52,7 +59,12 @@ pub(crate) async fn run<T: Send + 'static>(
             .lock()
             .map_err(|_| Error::Code("provider_storage_unavailable"))?;
         lease.validate(&db)?;
-        kids::require_parent(&db, &lease.principal)?;
+        if matches!(gate, Gate::ServerOwner) {
+            lease.principal.require_account_owner()?;
+        }
+        if !matches!(gate, Gate::Read) {
+            kids::require_parent(&db, &lease.principal)?;
+        }
         action(
             &db,
             lease
@@ -64,29 +76,26 @@ pub(crate) async fn run<T: Send + 'static>(
     .await
     .map_err(|_| Error::Code("provider_storage_unavailable"))?
 }
+pub(crate) async fn read<T: Send + 'static>(
+    app: App,
+    lease: ResourceLease,
+    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    gated(app, lease, Gate::Read, action).await
+}
+pub(crate) async fn run<T: Send + 'static>(
+    app: App,
+    lease: ResourceLease,
+    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    gated(app, lease, Gate::OwnAccount, action).await
+}
 pub(crate) async fn owner<T: Send + 'static>(
     app: App,
     lease: ResourceLease,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    crate::app_state::spawn_blocking(move || {
-        let db = app
-            .db
-            .lock()
-            .map_err(|_| Error::Code("provider_storage_unavailable"))?;
-        lease.validate(&db)?;
-        lease.principal.require_account_owner()?;
-        kids::require_parent(&db, &lease.principal)?;
-        action(
-            &db,
-            lease
-                .principal
-                .account_id()
-                .ok_or_else(auth::unauthorized)?,
-        )
-    })
-    .await
-    .map_err(|_| Error::Code("provider_storage_unavailable"))?
+    gated(app, lease, Gate::ServerOwner, action).await
 }
 pub(crate) async fn work(
     app: App,

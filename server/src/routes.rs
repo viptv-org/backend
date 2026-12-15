@@ -164,8 +164,12 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             get(engine_v3::account_devices::get).delete(engine_v3::account_devices::remove_all),
         )
         .route(
+            "/account/devices/sign-out-others",
+            post(engine_v3::account_devices::remove_others),
+        )
+        .route(
             "/account/devices/:id",
-            delete(engine_v3::account_devices::remove),
+            delete(engine_v3::account_devices::remove).patch(engine_v3::account_devices::rename),
         )
         .route("/discover", get(engine_v3::discover))
         .route("/search", get(engine_v3::search::get))

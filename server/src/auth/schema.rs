@@ -73,9 +73,26 @@ CREATE TABLE IF NOT EXISTS auth_events(id INTEGER PRIMARY KEY,kind TEXT NOT NULL
     if !session_columns.iter().any(|column| column == "origin") {
         db.execute_batch("ALTER TABLE auth_sessions ADD COLUMN origin TEXT;")?;
     }
+    if !session_columns.iter().any(|column| column == "client_device_id") {
+        db.execute_batch("ALTER TABLE auth_sessions ADD COLUMN client_device_id TEXT;")?;
+    }
+    if !session_columns.iter().any(|column| column == "name_custom") {
+        db.execute_batch("ALTER TABLE auth_sessions ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !pairing_columns.iter().any(|column| column == "client_device_id") {
+        db.execute_batch("ALTER TABLE auth_pairings ADD COLUMN client_device_id TEXT;")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS auth_sessions_installation ON auth_sessions(account_id,client_device_id);")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS auth_totp(account_id INTEGER PRIMARY KEY REFERENCES auth_accounts(id) ON DELETE CASCADE,secret TEXT,enabled_at INTEGER,last_step INTEGER NOT NULL DEFAULT 0,pending_secret TEXT,pending_expires INTEGER,pending_failures INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS auth_totp_challenges(token_hash TEXT PRIMARY KEY,account_id INTEGER NOT NULL REFERENCES auth_accounts(id) ON DELETE CASCADE,password_digest TEXT NOT NULL,kind TEXT NOT NULL,device_name TEXT NOT NULL,failures INTEGER NOT NULL DEFAULT 0,expires INTEGER NOT NULL,created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auth_totp_challenges_account ON auth_totp_challenges(account_id,created_at);")?;
+    let challenge_columns = db
+        .prepare("PRAGMA table_info(auth_totp_challenges)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !challenge_columns.iter().any(|column| column == "client_device_id") {
+        db.execute_batch("ALTER TABLE auth_totp_challenges ADD COLUMN client_device_id TEXT;")?;
+    }
     let has_name = db
         .prepare("PRAGMA table_info(auth_accounts)")?
         .query_map([], |row| row.get::<_, String>(1))?
