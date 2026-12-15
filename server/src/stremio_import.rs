@@ -206,13 +206,13 @@ pub(crate) struct Service {
     client: reqwest::Client,
     metadata_service: Option<remap::MetadataService>,
     #[cfg(test)]
-    endpoint: Option<String>,
+    pub(crate) endpoint: Option<String>,
     #[cfg(test)]
-    public_metadata_endpoint: Option<String>,
+    pub(crate) public_metadata_endpoint: Option<String>,
     #[cfg(test)]
     metadata_deadline: Option<Duration>,
     #[cfg(test)]
-    backup_directory: Option<PathBuf>,
+    pub(crate) backup_directory: Option<PathBuf>,
 }
 impl Service {
     pub(crate) fn new() -> Result<Arc<Self>, &'static str> {

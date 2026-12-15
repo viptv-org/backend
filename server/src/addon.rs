@@ -28,6 +28,8 @@ pub(crate) mod tracking_http;
 mod tests;
 #[cfg(test)]
 mod tracking_tests;
+#[cfg(test)]
+mod tracking_library_tests;
 
 #[cfg(test)]
 use discover::{enrich_episode_art, episode_art_url};

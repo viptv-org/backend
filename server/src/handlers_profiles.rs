@@ -180,17 +180,43 @@ pub(crate) async fn save_favorite(
     let stored = engine_v3::anime_show::canonical_id(&a, &kind, &id)
         .await
         .unwrap_or(id);
-    blocking(move || {
-    let name = text(&v, "name", 512)?;
-    let db = a.db.lock().unwrap();
-    a.require_profile(&db, profile)?;
-    let poster = v["poster"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| engine_v3::art::poster_url(&stored));
-    db.execute("INSERT INTO favorites(profile_id,id,type,name,poster,added_at_millis) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster",params![profile,stored,kind,name,poster,util::now_millis()]).map_err(db_error)?;
-    Ok(axum::Json(json!({"ok":true})))
-    }).await
+    let tracking_app = a.clone();
+    let (response, added) = blocking(move || {
+        let name = text(&v, "name", 512)?;
+        let db = a.db.lock().unwrap();
+        a.require_profile(&db, profile)?;
+        let existed: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3) OR EXISTS(SELECT 1 FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='favorite' AND identity_scope='shared' AND kind=?2 AND identity_id=?3)",
+                params![profile, kind, stored],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let poster = v["poster"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| engine_v3::art::poster_url(&stored));
+        db.execute("INSERT INTO favorites(profile_id,id,type,name,poster,added_at_millis) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster",params![profile,stored,kind,name,poster,util::now_millis()]).map_err(db_error)?;
+        let added = (!existed).then(|| viptv_engine::identity::MediaIdentity {
+            id: stored,
+            kind,
+            ids: Vec::new(),
+            episode: None,
+            edition: None,
+        });
+        Ok((axum::Json(json!({"ok":true})), added))
+    })
+    .await?;
+    if let Some(identity) = added {
+        crate::addon::tracking::enqueue_library_event(
+            &tracking_app,
+            profile,
+            &identity,
+            "libraryAdd",
+            &[],
+        );
+    }
+    Ok(response)
 }
 pub(crate) async fn delete_favorite(
     State(a): State<App>,
@@ -199,17 +225,36 @@ pub(crate) async fn delete_favorite(
     let id = engine_v3::anime_show::canonical_id(&a, &kind, &id)
         .await
         .unwrap_or(id);
-    blocking(move || {
+    let tracking_app = a.clone();
+    let (response, removed) = blocking(move || {
         let db = a.db.lock().unwrap();
         a.require_profile(&db, profile)?;
-        db.execute(
-            "DELETE FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3",
-            params![profile, kind, id],
-        )
-        .map_err(db_error)?;
-        Ok(axum::Json(json!({"ok":true})))
+        let count = db
+            .execute(
+                "DELETE FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3",
+                params![profile, kind, id],
+            )
+            .map_err(db_error)?;
+        let removed = (count > 0).then(|| viptv_engine::identity::MediaIdentity {
+            id,
+            kind,
+            ids: Vec::new(),
+            episode: None,
+            edition: None,
+        });
+        Ok((axum::Json(json!({"ok":true})), removed))
     })
-    .await
+    .await?;
+    if let Some(identity) = removed {
+        crate::addon::tracking::enqueue_library_event(
+            &tracking_app,
+            profile,
+            &identity,
+            "libraryRemove",
+            &[],
+        );
+    }
+    Ok(response)
 }
 
 pub(crate) async fn progress(State(a): State<App>, Path(id): Path<i64>) -> ApiResult {
