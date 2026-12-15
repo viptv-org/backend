@@ -84,7 +84,7 @@ async fn additive_auth_upgrade_preserves_existing_profile_history_and_favorites(
                     0
                 ))
                 .unwrap(),
-                4
+                5
             );
             assert_eq!(
                 db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
