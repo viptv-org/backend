@@ -162,13 +162,16 @@ async fn provider_xmltv_feeds_the_guide_with_revalidation_and_last_good_fallback
     assert!(!error.contains("private") && !error.contains(&base));
     assert_eq!(stored(), 2);
     mode.store(2, Ordering::Relaxed);
-    assert_eq!(service.refresh_schedule(&provider).await, Err("provider_guide_empty".into()));
+    let (empty, window) = crate::test_support::stamped(service.refresh_schedule(&provider)).await;
+    assert_eq!(empty, Err("provider_guide_empty".into()));
     assert_eq!(stored(), 2, "an empty feed keeps the last good guide");
     assert_eq!(hits.load(Ordering::Relaxed), 4);
     {
         let db = app.db.lock().unwrap();
-        assert!(!due(&db, 1, now).unwrap());
-        assert!(due(&db, 1, now + RETRY_SECONDS).unwrap());
+        let checked: i64 = db.query_row("SELECT checked_at FROM provider_schedule_fetch_v1 WHERE provider_id=1", [], |r| r.get(0)).unwrap();
+        assert!(window.contains(&checked), "{checked} outside {window:?}");
+        assert!(!due(&db, 1, checked + RETRY_SECONDS - 1).unwrap());
+        assert!(due(&db, 1, checked + RETRY_SECONDS).unwrap());
     }
 
     let (status, guide) = request(&app, "member-token-1", "GET", "/api/iptv/guide/iptv:1:1", Value::Null).await;

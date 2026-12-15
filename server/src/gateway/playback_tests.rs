@@ -1617,24 +1617,26 @@ async fn gateway_lease_timings_come_from_the_gateway_and_fall_back_when_it_omits
     gateway(&app, "first", 0);
     for (mode, renew_after, window) in [(0, 20u64, 60u64), (17, 10, 20)] {
         peer.mode.store(mode, Ordering::SeqCst);
-        let (_, start) = request(
-            &app,
-            "member-token-1",
-            "POST",
-            "/api/playback",
-            body(&source, &format!("timings-{mode}"), "roku"),
-        )
+        let (ready, issued) = crate::test_support::stamped(async {
+            let (_, start) = request(
+                &app,
+                "member-token-1",
+                "POST",
+                "/api/playback",
+                body(&source, &format!("timings-{mode}"), "roku"),
+            )
+            .await;
+            settled(&app, start["id"].as_str().unwrap()).await
+        })
         .await;
-        let ready = settled(&app, start["id"].as_str().unwrap()).await;
         assert_eq!(ready["status"], "ready", "{ready}");
         assert_eq!(
             ready["renew_after_seconds"], renew_after,
             "the gateway's renewal cadence must reach the app: {ready}"
         );
-        let expires = ready["expires_at"].as_u64().unwrap() as i64;
-        let expected = crate::util::now() + window as i64;
+        let expires = ready["expires_at"].as_u64().unwrap() as i64 - window as i64;
         assert!(
-            (expires - expected).abs() <= 2,
+            issued.contains(&expires),
             "the advertised {window}s lease must bound expiry: {ready}"
         );
     }
