@@ -495,8 +495,7 @@ async fn playback_controls_match_the_board_order_and_toggle_copy() {
             "source_selection",
             "max_quality_height",
             "hdr_preference",
-            "match_frame_rate",
-            "subtitle_mode"
+            "match_frame_rate"
         ]
     );
     let next = controls
@@ -513,13 +512,31 @@ async fn playback_controls_match_the_board_order_and_toggle_copy() {
         .iter()
         .find(|control| control["id"] == "subtitle_mode")
         .unwrap();
-    assert_eq!(start_subtitles["label"], "Start with subtitles");
-    assert_eq!(start_subtitles["choices"][0]["value"], "always");
-    assert_eq!(start_subtitles["choices"][1]["value"], "never");
-    assert!(
-        !controls
-            .iter()
-            .any(|control| control["group"] == "subtitles" && control["id"] == "subtitle_mode")
+    assert_eq!(start_subtitles["group"], "subtitles");
+    assert_eq!(start_subtitles["label"], "Subtitles");
+    assert_eq!(
+        start_subtitles["choices"],
+        json!([
+            {"label":"Always","value":"always"},
+            {"label":"When audio isn’t English","value":"foreign","description":"Signs & songs on dubs"},
+            {"label":"Never","value":"never"}
+        ])
+    );
+    let subtitles: Vec<_> = controls
+        .iter()
+        .filter(|control| control["group"] == "subtitles")
+        .map(|control| control["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        subtitles,
+        [
+            "preferred_audio_language",
+            "subtitle_mode",
+            "preferred_subtitle_language",
+            "subtitle_font_scale",
+            "subtitle_background_color",
+            "subtitle_text_color"
+        ]
     );
     let prefs = &snapshot["preferences"];
     assert_eq!(prefs["next_episode_button"], true);

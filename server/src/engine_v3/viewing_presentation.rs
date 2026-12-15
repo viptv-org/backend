@@ -246,6 +246,15 @@ pub(crate) fn preference_controls(value: &mut Value) {
             ("Turkish", json!("tr")),
         ])
     };
+    let foreign_language = value["preferences"]["preferred_audio_language"]
+        .as_str()
+        .and_then(|code| {
+            languages()
+                .into_iter()
+                .find(|choice| choice["value"] == code)
+                .and_then(|choice| choice["label"].as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "English".into());
     value["controls"] = json!([
         {"id":"next_episode_button","group":"playback","label":"Next episode button","description":"Shows during the credits","choices":choices(vec![("On",json!(true)),("Off",json!(false))])},
         {"id":"skip_intros","group":"playback","label":"Skip intros and recaps automatically","description":"Skips them when you play into them. Seek into one to watch it.","choices":choices(vec![("On",json!(true)),("Off",json!(false))])},
@@ -255,8 +264,12 @@ pub(crate) fn preference_controls(value: &mut Value) {
         {"id":"max_quality_height","group":"playback","label":"Preferred quality","description":"Best match aims for this, then falls back","choices":choices(vec![("Auto",Value::Null),("4K",json!(2160)),("1080p",json!(1080)),("720p",json!(720)),("480p",json!(480))])},
         {"id":"hdr_preference","group":"playback","label":"HDR and Dolby Vision","choices":choices(vec![("No preference",json!("any")),("Prefer HDR",json!("prefer")),("Avoid HDR",json!("avoid"))])},
         {"id":"match_frame_rate","group":"playback","label":"Match frame rate","description":"Switches the TV to the video’s frame rate for smoother motion","choices":choices(vec![("On",json!(true)),("Off",json!(false))])},
-        {"id":"subtitle_mode","group":"playback","label":"Start with subtitles","choices":choices(vec![("On",json!("always")),("Off",json!("never"))])},
         {"id":"preferred_audio_language","group":"subtitles","label":"Audio language","choices":languages()},
+        {"id":"subtitle_mode","group":"subtitles","label":"Subtitles","choices":[
+            {"label":"Always","value":"always"},
+            {"label":format!("When audio isn’t {foreign_language}"),"value":"foreign","description":"Signs & songs on dubs"},
+            {"label":"Never","value":"never"}
+        ]},
         {"id":"preferred_subtitle_language","group":"subtitles","label":"Subtitle language","choices":languages()},
         {"id":"subtitle_font_scale","group":"subtitles","label":"Subtitle size","choices":choices(vec![("Small",json!(0.8)),("Medium",json!(1.0)),("Large",json!(1.25)),("Extra large",json!(1.5))])},
         {"id":"subtitle_background_color","group":"subtitles","label":"Subtitle background","choices":choices(vec![("None",json!("#00000000")),("Dark",json!("#000000CC")),("Black",json!("#000000"))])},
