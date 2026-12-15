@@ -157,6 +157,7 @@ pub(crate) fn retry_after(db: &Connection, bucket: &str) -> i64 {
     .map(|expires| (expires - now()).max(1))
     .unwrap_or(300)
 }
+#[cfg(test)]
 pub(crate) fn session(
     db: &Connection,
     id: i64,
@@ -164,7 +165,7 @@ pub(crate) fn session(
     kind: &str,
     name: &str,
 ) -> Result<(Value, Option<(String, String)>), ApiError> {
-    session_from(db, id, profile, kind, name, if kind == "device" { Some("tv") } else { None })
+    session_from(db, id, profile, kind, name, if kind == "device" { Some("tv") } else { None }, None)
 }
 pub(crate) fn refresh_expiry(kind: &str, origin: Option<&str>, issued: i64) -> i64 {
     if kind == "device" && origin != Some("native") {
@@ -180,14 +181,10 @@ pub(crate) fn session_from(
     kind: &str,
     name: &str,
     origin: Option<&str>,
+    installation: Option<&str>,
 ) -> Result<(Value, Option<(String, String)>), ApiError> {
     let (a, r, c) = (token(), token(), token());
     let sid = Uuid::new_v4().to_string();
-    db.execute(
-        "DELETE FROM auth_sessions WHERE refresh_expires<=?1",
-        [now()],
-    )
-    .map_err(crate::db_error)?;
     let role: String = db
         .query_row(
             "SELECT role FROM auth_accounts WHERE id=?1 AND disabled=0",
@@ -195,6 +192,15 @@ pub(crate) fn session_from(
             |row| row.get(0),
         )
         .map_err(crate::db_error)?;
+    let (name, name_custom) = match installation {
+        Some(installation) => super::installations::replace(db, id, installation, name)?,
+        None => (name.to_owned(), false),
+    };
+    db.execute(
+        "DELETE FROM auth_sessions WHERE refresh_expires<=?1",
+        [now()],
+    )
+    .map_err(crate::db_error)?;
     let account_count: i64 = db
         .query_row(
             "SELECT count(*) FROM auth_sessions WHERE account_id=?1",
@@ -250,7 +256,7 @@ pub(crate) fn session_from(
         ));
     }
     db.execute(
-        "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,origin,device_name,access_expires,refresh_expires,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,origin,device_name,access_expires,refresh_expires,created_at,client_device_id,name_custom) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
         params![
             sid,
             id,
@@ -263,7 +269,9 @@ pub(crate) fn session_from(
             name,
             now() + ACCESS,
             refresh_expiry(kind, origin, now()),
-            now()
+            now(),
+            installation,
+            name_custom
         ],
     )
     .map_err(crate::db_error)?;

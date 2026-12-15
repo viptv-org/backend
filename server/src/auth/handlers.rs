@@ -1,16 +1,21 @@
 use super::*;
 use axum::{extract::OriginalUri, http::HeaderMap, Json};
 
+pub(crate) fn manages_own_account(db: &Connection, principal: &Principal) -> bool {
+    matches!(principal, Principal::Account { role, .. } if matches!(role.as_str(), "owner" | "member"))
+        && crate::kids::require_parent(db, principal).is_ok()
+}
+
 pub(crate) fn account_capabilities(db: &Connection, principal: &Principal) -> Value {
-    let integrations = matches!(principal, Principal::Account { role, .. } if matches!(role.as_str(), "owner" | "member"))
-        && crate::kids::require_parent(db, principal).is_ok();
+    let own = manages_own_account(db, principal);
     json!({
         "create_profiles": true,
         "can_create_profile": true,
         "manage_profiles": true,
         "can_manage_profiles": true,
         "manage_account": principal.is_owner(),
-        "manage_integrations": integrations,
+        "manage_own_account": own,
+        "manage_integrations": own,
     })
 }
 

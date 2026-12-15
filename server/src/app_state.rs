@@ -95,6 +95,8 @@ impl ApiError {
                 Some("metadata_mapping_unavailable")
             }
             "This title is no longer available." => Some("metadata_not_found"),
+            "This device is unavailable." => Some("device_not_found"),
+            "Use 1 to 80 characters." => Some("device_name_invalid"),
             "Link Simkl for authenticated search"
             | "Enable search for this profile"
             | "Search is not configured for this profile" => Some("search_unavailable"),

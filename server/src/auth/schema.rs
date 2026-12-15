@@ -90,6 +90,16 @@ CREATE TABLE IF NOT EXISTS auth_events(id INTEGER PRIMARY KEY,kind TEXT NOT NULL
     if !session_columns.iter().any(|column| column == "origin") {
         db.execute_batch("ALTER TABLE auth_sessions ADD COLUMN origin TEXT;")?;
     }
+    if !session_columns.iter().any(|column| column == "client_device_id") {
+        db.execute_batch("ALTER TABLE auth_sessions ADD COLUMN client_device_id TEXT;")?;
+    }
+    if !session_columns.iter().any(|column| column == "name_custom") {
+        db.execute_batch("ALTER TABLE auth_sessions ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !pairing_columns.iter().any(|column| column == "client_device_id") {
+        db.execute_batch("ALTER TABLE auth_pairings ADD COLUMN client_device_id TEXT;")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS auth_sessions_installation ON auth_sessions(account_id,client_device_id);")?;
     let has_name = db
         .prepare("PRAGMA table_info(auth_accounts)")?
         .query_map([], |row| row.get::<_, String>(1))?

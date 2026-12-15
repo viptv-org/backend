@@ -1379,16 +1379,10 @@ async fn login_finish(
         }
         Some(_) => return auth_error("Invalid device name".into()),
     };
-    if let Some(raw_client_id) = v.get("client_device_id") {
-        if !raw_client_id.is_null() {
-            let valid = raw_client_id
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 128);
-            if !valid {
-                return auth_error("Invalid client_device_id".into());
-            }
-        }
-    }
+    let installation = match super::installations::client_device_id(&v) {
+        Ok(installation) => installation,
+        Err(error) => return auth_error(error),
+    };
     let credential: PublicKeyCredential = match v
         .get("credential")
         .cloned()
@@ -1589,6 +1583,7 @@ async fn login_finish(
             if native { "device" } else { "browser" },
             &device_name,
             if native { Some("native") } else { None },
+            installation.as_deref(),
         )?;
         tx.commit().map_err(crate::db_error)?;
         Ok((out, cookies))

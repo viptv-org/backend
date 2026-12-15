@@ -293,7 +293,17 @@ pub(crate) fn dispatch_prepared(
             }
             let id = db.last_insert_rowid();
             event(db, "account_registered", Some(id))?;
-            let (mut out, cookies) = session(db, id, None, "browser", "")?;
+            let installation = super::installations::client_device_id(v)?;
+            let device_name = super::installations::browser_name(v)?;
+            let (mut out, cookies) = session_from(
+                db,
+                id,
+                None,
+                "browser",
+                &device_name,
+                None,
+                installation.as_deref(),
+            )?;
             out["recovery_code"] = json!(recovery);
             out["recovery_codes"] = json!([out["recovery_code"].clone()]);
             out["profile_id"] = Value::Null;
@@ -302,6 +312,7 @@ pub(crate) fn dispatch_prepared(
         }
         "/auth/login" | "/auth/device/login" | "/auth/recover" => {
             let name = username(v)?;
+            let installation = super::installations::client_device_id(v)?;
             let row = db
                 .query_row(
                     "SELECT id,password_hash,recovery_hash,password_login_disabled<>0 FROM auth_accounts WHERE username=?1 AND disabled=0",
@@ -366,17 +377,18 @@ pub(crate) fn dispatch_prepared(
                 if name.is_empty() || name.len() > 100 {
                     return Err("Invalid device name".into());
                 }
-                name
+                name.to_owned()
             } else {
-                ""
+                super::installations::browser_name(v)?
             };
             let (mut out, c) = session_from(
                 db,
                 id,
                 None,
                 if native { "device" } else { "browser" },
-                device_name,
+                &device_name,
                 if native { Some("native") } else { None },
+                installation.as_deref(),
             )?;
             if let Some(rc) = recovery {
                 out["recovery_code"] = json!(rc);
