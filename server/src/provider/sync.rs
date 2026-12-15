@@ -244,7 +244,8 @@ impl ProviderService {
                     category_adult,
                     super::adult_filter::is_adult_flag(value),
                 );
-                candidates.push((candidate, category_id, is_adult));
+                let details = crate::engine_v3::iptv_catalog::list_details(value).to_string();
+                candidates.push((candidate, category_id, is_adult, details));
             }
         }
         let mut db = self.lock()?;
@@ -341,12 +342,12 @@ impl ProviderService {
         let mut vod_count = 0;
         let mut series_count = 0;
         {
-            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster,category_id,is_adult,alternates)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            let mut stmt = tx.prepare("INSERT INTO provider_vod(id,provider_id,stream_id,kind,name,normalized,year,imdb_id,tmdb_id,extension,poster,category_id,is_adult,alternates,details)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,normalized=excluded.normalized,
                 year=excluded.year,imdb_id=excluded.imdb_id,tmdb_id=excluded.tmdb_id,
-                extension=excluded.extension,poster=excluded.poster,category_id=excluded.category_id,is_adult=excluded.is_adult,alternates=excluded.alternates").map_err(db_error)?;
-            for (c, category_id, is_adult) in &candidates {
+                extension=excluded.extension,poster=excluded.poster,category_id=excluded.category_id,is_adult=excluded.is_adult,alternates=excluded.alternates,details=excluded.details").map_err(db_error)?;
+            for (c, category_id, is_adult, details) in &candidates {
                 if !(if c.kind == "movie" {
                     active[1]
                 } else {
@@ -369,7 +370,8 @@ impl ProviderService {
                     c.poster,
                     category_id,
                     is_adult,
-                    serde_json::to_string(&c.alternate_normalized).unwrap_or_else(|_| "[]".into())
+                    serde_json::to_string(&c.alternate_normalized).unwrap_or_else(|_| "[]".into()),
+                    details
                 ])
                 .map_err(db_error)?;
                 if c.kind == "movie" {

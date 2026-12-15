@@ -267,6 +267,7 @@ async fn recommendation_card(
     .filter(|_| kind == "movie" || kind == "series")
     .or_else(|| simkl.and_then(|card| card.poster.clone()));
     Some(Card {
+        direct_play: false,
         metadata_origin: None,
         identity: MediaIdentity {
             id: imdb.clone(),

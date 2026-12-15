@@ -21,6 +21,13 @@ pub(crate) fn for_provider_db(
             incarnation: None,
         }));
     }
+    if provider.starts_with("iptv:") {
+        let Some(id) = super::iptv_catalog::connection_provider(provider) else {
+            return Ok(None);
+        };
+        return Ok(super::iptv_catalog::owned(db, account, id)?
+            .then(|| super::iptv_catalog::origin(id)));
+    }
     let Some(id) = provider
         .strip_prefix("addon:")
         .and_then(|id| id.parse::<i64>().ok())
@@ -128,7 +135,7 @@ pub(crate) fn stamp(
     app.request_lease().validate(&db)?;
     let account = app.identity().account_id().ok_or_else(auth::forbidden)?;
     let origin = for_provider_db(&db, account, provider)?;
-    if provider.starts_with("addon:") && origin.is_none() {
+    if (provider.starts_with("addon:") || provider.starts_with("iptv:")) && origin.is_none() {
         return Err(auth::forbidden());
     }
     for card in cards {

@@ -165,6 +165,7 @@ pub fn cards(raw: &str, provider: &str) -> Result<Vec<Card>, Error> {
                 .unwrap_or_default();
             Some(Card {
                 metadata_origin: None,
+                direct_play: false,
                 identity: MediaIdentity {
                     id,
                     kind: kind.clone(),

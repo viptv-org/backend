@@ -201,6 +201,7 @@ impl Watched {
 
 fn bare(identity: MediaIdentity, parent_identity: Option<MediaIdentity>) -> Card {
     Card {
+        direct_play: false,
         title: identity.id.clone(),
         identity,
         category: None,
