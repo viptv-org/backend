@@ -169,6 +169,7 @@ pub(crate) fn security_summary(
         json!(password_login_disabled),
     );
     obj.insert("passkeys".into(), json!(passkeys));
+    obj.insert("totp_enabled".into(), json!(super::totp::enabled(db, account_id)?));
     obj.insert(
         "recovery_code_set".into(),
         json!(!recovery_hash.trim().is_empty()),
@@ -443,7 +444,7 @@ async fn step_up_password(
     };
     let commit = tokio::task::spawn_blocking(move || {
         let mut db = app.db.lock().map_err(|_| (unauthorized(), None))?;
-        commit_step_up_password(&mut db, &principal, account_id, &session_id, matches)
+        commit_step_up_password(&mut db, &app, &principal, account_id, &session_id, matches, &v)
     })
     .await;
     match commit {
@@ -458,10 +459,12 @@ async fn step_up_password(
 
 pub(crate) fn commit_step_up_password(
     db: &mut Connection,
+    app: &App,
     principal: &Principal,
     account_id: i64,
     session_id: &str,
     matches: bool,
+    v: &Value,
 ) -> Result<Value, (ApiError, Option<i64>)> {
     let tx = db.transaction().map_err(|e| (crate::db_error(e), None))?;
     principal.validate_scope(&tx).map_err(|e| (e, None))?;
@@ -479,6 +482,12 @@ pub(crate) fn commit_step_up_password(
             ApiError(StatusCode::BAD_REQUEST, MSG_PASSWORD_INCORRECT.into()),
             None,
         ));
+    }
+    if let Some(reply) =
+        super::totp::second_factor(&tx, app, account_id, v).map_err(|e| (e, None))?
+    {
+        tx.commit().map_err(|e| (crate::db_error(e), None))?;
+        return Err(reply.into_error());
     }
     super::lockout::clear(&tx, &bucket).map_err(|e| (e, None))?;
     let expires_at = record_step_up(&tx, session_id, "password").map_err(|e| (e, None))?;

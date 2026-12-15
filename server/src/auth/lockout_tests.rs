@@ -185,19 +185,23 @@ async fn step_up_attempts_that_passed_the_precheck_are_rejudged_under_the_lock()
     for _ in 0..BURST {
         let result = super::passkeys::commit_step_up_password(
             &mut db,
+            &app,
             &principal,
             creds.account_id,
             &creds.session_id,
             false,
+            &json!({}),
         );
         statuses.push(result.unwrap_err().0 .0);
     }
     let correct = super::passkeys::commit_step_up_password(
         &mut db,
+        &app,
         &principal,
         creds.account_id,
         &creds.session_id,
         true,
+        &json!({}),
     );
     let judged = statuses
         .iter()
@@ -297,4 +301,81 @@ async fn a_correct_sign_in_clears_earlier_failures() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(failures(&app, &account_bucket(creds.account_id)), 0);
+}
+
+fn totp_secret(base32: &str) -> Vec<u8> {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let (mut out, mut buffer, mut bits) = (Vec::new(), 0u64, 0u32);
+    for c in base32.bytes() {
+        buffer = (buffer << 5) | alphabet.iter().position(|a| *a == c).unwrap() as u64;
+        bits += 5;
+        if bits >= 8 {
+            out.push((buffer >> (bits - 8)) as u8);
+            bits -= 8;
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+fn wrong_totp_code(secret: &[u8]) -> String {
+    let step = now() / 30;
+    let valid: Vec<String> = (step - 2..=step + 2)
+        .map(|s| super::totp::code_at(secret, s))
+        .collect();
+    (0..).map(|n| format!("{n:06}")).find(|c| !valid.contains(c)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_totp_codes_share_the_bucket_and_a_locked_account_gets_429_at_the_code_step() {
+    let mut app = crate::test_support::app();
+    crate::test_support::configure_vault(&mut app);
+    let router = crate::router(app.clone());
+    let creds = register(&router, "totp_burst", "totp-burst-password").await;
+    let (status, _, body) = send(&router, "/api/auth/step-up", Some(&creds), json!({"password": "totp-burst-password"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, setup) = send(&router, "/api/auth/totp/setup", Some(&creds), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let secret = totp_secret(setup["secret_base32"].as_str().unwrap());
+    let code = super::totp::code_at(&secret, now() / 30);
+    let (status, _, body) = send(&router, "/api/auth/totp/verify", Some(&creds), json!({"code": code})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    app.db.lock().unwrap().execute("DELETE FROM auth_session_step_up", []).unwrap();
+
+    let (status, _, challenge) = send(
+        &router,
+        "/api/auth/login",
+        None,
+        json!({"username": "totp_burst", "password": "totp-burst-password"}),
+    )
+    .await;
+    assert_eq!((status, challenge["error_code"].clone()), (StatusCode::UNAUTHORIZED, json!("totp_required")));
+    let token = challenge["challenge_token"].as_str().unwrap().to_owned();
+
+    let responses = burst(
+        &router,
+        "/api/auth/step-up",
+        Some(&creds),
+        json!({"password": "totp-burst-password", "code": wrong_totp_code(&secret)}),
+    )
+    .await;
+    assert_at_most_five_judged(&responses, StatusCode::BAD_REQUEST);
+    for (status, _, body) in &responses {
+        if *status == StatusCode::BAD_REQUEST {
+            assert_eq!(body["error_code"], "totp_incorrect");
+        }
+    }
+    assert_eq!(failures(&app, &account_bucket(creds.account_id)), MAX_FAILURES);
+
+    let (status, headers, body) = send(
+        &router,
+        "/api/auth/login/totp",
+        None,
+        json!({"challenge_token": token, "code": super::totp::code_at(&secret, now() / 30)}),
+    )
+    .await;
+    assert_eq!((status, body["error_code"].clone()), (StatusCode::TOO_MANY_REQUESTS, json!("rate_limited")));
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    assert_eq!(failures(&app, &account_bucket(creds.account_id)), MAX_FAILURES);
 }

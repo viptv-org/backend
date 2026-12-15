@@ -151,6 +151,23 @@ async fn directory(
     caches.insert(connection.id.clone(), cache.clone());
     Ok(cache)
 }
+pub(crate) async fn warm_cold(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    revision: u64,
+    connections: &[IntegrationConnection],
+) {
+    for connection in connections
+        .iter()
+        .filter(|c| c.plugin_id == "m3u" || c.id.starts_with("xtream:"))
+    {
+        if app.live_cache.lock().await.contains_key(&connection.id) {
+            continue;
+        }
+        let _ = directory(app, lease, profile, revision, connection).await;
+    }
+}
 pub(crate) async fn page(
     app: App,
     lease: ResourceLease,
