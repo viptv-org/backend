@@ -10,7 +10,7 @@ pub(crate) fn web_compression() -> CompressionLayer<impl Predicate> {
         .no_zstd()
         .quality(CompressionLevel::Precise(4))
         .compress_when(SizeAbove::default().and(
-            |_: StatusCode, _: axum::http::Version, headers: &HeaderMap, _: &axum::http::Extensions| {
+            |_: StatusCode, _: axum::http::Version, headers: &axum::http::HeaderMap, _: &axum::http::Extensions| {
                 headers
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
@@ -37,6 +37,11 @@ pub(crate) async fn web_asset_cache(req: Request, next: Next) -> Response {
     let name = req.uri().path().rsplit('/').next().unwrap_or_default();
     let hashed = content_hashed(name);
     let mut response = next.run(req).await;
+    if response.headers().contains_key(header::CONTENT_ENCODING) {
+        response
+            .headers_mut()
+            .append(header::VARY, header::ACCEPT_ENCODING.into());
+    }
     let status = response.status();
     let served = status.is_success() || status == StatusCode::NOT_MODIFIED;
     if !served || response.headers().contains_key(header::CACHE_CONTROL) {

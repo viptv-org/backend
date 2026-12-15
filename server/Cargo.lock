@@ -3109,6 +3109,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64",
+ "brotli",
  "chrono",
  "chrono-tz",
  "flate2",
