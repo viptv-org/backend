@@ -1233,10 +1233,7 @@ fn selected_avatar_is_exact_and_survives_name_edits() {
     .unwrap();
     let id = profile["id"].as_str().unwrap().parse::<i64>().unwrap();
     assert_eq!(profile["avatar_choice"], 48);
-    assert!(profile["avatar_url"]
-        .as_str()
-        .unwrap()
-        .contains("seed=viptv-pixelbot-48&"));
+    assert_eq!(profile["avatar_url"], "/api/avatars/1/pixelbot-48.png");
     let renamed = update_profile(&db, 1, id, &json!({"name":"New name"})).unwrap();
     assert_eq!(renamed["avatar_url"], profile["avatar_url"]);
     let changed = update_profile(
@@ -1246,10 +1243,7 @@ fn selected_avatar_is_exact_and_survives_name_edits() {
         &json!({"avatar_style":"sprouts","avatar_choice":2}),
     )
     .unwrap();
-    assert!(changed["avatar_url"]
-        .as_str()
-        .unwrap()
-        .contains("seed=viptv-sprouts-2&"));
+    assert_eq!(changed["avatar_url"], "/api/avatars/1/sprouts-2.png");
     for choice in [
         json!(0),
         json!(49),
@@ -1270,7 +1264,7 @@ fn selected_avatar_is_exact_and_survives_name_edits() {
     .unwrap();
     assert_eq!(
         disney["avatar_url"],
-        character_avatars()["disney"][0]["url"]
+        "/api/avatars/1/disney-1.png"
     );
     assert!(update_profile(&db, 1, id, &json!({"avatar_choice":48})).is_err());
     let renamed = update_profile(&db, 1, id, &json!({"name":"Mickey fan"})).unwrap();
@@ -1539,18 +1533,48 @@ fn bounded_limits_events_and_expiry() {
 }
 
 #[test]
-fn avatar_styles_and_character_catalog_match_the_engine_worlds() {
-    use viptv_engine::profile::AVATAR_WORLDS;
-    let mut styles = AVATAR_STYLES.to_vec();
-    styles.sort_unstable();
-    let mut worlds: Vec<&str> = AVATAR_WORLDS.iter().map(|(style, _)| *style).collect();
-    worlds.sort_unstable();
-    assert_eq!(styles, worlds, "account worlds are the engine's catalog");
-    for (style, size) in AVATAR_WORLDS {
-        if let Some(items) = character_avatars().get(style).and_then(Value::as_array) {
-            assert_eq!(items.len(), *size as usize, "{style} catalog size");
-        }
+fn bundled_avatar_catalog_matches_the_engine_worlds_and_images() {
+    use viptv_engine::profile::{AVATAR_WORLDS, DEFAULT_AVATAR_STYLE};
+    let catalog = avatar_catalog();
+    let worlds: Vec<(&str, u16)> = catalog.worlds.iter().map(|w| (w.id.as_str(), w.count)).collect();
+    assert_eq!(worlds, AVATAR_WORLDS, "account worlds are the engine's catalog");
+    assert_eq!(default_avatar(), (DEFAULT_AVATAR_STYLE, 1));
+    assert_eq!(default_avatar(), ("critters", 1), "Creatures #1");
+    let bundled: Value =
+        serde_json::from_str(include_str!("../../assets/avatars/catalog.json")).unwrap();
+    assert_eq!(avatar_catalog_json()["version"], bundled["version"]);
+    let mut expected: Vec<String> = catalog
+        .worlds
+        .iter()
+        .flat_map(|w| (1..=w.count).map(move |n| format!("{}-{n}.png", w.id)))
+        .collect();
+    expected.sort();
+    let images: Vec<&str> = AVATAR_IMAGES.iter().map(|(name, _)| *name).collect();
+    assert_eq!(images, expected, "one image per catalog avatar");
+    assert!(AVATAR_IMAGES.iter().all(|(_, png)| png.starts_with(b"\x89PNG")));
+}
+
+#[test]
+fn a_profile_without_a_choice_resolves_to_creatures_one() {
+    let db = db();
+    claim(&db);
+    for style in ["critters", "pixel-art", "disney"] {
+        db.execute(
+            "UPDATE profiles SET avatar_style=?1,avatar_seed='3f2a9c0e7b1d4e8f9a6b5c4d3e2f1a0b' WHERE id=1",
+            [style],
+        )
+        .unwrap();
+        let card = list_profiles(&db, 1)
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile["id"] == "1")
+            .unwrap();
+        assert_eq!(card["avatar_choice"], Value::Null, "{card}");
+        assert_eq!(card["avatar_url"], avatar_path("critters", 1), "{card}");
     }
+    let created = create_profile(&db, 1, &json!({"name":"No pick"})).unwrap();
+    assert_eq!(created["avatar_choice"], Value::Null, "{created}");
+    assert_eq!(created["avatar_url"], "/api/avatars/1/critters-1.png");
 }
 
 #[test]
@@ -1638,7 +1662,7 @@ fn profile_rows_outside_the_world_size_project_no_choice_and_still_rename() {
     assert_eq!(card["avatar_choice"], Value::Null, "{card}");
     assert_eq!(
         card["avatar_url"],
-        character_avatars()["princesses"][0]["url"],
+        "/api/avatars/1/critters-1.png",
         "{card}"
     );
     let renamed = update_profile(&db, 1, id, &json!({"name":"Renamed"})).unwrap();

@@ -3445,7 +3445,7 @@ async fn profile_rows_outside_the_world_size_project_no_choice() {
             [],
         )
         .unwrap();
-    let first = auth::character_avatars()["princesses"][0]["url"].clone();
+    let first = "/api/avatars/1/critters-1.png";
     let (status, list) = request(&a, "member-token-1", "GET", "/api/profiles", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{list}");
     let card = list["profiles"]

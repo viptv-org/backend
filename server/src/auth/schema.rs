@@ -16,24 +16,6 @@ pub(crate) const PAIRING_TOMBSTONE_SECS: i64 = 600;
 pub(crate) const MAX_REFRESH_TOMBSTONES_PER_FAMILY: i64 = 64;
 pub(crate) const MAX_REFRESH_TOMBSTONES_PER_ACCOUNT: i64 = 2_048;
 pub(crate) const MAX_REFRESH_TOMBSTONES: i64 = 20_000;
-pub(crate) const AVATAR_STYLES: &[&str] = &[
-    "critters",
-    "pixel-art",
-    "pixel-art-neutral",
-    "moods",
-    "thumbs",
-    "lorelei",
-    "notionists",
-    "pixelbot",
-    "voxel-bot",
-    "sprouts",
-    "planets",
-    "clay",
-    "disney",
-    "princesses",
-    "animal-friends",
-    "villains",
-];
 
 pub fn init(db: &Connection) -> rusqlite::Result<()> {
     required_origins().map_err(|_| rusqlite::Error::InvalidParameterName("VIPTV_AUTH_ORIGIN must be HTTPS origins without credentials, path, query or fragment, comma-separated, first entry canonical".into()))?;
