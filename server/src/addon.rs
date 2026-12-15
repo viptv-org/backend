@@ -301,7 +301,7 @@ impl Addons {
         let db = self.db.lock().map_err(|_| "Database unavailable")?;
         let mut q = db
             .prepare(
-                "SELECT id,manifest_url,manifest,credentials_version FROM addons WHERE enabled=1 AND account_id=?1 ORDER BY id",
+                "SELECT id,manifest_url,manifest,credentials_version FROM addons WHERE enabled=1 AND account_id=?1 ORDER BY priority,id",
             )
             .map_err(|_| "Database query failed")?;
         let rows = q

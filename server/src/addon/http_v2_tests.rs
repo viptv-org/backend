@@ -1057,3 +1057,204 @@ async fn the_configure_redirect_replaces_only_manifest_json_in_the_transport_url
     );
     server.abort();
 }
+async fn catalog_upstream() -> (String, tokio::task::JoinHandle<()>) {
+    use axum::extract::Path;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = crate::test_support::spawn(async move {
+        let router = Router::new().route(
+            "/:token/manifest.json",
+            get(|Path(token): Path<String>| async move {
+                axum::Json(json!({"id":format!("fixture.{token}"),"name":token,"resources":["catalog"],"types":["movie"],"catalogs":[{"type":"movie","id":token,"name":token}]}))
+            }),
+        );
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, task)
+}
+async fn listed(app: &App, token: &str, limit: usize) -> Vec<Value> {
+    let mut items = vec![];
+    let mut path = format!("{ROOT}?limit={limit}");
+    loop {
+        let (status, page) = request(app, token, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        items.extend(page["items"].as_array().unwrap().iter().cloned());
+        match page["next_cursor"].as_str() {
+            Some(cursor) => path = format!("{ROOT}?limit={limit}&cursor={cursor}"),
+            None => return items,
+        }
+    }
+}
+fn names(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_string())
+        .collect()
+}
+fn revision(app: &App, account: i64) -> String {
+    app.db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT revision FROM addon_config_revisions WHERE account_id=?1",
+            [account],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+#[tokio::test]
+async fn installs_append_and_reordering_drives_the_list_and_every_addon_consumer() {
+    let app = app();
+    let (base, server) = catalog_upstream().await;
+    let mut ids = vec![];
+    for (i, token) in ["alpha", "beta", "gamma", "delta"].into_iter().enumerate() {
+        let row = install(&app, &base, token).await;
+        assert_eq!(row["priority"], i as i64, "{row}");
+        ids.push(row["id"].as_i64().unwrap());
+    }
+    let before = revision(&app, 1);
+    let (status, reordered) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        &format!("{ROOT}/order"),
+        json!({"addon_ids":[ids[3],ids[1]]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reordered}");
+    let expected = ["delta", "beta", "alpha", "gamma"];
+    assert_eq!(names(reordered["items"].as_array().unwrap()), expected);
+    assert_ne!(revision(&app, 1), before);
+    for limit in [1, 3, 50] {
+        let items = listed(&app, "member-token-1", limit).await;
+        assert_eq!(names(&items), expected, "limit {limit}");
+        let priorities = items.iter().map(|i| i["priority"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(priorities, [0, 1, 2, 3]);
+    }
+    let (_, catalogs) = request(&app, "member-token-1", "GET", "/api/catalogs", Value::Null).await;
+    let order = catalogs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(order, expected);
+    let entries = app.addons.clone().for_account(1).entries().unwrap();
+    assert_eq!(
+        entries.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        [ids[3], ids[1], ids[0], ids[2]]
+    );
+    let appended = install(&app, &base, "epsilon").await;
+    assert_eq!(appended["priority"], 4);
+    server.abort();
+}
+#[tokio::test]
+async fn paging_crosses_non_monotonic_priorities_and_accepts_id_only_cursors() {
+    let app = app();
+    let (base, server) = catalog_upstream().await;
+    let mut ids = vec![];
+    for token in ["a", "b", "c", "d", "e"] {
+        ids.push(install(&app, &base, token).await["id"].as_i64().unwrap());
+    }
+    {
+        let db = app.db.lock().unwrap();
+        for (id, priority) in ids.iter().zip([7, -2, 7, 0, -2]) {
+            db.execute("UPDATE addons SET priority=?2 WHERE id=?1", params![id, priority])
+                .unwrap();
+        }
+    }
+    for limit in [1, 2, 4] {
+        assert_eq!(
+            names(&listed(&app, "member-token-1", limit).await),
+            ["b", "e", "d", "a", "c"],
+            "limit {limit}"
+        );
+    }
+    let legacy = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&(1, ids[3])).unwrap());
+    let (status, page) = request(&app, "member-token-1", "GET", &format!("{ROOT}?cursor={legacy}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(names(page["items"].as_array().unwrap()), ["a", "c"]);
+    for cursor in [(2, 0, ids[0]), (1, 0, -1)] {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&cursor).unwrap());
+        let (status, error) = request(&app, "member-token-1", "GET", &format!("{ROOT}?cursor={encoded}"), Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cursor:?}");
+        assert_eq!(error["error_code"], "invalid_cursor");
+    }
+    server.abort();
+}
+#[tokio::test]
+async fn reordering_rejects_foreign_duplicate_and_empty_lists_without_changes() {
+    let app = app();
+    let (base, server) = catalog_upstream().await;
+    let first = install(&app, &base, "one").await["id"].as_i64().unwrap();
+    let second = install(&app, &base, "two").await["id"].as_i64().unwrap();
+    let (status, foreign) = request(
+        &app,
+        "member-token-2",
+        "POST",
+        ROOT,
+        json!({"manifest_url":format!("{base}/foreign/manifest.json")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{foreign}");
+    let foreign = foreign["id"].as_i64().unwrap();
+    assert_eq!(
+        install(&app, &base, "three").await["priority"],
+        2,
+        "another account's add-ons don't shift this account's priorities"
+    );
+    let before = revision(&app, 1);
+    for (token, body, status, code) in [
+        ("member-token-1", json!({"addon_ids":[second,foreign]}), StatusCode::NOT_FOUND, "addon_not_found"),
+        ("member-token-1", json!({"addon_ids":[second,999_999]}), StatusCode::NOT_FOUND, "addon_not_found"),
+        ("member-token-2", json!({"addon_ids":[first]}), StatusCode::NOT_FOUND, "addon_not_found"),
+        ("member-token-1", json!({"addon_ids":[second,second]}), StatusCode::BAD_REQUEST, "invalid_addon_order"),
+        ("member-token-1", json!({"addon_ids":[]}), StatusCode::BAD_REQUEST, "invalid_addon_order"),
+        ("member-token-1", json!({"addon_ids":"nope"}), StatusCode::BAD_REQUEST, "invalid_addon_order"),
+        ("member-token-1", json!({"addon_ids":[first],"extra":1}), StatusCode::BAD_REQUEST, "invalid_addon_order"),
+    ] {
+        let (actual, error) = request(&app, token, "PUT", &format!("{ROOT}/order"), body.clone()).await;
+        assert_eq!(actual, status, "{token} {body}: {error}");
+        assert_eq!(error["error_code"], code, "{token} {body}");
+    }
+    assert_eq!(revision(&app, 1), before);
+    assert_eq!(names(&listed(&app, "member-token-1", 50).await), ["one", "two", "three"]);
+    let (status, member) = request(
+        &app,
+        "member-token-2",
+        "PUT",
+        &format!("{ROOT}/order"),
+        json!({"addon_ids":[foreign]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a member account orders its own add-ons: {member}");
+    server.abort();
+}
+#[tokio::test]
+async fn a_locked_kids_profile_cannot_reorder_addons() {
+    let app = app();
+    let (base, server) = catalog_upstream().await;
+    let id = install(&app, &base, "one").await["id"].as_i64().unwrap();
+    let (_, child) = request(&app, "member-token-1", "POST", "/api/profiles", json!({"name":"Kids"})).await;
+    let kid = child["id"].as_str().unwrap().to_string();
+    for (method, path, body) in [
+        ("PUT", "/api/parent/pin".to_string(), json!({"pin":"7248"})),
+        ("PUT", format!("/api/profiles/{kid}/kids"), json!({"enabled":true,"max_age":12})),
+        ("POST", "/api/auth/profile".to_string(), json!({"profile_id":kid})),
+    ] {
+        assert_eq!(request(&app, "member-token-1", method, &path, body).await.0, StatusCode::OK, "{path}");
+    }
+    let (status, error) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        &format!("{ROOT}/order"),
+        json!({"addon_ids":[id]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error_code"], "parent_required");
+    server.abort();
+}

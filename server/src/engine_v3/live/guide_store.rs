@@ -7,11 +7,21 @@ use std::sync::LazyLock;
 const MAX_XMLTV: usize = 96 * 1024 * 1024;
 const MAX_ROWS: usize = 400_000;
 const REFRESH_SECONDS: i64 = 24 * 60 * 60;
-const RETRY_SECONDS: i64 = 60 * 60;
+pub(super) const RETRY_SECONDS: i64 = 60 * 60;
 const PAST_SECONDS: i64 = 2 * 60 * 60;
 const AHEAD_SECONDS: i64 = 36 * 60 * 60;
 
 static REFRESHING: LazyLock<std::sync::Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+#[cfg(not(test))]
+fn refreshing(source: &str) -> String {
+    source.to_owned()
+}
+
+#[cfg(test)]
+fn refreshing(source: &str) -> String {
+    format!("{source}@{:?}", std::thread::current().id())
+}
 
 #[cfg(test)]
 thread_local! {
@@ -135,7 +145,7 @@ fn stored(db: &Connection, source: &str, epg: &str, from: i64) -> Result<Option<
     Ok(Some(rows))
 }
 
-fn due(db: &Connection, source: &str, now: i64) -> bool {
+pub(super) fn due(db: &Connection, source: &str, now: i64) -> bool {
     let guided = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM live_source_channel_v1 WHERE source=?1 AND COALESCE(epg_id,'')<>'')",
@@ -223,7 +233,8 @@ pub(super) fn refresh_if_due(
     if !app.db.lock().is_ok_and(|db| due(&db, &source, now)) {
         return;
     }
-    if !REFRESHING.lock().is_ok_and(|mut set| set.insert(source.clone())) {
+    let key = refreshing(&source);
+    if !REFRESHING.lock().is_ok_and(|mut set| set.insert(key.clone())) {
         return;
     }
     let (app, lease, connection) = (app.clone(), lease.clone(), connection.clone());
@@ -232,7 +243,7 @@ pub(super) fn refresh_if_due(
             tracing::warn!(source = %connection.id, code = %code, "live guide refresh failed");
         }
         if let Ok(mut set) = REFRESHING.lock() {
-            set.remove(&connection.id);
+            set.remove(&key);
         }
     });
 }
@@ -360,9 +371,20 @@ async fn refresh_inner(
         return Err("guide_unavailable".into());
     }
     let body = fetched.body;
+    let tagged = !ids.is_empty();
     let rows = tokio::task::spawn_blocking(move || parse(&body, &ids, now))
         .await
         .map_err(|_| "guide_invalid")??;
+    if rows.is_empty() && tagged {
+        let db = app.db.lock().map_err(|_| "database_unavailable")?;
+        db.execute(
+            "INSERT INTO live_source_fetch_v1(source,checked_at,fetched_at,failure) VALUES(?1,?2,?2,'guide_empty')
+             ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,fetched_at=COALESCE(fetched_at,excluded.fetched_at),failure=excluded.failure",
+            params![source, now],
+        )
+        .map_err(|_| "database_unavailable")?;
+        return Err("guide_empty".into());
+    }
     let count = rows.len();
     let db = app.db.clone();
     let (etag, modified) = (fetched.etag, fetched.last_modified);

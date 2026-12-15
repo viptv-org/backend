@@ -13,6 +13,7 @@ use axum::{
     Extension, Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use zeroize::Zeroize;
 
@@ -63,8 +64,8 @@ fn stored(
     id: i64,
 ) -> Result<(Value, Result<(String, Value), &'static str>), Error> {
     own(db, account, id)?;
-    let (name,url,manifest,enabled,version):(String,String,String,bool,i64)=db.query_row("SELECT substr(name,1,256),manifest_url,manifest,enabled,credentials_version FROM addons WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(storage)?;
-    let value = json!({"id":id,"name":name,"enabled":enabled,"credentials_encrypted":version==1,"manifest_url":null,"logo":null});
+    let (name,url,manifest,enabled,version,priority):(String,String,String,bool,i64,i64)=db.query_row("SELECT substr(name,1,256),manifest_url,manifest,enabled,credentials_version,priority FROM addons WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(storage)?;
+    let value = json!({"id":id,"name":name,"enabled":enabled,"priority":priority,"credentials_encrypted":version==1,"manifest_url":null,"logo":null});
     let manifest = credentials_v2::read(db, vault, account, id, url, manifest, version)
         .map_err(|raw| crate::service_errors::provider(raw).unwrap_or("addon_protocol_invalid"));
     Ok((value, manifest))
@@ -212,47 +213,118 @@ pub(crate) async fn list(
     let vault = app.secret_vault.clone();
     let fixture = app.addons.fixture_transport();
     account_api::work(app, lease, move |db, account| {
-        let after = if let Some(cursor) = q.cursor {
-            if cursor.len() > 256 {
-                return Err(Error::Code("invalid_cursor"));
-            }
-            let (owner, id): (i64, i64) = serde_json::from_slice(
-                &URL_SAFE_NO_PAD
-                    .decode(cursor)
-                    .map_err(|_| Error::Code("invalid_cursor"))?,
-            )
-            .map_err(|_| Error::Code("invalid_cursor"))?;
-            if owner != account || id < 0 {
-                return Err(Error::Code("invalid_cursor"));
-            }
-            id
-        } else {
-            0
-        };
-        let mut ids = db
-            .prepare("SELECT id FROM addons WHERE account_id=?1 AND id>?2 ORDER BY id LIMIT ?3")
+        let after = q
+            .cursor
+            .map(|cursor| decode_cursor(db, account, &cursor))
+            .transpose()?
+            .unwrap_or((i64::MIN, 0));
+        let mut rows = db
+            .prepare("SELECT priority,id FROM addons WHERE account_id=?1 AND (priority>?2 OR (priority=?2 AND id>?3)) ORDER BY priority,id LIMIT ?4")
             .map_err(storage)?
-            .query_map(params![account, after, q.limit + 1], |r| r.get::<_, i64>(0))
+            .query_map(params![account, after.0, after.1, q.limit + 1], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
             .map_err(storage)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage)?;
-        let more = ids.len() > q.limit;
-        ids.truncate(q.limit);
-        let next = if more {
-            Some(
+        let more = rows.len() > q.limit;
+        rows.truncate(q.limit);
+        let next = match rows.last() {
+            Some(&(priority, id)) if more => Some(
                 URL_SAFE_NO_PAD.encode(
-                    serde_json::to_vec(&(account, ids.last()))
+                    serde_json::to_vec(&(account, priority, id))
                         .map_err(|_| Error::Code("invalid_cursor"))?,
                 ),
-            )
-        } else {
-            None
+            ),
+            _ => None,
         };
-        let items = ids
+        let items = rows
             .into_iter()
-            .map(|id| record(db, vault.as_deref(), account, id, fixture))
+            .map(|(_, id)| record(db, vault.as_deref(), account, id, fixture))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(json!({"items":items,"next_cursor":next}))
+    })
+    .await
+}
+fn decode_cursor(db: &Connection, account: i64, cursor: &str) -> Result<(i64, i64), Error> {
+    let invalid = || Error::Code("invalid_cursor");
+    if cursor.len() > 256 {
+        return Err(invalid());
+    }
+    let parts: Vec<i64> =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+    match parts[..] {
+        [owner, priority, id] if owner == account && id >= 0 => Ok((priority, id)),
+        [owner, id] if owner == account && id >= 0 => db
+            .query_row(
+                "SELECT priority FROM addons WHERE id=?1 AND account_id=?2",
+                params![id, account],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .map(|priority| (priority, id))
+            .ok_or_else(invalid),
+        _ => Err(invalid()),
+    }
+}
+fn ordered(
+    db: &Connection,
+    vault: Option<&crate::secret_store::Vault>,
+    account: i64,
+    fixture: bool,
+) -> Result<Vec<Value>, Error> {
+    db.prepare("SELECT id FROM addons WHERE account_id=?1 ORDER BY priority,id")
+        .map_err(storage)?
+        .query_map([account], |r| r.get::<_, i64>(0))
+        .map_err(storage)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage)?
+        .into_iter()
+        .map(|id| record(db, vault, account, id, fixture))
+        .collect()
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Order {
+    addon_ids: Vec<i64>,
+}
+pub(crate) async fn reorder(
+    State(app): State<App>,
+    Extension(lease): Extension<ResourceLease>,
+    body: Result<Json<Order>, JsonRejection>,
+) -> Result<Json<Value>, Error> {
+    let Json(order) = body.map_err(|_| Error::Code("invalid_addon_order"))?;
+    let unique = order.addon_ids.iter().copied().collect::<std::collections::HashSet<_>>();
+    if order.addon_ids.is_empty() || order.addon_ids.len() > 1000 || unique.len() != order.addon_ids.len() {
+        return Err(Error::Code("invalid_addon_order"));
+    }
+    let vault = app.secret_vault.clone();
+    let fixture = app.addons.fixture_transport();
+    account_api::work(app, lease, move |db, account| {
+        let tx = db.unchecked_transaction().map_err(storage)?;
+        for &id in &order.addon_ids {
+            own(&tx, account, id)?;
+        }
+        let rest = tx
+            .prepare("SELECT id FROM addons WHERE account_id=?1 ORDER BY priority,id")
+            .map_err(storage)?
+            .query_map([account], |r| r.get::<_, i64>(0))
+            .map_err(storage)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage)?
+            .into_iter()
+            .filter(|id| !unique.contains(id));
+        for (priority, id) in order.addon_ids.iter().copied().chain(rest).enumerate() {
+            tx.execute(
+                "UPDATE addons SET priority=?3 WHERE id=?1 AND account_id=?2",
+                params![id, account, priority as i64],
+            )
+            .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(json!({"items":ordered(db, vault.as_deref(), account, fixture)?}))
     })
     .await
 }

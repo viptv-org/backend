@@ -215,6 +215,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             "/addons",
             get(addon::http_v2::list).post(addon::http_v2::create),
         )
+        .route("/addons/order", axum::routing::put(addon::http_v2::reorder))
         .route(
             "/addons/:id",
             axum::routing::patch(addon::http_v2::update).delete(addon::http_v2::delete),
