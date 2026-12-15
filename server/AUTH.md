@@ -15,7 +15,7 @@ unset OWNER_PASSWORD
 
 Use a private prompt or secret-file descriptor in production rather than exporting a long-lived password. The command refuses to create a second owner and returns one one-time recovery code; store it privately. Existing deployments retain their owner and profile ownership through the additive migration.
 
-`POST /auth/register {username,name,password}` is public and always creates an ordinary member with zero profiles. It can never create or become the administrator. Registration and other authentication work are bounded by persisted global and subject rate limits. `POST /auth/login {username,password}` starts a browser session. `POST /auth/recover {username,recovery_code,password}` revokes prior sessions and rotates recovery material.
+`POST /auth/register {username,name,password}` is public and always creates an ordinary member with zero profiles. `POST /auth/device/register {username,display_name,password,device_name,client_device_id?}` is its native twin: the same rules and rate limits, answered like `/auth/device/login` plus the recovery code. A taken username is `409 username_taken`. The owner turns registration off with `PATCH /auth/admin/settings {registration_enabled:false}` (read with `GET /auth/admin/settings`); it defaults to on, `GET /auth/status` reports it, and while it is off both register routes answer `403 registration_disabled`. It can never create or become the administrator. Registration and other authentication work are bounded by persisted global and subject rate limits. `POST /auth/login {username,password}` starts a browser session. `POST /auth/recover {username,recovery_code,password}` revokes prior sessions and rotates recovery material.
 
 ## Browser sessions and profiles
 
@@ -28,7 +28,7 @@ Browser authentication sets Secure, HttpOnly, SameSite=Strict access and refresh
 - `POST /auth/recovery-codes {}` regenerates the account's one-time recovery code and returns it once in `{"recovery_codes":[...]}`, invalidating the previous code. Any account session (owner or member) can call both credential routes for its own account; a paired TV gets `403 account_session_required`.
 - `POST /auth/logout {}` revokes the current browser session.
 - `GET /profiles` lists only profiles owned by the current account.
-- `POST /profiles {name,avatar_style,avatar_choice?}` creates an owned profile atomically. Styles are the closed kid-friendly catalog worlds in `AVATAR_STYLES`; `avatar_choice` is the 1-based position within the world (at most 48, or the character world's size). The server owns the seed (`viptv-{style}-{choice}`, random without a choice) and emits the HTTPS `avatar_url`; profiles project `avatar_choice: null` when no catalog choice was made, and when a stored seed names a position its world does not have (data written before the per-world sizes, or by an import).
+- `POST /profiles {name,avatar_style,avatar_choice?}` creates an owned, `setup_complete` profile atomically, so `profile_setup_required` clears without a `PATCH`. Styles are the closed kid-friendly catalog worlds in `AVATAR_STYLES`; `avatar_choice` is the 1-based position within the world (at most 48, or the character world's size). The server owns the seed (`viptv-{style}-{choice}`, random without a choice) and emits the HTTPS `avatar_url`; profiles project `avatar_choice: null` when no catalog choice was made, and when a stored seed names a position its world does not have (data written before the per-world sizes, or by an import).
 - `PATCH /profiles/:id {name,avatar_style,avatar_choice?,setup_complete:true}` completes or updates presentation without changing the stable profile ID or its history.
 - `POST /auth/profile {profile_id}` selects a completed profile owned by the authenticated account.
 
@@ -37,7 +37,7 @@ Fresh accounts remain at zero profiles until an authenticated household browser 
 ## Device pairing
 
 Pairing keeps the origin check, widened by the origin that served the request:
-`device/code`, `device/login`, `device/token`, `device/refresh`, `device/revoke`,
+`device/code`, `device/login`, `device/register`, `device/token`, `device/refresh`, `device/revoke`,
 `device/revoke-own`, `profile` and `logout` accept any HTTPS origin this server
 answers on as well as the configured `VIPTV_AUTH_ORIGIN`, and refuse cross-site
 requests. A TV loaded from a viewing hostname therefore pairs and claims its own
