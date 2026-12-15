@@ -52,11 +52,13 @@ pub(crate) use schema::{
 pub(crate) use tokens::{
     acquire_auth_cpu, canonical, endpoint_global_limit, event, field, hash_password, identifier,
     login_snapshot, pairing_code, prepare_auth, rate, refresh_expiry, response, retry_after,
-    session, session_from, username, PreparedAuth, AUTH_CPU,
+    seed_cinemeta, session, session_from, username, PreparedAuth, AUTH_CPU,
 };
 
 #[cfg(test)]
 pub(crate) use actions::dispatch;
+#[cfg(test)]
+pub(crate) use tokens::create_owner;
 #[cfg(test)]
 pub(crate) use avatars::character_avatars;
 #[cfg(test)]

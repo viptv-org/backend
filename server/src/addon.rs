@@ -9,6 +9,9 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+pub(crate) mod cinemeta;
+#[cfg(test)]
+mod cinemeta_tests;
 pub(crate) mod credentials_v2;
 mod discover;
 mod engine;
@@ -86,7 +89,6 @@ impl Addons {
             let tx = db
                 .transaction()
                 .map_err(|_| "Database initialization failed")?;
-            let existed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='addons')", [], |r| r.get(0)).map_err(|_| "Database initialization failed")?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS addons(id INTEGER PRIMARY KEY,name TEXT NOT NULL,manifest_url TEXT UNIQUE NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,manifest TEXT NOT NULL,priority INTEGER NOT NULL DEFAULT 0);").map_err(|_| "Database initialization failed")?;
             let has_priority = {
                 let mut stmt = tx
@@ -106,10 +108,6 @@ impl Addons {
                     "ALTER TABLE addons ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
                 )
                 .map_err(|_| "Database initialization failed")?;
-            }
-            if !existed {
-                let manifest = json!({"id":"com.linvo.cinemeta","name":"Cinemeta","resources":["catalog","meta"],"types":["movie","series"],"catalogs":[{"type":"movie","id":"top","name":"Popular movies","extra":[{"name":"search"},{"name":"skip"}]},{"type":"series","id":"top","name":"Popular series","extra":[{"name":"search"},{"name":"skip"}]}]});
-                tx.execute("INSERT INTO addons(name,manifest_url,manifest) VALUES('Cinemeta','https://v3-cinemeta.strem.io/manifest.json',?1)", [manifest.to_string()]).map_err(|_| "Database initialization failed")?;
             }
             let scoped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('addons') WHERE name='account_id')", [], |r| r.get(0)).map_err(|_| "Database initialization failed")?;
             if !scoped {

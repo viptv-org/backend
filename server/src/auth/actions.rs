@@ -129,9 +129,15 @@ pub(crate) async fn action(
             Some(principal) => principal.0.validate_scope(&tx),
             None => Ok(()),
         };
-        let result = authority.and_then(|()| {
-            dispatch_prepared(&tx, &path, p.map(|p| p.0), &h, &v, &prepared)
-        });
+        let result = authority
+            .and_then(|()| dispatch_prepared(&tx, &path, p.map(|p| p.0), &h, &v, &prepared))
+            .and_then(|result| {
+                if path == "/auth/register" {
+                    let account = result.0["account_id"].as_i64().ok_or_else(unauthorized)?;
+                    seed_cinemeta(&tx, app.secret_vault.as_deref(), account)?;
+                }
+                Ok(result)
+            });
         match result {
             Ok(result) => {
                 tx.commit().map_err(crate::db_error)?;
