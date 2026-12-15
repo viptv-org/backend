@@ -349,6 +349,45 @@ async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams(
 }
 
 #[tokio::test]
+async fn android_tv_without_flac_sends_debrid_flac_releases_with_unknown_media_facts_to_the_gateway() {
+    let (app, peer) = setup().await;
+    let _ = source(&app);
+    gateway(&app, "first", 0);
+    let scoped = app.clone().with_lease(lease());
+    let releases = [
+        json!({"name": "TorBox\n1080p", "title": "Movie.2019.1080p.BluRay.REMUX.AVC.FLAC.2.0-GRP\n💾 6.5 GB"}),
+        json!({"name": "[TB+] Torrentio\n1080p", "title": "[GRP] Movie (2019) [BD Remux 1080p AVC FLAC Dual Audio]\n👤 12 💾 6.5 GB ⚙️ Tracker"}),
+        json!({"name": "TorBox\n1080p", "description": "Movie 2019 BDRemux 1080p AVC 2xFLAC Dual Audio"}),
+        json!({"name": "TorBox\n1080p", "title": "Movie (2019)", "behaviorHints": {"filename": "Movie.2019.1080p.BluRay.Remux.AVC.FLAC2.0x2-GRP.mkv"}}),
+        json!({"name": "TorBox\n1080p", "title": "Movie.2019.1080p.BluRay.REMUX.AVC.TrueHD7.1.Atmos-GRP"}),
+        json!({"name": "TorBox\n1080p", "title": "Movie.2019.1080p.WEB-DL.AVC.Opus5.1-GRP"}),
+        json!({"name": "TorBox\n1080p", "description": "Movie (2019)\n🎞️ BluRay REMUX | 🎧 FLAC 2.0 | 💾 6.5 GB"}),
+    ];
+    let raw = releases
+        .iter()
+        .enumerate()
+        .map(|(index, release)| {
+            let mut release = release.clone();
+            release["url"] = json!(format!("https://debrid.fixture.invalid/{index}/remux.mkv"));
+            release
+        })
+        .collect();
+    let (streams, err) = scoped.register("addon:1", raw, "movie");
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(streams.len(), releases.len());
+    for (index, stream) in streams.iter().enumerate() {
+        let mut start = body(stream["id"].as_str().unwrap(), &format!("android_tv_flac_{index}"), "android_tv");
+        start["client"]["video_codecs"] = json!(["h264", "hevc"]);
+        start["client"]["audio_codecs"] = json!(["aac", "ac3", "eac3"]);
+        let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", start).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{index}: {created}");
+        let ready = settled(&app, created["id"].as_str().unwrap()).await;
+        assert_eq!(ready["delivery"]["kind"], "gateway", "{index} {}: {ready}", releases[index]);
+    }
+    assert_eq!(peer.outputs.lock().unwrap().len(), releases.len());
+}
+
+#[tokio::test]
 async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
     let (mut app, _peer) = setup().await;
     let _ = source(&app);
