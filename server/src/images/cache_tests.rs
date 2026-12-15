@@ -106,7 +106,7 @@ async fn fetches_are_bounded_coalesced_cached_and_never_forward_inbound_credenti
     assert_eq!(b.unwrap().bytes.len(), 16);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     let full = Service::new();
-    full.records.lock().await.bytes = 32 * 1024 * 1024;
+    full.records.lock().await.bytes = BYTES;
     let bounded = full
         .fetch(
             descriptor::Image::parts("episodes", "budget_w.webp").unwrap(),
@@ -115,7 +115,7 @@ async fn fetches_are_bounded_coalesced_cached_and_never_forward_inbound_credenti
         .await
         .unwrap();
     assert_eq!(bounded.bytes.len(), 16);
-    assert_eq!(full.records.lock().await.bytes, 32 * 1024 * 1024);
+    assert_eq!(full.records.lock().await.bytes, BYTES);
     assert!(full
         .records
         .lock()
@@ -160,7 +160,7 @@ async fn queued_images_wait_for_a_slot_and_local_deadlines_never_poison_the_cach
     let server = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let service = Arc::new(Service::new());
     let target = url::Url::parse(&format!("http://{address}/image")).unwrap();
-    let held = service.limit.acquire_many(6).await.unwrap();
+    let held = service.limit.acquire_many(UPSTREAM as u32).await.unwrap();
     let queued = service.clone();
     let target_copy = target.clone();
     let first = descriptor::Image::parts("posters", "queued_m.webp").unwrap();
@@ -174,7 +174,7 @@ async fn queued_images_wait_for_a_slot_and_local_deadlines_never_poison_the_cach
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     drop(held);
     assert_eq!(worker.await.unwrap().unwrap().content_type, "image/webp");
-    let held = service.limit.acquire_many(6).await.unwrap();
+    let held = service.limit.acquire_many(UPSTREAM as u32).await.unwrap();
     let second = descriptor::Image::parts("posters", "retry_m.webp").unwrap();
     let started = Instant::now();
     let result = service.fetch(second.clone(), Some(target.clone())).await;
@@ -249,4 +249,83 @@ fn signature_reads_the_type_from_the_bytes() {
     assert_eq!(signature(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
     assert_eq!(signature(b"GIF90a"), None);
     assert_eq!(signature(b"<html>"), None);
+}
+
+async fn slow_upstream(reads: Arc<std::sync::atomic::AtomicUsize>, delay: Duration) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let routes = axum::Router::new().route(
+        "/*path",
+        axum::routing::get(move || {
+            let reads = reads.clone();
+            async move {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                b"RIFF\x10\0\0\0WEBPtest".to_vec()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    (address, crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() }))
+}
+
+#[tokio::test]
+async fn concurrent_requests_for_one_image_share_a_single_upstream_fetch() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (address, server) = slow_upstream(reads.clone(), Duration::from_millis(200)).await;
+    let service = Arc::new(Service::new());
+    let target = url::Url::parse(&format!("http://{address}/image")).unwrap();
+    let image = descriptor::Image::parts("posters", "11/abc_m.webp").unwrap();
+    let requests = (0..32).map(|_| {
+        let (service, image, target) = (service.clone(), image.clone(), target.clone());
+        crate::test_support::spawn(async move { service.fetch(image, Some(target)).await })
+    }).collect::<Vec<_>>();
+    for request in requests {
+        assert_eq!(request.await.unwrap().unwrap().content_type, "image/webp");
+    }
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_page_load_burst_of_unique_images_is_served_without_busy_errors() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (address, server) = slow_upstream(reads.clone(), Duration::from_millis(250)).await;
+    let service = Arc::new(Service::new());
+    service.records.lock().await.entries.extend((0..ENTRIES).map(|index| {
+        (descriptor::Image::parts("posters", &format!("busy{index}_m.webp")).unwrap(), Default::default())
+    }));
+    let held = service.records.lock().await.entries.values().cloned().collect::<Vec<_>>();
+    let started = Instant::now();
+    let requests = (0..48).map(|index| {
+        let service = service.clone();
+        let target = url::Url::parse(&format!("http://{address}/{index}")).unwrap();
+        let image = descriptor::Image::parts("posters", &format!("11/burst{index}_c.webp")).unwrap();
+        crate::test_support::spawn(async move { service.fetch(image, Some(target)).await })
+    }).collect::<Vec<_>>();
+    for request in requests {
+        assert_eq!(request.await.unwrap().unwrap().content_type, "image/webp");
+    }
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 48);
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    drop(held);
+    server.abort();
+}
+
+#[tokio::test]
+async fn one_saturated_host_leaves_upstream_slots_for_the_other() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (address, server) = slow_upstream(reads.clone(), Duration::ZERO).await;
+    let service = Service::new();
+    let simkl = service.hosts["simkl.in"].acquire_many(PER_HOST as u32).await.unwrap();
+    let global = service.limit.acquire_many(PER_HOST as u32).await.unwrap();
+    let poster = descriptor::Image::parts("posters", "11/abc_m.webp").unwrap();
+    let target = url::Url::parse(&format!("http://{address}/poster")).unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), service.fetch(poster, Some(target))).await.is_err());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let logo = descriptor::Image::clearlogo("tt1234").unwrap();
+    let target = url::Url::parse(&format!("http://{address}/logo")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), service.fetch(logo, Some(target))).await.unwrap().err();
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop((simkl, global));
+    server.abort();
 }

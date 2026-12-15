@@ -4,18 +4,32 @@ mod cache;
 mod descriptor;
 mod clearlogo;
 pub(crate) use cache::Service;
-const MAX_AGE: Duration = Duration::from_secs(300);
+const MAX_AGE: Duration = Duration::from_secs(86400);
+const STALE: Duration = Duration::from_secs(7 * 86400);
 fn cache_control() -> String {
-    format!("public, max-age={}", MAX_AGE.as_secs())
+    format!("public, max-age={}, stale-while-revalidate={}", MAX_AGE.as_secs(), STALE.as_secs())
 }
 pub(crate) async fn get(
     State(app): State<App>,
     Path((folder, asset)): Path<(String, String)>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    let image = descriptor::Image::parts(&folder, &asset)
-        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "Invalid image reference".into()))?;
+    let invalid = || ApiError(StatusCode::BAD_REQUEST, "Invalid image reference".into());
+    let image = descriptor::Image::parts(&folder, &asset).ok_or_else(invalid)?;
+    let image = match query.as_deref() {
+        None | Some("") => image,
+        Some(query) => image.fitting(width(query).ok_or_else(invalid)?),
+    };
     respond(app.images.load(image).await?, &headers, cache_control())
+}
+fn width(query: &str) -> Option<u32> {
+    let mut pairs = url::form_urlencoded::parse(query.as_bytes());
+    let (key, value) = pairs.next()?;
+    if key != "w" || pairs.next().is_some() || value.is_empty() || value.len() > 4 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|width| (1..=descriptor::MAX_WIDTH).contains(width))
 }
 pub(crate) async fn clearlogo(
     State(app): State<App>, Path(id): Path<String>, headers: axum::http::HeaderMap,
