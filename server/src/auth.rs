@@ -15,8 +15,11 @@ mod lockout_tests;
 mod passkeys_tests;
 mod principal;
 mod profiles_actions;
+#[cfg(test)]
+mod registration_tests;
 mod schema;
 mod security;
+mod server_settings;
 mod session_activity;
 #[cfg(test)]
 mod account_tests;
@@ -40,6 +43,7 @@ pub(crate) use avatars::{
     selected_avatar_seed, validate_profile_payload,
 };
 pub(crate) use device_actions::dispatch_devices;
+pub(crate) use server_settings::{registration_enabled, server_settings, update_server_settings};
 pub(crate) use device_pairing::device_qr;
 pub(crate) use handlers::{account_capabilities, info, remove, status};
 pub(crate) use middleware::{

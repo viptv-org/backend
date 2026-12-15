@@ -58,7 +58,7 @@ pub(crate) async fn status(
             Some(issue_csrf(&db, &session_id)?)
         } else { None };
         Ok(Json(json!({
-            "registration_enabled": true,
+            "registration_enabled": registration_enabled(&db)?,
             "authenticated": authenticated,
             "csrf_token": csrf_token
         })))
@@ -148,6 +148,10 @@ pub(crate) async fn info(
             } else {
                 json!({"devices":rows})
             }
+        }
+        "/auth/admin/settings" => {
+            p.require_owner()?;
+            server_settings(&db)?
         }
         "/auth/events" => {
             p.require_owner()?;
