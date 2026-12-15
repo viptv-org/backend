@@ -36,7 +36,7 @@ uuid = { version = "1", features = ["v4"] }
 url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tower-http = { version = "0.6", features = ["fs", "limit", "cors"] }
+tower-http = { version = "0.6", features = ["fs", "limit", "cors", "compression-br", "compression-gzip"] }
 futures = "0.3"
 base64 = "0.22"
 flate2 = "1"
@@ -55,6 +55,7 @@ chrono-tz = "0.10"
 [dev-dependencies]
 rusqlite = { version = "0.32", features = ["functions", "hooks"] }
 tower = { version = "0.5", features = ["util"] }
+brotli = "9"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 
