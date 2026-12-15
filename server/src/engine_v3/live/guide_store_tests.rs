@@ -149,15 +149,7 @@ async fn native_xtream_uses_stored_schedule_public_matches_and_event_names() {
 #[tokio::test]
 async fn native_m3u_stores_its_epg_url_once_instead_of_downloading_per_guide() {
     let app = fixture();
-    let connection = connect(&app, "m3u", json!({"playlist_url":"https://fixture.example/list.m3u","epg_url":"https://fixture.example/guide.xml.gz"})).await;
-    let channels = viptv_engine::live::parse_m3u(
-        "#EXTM3U\n#EXTINF:-1 tvg-id=\"one\",One\nhttps://media.example/one.m3u8\n#EXTINF:-1 tvg-id=\"missing\",Two\nhttps://media.example/two.m3u8\n",
-        &url::Url::parse("https://fixture.example/list.m3u").unwrap(),
-        &connection,
-    )
-    .unwrap();
-    let ids: Vec<String> = channels.iter().map(|c| c.channel.id.clone()).collect();
-    seed(&app, &connection, channels).await;
+    let (connection, ids) = m3u(&app).await;
     let now = util::now();
     let xmltv = format!(r#"<tv><programme channel="one" start="{}" stop="{}"><title>First program</title></programme></tv>"#, stamp(now - 60), stamp(now + 3600));
     TEST_RESPONSES.with(|r| r.borrow_mut().insert(connection.clone(), (200, None, xmltv.into_bytes())));
@@ -168,6 +160,73 @@ async fn native_m3u_stores_its_epg_url_once_instead_of_downloading_per_guide() {
     assert_eq!(missing["reason"], "No programme guide for this channel", "{missing}");
     assert_eq!(TEST_REQUESTS.with(|r| r.borrow().len()), 1);
     assert!(app.live_cache.lock().await.get(&connection).unwrap().xmltv.is_none(), "no per-guide download once stored");
+}
+
+async fn failed(app: &App, connection: &str) -> String {
+    for _ in 0..300 {
+        let failure: Option<String> = app.db.lock().unwrap()
+            .query_row("SELECT failure FROM live_source_fetch_v1 WHERE source=?1", [connection], |r| r.get(0))
+            .unwrap_or(None);
+        if let Some(failure) = failure {
+            return failure;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("guide refresh did not record a failure");
+}
+
+async fn m3u(app: &App) -> (String, Vec<String>) {
+    let connection = connect(app, "m3u", json!({"playlist_url":"https://fixture.example/list.m3u","epg_url":"https://fixture.example/guide.xml.gz"})).await;
+    let channels = viptv_engine::live::parse_m3u(
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"one\",One\nhttps://media.example/one.m3u8\n#EXTINF:-1 tvg-id=\"missing\",Two\nhttps://media.example/two.m3u8\n",
+        &url::Url::parse("https://fixture.example/list.m3u").unwrap(),
+        &connection,
+    )
+    .unwrap();
+    let ids = channels.iter().map(|c| c.channel.id.clone()).collect();
+    seed(app, &connection, channels).await;
+    (connection, ids)
+}
+
+#[tokio::test]
+async fn native_empty_feed_keeps_the_last_guide_and_retries() {
+    let app = fixture();
+    let (connection, ids) = m3u(&app).await;
+    let now = util::now();
+    let xmltv = format!(r#"<tv><programme channel="one" start="{}" stop="{}"><title>First program</title></programme></tv>"#, stamp(now - 60), stamp(now + 3600));
+    TEST_RESPONSES.with(|r| r.borrow_mut().insert(connection.clone(), (200, None, xmltv.into_bytes())));
+    guide(&app, &ids[0]).await;
+    fetched(&app, &connection, 1).await;
+
+    age(&app, &connection);
+    let other = format!(r#"<tv><programme channel="elsewhere" start="{}" stop="{}"><title>Not ours</title></programme></tv>"#, stamp(now - 60), stamp(now + 3600));
+    TEST_RESPONSES.with(|r| r.borrow_mut().insert(connection.clone(), (200, None, other.into_bytes())));
+    guide(&app, &ids[0]).await;
+    fetched(&app, &connection, 2).await;
+    assert_eq!(failed(&app, &connection).await, "guide_empty");
+    assert_eq!(guide(&app, &ids[0]).await["programs"][0]["title"], "First program", "last good schedule kept");
+    let checked: i64 = app.db.lock().unwrap()
+        .query_row("SELECT checked_at FROM live_source_fetch_v1 WHERE source=?1", [&connection], |r| r.get(0))
+        .unwrap();
+    let db = app.db.lock().unwrap();
+    assert!(!super::guide_store::due(&db, &connection, checked + super::guide_store::RETRY_SECONDS - 1));
+    assert!(super::guide_store::due(&db, &connection, checked + super::guide_store::RETRY_SECONDS));
+}
+
+#[tokio::test]
+async fn native_first_empty_feed_does_not_download_per_guide() {
+    let app = fixture();
+    let (connection, ids) = m3u(&app).await;
+    TEST_RESPONSES.with(|r| r.borrow_mut().insert(connection.clone(), (200, None, b"<tv></tv>".to_vec())));
+    guide(&app, &ids[0]).await;
+    fetched(&app, &connection, 1).await;
+    assert_eq!(failed(&app, &connection).await, "guide_empty");
+    for id in &ids {
+        let missing = guide(&app, id).await;
+        assert_eq!(missing["reason"], "No programme guide for this channel", "{missing}");
+    }
+    assert_eq!(TEST_REQUESTS.with(|r| r.borrow().len()), 1);
+    assert!(app.live_cache.lock().await.get(&connection).unwrap().xmltv.is_none(), "no per-guide download after an empty feed");
 }
 
 #[tokio::test]
