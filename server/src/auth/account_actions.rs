@@ -66,7 +66,7 @@ fn load_snapshot(db: &Connection, account: i64) -> Result<Snapshot, ApiError> {
     })
 }
 
-fn matches_hash(hash: &str, candidate: &str) -> bool {
+pub(crate) fn matches_hash(hash: &str, candidate: &str) -> bool {
     PasswordHash::new(hash).ok().is_some_and(|parsed| {
         Argon2::default()
             .verify_password(candidate.as_bytes(), &parsed)

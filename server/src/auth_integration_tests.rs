@@ -3735,6 +3735,16 @@ async fn account_credentials_are_self_service_for_account_and_paired_sessions() 
         let (status, error) = request(&a, token, "POST", "/api/auth/password", password.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{token}");
         assert_eq!(error["error_code"], "password_incorrect", "{token}");
+        let (status, error) = request(&a, token, "POST", "/api/auth/recovery-codes", json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
+        assert_eq!(error["error_code"], "step_up_required", "{token}");
+        a.db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO auth_step_up(session_id,until) SELECT id,?2 FROM auth_sessions WHERE access_hash=?1",
+                params![auth::hash(token), util::now() + 300],
+            )
+            .unwrap();
         let (status, codes) = request(&a, token, "POST", "/api/auth/recovery-codes", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{token}");
         assert_eq!(codes["recovery_codes"].as_array().unwrap().len(), 1, "{token}");

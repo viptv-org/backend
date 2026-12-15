@@ -48,6 +48,8 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         [now() + REFRESH],
     )?;
     crate::kids::init(&tx)?;
+    super::step_up::init(&tx)?;
+    super::account_identity::init(&tx)?;
     tx.commit()
 }
 

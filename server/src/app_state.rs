@@ -49,6 +49,16 @@ pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
     "This live playlist is too large to load.";
 pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
     "Only the account owner can change household settings.";
+pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
+pub(crate) const MSG_STEP_UP_LOCKED: &str = "Too many incorrect attempts. Try again later.";
+pub(crate) const MSG_NAME_REQUIRED: &str = "Enter a display name.";
+pub(crate) const MSG_NAME_TOO_LONG: &str = "Display name must be at most 80 bytes.";
+pub(crate) const MSG_USERNAME_REQUIRED: &str = "Enter a username.";
+pub(crate) const MSG_USERNAME_INVALID: &str = "Use letters, numbers, or . _ - @ only.";
+pub(crate) const MSG_USERNAME_TOO_LONG: &str = "Username must be at most 80 bytes.";
+pub(crate) const MSG_USERNAME_TAKEN: &str = "That username is taken.";
+pub(crate) const MSG_USERNAME_CHANGE_LIMITED: &str =
+    "You've changed your username recently. Try again tomorrow.";
 pub(crate) const CODE_ACCOUNT_DELETE_REJECTED: &str = "account_delete_rejected";
 pub(crate) const CODE_PARENT_PIN_INCORRECT: &str = "parent_pin_incorrect";
 pub(crate) const CODE_LAST_OWNER: &str = "last_owner";
@@ -86,6 +96,15 @@ impl ApiError {
             MSG_EXPIRED_TOKEN => Some(MSG_EXPIRED_TOKEN),
             MSG_PASSWORD_INCORRECT => Some(CODE_PASSWORD_INCORRECT),
             MSG_PASSWORD_TOO_SHORT => Some(CODE_PASSWORD_TOO_SHORT),
+            MSG_STEP_UP_REQUIRED => Some("step_up_required"),
+            MSG_STEP_UP_LOCKED => Some("step_up_locked"),
+            MSG_NAME_REQUIRED => Some("name_required"),
+            MSG_NAME_TOO_LONG => Some("name_too_long"),
+            MSG_USERNAME_REQUIRED => Some("username_required"),
+            MSG_USERNAME_INVALID => Some("username_invalid"),
+            MSG_USERNAME_TOO_LONG => Some("username_too_long"),
+            MSG_USERNAME_TAKEN => Some("username_taken"),
+            MSG_USERNAME_CHANGE_LIMITED => Some("username_change_limited"),
             "Provider connection limit reached" => Some("provider_connection_limit"),
             MSG_RESUME_RATE_LIMITED => Some("resume_rate_limited"),
             _ => None,

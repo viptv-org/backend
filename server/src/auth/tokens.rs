@@ -70,7 +70,7 @@ pub fn create_owner_offline(
             "Owner already exists".into(),
         ));
     }
-    tx.execute("INSERT INTO auth_accounts(username,name,password_hash,role,recovery_hash,created_at) VALUES(?1,?2,?3,'owner',?4,?5)",params![username,name,password_hash,hash(&recovery),now()]).map_err(crate::db_error)?;
+    tx.execute("INSERT INTO auth_accounts(username,name,password_hash,role,recovery_hash,recovery_generated_at,created_at) VALUES(?1,?2,?3,'owner',?4,?5,?5)",params![username,name,password_hash,hash(&recovery),now()]).map_err(crate::db_error)?;
     let account_id = tx.last_insert_rowid();
     tx.execute("INSERT OR IGNORE INTO profile_owners(profile_id,account_id,created_at) SELECT id,?1,?2 FROM profiles WHERE id NOT IN(SELECT profile_id FROM profile_owners)",params![account_id,now()]).map_err(crate::db_error)?;
     event(&tx, "owner_created_offline", Some(account_id))?;
@@ -415,6 +415,7 @@ pub(crate) fn endpoint_global_limit(path: &str) -> i64 {
         "/auth/recover" => 100,
         "/auth/password" => 100,
         "/auth/recovery-codes" => 100,
+        "/auth/step-up" => 100,
         "/auth/device/code" => 120,
         "/auth/device/token" | "/auth/device/lookup" => 600,
         "/auth/refresh" | "/auth/device/refresh" => 1_200,

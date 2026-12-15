@@ -1,5 +1,9 @@
 use super::*;
-use axum::{extract::OriginalUri, http::HeaderMap, Json};
+use axum::{
+    extract::OriginalUri,
+    http::{HeaderMap, Method},
+    Json,
+};
 
 async fn enforce_rate_limit(
     app: App,
@@ -28,6 +32,7 @@ pub(crate) async fn action(
     State(app): State<App>,
     OriginalUri(uri): OriginalUri,
     p: Option<Extension<Principal>>,
+    method: Method,
     h: HeaderMap,
     Json(v): Json<Value>,
 ) -> Response {
@@ -40,6 +45,11 @@ pub(crate) async fn action(
     let path = match canonical(&raw_path, &mut v) {
         Ok(path) => path,
         Err(error) => return auth_error(error),
+    };
+    let path = if method == Method::PATCH && path == "/auth/account" {
+        "/auth/identity".to_owned()
+    } else {
+        path
     };
     if matches!(
         path.as_str(),
@@ -101,6 +111,9 @@ pub(crate) async fn action(
     }
     if path == "/auth/account" {
         return super::delete_account(app, p, v).await;
+    }
+    if path == "/auth/step-up" {
+        return super::step_up::confirm(app, p, v).await;
     }
     let expensive = matches!(
         path.as_str(),
@@ -256,14 +269,19 @@ pub(crate) fn dispatch_prepared(
         "/auth/recovery-codes" => {
             let principal = p.as_ref().ok_or_else(unauthorized)?;
             let account_id = principal.account_id().ok_or_else(forbidden)?;
+            super::step_up::require(db, principal)?;
             let recovery = token();
             db.execute(
-                "UPDATE auth_accounts SET recovery_hash=?1 WHERE id=?2",
-                params![hash(&recovery), account_id],
+                "UPDATE auth_accounts SET recovery_hash=?1,recovery_generated_at=?2 WHERE id=?3",
+                params![hash(&recovery), now(), account_id],
             )
             .map_err(crate::db_error)?;
             event(db, "recovery_codes_regenerated", Some(account_id))?;
             Ok((json!({"recovery_codes": [recovery]}), None))
+        }
+        "/auth/identity" => {
+            let principal = p.as_ref().ok_or_else(unauthorized)?;
+            Ok((super::account_identity::update(db, principal, v)?, None))
         }
         "/auth/register" => {
             let username = username(v)?;
@@ -278,7 +296,7 @@ pub(crate) fn dispatch_prepared(
             let password_hash = prepared.new_hash.as_ref().ok_or_else(unauthorized)?;
             let recovery = token();
             let inserted = db.execute(
-                "INSERT OR IGNORE INTO auth_accounts(username,name,password_hash,role,recovery_hash,created_at) VALUES(?1,?2,?3,'member',?4,?5)",
+                "INSERT OR IGNORE INTO auth_accounts(username,name,password_hash,role,recovery_hash,recovery_generated_at,created_at) VALUES(?1,?2,?3,'member',?4,?5,?5)",
                 params![username,display_name,password_hash,hash(&recovery),now()],
             ).map_err(crate::db_error)?;
             if inserted != 1 {
@@ -317,8 +335,8 @@ pub(crate) fn dispatch_prepared(
                 let pass = prepared.new_hash.as_ref().ok_or_else(unauthorized)?;
                 let rc = token();
                 db.execute(
-                    "UPDATE auth_accounts SET password_hash=?1,recovery_hash=?2 WHERE id=?3",
-                    params![pass, hash(&rc), id],
+                    "UPDATE auth_accounts SET password_hash=?1,recovery_hash=?2,recovery_generated_at=?3 WHERE id=?4",
+                    params![pass, hash(&rc), now(), id],
                 )
                 .map_err(crate::db_error)?;
                 db.execute("DELETE FROM auth_sessions WHERE account_id=?1", [id])

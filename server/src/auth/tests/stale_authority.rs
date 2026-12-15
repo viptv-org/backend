@@ -42,6 +42,7 @@ async fn stale_approval_cannot_recreate_a_family(revoke: Option<bool>) {
         State(app.clone()),
         OriginalUri(Uri::from_static("/api/auth/device/approve")),
         Some(Extension(principal)),
+        axum::http::Method::POST,
         headers,
         axum::Json(json!({"user_code":"00000001"})),
     )

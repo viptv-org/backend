@@ -11,7 +11,7 @@ pub(crate) fn forbidden() -> ApiError {
     ApiError(StatusCode::FORBIDDEN, "Forbidden".into())
 }
 // Compared by value: a &str const pattern matches the reference, not the text.
-const EXPOSED_CODES: [&str; 12] = [
+const EXPOSED_CODES: [&str; 21] = [
     MSG_AUTHORIZATION_PENDING,
     MSG_ACCESS_DENIED,
     MSG_EXPIRED_TOKEN,
@@ -24,6 +24,15 @@ const EXPOSED_CODES: [&str; 12] = [
     CODE_PASSWORD_TOO_SHORT,
     "leave_pin_required",
     "leave_pin_invalid",
+    "step_up_required",
+    "step_up_locked",
+    "name_required",
+    "name_too_long",
+    "username_required",
+    "username_invalid",
+    "username_too_long",
+    "username_taken",
+    "username_change_limited",
 ];
 pub(crate) fn auth_error(error: ApiError) -> Response {
     auth_error_with_retry(error, None)
@@ -346,6 +355,7 @@ pub fn router() -> Router<App> {
         "recover",
         "password",
         "recovery-codes",
+        "step-up",
         "logout",
         "profile",
         "device/login",
@@ -367,7 +377,7 @@ pub fn router() -> Router<App> {
         r = r.route(&format!("/device/{p}"), post(action));
     }
     r.route("/auth/sessions", get(info).delete(remove))
-        .route("/auth/account", delete(action))
+        .route("/auth/account", delete(action).patch(action))
         .route("/devices", get(info))
         .route("/devices/:id", axum::routing::delete(remove))
         .route("/admin/devices", get(info))
