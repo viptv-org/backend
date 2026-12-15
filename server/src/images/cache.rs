@@ -1,5 +1,9 @@
 use super::*;
 const RETRY: Duration = Duration::from_secs(10);
+const ENTRIES: usize = 1024;
+const BYTES: usize = 96 * 1024 * 1024;
+const UPSTREAM: usize = 24;
+const PER_HOST: usize = 16;
 #[derive(Clone)]
 pub(super) struct Asset {
     pub bytes: Arc<[u8]>,
@@ -19,6 +23,7 @@ struct Records {
 pub(crate) struct Service {
     records: tokio::sync::Mutex<Records>,
     limit: tokio::sync::Semaphore,
+    hosts: HashMap<&'static str, tokio::sync::Semaphore>,
     #[cfg(test)]
     upstream: std::sync::Mutex<Option<url::Url>>,
 }
@@ -26,7 +31,11 @@ impl Service {
     pub(crate) fn new() -> Self {
         Self {
             records: Default::default(),
-            limit: tokio::sync::Semaphore::new(6),
+            limit: tokio::sync::Semaphore::new(UPSTREAM),
+            hosts: ["simkl.in", "images.metahub.space"]
+                .into_iter()
+                .map(|host| (host, tokio::sync::Semaphore::new(PER_HOST)))
+                .collect(),
             #[cfg(test)]
             upstream: Default::default(),
         }
@@ -82,21 +91,15 @@ impl Service {
     ) -> Result<Asset, ApiError> {
         let entry = {
             let mut records = self.records.lock().await;
-            if !records.entries.contains_key(&image) && records.entries.len() >= 128 {
+            if !records.entries.contains_key(&image) {
                 Self::evict(&mut records, 0);
-            }
-            if records.entries.len() >= 128 && !records.entries.contains_key(&image) {
-                return Err(ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Images are busy".into(),
-                ));
             }
             records.entries.entry(image.clone()).or_default().clone()
         };
         let mut cached = entry.lock().await;
         if let Some(value) = cached.value.as_ref().filter(|value| {
             cached.at.is_some_and(|at| {
-                at.elapsed() < if value.is_ok() { if image.folder == "clearlogo" { Duration::from_secs(86400) } else { MAX_AGE } } else { RETRY }
+                at.elapsed() < if value.is_ok() { MAX_AGE } else { RETRY }
             })
         }) {
             return value
@@ -109,6 +112,7 @@ impl Service {
             .and_then(|value| value.as_ref().ok())
             .map_or(0, |asset| asset.bytes.len());
         let result = async {
+            let _host = self.hosts[image.host()].acquire().await.map_err(|_| ())?;
             let _permit = self.limit.acquire().await.map_err(|_| ())?;
             let target = fixture
                 .clone()
@@ -143,7 +147,7 @@ impl Service {
             let mut records = self.records.lock().await;
             records.bytes = records.bytes.saturating_sub(previous);
             Self::evict(&mut records, size);
-            let fits = records.bytes.saturating_add(size) <= 32 * 1024 * 1024;
+            let fits = records.bytes.saturating_add(size) <= BYTES;
             if fits {
                 records.bytes = records.bytes.saturating_add(size);
             }
@@ -154,7 +158,7 @@ impl Service {
         result.map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "Image is unavailable".into()))
     }
     fn evict(records: &mut Records, needed: usize) {
-        if records.entries.len() < 128 && records.bytes.saturating_add(needed) <= 32 * 1024 * 1024 {
+        if records.entries.len() < ENTRIES && records.bytes.saturating_add(needed) <= BYTES {
             return;
         }
         let idle = records
@@ -175,9 +179,7 @@ impl Service {
                     );
                 }
             }
-            if records.entries.len() < 128
-                && records.bytes.saturating_add(needed) <= 32 * 1024 * 1024
-            {
+            if records.entries.len() < ENTRIES && records.bytes.saturating_add(needed) <= BYTES {
                 break;
             }
         }
