@@ -37,6 +37,20 @@ pub(crate) struct VideoFact {
     hdr: Vec<String>,
 }
 
+impl VideoFact {
+    pub(super) fn codec(&self) -> &str {
+        &self.codec
+    }
+
+    pub(super) fn ten_bit(&self) -> bool {
+        self.ten_bit
+    }
+
+    pub(super) fn hdr(&self) -> &[String] {
+        &self.hdr
+    }
+}
+
 #[derive(Serialize)]
 struct ReceiverPayload<'a> {
     ten_bit: bool,
@@ -44,6 +58,8 @@ struct ReceiverPayload<'a> {
     video: Vec<ReceiverVideoPayload<'a>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     demuxed_audio: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eac3_channels: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -198,17 +214,28 @@ pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
             hdr_formats: &fact.hdr,
         })
         .collect();
+    let eac3_channels = client
+        .eac3_channels
+        .filter(|channels| (1..=8).contains(channels));
     serde_json::to_value(ReceiverPayload {
         ten_bit,
         hdr,
         video,
         demuxed_audio,
+        eac3_channels,
     })
     .ok()
 }
 
 pub(super) fn core_facts(fields: &mut serde_json::Map<String, Value>) {
-    for field in ["kind", "containers", "video", "text_formats"] {
+    for field in [
+        "kind",
+        "containers",
+        "video",
+        "text_formats",
+        "hdr_mode",
+        "eac3_channels",
+    ] {
         fields.remove(field);
     }
     if matches!(
@@ -307,10 +334,32 @@ impl CastAccess {
     }
 }
 
+pub(super) fn hls_segment_format(entry: &Entry, value: &Value) -> &'static str {
+    let live_captions = entry.live
+        && value
+            .get("delivery")
+            .and_then(|delivery| delivery.get("selected_subtitle"))
+            .is_some_and(|subtitle| !subtitle.is_null());
+    if entry.cast_hls_fmp4 && !live_captions {
+        "fmp4"
+    } else {
+        "ts"
+    }
+}
+
 pub(super) fn admission(entry: &Entry, mut value: Value) -> Value {
     if let Some(token) = &entry.cast_token {
         value["cast_token"] = json!(token);
         value["cast_artwork"] = artwork_links(&entry.id, util::now() as u64 + ARTWORK_WINDOW);
+        value["hls_segment_format"] = json!(hls_segment_format(entry, &value));
+        let offset = value
+            .get("delivery")
+            .and_then(|delivery| delivery.get("timeline_offset_seconds"))
+            .and_then(Value::as_f64)
+            .unwrap_or(entry.requested_position);
+        if !entry.live && offset.is_finite() && offset > 0.0 {
+            value["timeline_offset_seconds"] = json!(offset);
+        }
     }
     value
 }

@@ -162,6 +162,10 @@ pub(crate) struct Facts {
     containers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     video: Vec<cast::VideoFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hdr_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eac3_channels: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     text_formats: Vec<String>,
     #[serde(
@@ -377,6 +381,8 @@ struct Entry {
     subtitle_sync_gate: tokio::sync::Mutex<()>,
     output: handover::Output,
     cast_token: Option<String>,
+    cast_hls_fmp4: bool,
+    requested_position: f64,
     state: Mutex<StateData>,
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
 }
@@ -789,6 +795,13 @@ fn response_with(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Va
     tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), status = state.status, expires_at, error_code = state.error.unwrap_or("none"), gateway_session_tag = %state.remote.as_ref().map(|remote| super::diagnostics::tag(&remote.viewer)).unwrap_or_default(), rebuffer_count = stats.rebuffer_count, rebuffer_ms = stats.rebuffer_ms, buffered_ahead_seconds = stats.buffered_ahead_seconds, throughput_kbps = stats.throughput_kbps, source_bitrate_kbps = stats.source_bitrate_kbps, video_decoder = stats.video_decoder.as_deref(), audio_decoder = stats.audio_decoder.as_deref(), subtitle_renderer = stats.subtitle_renderer, subtitle_failure = stats.subtitle_failure.as_deref(), dropped_frames = stats.dropped_frames, "Playback lease state");
     let renew_after = state.viewer_lease.renew_after;
     let mut value = json!({"id":entry.id,"status":state.status,"delivery":state.delivery,"live":entry.live,"error_code":state.error,"error":error,"expires_at":expires_at,"renew_after_seconds":renew_after});
+    if entry.cast_token.is_some()
+        && value["delivery"]["kind"] == "gateway"
+        && value["delivery"]["format"] == "hls"
+    {
+        let segment_format = cast::hls_segment_format(entry, &value);
+        value["delivery"]["hls_segment_format"] = json!(segment_format);
+    }
     if let Some(prepared) = state.prepared.as_ref() { value["plan"] = prepared.plan(); }
     if state.native.is_none() { value["actions"] = viewing::actions(entry,&state); }
     value
@@ -1555,16 +1568,26 @@ fn canonical_video_codec(codec: &str) -> String {
 }
 
 fn direct_codecs_compatible(facts: &crate::app_state::StreamMediaFacts, client: &Facts) -> bool {
-    if !facts.audio_codecs.is_empty() {
-        let audio_match = facts.audio_codecs.iter().any(|stream_codec| {
-            client
-                .audio_codecs
-                .iter()
-                .any(|client_codec| client_codec.eq_ignore_ascii_case(stream_codec))
-        });
-        if !audio_match {
+    if let Some(stream_codec) = facts.audio_codecs.first() {
+        if !client
+            .audio_codecs
+            .iter()
+            .any(|client_codec| client_codec.eq_ignore_ascii_case(stream_codec))
+        {
             return false;
         }
+    }
+    if let Some(height) = facts.height.filter(|height| *height > 0) {
+        if client.max_height > 0 && height > client.max_height {
+            return false;
+        }
+    }
+    let hdr_off = client
+        .hdr_mode
+        .as_deref()
+        .is_some_and(|mode| matches!(mode.trim().to_ascii_lowercase().as_str(), "off" | "sdr" | "none"));
+    if hdr_off && !facts.hdr_formats.is_empty() {
+        return false;
     }
     if let Some(video_codec) = facts.video_codec.as_deref() {
         let stream_video = canonical_video_codec(video_codec);
@@ -1577,6 +1600,34 @@ fn direct_codecs_compatible(facts: &crate::app_state::StreamMediaFacts, client: 
             .any(|client_codec| canonical_video_codec(client_codec) == stream_video);
         if !video_match {
             return false;
+        }
+        if stream_video == "hevc" && facts.video_ten_bit && !client.video.is_empty() {
+            let Some(fact) = client
+                .video
+                .iter()
+                .find(|fact| canonical_video_codec(fact.codec()) == stream_video)
+            else {
+                return false;
+            };
+            if !fact.ten_bit() {
+                return false;
+            }
+        }
+        if !facts.hdr_formats.is_empty() && !client.video.is_empty() {
+            let Some(fact) = client
+                .video
+                .iter()
+                .find(|fact| canonical_video_codec(fact.codec()) == stream_video)
+            else {
+                return false;
+            };
+            for format in &facts.hdr_formats {
+                if matches!(format.as_str(), "hdr10" | "hlg")
+                    && !fact.hdr().iter().any(|hdr| hdr.eq_ignore_ascii_case(format))
+                {
+                    return false;
+                }
+            }
         }
     }
     if facts.dv_only && !cast::supports_dolby_vision(client) {
@@ -1802,7 +1853,7 @@ async fn start_mode(
         };
         let entry = Arc::new(Entry {
             live: input.live,
-            caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos | Platform::CastReceiver),
+            caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos | Platform::Roku | Platform::CastReceiver),
             next_episode_button,
             id: id.clone(),
             scope,
@@ -1818,6 +1869,10 @@ async fn start_mode(
             subtitle_sync_gate: tokio::sync::Mutex::new(()),
             output: handover::Output::new(),
             cast_token: casting.then(|| cast::issue(&app.gateway_playbacks, &id)),
+            cast_hls_fmp4: casting
+                && cast::receiver(&request.client, false).is_some()
+                && !(input.live && request.subtitle_track.is_some()),
+            requested_position: if input.live { 0.0 } else { request.position },
             state: Mutex::new(StateData {
                 retained_subtitles: vec![],
                 subtitle_sync: None,
@@ -2004,6 +2059,14 @@ async fn prepare(
                 request.client.platform,
                 Platform::Desktop | Platform::Android | Platform::AndroidTv
             ),
+            super::direct_probe::SniffedContainer::Unknown => {
+                source.live
+                    || matches!(
+                        request.client.platform,
+                        Platform::Desktop | Platform::Android | Platform::AndroidTv
+                    )
+                    || request.client.containers.is_empty()
+            }
             _ => true,
         };
         if !container_ok {
@@ -2026,6 +2089,7 @@ async fn prepare(
                 .map_err(ApiError::from)?;
             *entry.permit.lock().unwrap() = Some(permit);
         }
+        let direct_url = direct_delivery_url(&source, &destination, request.client.platform);
         let audio_pref = request
             .audio_language
             .as_deref()
@@ -2033,7 +2097,7 @@ async fn prepare(
         let subtitle_pref = (!request.subtitles_off)
             .then_some(request.preferred_subtitle_language.as_deref())
             .flatten();
-        let mut delivery = json!({"kind":"direct","url":destination.url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":audio_pref,"subtitle_language":subtitle_pref,"subtitles_enabled":subtitle_pref.is_some()}});
+        let mut delivery = json!({"kind":"direct","url":direct_url,"headers":destination.headers,"position":request.position,"timeline_offset_seconds":0.0,"live":source.live,"format":"original","external_subtitles_supported":!source.live,"preferences":{"audio_language":audio_pref,"subtitle_language":subtitle_pref,"subtitles_enabled":subtitle_pref.is_some()}});
         let sniffed_container = match destination.container {
             super::direct_probe::SniffedContainer::Matroska => Some("mkv"),
             super::direct_probe::SniffedContainer::Mp4 => Some("mp4"),
@@ -2090,6 +2154,7 @@ async fn prepare(
             && !source.live
             && !source.requires_torrent_gateway;
         let wants_demuxed_audio = matches!(request.client.platform, Platform::Roku)
+            && !source.live
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
         let capabilities = if requires_audio || native_mp4_candidate || wants_demuxed_audio {
@@ -2364,7 +2429,118 @@ pub(crate) async fn first_frame(
     }
     validate_entry(&app, &entry).await?;
     refresh_grant(&app, &entry);
-    Ok(Json(json!({"ok":true})))
+    let offset = entry
+        .state
+        .lock()
+        .unwrap()
+        .delivery
+        .as_ref()
+        .and_then(|delivery| delivery.get("timeline_offset_seconds"))
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0);
+    let mut body = json!({"ok":true});
+    if let Some(offset) = offset {
+        body["timeline_offset_seconds"] = json!(offset);
+    }
+    Ok(Json(body))
+}
+
+fn direct_delivery_url(
+    source: &Source,
+    destination: &super::direct_probe::Destination,
+    platform: Platform,
+) -> String {
+    if source.headers.is_empty()
+        && destination.headers.is_empty()
+        && source.url.starts_with("https://")
+        && !matches!(platform, Platform::CastReceiver)
+        && !is_addon_resolver_url(&source.url)
+        && redirect_is_ip_pinned(&source.url, &destination.url)
+    {
+        source.url.clone()
+    } else {
+        destination.url.clone()
+    }
+}
+
+fn is_addon_resolver_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if let Some(segments) = url.path_segments() {
+        let mut segments = segments.filter(|segment| !segment.is_empty());
+        while let Some(segment) = segments.next() {
+            if segment.eq_ignore_ascii_case("resolve") && segments.next().is_some() {
+                return true;
+            }
+        }
+    }
+    url.query_pairs().any(|(key, _)| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "apikey" | "api_key" | "debrid_key" | "rd_key" | "ad_key" | "pm_key" | "tb_key"
+        )
+    })
+}
+
+fn redirect_is_ip_pinned(original: &str, redirected: &str) -> bool {
+    if original == redirected {
+        return false;
+    }
+    let (Ok(source), Ok(dest)) = (url::Url::parse(original), url::Url::parse(redirected)) else {
+        return false;
+    };
+    let source_keys: HashSet<String> = source
+        .query_pairs()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    let source_ips = url_embedded_ips(&source);
+    for (key, value) in dest.query_pairs() {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "ip"
+                | "client_ip"
+                | "user_ip"
+                | "remote_ip"
+                | "allow_ip"
+                | "bound_ip"
+                | "cip"
+                | "rip"
+                | "ip_address"
+                | "ipaddr"
+                | "source_ip"
+                | "viewer_ip"
+        ) && !source_keys.contains(&lower)
+        {
+            return true;
+        }
+        if let Ok(ip) = value.parse::<std::net::IpAddr>() {
+            if !source_ips.contains(&ip) {
+                return true;
+            }
+        }
+    }
+    url_embedded_ips(&dest)
+        .into_iter()
+        .any(|ip| !source_ips.contains(&ip))
+}
+
+fn url_embedded_ips(url: &url::Url) -> HashSet<std::net::IpAddr> {
+    let mut ips = HashSet::new();
+    if let Some(segments) = url.path_segments() {
+        for segment in segments {
+            if let Ok(ip) = segment.parse::<std::net::IpAddr>() {
+                ips.insert(ip);
+            }
+        }
+    }
+    for (_, value) in url.query_pairs() {
+        if let Ok(ip) = value.parse::<std::net::IpAddr>() {
+            ips.insert(ip);
+        }
+    }
+    ips
 }
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(6);
 const FIRST_FRAME_POLL: Duration = Duration::from_millis(250);

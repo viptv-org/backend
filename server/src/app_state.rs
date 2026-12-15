@@ -49,6 +49,24 @@ pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
     "This live playlist is too large to load.";
 pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
     "Only the account owner can change household settings.";
+pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
+pub(crate) const MSG_PASSKEY_ONLY: &str = "This account signs in with a passkey.";
+pub(crate) const MSG_PASSKEY_REQUIRED: &str = "Add a passkey first.";
+pub(crate) const MSG_RECOVERY_CODE_REQUIRED: &str = "Make a recovery code first.";
+pub(crate) const MSG_LAST_PASSKEY_REQUIRED: &str =
+    "Turn off passkey-only sign-in to remove your last passkey.";
+pub(crate) const MSG_PASSKEY_LIMIT_REACHED: &str =
+    "You have 20 passkeys, the most an account can have. Remove one to add another.";
+pub(crate) const MSG_PASSKEY_ALREADY_REGISTERED: &str =
+    "This device already has a passkey for your account.";
+pub(crate) const MSG_PASSKEY_NOT_FOUND: &str = "This passkey isn't registered on this server.";
+pub(crate) const MSG_CHALLENGE_EXPIRED: &str = "This challenge expired. Try again.";
+pub(crate) const MSG_INVALID_CHALLENGE: &str = "Invalid or expired challenge.";
+pub(crate) const MSG_INVALID_PASSKEY_NAME: &str = "Enter a passkey name up to 64 characters.";
+pub(crate) const MSG_PASSKEY_VERIFICATION_FAILED: &str =
+    "That passkey didn't work. Try again or use another.";
+pub(crate) const MSG_WEBAUTHN_NOT_CONFIGURED: &str =
+    "Passkeys are not configured for this server origin.";
 pub(crate) const CODE_ACCOUNT_DELETE_REJECTED: &str = "account_delete_rejected";
 pub(crate) const CODE_PARENT_PIN_INCORRECT: &str = "parent_pin_incorrect";
 pub(crate) const CODE_LAST_OWNER: &str = "last_owner";
@@ -56,6 +74,19 @@ pub(crate) const CODE_ACCOUNT_SESSION_REQUIRED: &str = "account_session_required
 pub(crate) const CODE_OWNER_REQUIRED: &str = "owner_required";
 pub(crate) const CODE_PASSWORD_INCORRECT: &str = "password_incorrect";
 pub(crate) const CODE_PASSWORD_TOO_SHORT: &str = "password_too_short";
+pub(crate) const CODE_STEP_UP_REQUIRED: &str = "step_up_required";
+pub(crate) const CODE_PASSKEY_ONLY: &str = "passkey_only";
+pub(crate) const CODE_PASSKEY_REQUIRED: &str = "passkey_required";
+pub(crate) const CODE_RECOVERY_CODE_REQUIRED: &str = "recovery_code_required";
+pub(crate) const CODE_LAST_PASSKEY_REQUIRED: &str = "last_passkey_required";
+pub(crate) const CODE_PASSKEY_LIMIT_REACHED: &str = "passkey_limit_reached";
+pub(crate) const CODE_PASSKEY_ALREADY_REGISTERED: &str = "passkey_already_registered";
+pub(crate) const CODE_PASSKEY_NOT_FOUND: &str = "passkey_not_found";
+pub(crate) const CODE_CHALLENGE_EXPIRED: &str = "challenge_expired";
+pub(crate) const CODE_INVALID_CHALLENGE: &str = "invalid_challenge";
+pub(crate) const CODE_INVALID_PASSKEY_NAME: &str = "invalid_passkey_name";
+pub(crate) const CODE_PASSKEY_VERIFICATION_FAILED: &str = "passkey_verification_failed";
+pub(crate) const CODE_WEBAUTHN_NOT_CONFIGURED: &str = "webauthn_not_configured";
 const STRUCTURED_PREFIX: &str = "\u{1f}";
 impl ApiError {
     pub(crate) fn api_error_code(&self) -> Option<&'static str> {
@@ -86,6 +117,19 @@ impl ApiError {
             MSG_EXPIRED_TOKEN => Some(MSG_EXPIRED_TOKEN),
             MSG_PASSWORD_INCORRECT => Some(CODE_PASSWORD_INCORRECT),
             MSG_PASSWORD_TOO_SHORT => Some(CODE_PASSWORD_TOO_SHORT),
+            MSG_STEP_UP_REQUIRED => Some(CODE_STEP_UP_REQUIRED),
+            MSG_PASSKEY_ONLY => Some(CODE_PASSKEY_ONLY),
+            MSG_PASSKEY_REQUIRED => Some(CODE_PASSKEY_REQUIRED),
+            MSG_RECOVERY_CODE_REQUIRED => Some(CODE_RECOVERY_CODE_REQUIRED),
+            MSG_LAST_PASSKEY_REQUIRED => Some(CODE_LAST_PASSKEY_REQUIRED),
+            MSG_PASSKEY_LIMIT_REACHED => Some(CODE_PASSKEY_LIMIT_REACHED),
+            MSG_PASSKEY_ALREADY_REGISTERED => Some(CODE_PASSKEY_ALREADY_REGISTERED),
+            MSG_PASSKEY_NOT_FOUND => Some(CODE_PASSKEY_NOT_FOUND),
+            MSG_CHALLENGE_EXPIRED => Some(CODE_CHALLENGE_EXPIRED),
+            MSG_INVALID_CHALLENGE => Some(CODE_INVALID_CHALLENGE),
+            MSG_INVALID_PASSKEY_NAME => Some(CODE_INVALID_PASSKEY_NAME),
+            MSG_PASSKEY_VERIFICATION_FAILED => Some(CODE_PASSKEY_VERIFICATION_FAILED),
+            MSG_WEBAUTHN_NOT_CONFIGURED => Some(CODE_WEBAUTHN_NOT_CONFIGURED),
             "Provider connection limit reached" => Some("provider_connection_limit"),
             MSG_RESUME_RATE_LIMITED => Some("resume_rate_limited"),
             _ => None,
@@ -349,14 +393,23 @@ pub(crate) struct StreamMediaFacts {
     pub(crate) dv_only: bool,
     pub(crate) audio_codecs: Vec<String>,
     pub(crate) container: Option<String>,
+    pub(crate) height: Option<u32>,
+    pub(crate) hdr_formats: Vec<String>,
 }
 impl StreamMediaFacts {
     pub(crate) fn from_card(card: &Value) -> Self {
         let video_codec = card["video_codec"].as_str().map(str::to_owned);
         let video_ten_bit = card["video_ten_bit"].as_bool().unwrap_or(false);
-        let has_dv = card["dynamic_range"]
-            .as_array()
-            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("dv")));
+        let dynamic_range = card["dynamic_range"].as_array().map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+        let has_dv = dynamic_range
+            .as_ref()
+            .is_some_and(|values| values.iter().any(|value| value == "dv"));
         let dv_only = has_dv && !matches!(card["dv_base_layer"].as_str(), Some("hdr10" | "sdr"));
         let audio_codecs = card["audio_codecs"]
             .as_array()
@@ -372,14 +425,65 @@ impl StreamMediaFacts {
             .or_else(|| card["source_container"].as_str())
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty());
+        let height = card_height(card);
+        let hdr_formats = dynamic_range
+            .map(|values| normalize_hdr_formats(&values))
+            .unwrap_or_default();
         Self {
             video_codec,
             video_ten_bit,
             dv_only,
             audio_codecs,
             container,
+            height,
+            hdr_formats,
         }
     }
+}
+
+fn card_height(card: &Value) -> Option<u32> {
+    for field in ["height", "quality_height", "resolution"] {
+        if let Some(height) = card[field].as_u64().and_then(|value| u32::try_from(value).ok()) {
+            return (height > 0).then_some(height);
+        }
+        if let Some(height) = card[field].as_str().and_then(parse_height) {
+            return Some(height);
+        }
+    }
+    ["name", "title", "description", "detail"]
+        .into_iter()
+        .filter_map(|field| card[field].as_str())
+        .find_map(parse_height)
+}
+
+fn parse_height(value: &str) -> Option<u32> {
+    let lower = value.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(digits) = token.strip_suffix('p') {
+            if let Ok(height) = digits.parse::<u32>() {
+                if (144..=4320).contains(&height) {
+                    return Some(height);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_hdr_formats(values: &[String]) -> Vec<String> {
+    let mut formats = Vec::new();
+    for value in values {
+        let format = match value.trim().to_ascii_lowercase().as_str() {
+            "dv" | "dolby_vision" => "dv",
+            "hlg" => "hlg",
+            "hdr10" | "hdr10_plus" | "hdr" => "hdr10",
+            _ => continue,
+        };
+        if !formats.iter().any(|known| known == format) {
+            formats.push(format.to_owned());
+        }
+    }
+    formats
 }
 pub(crate) struct StreamEntry {
     pub(crate) metadata_proof: Option<engine_v3::origins::MetadataProof>,
@@ -681,5 +785,48 @@ impl Job {
                 Err(next) => current = next,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_media_facts_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn media_facts_capture_height_and_normalized_hdr_formats() {
+        let facts = StreamMediaFacts::from_card(&json!({
+            "quality_height": 2160,
+            "dynamic_range": ["dv", "hdr10_plus", "hdr", "hlg"],
+            "video_codec": "hevc",
+            "video_ten_bit": true,
+            "dv_base_layer": "hdr10"
+        }));
+        assert_eq!(facts.height, Some(2160));
+        assert_eq!(facts.hdr_formats, vec!["dv", "hdr10", "hlg"]);
+        assert!(facts.video_ten_bit);
+        assert!(!facts.dv_only, "HDR10 base layer keeps DV non-exclusive");
+    }
+
+    #[test]
+    fn media_facts_parse_height_from_release_text_and_resolution_strings() {
+        for (card, expected) in [
+            (json!({"title": "Movie.2024.2160p.WEB-DL.HEVC.AAC-GRP.mp4"}), Some(2160)),
+            (json!({"name": "Show 1080p"}), Some(1080)),
+            (json!({"resolution": "720p"}), Some(720)),
+            (json!({"height": 1440}), Some(1440)),
+            (json!({"title": "Unknown release"}), None),
+        ] {
+            assert_eq!(StreamMediaFacts::from_card(&card).height, expected, "{card}");
+        }
+    }
+
+    #[test]
+    fn media_facts_defaults_stay_backwards_compatible() {
+        let facts = StreamMediaFacts::from_card(&json!({"url": "https://media.example/movie.mp4"}));
+        assert_eq!(facts.height, None);
+        assert!(facts.hdr_formats.is_empty());
+        assert!(facts.audio_codecs.is_empty());
+        assert_eq!(facts.container, None);
     }
 }
