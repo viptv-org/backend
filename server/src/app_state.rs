@@ -47,6 +47,7 @@ pub(crate) const MSG_OWNER_REQUIRED: &str =
     "Only the server owner can manage accounts and devices.";
 pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
     "This live playlist is too large to load.";
+pub(crate) const MSG_LIVE_CHANNEL_NOT_FOUND: &str = "This channel is no longer available.";
 pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
     "Only the account owner can change household settings.";
 pub(crate) const CODE_ACCOUNT_DELETE_REJECTED: &str = "account_delete_rejected";
@@ -80,6 +81,7 @@ impl ApiError {
             MSG_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
             MSG_ACCOUNT_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
             MSG_LIVE_PLAYLIST_TOO_LARGE => Some("live_playlist_too_large"),
+            MSG_LIVE_CHANNEL_NOT_FOUND => Some("channel_not_found"),
             MSG_PROFILE_POLICY_CHANGED => Some("profile_policy_changed"),
             MSG_AUTHORIZATION_PENDING => Some(MSG_AUTHORIZATION_PENDING),
             MSG_ACCESS_DENIED => Some(MSG_ACCESS_DENIED),
