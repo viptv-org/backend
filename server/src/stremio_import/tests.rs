@@ -3986,3 +3986,73 @@ async fn imported_continue_watching_entries_carry_the_addon_origin() {
     assert_eq!(status, StatusCode::OK, "{job}");
     addon.abort();
 }
+
+
+#[tokio::test]
+async fn tracking_addon_review_surfaces_capability_and_import_never_grants_consent() {
+    use base64::Engine;
+    let mut f = fixture(vec![movie("tt0000001")], login()).await;
+    let vault = Arc::new(crate::secret_store::Vault::from_json(&json!({"active":"fixture","keys":{"fixture":base64::engine::general_purpose::STANDARD.encode([7u8;32])}}).to_string()).unwrap());
+    f.app.secret_vault = Some(vault.clone());
+    f.app.addons.vault = Some(vault);
+    f.app.addons.allow_test_loopback = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/tracker/manifest.json",
+        listener.local_addr().unwrap()
+    );
+    let upstream = crate::test_support::spawn(async move {
+        axum::serve(listener, Router::new().route("/tracker/manifest.json", get(|| async {
+            Json(json!({
+                "id": "com.example.tracker",
+                "name": "Tracking addon",
+                "version": "1",
+                "types": ["movie"],
+                "resources": [
+                    {"name": "player", "types": ["movie"], "idPrefixes": ["tt"]},
+                    {"name": "library", "types": ["movie", "series"], "idPrefixes": ["tt"]}
+                ]
+            }))
+        }))).await.unwrap();
+    });
+    *f.addon_response.lock().unwrap() = json!({"addons":[{
+        "manifest": {"id":"com.example.tracker","name":"Tracking addon","resources":["player","library"]},
+        "transportUrl": url
+    }]});
+    let preview = staged_preview(&f.app).await;
+    assert_eq!(preview["addons"][0]["tracking"], true, "{preview}");
+    assert_eq!(preview["addons"][0]["tracking_events"], json!(["player", "library"]));
+    assert!(preview["addons"][0]["resources"].as_array().unwrap().contains(&json!("player")));
+    let (status, review) =
+        review_selection(&f.app, &preview, json!([preview["addons"][0]["item_id"]])).await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    assert_eq!(review["addons_tracking"], 1, "{review}");
+    let rows = review["review_items"].as_array().unwrap();
+    let path = format!(
+        "/api/profiles/1/imports/stremio/{}/apply",
+        preview["preview_id"].as_str().unwrap()
+    );
+    let (status, result) = request(
+        &f.app,
+        "member-token-1",
+        "POST",
+        &path,
+        json!({"confirm":true,"review_revision":review["review_revision"],"excluded_items":[rows[0]["item_id"]]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["addons_added"], 1);
+    {
+        let db = f.app.db.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM addon_tracking_consents", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0,
+            "import never grants watch-activity consent"
+        );
+    }
+    let (status, listed) = request(&f.app, "member-token-1", "GET", "/api/addons", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"][0]["tracking"]["tracking"], true);
+    assert_eq!(listed["items"][0]["tracking"]["state"], "not_sharing");
+    upstream.abort();
+}

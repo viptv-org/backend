@@ -42,6 +42,109 @@ pub(crate) fn json_id(value: &Value) -> Option<u64> {
     primary.or(alternate).filter(|id| *id > 0)
 }
 
+pub(crate) enum VerifiedImdb {
+    Mapped(String),
+    Unmappable,
+    Unavailable,
+}
+
+fn valid_imdb(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    (raw.len() <= 16
+        && raw
+            .strip_prefix("tt")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| raw.to_owned())
+}
+
+fn document_imdb(document: &Value) -> Option<String> {
+    for value in [
+        &document["ids"]["imdb"],
+        &document["ids"]["imdb_id"],
+        &document["imdb"],
+        &document["cross_ids"]["imdb"],
+    ] {
+        if let Some(imdb) = valid_imdb(value) {
+            return Some(imdb);
+        }
+    }
+    None
+}
+
+fn document_simkl_id(document: &Value) -> Option<u64> {
+    json_id(document).or_else(|| {
+        document["simkl"]
+            .as_u64()
+            .or_else(|| document["simkl_id"].as_u64())
+            .filter(|id| *id > 0)
+    })
+}
+
+pub(crate) async fn verified_imdb_id(
+    service: &Service,
+    category: &str,
+    id: u64,
+) -> VerifiedImdb {
+    if !service.public_configured() || id == 0 {
+        return VerifiedImdb::Unavailable;
+    }
+    let paths: Vec<String> = match category {
+        "movie" => vec![
+            format!("/movies/{id}?extended=full"),
+            format!("/anime/{id}?extended=full"),
+        ],
+        "tv" => vec![format!("/tv/{id}?extended=full")],
+        "anime" => vec![format!("/anime/{id}?extended=full")],
+        _ => return VerifiedImdb::Unavailable,
+    };
+    let mut saw_valid_document = false;
+    let mut saw_invalid_document = false;
+    for path in paths {
+        let Ok(result) = tokio::time::timeout(
+            Duration::from_secs(3),
+            service.metadata_document(&path, || Ok(())),
+        )
+        .await
+        else {
+            continue;
+        };
+        let Ok(document) = result else {
+            continue;
+        };
+        if document_simkl_id(&document) != Some(id) {
+            saw_invalid_document = true;
+            continue;
+        }
+        saw_valid_document = true;
+        if let Some(imdb) = document_imdb(&document) {
+            return VerifiedImdb::Mapped(imdb);
+        }
+    }
+    let search = format!("/search/id?simkl={id}");
+    if let Ok(Ok(document)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        service.metadata_document(&search, || Ok(())),
+    )
+    .await
+    {
+        if document_simkl_id(&document) == Some(id) {
+            saw_valid_document = true;
+            if let Some(imdb) = document_imdb(&document) {
+                return VerifiedImdb::Mapped(imdb);
+            }
+        } else if document_simkl_id(&document).is_some() {
+            saw_invalid_document = true;
+        }
+    }
+    if saw_invalid_document {
+        VerifiedImdb::Unmappable
+    } else if saw_valid_document {
+        VerifiedImdb::Unmappable
+    } else {
+        VerifiedImdb::Unavailable
+    }
+}
+
 fn unavailable() -> ApiError {
     ApiError(
         StatusCode::SERVICE_UNAVAILABLE,

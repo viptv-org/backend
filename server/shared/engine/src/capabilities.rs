@@ -56,7 +56,7 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             "stremio",
             "Stremio addons",
             vec![Local, Server],
-            vec![Discovery, Search, Metadata, Sources, Subtitles],
+            vec![Discovery, Search, Metadata, Sources, Subtitles, Tracking],
         ),
         (
             "simkl",

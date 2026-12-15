@@ -22,8 +22,12 @@ mod http_v2_tests;
 pub(crate) mod logo;
 mod public_meta;
 mod subtitles;
+pub(crate) mod tracking;
+pub(crate) mod tracking_http;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tracking_tests;
 
 #[cfg(test)]
 use discover::{enrich_episode_art, episode_art_url};
@@ -79,6 +83,7 @@ pub struct Addons {
     meta_results: CachedMetaResults,
     fetch_failures: CachedFailures,
     search_health: Arc<Mutex<HashMap<i64, SearchHealth>>>,
+    pub(crate) tracking_queue: Arc<tracking::Queue>,
     #[cfg(test)]
     pub(crate) allow_test_loopback: bool,
 }
@@ -114,10 +119,12 @@ impl Addons {
                 credentials_v2::scope_legacy(&tx)?;
             }
             credentials_v2::init(&tx)?;
+            tracking::init(&tx).map_err(|_| "Tracking consent initialization failed")?;
             public_meta::init(&tx).map_err(|_| "Metadata cache initialization failed")?;
             crate::engine_v3::origins::init(&tx).map_err(|_| "Metadata origin initialization failed")?;
             tx.commit().map_err(|_| "Database initialization failed")?;
         }
+        let tracking_queue = Arc::new(tracking::Queue::new(db.clone()));
         Ok(Self {
             public_meta: Arc::new(public_meta::Cache::new(db.clone())),
             db,
@@ -133,6 +140,7 @@ impl Addons {
             meta_results: Default::default(),
             fetch_failures: Default::default(),
             search_health: Default::default(),
+            tracking_queue,
             #[cfg(test)]
             allow_test_loopback: false,
         })
