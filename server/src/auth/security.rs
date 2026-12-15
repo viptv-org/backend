@@ -25,13 +25,14 @@ impl Reply {
     pub(crate) fn fail(status: StatusCode, code: &str, message: &str) -> Self {
         Self::ok(json!({"error": message, "error_code": code})).with_status(status)
     }
-    pub(crate) fn locked(retry_after: Option<i64>) -> Self {
+    pub(crate) fn locked(retry_after: i64) -> Self {
+        let seconds = retry_after.max(1);
         Self {
-            retry_after: Some(retry_after.unwrap_or(60).max(1)),
+            retry_after: Some(seconds),
             ..Self::fail(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
-                "Too many attempts. Wait a minute and try again.",
+                &super::lockout::retry_message(seconds),
             )
         }
     }

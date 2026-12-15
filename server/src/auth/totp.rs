@@ -139,7 +139,7 @@ pub(crate) fn second_factor(db: &Connection, app: &App, account: i64, v: &Value)
         Check::Rejected => {
             event(db, "totp_rejected", Some(account))?;
             if let Some(retry) = record_failure(db, &account_bucket(account))? {
-                return Ok(Some(Reply::locked(Some(retry))));
+                return Ok(Some(Reply::locked(retry)));
             }
             Ok(Some(incorrect(StatusCode::BAD_REQUEST)))
         }
@@ -469,7 +469,7 @@ pub(crate) async fn login(State(app): State<App>, h: HeaderMap, Json(v): Json<Va
             return Ok(challenge_expired());
         }
         if let Err((_, retry)) = super::lockout::check(db, &account_bucket(account)) {
-            return Ok(Reply::locked(retry));
+            return Ok(Reply::locked(retry.unwrap_or(super::lockout::FAIL_WINDOW_SECS)));
         }
         match check_active(db, app, account, &totp, code)? {
             Check::Unavailable(reply) => Ok(reply),

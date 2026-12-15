@@ -476,7 +476,7 @@ pub(crate) fn commit_step_up_password(
         event(&tx, "step_up_failed", Some(account_id)).map_err(|e| (e, None))?;
         tx.commit().map_err(|e| (crate::db_error(e), None))?;
         if let Some(retry) = locked_retry {
-            return Err((super::lockout::locked(), Some(retry)));
+            return Err((super::lockout::locked(retry), Some(retry)));
         }
         return Err((
             ApiError(StatusCode::BAD_REQUEST, MSG_PASSWORD_INCORRECT.into()),
