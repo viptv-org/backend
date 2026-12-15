@@ -245,7 +245,7 @@ async fn a_release_promotes_a_caught_up_series_once_and_later_releases_only_coun
             .query_row("SELECT COUNT(*) FROM queue_hidden", [], |r| r.get::<_, i64>(0))
             .unwrap()
     };
-    until(|| hidden() == 0).await;
+    super::releases::wait(app, 1).await;
     assert_eq!(hidden(), 0);
 
     watch(app, episode(2), Some(series()), true, now()).await;
@@ -421,17 +421,12 @@ async fn home_refreshes_stale_release_facts_in_the_background_and_bumps_the_revi
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{home}");
-    let mut badge = Value::Null;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        badge = show_entry(&queue(app).await)["card"]["badges"].clone();
-        if badge == json!(["+1"]) {
-            break;
-        }
-    }
-    assert_eq!(badge, json!(["+1"]));
-    assert!(revision() > before);
     super::releases::wait(app, 1).await;
+    assert_eq!(
+        show_entry(&queue(app).await)["card"]["badges"],
+        json!(["+1"])
+    );
+    assert!(revision() > before);
     let calls = show.calls.load(Ordering::SeqCst);
     assert!((1..=2).contains(&calls), "{calls}");
     request(
@@ -494,15 +489,11 @@ async fn imported_watched_history_is_a_finished_episode_for_the_refresh() {
         Value::Null,
     )
     .await;
-    let mut badge = Value::Null;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        badge = show_entry(&queue(app).await)["card"]["badges"].clone();
-        if badge == json!(["+1"]) {
-            break;
-        }
-    }
-    assert_eq!(badge, json!(["+1"]));
+    super::releases::wait(app, 1).await;
+    assert_eq!(
+        show_entry(&queue(app).await)["card"]["badges"],
+        json!(["+1"])
+    );
 }
 
 fn imported(app: &App, series: &str, number: u32, position: f64, duration: f64, at: u64) {
@@ -517,16 +508,6 @@ fn verdict(app: &App, series: &str) -> Option<(String, &'static str)> {
         .unwrap()
         .remove(series)
 }
-async fn until(mut done: impl FnMut() -> bool) {
-    for _ in 0..200 {
-        if done() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("background refresh did not finish");
-}
-
 #[tokio::test]
 async fn imported_history_gets_a_durable_next_episode_verdict_for_the_watched_badge() {
     let start = now();
@@ -573,12 +554,7 @@ async fn one_run_refreshes_every_finished_series_and_never_evicts_their_verdicts
     let checked = || -> i64 {
         app.db.lock().unwrap().query_row("SELECT COUNT(*) FROM continuation_releases WHERE document IS NOT NULL", [], |r| r.get(0)).unwrap()
     };
-    for _ in 0..600 {
-        if checked() == 60 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    super::releases::wait(app, 1).await;
     assert_eq!(checked(), 60);
     assert_eq!(show.calls.load(Ordering::SeqCst), 60);
     let verdicts = super::releases::verdicts_db(&app.db.lock().unwrap(), 1).unwrap();
@@ -602,7 +578,7 @@ async fn an_imported_finished_series_card_keeps_the_episode_still_after_a_restar
     let app = &show.app;
     import(app, "tt100", start - 10 * DAY);
     request(app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
-    until(|| verdict(app, "tt100").is_some()).await;
+    super::releases::wait(app, 1).await;
     restart(app);
     let entry = show_entry(&queue(app).await);
     assert_eq!(entry["card"]["provider_id"], "addon:1", "{entry}");
@@ -670,7 +646,7 @@ async fn an_imported_series_simkl_cannot_map_still_gets_release_facts_on_a_simkl
     assert_eq!(integrations["configuration"]["browsing_plugin"], "stremio");
     import(app, "tt100", start - 10 * DAY);
     request(app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
-    until(|| verdict(app, "tt100").is_some()).await;
+    super::releases::wait(app, 1).await;
     assert_eq!(verdict(app, "tt100"), Some(("tt100:1:1".to_owned(), "next")));
     let failures: i64 = app.db.lock().unwrap().query_row("SELECT failures FROM continuation_releases WHERE series_id='tt100'", [], |r| r.get(0)).unwrap();
     assert_eq!(failures, 0);
@@ -751,7 +727,7 @@ async fn an_imported_finish_advances_to_the_next_released_episode() {
         Value::Null,
     )
     .await;
-    until(|| verdict(app, "tt100").is_some()).await;
+    super::releases::wait(app, 1).await;
     let entries = queue(app).await;
     assert_eq!(ids(&entries), ["tt100:1:2", "tt200"], "{entries:?}");
     let next = show_entry(&entries);
@@ -784,7 +760,7 @@ async fn an_imported_finish_with_no_released_next_episode_stays_caught_up() {
         Value::Null,
     )
     .await;
-    until(|| verdict(app, "tt100").is_some()).await;
+    super::releases::wait(app, 1).await;
     assert_eq!(
         verdict(app, "tt100"),
         Some(("tt100:1:1".to_owned(), "upcoming"))
@@ -863,7 +839,7 @@ async fn a_caught_up_entry_carries_the_next_episode_and_its_release_date() {
     let app = &show.app;
     imported(app, "tt100", 1, 0.001, 1420.01, start - 10 * DAY);
     request(app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
-    until(|| verdict(app, "tt100").is_some()).await;
+    super::releases::wait(app, 1).await;
     let entry = show_entry(&queue(app).await);
     assert_eq!(entry["status"], "Pending", "{entry}");
     assert_eq!(entry["card"]["identity"]["id"], "tt100:1:1", "{entry}");
