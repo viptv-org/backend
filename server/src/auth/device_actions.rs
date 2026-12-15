@@ -194,9 +194,7 @@ pub(crate) fn dispatch_devices(
                 Some(_) => field(v, "session_id", 100)?,
                 None => own.ok_or_else(unauthorized)?,
             };
-            if own != Some(target) {
-                principal.require_account_owner()?;
-            }
+            let unavailable = || ApiError(StatusCode::NOT_FOUND, MSG_DEVICE_NOT_FOUND.into());
             let owner = db
                 .query_row(
                     "SELECT account_id FROM auth_sessions WHERE id=?1 AND kind='device'",
@@ -205,11 +203,11 @@ pub(crate) fn dispatch_devices(
                 )
                 .optional()
                 .map_err(crate::db_error)?
-                .ok_or("Unknown device")?;
+                .ok_or_else(unavailable)?;
             if path == "/auth/device/revoke-admin" {
                 principal.require_owner()?;
             } else if principal.account_id() != Some(owner) {
-                return Err(forbidden());
+                return Err(unavailable());
             }
             db.execute(
                 "DELETE FROM auth_sessions WHERE id=?1 AND kind='device'",

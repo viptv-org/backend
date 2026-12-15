@@ -8,7 +8,7 @@ fn device_id(id: &str) -> Result<(), account_api::Error> {
 }
 
 fn unavailable() -> account_api::Error {
-    ApiError(StatusCode::NOT_FOUND, "This device is unavailable.".into()).into()
+    ApiError(StatusCode::NOT_FOUND, crate::app_state::MSG_DEVICE_NOT_FOUND.into()).into()
 }
 
 pub(crate) async fn remove(

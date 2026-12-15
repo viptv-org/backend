@@ -748,8 +748,21 @@ async fn reflected_private_source_headers_are_hidden_in_cards_and_preserved_for_
     }
 }
 
+fn grant_member(db: &rusqlite::Connection, gateway: &str, on: bool) {
+    registry::grant(db, 1, gateway, 2, on).unwrap();
+}
+fn share_with_all(db: &rusqlite::Connection, gateway: &str, on: bool) {
+    registry::update(db, 1, gateway, serde_json::from_value(json!({"share_with_all_accounts":on})).unwrap()).unwrap();
+}
 #[tokio::test]
 async fn playback_never_falls_back_to_another_accounts_gateway_without_a_grant() {
+    member_plays_through_the_owners_gateway_only_while_widened(grant_member).await;
+}
+#[tokio::test]
+async fn playback_uses_the_owners_gateway_shared_with_all_accounts_until_sharing_stops() {
+    member_plays_through_the_owners_gateway_only_while_widened(share_with_all).await;
+}
+async fn member_plays_through_the_owners_gateway_only_while_widened(widen: fn(&rusqlite::Connection, &str, bool)) {
     let (app, peer) = setup().await;
     let gateway = gateway(&app, "first", 0);
     app.db.lock().unwrap().execute_batch("INSERT INTO profiles(id,name,avatar_seed,presentation_complete) VALUES(2,'Second','two',1); INSERT INTO profile_owners VALUES(2,2,0); INSERT INTO auth_profiles VALUES(2,2); UPDATE auth_sessions SET profile_id=2 WHERE account_id=2; INSERT INTO addons(id,name,manifest_url,enabled,manifest,account_id) VALUES(2,'Second','https://second.fixture.invalid/manifest.json',1,'{}',2);").unwrap();
@@ -781,7 +794,7 @@ async fn playback_never_falls_back_to_another_accounts_gateway_without_a_grant()
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(error["error_code"], "gateway_required");
     assert!(peer.starts.lock().unwrap().is_empty());
-    registry::grant(&app.db.lock().unwrap(), 1, &gateway, 2, true).unwrap();
+    widen(&app.db.lock().unwrap(), &gateway, true);
     let (_, start) = request(
         &app,
         "member-token-2",
@@ -795,7 +808,7 @@ async fn playback_never_falls_back_to_another_accounts_gateway_without_a_grant()
         settled_for(&app, "member-token-2", id).await["status"],
         "ready"
     );
-    registry::grant(&app.db.lock().unwrap(), 1, &gateway, 2, false).unwrap();
+    widen(&app.db.lock().unwrap(), &gateway, false);
     let status = request(
         &app,
         "member-token-2",

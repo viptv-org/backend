@@ -155,7 +155,7 @@ fn decide_request(
             ["crash-reports"] if method == axum::http::Method::POST => {
                 return Ok(PolicyDecision::Pass)
             }
-            ["bootstrap"] | ["account", "devices"] if method == axum::http::Method::GET => {
+            ["bootstrap"] | ["account", "devices"] | ["gateways"] if method == axum::http::Method::GET => {
                 return Ok(PolicyDecision::Pass)
             }
             ["profiles"] | ["profiles", _] | ["profiles", _, "pin"] => {

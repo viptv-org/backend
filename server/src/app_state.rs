@@ -47,9 +47,10 @@ pub(crate) const MSG_OWNER_REQUIRED: &str =
     "Only the server owner can manage accounts and devices.";
 pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
     "This live playlist is too large to load.";
+pub(crate) const MSG_SHARE_OWNER_REQUIRED: &str =
+    "Only the server owner can share a gateway with all accounts.";
+pub(crate) const MSG_DEVICE_NOT_FOUND: &str = "This device is unavailable.";
 pub(crate) const MSG_LIVE_CHANNEL_NOT_FOUND: &str = "This channel is no longer available.";
-pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
-    "Only the account owner can change household settings.";
 pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
 pub(crate) const MSG_PASSKEY_ONLY: &str = "This account signs in with a passkey.";
 pub(crate) const MSG_USERNAME_TAKEN: &str = "That username is unavailable. Choose another.";
@@ -100,7 +101,7 @@ impl ApiError {
                 Some("metadata_mapping_unavailable")
             }
             "This title is no longer available." => Some("metadata_not_found"),
-            "This device is unavailable." => Some("device_not_found"),
+            MSG_DEVICE_NOT_FOUND => Some("device_not_found"),
             "Use 1 to 80 characters." => Some("device_name_invalid"),
             "Link Simkl for authenticated search"
             | "Enable search for this profile"
@@ -116,7 +117,7 @@ impl ApiError {
             MSG_LAST_OWNER => Some(CODE_LAST_OWNER),
             MSG_ACCOUNT_SESSION_REQUIRED => Some(CODE_ACCOUNT_SESSION_REQUIRED),
             MSG_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
-            MSG_ACCOUNT_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
+            MSG_SHARE_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
             MSG_LIVE_PLAYLIST_TOO_LARGE => Some("live_playlist_too_large"),
             MSG_LIVE_CHANNEL_NOT_FOUND => Some("channel_not_found"),
             MSG_PROFILE_POLICY_CHANGED => Some("profile_policy_changed"),

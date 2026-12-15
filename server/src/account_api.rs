@@ -45,7 +45,6 @@ impl IntoResponse for Error {
 enum Gate {
     Read,
     OwnAccount,
-    ServerOwner,
 }
 async fn gated<T: Send + 'static>(
     app: App,
@@ -59,9 +58,6 @@ async fn gated<T: Send + 'static>(
             .lock()
             .map_err(|_| Error::Code("provider_storage_unavailable"))?;
         lease.validate(&db)?;
-        if matches!(gate, Gate::ServerOwner) {
-            lease.principal.require_account_owner()?;
-        }
         if !matches!(gate, Gate::Read) {
             kids::require_parent(&db, &lease.principal)?;
         }
@@ -90,27 +86,12 @@ pub(crate) async fn run<T: Send + 'static>(
 ) -> Result<T, Error> {
     gated(app, lease, Gate::OwnAccount, action).await
 }
-pub(crate) async fn owner<T: Send + 'static>(
-    app: App,
-    lease: ResourceLease,
-    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
-    gated(app, lease, Gate::ServerOwner, action).await
-}
 pub(crate) async fn work(
     app: App,
     lease: ResourceLease,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<Value, Error> + Send + 'static,
 ) -> Result<Json<Value>, Error> {
     run(app, lease, action).await.map(Json)
-}
-
-pub(crate) async fn owner_work(
-    app: App,
-    lease: ResourceLease,
-    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<Value, Error> + Send + 'static,
-) -> Result<Json<Value>, Error> {
-    owner(app, lease, action).await.map(Json)
 }
 
 pub(crate) fn description(code: &str) -> &'static str {

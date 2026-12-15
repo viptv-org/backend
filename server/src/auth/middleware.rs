@@ -11,7 +11,7 @@ pub(crate) fn forbidden() -> ApiError {
     ApiError(StatusCode::FORBIDDEN, "Forbidden".into())
 }
 // Compared by value: a &str const pattern matches the reference, not the text.
-const EXPOSED_CODES: [&str; 27] = [
+const EXPOSED_CODES: [&str; 28] = [
     MSG_AUTHORIZATION_PENDING,
     MSG_ACCESS_DENIED,
     MSG_EXPIRED_TOKEN,
@@ -37,6 +37,7 @@ const EXPOSED_CODES: [&str; 27] = [
     CODE_WEBAUTHN_NOT_CONFIGURED,
     "leave_pin_required",
     "leave_pin_invalid",
+    "device_not_found",
     CODE_USERNAME_TAKEN,
     CODE_REGISTRATION_DISABLED,
 ];

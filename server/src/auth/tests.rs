@@ -881,18 +881,18 @@ fn origins_cookie_flags_and_public_allowlist() {
     assert!(!public("/auth/login/extra", &Method::POST));
 }
 #[test]
-fn household_writes_need_the_owner() {
+fn sharing_a_gateway_with_all_accounts_needs_the_server_owner() {
     let member = Principal::Account {
         account_id: 2,
         role: "member".into(),
         profile_id: None,
         session_id: Some("member".into()),
     };
-    owner().require_account_owner().unwrap();
-    let error = member.require_account_owner().unwrap_err();
+    owner().require_owner_to_share().unwrap();
+    let error = member.require_owner_to_share().unwrap_err();
     assert_eq!(error.0, StatusCode::FORBIDDEN);
     assert_eq!(error.api_error_code(), Some("owner_required"));
-    assert_eq!(error.1, crate::app_state::MSG_ACCOUNT_OWNER_REQUIRED);
+    assert_eq!(error.1, crate::app_state::MSG_SHARE_OWNER_REQUIRED);
 }
 #[test]
 fn owner_management_does_not_bypass_profile_grants() {

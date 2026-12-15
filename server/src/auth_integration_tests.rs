@@ -3603,7 +3603,7 @@ impl Guarded {
             path: path.into(),
             body,
             owner,
-            member: "owner_required",
+            member: "",
         }
     }
     fn member_code(self, code: &'static str) -> Self {
@@ -3612,7 +3612,7 @@ impl Guarded {
 }
 
 #[tokio::test]
-async fn household_administration_stays_owner_only_and_integrations_stay_account_scoped() {
+async fn own_account_writes_open_to_members_never_reach_another_accounts_rows() {
     let a = fixture();
     secondary_session(&a, "second-browser", 1, "browser");
     secondary_session(&a, "second-tv", 1, "device");
@@ -3636,24 +3636,24 @@ async fn household_administration_stays_owner_only_and_integrations_stay_account
         Guarded::new("DELETE", "/api/iptv/connections/999/refresh", Value::Null, Some(StatusCode::NOT_FOUND)).member_code("provider_not_found"),
         Guarded::new("PUT", "/api/iptv/matches", json!({"vod_id":"missing-vod","metadata_id":"tmdb:1","type":"movie"}), Some(StatusCode::NOT_FOUND)).member_code("stream_candidate_not_found"),
         Guarded::new("PUT", "/api/iptv/live-default", json!({"catalog_id":999}), Some(StatusCode::NOT_FOUND)).member_code("catalog_unavailable"),
-        Guarded::new("POST", "/api/gateways", gateway.clone(), Some(StatusCode::BAD_REQUEST)),
-        Guarded::new("PUT", "/api/gateways/unknown", gateway, Some(StatusCode::NOT_FOUND)),
-        Guarded::new("PATCH", "/api/gateways/unknown", json!({"enabled":false}), Some(StatusCode::NOT_FOUND)),
-        Guarded::new("DELETE", "/api/gateways/unknown", Value::Null, Some(StatusCode::OK)),
-        Guarded::new("GET", "/api/gateways/unknown/grants", Value::Null, Some(StatusCode::NOT_FOUND)),
-        Guarded::new("PUT", "/api/gateways/unknown/grants", json!({"account_id":2,"enabled":true}), Some(StatusCode::NOT_FOUND)),
+        Guarded::new("POST", "/api/gateways", gateway.clone(), Some(StatusCode::BAD_REQUEST)).member_code("invalid_gateway_key"),
+        Guarded::new("PUT", "/api/gateways/unknown", gateway, Some(StatusCode::NOT_FOUND)).member_code("gateway_not_found"),
+        Guarded::new("PATCH", "/api/gateways/unknown", json!({"enabled":false}), Some(StatusCode::NOT_FOUND)).member_code("gateway_not_found"),
+        Guarded::new("DELETE", "/api/gateways/unknown", Value::Null, Some(StatusCode::NOT_FOUND)).member_code("gateway_not_found"),
+        Guarded::new("GET", "/api/gateways/unknown/grants", Value::Null, Some(StatusCode::NOT_FOUND)).member_code("gateway_not_found"),
+        Guarded::new("PUT", "/api/gateways/unknown/grants", json!({"account_id":2,"enabled":true}), Some(StatusCode::NOT_FOUND)).member_code("gateway_not_found"),
         Guarded::new("POST", "/api/gateways/unknown/check", Value::Null, Some(StatusCode::NOT_FOUND)).member_code("gateway_not_found"),
         Guarded::new("PUT", "/api/profiles/1/source-integrations", json!({"revision":0,"plugin_id":"vsources","configuration":{"tmdb_api_key":"fixture-write-only-key"}}), None).member_code("profile_required"),
         Guarded::new("DELETE", "/api/profiles/1/source-integrations/addon:1?revision=0", Value::Null, None).member_code("profile_required"),
         Guarded::new("DELETE", "/api/account/devices/second-browser", Value::Null, Some(StatusCode::OK)).member_code("device_not_found"),
-        Guarded::new("DELETE", "/api/devices/second-tv", Value::Null, Some(StatusCode::OK)),
+        Guarded::new("DELETE", "/api/devices/second-tv", Value::Null, Some(StatusCode::OK)).member_code("device_not_found"),
     ];
     for call in calls {
         let (status, error) = request(&a, "member-token-2", call.method, &call.path, call.body.clone()).await;
-        assert_eq!(error["error_code"], call.member, "{} {} member {status}", call.method, call.path);
-        if call.member == "owner_required" {
-            assert_eq!(status, StatusCode::FORBIDDEN, "{} {} member", call.method, call.path);
-            assert_eq!(error["error"], crate::app_state::MSG_ACCOUNT_OWNER_REQUIRED, "{} {} member", call.method, call.path);
+        let expected = if call.member.is_empty() { Value::Null } else { json!(call.member) };
+        assert_eq!(error["error_code"], expected, "{} {} member {status} {error}", call.method, call.path);
+        if call.member.is_empty() {
+            assert_eq!(status, StatusCode::OK, "{} {} member {error}", call.method, call.path);
         }
         let (status, reply) = request(&a, "member-token-1", call.method, &call.path, call.body).await;
         if let Some(owner) = call.owner {
@@ -3689,15 +3689,18 @@ async fn household_administration_stays_owner_only_and_integrations_stay_account
 }
 
 #[tokio::test]
-async fn signing_out_other_sessions_needs_the_owner() {
+async fn a_member_signs_out_only_its_own_sessions() {
     let a = fixture();
     secondary_session(&a, "second-browser", 1, "browser");
     let tv = secondary_session(&a, "tv-one", 1, "device");
-    for (token, code) in [("member-token-2", "owner_required")] {
-        let (status, error) = request(&a, token, "DELETE", "/api/auth/sessions", Value::Null).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
-        assert_eq!(error["error_code"], code, "{token}");
-    }
+    secondary_session(&a, "member-browser", 2, "browser");
+    let (status, reply) = request(&a, "member-token-2", "DELETE", "/api/auth/sessions", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let remaining = |account: i64| -> i64 {
+        a.db.lock().unwrap().query_row("SELECT COUNT(*) FROM auth_sessions WHERE account_id=?1", [account], |row| row.get(0)).unwrap()
+    };
+    assert_eq!(remaining(2), 0);
+    assert_eq!(remaining(1), 3);
     assert_eq!(a.db.lock().unwrap().query_row("SELECT count(*) FROM auth_sessions WHERE id='second-browser'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(
         request(&a, &tv, "DELETE", "/api/auth/sessions", Value::Null)
@@ -3777,8 +3780,8 @@ async fn native_and_paired_sessions_manage_devices_and_the_household_pin_by_role
     }
     for token in [native_member.as_str(), "member-token-2"] {
         let (status, reply) = request(&a, token, "PUT", "/api/parent/pin", pin.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
-        assert_eq!(reply["error_code"], "owner_required", "{token}");
+        assert_eq!(status, StatusCode::OK, "{token} {reply}");
+        assert_eq!(reply["pin_configured"], true, "{token}");
     }
     for (token, expected) in [
         (tv.as_str(), true),
@@ -3828,4 +3831,5 @@ async fn server_admin_routes_stay_owner_only() {
     }
 }
 
+mod own_account;
 mod own_integrations;
