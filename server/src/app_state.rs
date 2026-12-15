@@ -50,6 +50,24 @@ pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
 pub(crate) const MSG_LIVE_CHANNEL_NOT_FOUND: &str = "This channel is no longer available.";
 pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
     "Only the account owner can change household settings.";
+pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
+pub(crate) const MSG_PASSKEY_ONLY: &str = "This account signs in with a passkey.";
+pub(crate) const MSG_PASSKEY_REQUIRED: &str = "Add a passkey first.";
+pub(crate) const MSG_RECOVERY_CODE_REQUIRED: &str = "Make a recovery code first.";
+pub(crate) const MSG_LAST_PASSKEY_REQUIRED: &str =
+    "Turn off passkey-only sign-in to remove your last passkey.";
+pub(crate) const MSG_PASSKEY_LIMIT_REACHED: &str =
+    "You have 20 passkeys, the most an account can have. Remove one to add another.";
+pub(crate) const MSG_PASSKEY_ALREADY_REGISTERED: &str =
+    "This device already has a passkey for your account.";
+pub(crate) const MSG_PASSKEY_NOT_FOUND: &str = "This passkey isn't registered on this server.";
+pub(crate) const MSG_CHALLENGE_EXPIRED: &str = "This challenge expired. Try again.";
+pub(crate) const MSG_INVALID_CHALLENGE: &str = "Invalid or expired challenge.";
+pub(crate) const MSG_INVALID_PASSKEY_NAME: &str = "Enter a passkey name up to 64 characters.";
+pub(crate) const MSG_PASSKEY_VERIFICATION_FAILED: &str =
+    "That passkey didn't work. Try again or use another.";
+pub(crate) const MSG_WEBAUTHN_NOT_CONFIGURED: &str =
+    "Passkeys are not configured for this server origin.";
 pub(crate) const CODE_ACCOUNT_DELETE_REJECTED: &str = "account_delete_rejected";
 pub(crate) const CODE_PARENT_PIN_INCORRECT: &str = "parent_pin_incorrect";
 pub(crate) const CODE_LAST_OWNER: &str = "last_owner";
@@ -57,6 +75,19 @@ pub(crate) const CODE_ACCOUNT_SESSION_REQUIRED: &str = "account_session_required
 pub(crate) const CODE_OWNER_REQUIRED: &str = "owner_required";
 pub(crate) const CODE_PASSWORD_INCORRECT: &str = "password_incorrect";
 pub(crate) const CODE_PASSWORD_TOO_SHORT: &str = "password_too_short";
+pub(crate) const CODE_STEP_UP_REQUIRED: &str = "step_up_required";
+pub(crate) const CODE_PASSKEY_ONLY: &str = "passkey_only";
+pub(crate) const CODE_PASSKEY_REQUIRED: &str = "passkey_required";
+pub(crate) const CODE_RECOVERY_CODE_REQUIRED: &str = "recovery_code_required";
+pub(crate) const CODE_LAST_PASSKEY_REQUIRED: &str = "last_passkey_required";
+pub(crate) const CODE_PASSKEY_LIMIT_REACHED: &str = "passkey_limit_reached";
+pub(crate) const CODE_PASSKEY_ALREADY_REGISTERED: &str = "passkey_already_registered";
+pub(crate) const CODE_PASSKEY_NOT_FOUND: &str = "passkey_not_found";
+pub(crate) const CODE_CHALLENGE_EXPIRED: &str = "challenge_expired";
+pub(crate) const CODE_INVALID_CHALLENGE: &str = "invalid_challenge";
+pub(crate) const CODE_INVALID_PASSKEY_NAME: &str = "invalid_passkey_name";
+pub(crate) const CODE_PASSKEY_VERIFICATION_FAILED: &str = "passkey_verification_failed";
+pub(crate) const CODE_WEBAUTHN_NOT_CONFIGURED: &str = "webauthn_not_configured";
 const STRUCTURED_PREFIX: &str = "\u{1f}";
 impl ApiError {
     pub(crate) fn api_error_code(&self) -> Option<&'static str> {
@@ -88,6 +119,19 @@ impl ApiError {
             MSG_EXPIRED_TOKEN => Some(MSG_EXPIRED_TOKEN),
             MSG_PASSWORD_INCORRECT => Some(CODE_PASSWORD_INCORRECT),
             MSG_PASSWORD_TOO_SHORT => Some(CODE_PASSWORD_TOO_SHORT),
+            MSG_STEP_UP_REQUIRED => Some(CODE_STEP_UP_REQUIRED),
+            MSG_PASSKEY_ONLY => Some(CODE_PASSKEY_ONLY),
+            MSG_PASSKEY_REQUIRED => Some(CODE_PASSKEY_REQUIRED),
+            MSG_RECOVERY_CODE_REQUIRED => Some(CODE_RECOVERY_CODE_REQUIRED),
+            MSG_LAST_PASSKEY_REQUIRED => Some(CODE_LAST_PASSKEY_REQUIRED),
+            MSG_PASSKEY_LIMIT_REACHED => Some(CODE_PASSKEY_LIMIT_REACHED),
+            MSG_PASSKEY_ALREADY_REGISTERED => Some(CODE_PASSKEY_ALREADY_REGISTERED),
+            MSG_PASSKEY_NOT_FOUND => Some(CODE_PASSKEY_NOT_FOUND),
+            MSG_CHALLENGE_EXPIRED => Some(CODE_CHALLENGE_EXPIRED),
+            MSG_INVALID_CHALLENGE => Some(CODE_INVALID_CHALLENGE),
+            MSG_INVALID_PASSKEY_NAME => Some(CODE_INVALID_PASSKEY_NAME),
+            MSG_PASSKEY_VERIFICATION_FAILED => Some(CODE_PASSKEY_VERIFICATION_FAILED),
+            MSG_WEBAUTHN_NOT_CONFIGURED => Some(CODE_WEBAUTHN_NOT_CONFIGURED),
             "Provider connection limit reached" => Some("provider_connection_limit"),
             MSG_RESUME_RATE_LIMITED => Some("resume_rate_limited"),
             _ => None,
