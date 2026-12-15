@@ -232,9 +232,9 @@ pub(super) async fn cinemeta(app: &App, kind: &str, id: &str) -> Option<Value> {
         .stremio_import
         .public_metadata_endpoint
         .as_deref()
-        .unwrap_or("https://v3-cinemeta.strem.io");
+        .unwrap_or(crate::addon::cinemeta::ORIGIN);
     #[cfg(not(test))]
-    let base = "https://v3-cinemeta.strem.io";
+    let base = crate::addon::cinemeta::ORIGIN;
     let url = url::Url::parse(&format!("{base}/meta/{kind}/{id}.json")).ok()?;
     let value = crate::source_http::json(
         url,

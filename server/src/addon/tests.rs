@@ -448,7 +448,14 @@ fn seed_migration_and_restarts_never_restore_deleted_addons() {
             .unwrap()
     };
     let addons = open();
-    assert_eq!(saved(&addons).len(), 1);
+    assert!(saved(&addons).is_empty());
+    addons.db.lock().unwrap().execute(
+        "INSERT INTO addons(id,name,manifest_url,manifest) VALUES(1,'Cinemeta',?1,?2)",
+        params![cinemeta::MANIFEST_URL, cinemeta::manifest().to_string()],
+    ).unwrap();
+    drop(addons);
+    let addons = open();
+    assert_eq!(saved(&addons), vec![(1, true)]);
     let baseline = addons.revision().unwrap();
     set_enabled(&addons, 1, false);
     let disabled_revision = addons.revision().unwrap();
