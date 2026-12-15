@@ -242,6 +242,14 @@ pub(crate) fn snapshot(
     }
     entries = merged.into_values().chain(unkeyed).collect();
     for (_, entry) in &mut entries {
+        if entry
+            .card
+            .metadata_origin
+            .as_ref()
+            .is_some_and(|origin| origin.provider_id == "iptv")
+        {
+            entry.card.direct_play = true;
+        }
         mark_finished(entry);
         if entry.status == ContinuationStatus::Resume {
             entry.card.subtitle = super::super::viewing_action::episode_caption(&entry.card);

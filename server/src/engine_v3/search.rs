@@ -653,11 +653,26 @@ fn metadata_scope_inner(
     addon: Option<i64>,
     parent: Option<&crate::kids::parent_scope::ParentScope>,
 ) -> Result<(App, String, u64), ApiError> {
-    if !matches!(provider, "simkl" | "stremio")
+    if !matches!(provider, "simkl" | "stremio" | "iptv")
         || (provider != "stremio" && addon.is_some())
         || addon.is_some_and(|id| id <= 0)
     {
         return Err("Invalid metadata origin".into());
+    }
+    if provider == "iptv" {
+        if parent.is_some() {
+            return Err(auth::forbidden());
+        }
+        let restricted = {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            kids::restricted(&db, &lease.principal)?
+        };
+        if restricted {
+            return Err(auth::forbidden());
+        }
     }
     let (mut configuration, connections) = if let Some(scope) = parent {
         configuration::read_parent(&app, scope)?
@@ -670,6 +685,10 @@ fn metadata_scope_inner(
             .any(|connection| connection.id == assignment.connection_id)
     });
     let revision = configuration.scope.revision;
+    if provider == "iptv" {
+        app.addons = app.addons.with_engine_ids(vec![]);
+        return Ok((app, "iptv".into(), revision));
+    }
     // Legacy stored origins may still name Simkl, but Simkl no longer serves
     // metadata; resolve those titles through the Stremio add-ons instead.
     if provider == "simkl" && addon.is_none() {

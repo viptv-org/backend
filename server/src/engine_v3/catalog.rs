@@ -352,7 +352,7 @@ async fn resolve(
     let auth::Principal::Account { profile_id, .. } = &lease.principal;
     let profile = profile_id.ok_or_else(auth::forbidden)?;
     if id.starts_with("iptv:") {
-        return super::iptv_catalog::detail(app, lease, profile, kind, id, &page).await;
+        return super::iptv_catalog::detail(app, lease, profile, kind, id, &page, with_recommendations).await;
     }
     let app = app.with_lease(lease.clone());
     let id = crate::simkl::key::media(&kind, &id).into_owned();
@@ -367,6 +367,13 @@ async fn resolve(
         return Err("Metadata expectation does not match lookup".into());
     }
     let requested_origin = super::origins::parse_origin(page.metadata_origin.as_deref())?;
+    if requested_origin
+        .as_ref()
+        .is_some_and(|origin| origin.provider_id == "iptv")
+        || page.provider_id.as_deref() == Some("iptv")
+    {
+        return Err("Conflicting metadata origin".into());
+    }
     if requested_origin
         .as_ref()
         .zip(
