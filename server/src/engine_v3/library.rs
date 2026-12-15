@@ -69,15 +69,16 @@ pub(crate) async fn save(
         None
     };
     crate::gateway::diagnostics::storage(if evidence.is_some() { "scoped" } else { "legacy" });
-    blocking(move || {
+    let tracking_app = app.clone();
+    let (response, added) = blocking(move || {
         if let Some(evidence) = evidence {
             let mut db=app.db.lock().map_err(|_|ApiError::from("Database unavailable"))?;
             app.require_profile(&db, profile)?;
             let tx=db.transaction().map_err(db_error)?;
-            scoped_library::save_db(&tx,&app,profile,&evidence)?;
+            let added = scoped_library::save_db(&tx,&app,profile,&evidence)?;
             let membership=membership::snapshot_db(&app,&app.request_lease(),profile,&tx)?;
             tx.commit().map_err(db_error)?;
-            return Ok(axum::Json(json!({"ok":true,"saved":true,"library_membership":membership})));
+            return Ok((axum::Json(json!({"ok":true,"saved":true,"library_membership":membership})), added));
         }
         let mut db = app.db.lock().map_err(|_|ApiError::from("Database unavailable"))?;
         app.require_profile(&db, profile)?;
@@ -97,11 +98,29 @@ pub(crate) async fn save(
             card = approved.first().and_then(|item| projection::card(item, "library")).ok_or_else(auth::forbidden)?;
         }
         let tx = db.transaction().map_err(db_error)?;
+        let existed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3) OR EXISTS(SELECT 1 FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='favorite' AND identity_scope='shared' AND kind=?2 AND identity_id=?3)",
+                params![profile, card.identity.kind, card.identity.id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
         tx.execute("INSERT INTO favorites(profile_id,id,type,name,poster,context,added_at_millis) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster,context=excluded.context",params![profile,card.identity.id,card.identity.kind,card.title,card.poster,serde_json::to_string(&card).map_err(|_|ApiError::from("Invalid library card"))?,util::now_millis()]).map_err(db_error)?;
         let membership = membership::snapshot_db(&app, &app.request_lease(), profile, &tx)?;
         tx.commit().map_err(db_error)?;
-        Ok(axum::Json(json!({"ok":true,"saved":true,"library_membership":membership})))
-    }).await
+        let added = (!existed).then(|| {
+            let mut identity = card.identity;
+            if identity.id.starts_with("simkl:") {
+                identity.ids.clear();
+            }
+            identity
+        });
+        Ok((axum::Json(json!({"ok":true,"saved":true,"library_membership":membership})), added))
+    }).await?;
+    if let Some(identity) = added {
+        crate::addon::tracking::enqueue_library_event(&tracking_app, profile, &identity, "libraryAdd", &[]);
+    }
+    Ok(response)
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +143,8 @@ pub(crate) async fn remove(
     crate::gateway::diagnostics::storage(
         if selector.metadata_origin.is_some() || selector.card.is_some() { "scoped" } else { "legacy" },
     );
-    blocking(move || {
+    let tracking_app = app.clone();
+    let (response, removed) = blocking(move || {
         if !["movie", "series"].contains(&kind.as_str())
             || id.is_empty()
             || id.len() > 512
@@ -160,29 +180,49 @@ pub(crate) async fn remove(
                 return Err("Stored selector does not match the requested title".into());
             }
             let tx = db.transaction().map_err(db_error)?;
-            scoped_library::remove_db(&tx, &app, profile, &card)?;
+            let removed = scoped_library::remove_db(&tx, &app, profile, &card)?;
             let membership = membership::snapshot_db(&app, &app.request_lease(), profile, &tx)?;
             tx.commit().map_err(db_error)?;
-            return Ok(axum::Json(
-                json!({"ok":true,"saved":false,"library_membership":membership}),
+            return Ok((
+                axum::Json(json!({"ok":true,"saved":false,"library_membership":membership})),
+                removed,
             ));
         }
         kids::require_item(&db, &app.identity(), &kind, &id)?;
         let id = canonical.unwrap_or(id);
         let id = membership::resolve(&db, profile, &kind, &id)?;
         let tx = db.transaction().map_err(db_error)?;
-        tx.execute(
-            "DELETE FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3",
-            params![profile, kind, id],
-        )
-        .map_err(db_error)?;
+        let count = tx
+            .execute(
+                "DELETE FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3",
+                params![profile, kind, id],
+            )
+            .map_err(db_error)?;
         let membership = membership::snapshot_db(&app, &app.request_lease(), profile, &tx)?;
         tx.commit().map_err(db_error)?;
-        Ok(axum::Json(
-            json!({"ok":true,"saved":false,"library_membership":membership}),
+        let removed = (count > 0).then(|| viptv_engine::identity::MediaIdentity {
+            id,
+            kind,
+            ids: Vec::new(),
+            episode: None,
+            edition: None,
+        });
+        Ok((
+            axum::Json(json!({"ok":true,"saved":false,"library_membership":membership})),
+            removed,
         ))
     })
-    .await
+    .await?;
+    if let Some(identity) = removed {
+        crate::addon::tracking::enqueue_library_event(
+            &tracking_app,
+            profile,
+            &identity,
+            "libraryRemove",
+            &[],
+        );
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

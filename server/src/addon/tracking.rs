@@ -10,6 +10,7 @@ use viptv_engine::{
 };
 
 pub(crate) const PROFILE_QUEUE_LIMIT: usize = 32;
+pub(crate) const LIBRARY_EVENT_VIDEOS_COUNT: usize = 100;
 const COALESCE_DELAY: Duration = Duration::from_millis(200);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -624,6 +625,13 @@ pub(crate) fn set_overlap_opt_in(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LibraryVideo {
+    pub id: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum TrackingEvent {
     Player {
@@ -633,7 +641,7 @@ pub(crate) enum TrackingEvent {
     },
     Library {
         action: String,
-        video_ids: Vec<String>,
+        videos: Vec<LibraryVideo>,
     },
 }
 
@@ -767,13 +775,30 @@ impl Queue {
         let Some(event_type) = event_type(&job.identity).map(str::to_owned) else {
             return;
         };
-        let Some(video_id) = resolve_video_id(&job, &event_type).await else {
-            return;
+        let (target_id, resolved_videos) = match &job.event {
+            TrackingEvent::Player { .. } => {
+                let Some(video_id) = resolve_video_id(&job, &event_type).await else {
+                    return;
+                };
+                (video_id, Vec::new())
+            }
+            TrackingEvent::Library { videos, .. } => {
+                let Some(resolved) = resolve_library_target(&job, videos).await else {
+                    return;
+                };
+                resolved
+            }
         };
         let Some(url) = (|| {
             let db = self.db.lock().ok()?;
-            let target = check_fence(&db, &job, &event_type, &video_id)?;
-            build_url(&target.manifest_url, &job.event, &event_type, &video_id)
+            let target = check_fence(&db, &job, &event_type, &target_id)?;
+            build_url(
+                &target.manifest_url,
+                &job.event,
+                &event_type,
+                &target_id,
+                &resolved_videos,
+            )
         })() else {
             return;
         };
@@ -960,6 +985,19 @@ fn own_video_id(identity: &MediaIdentity, parent: Option<&MediaIdentity>) -> Opt
     Some(id.to_owned())
 }
 
+fn own_meta_id(identity: &MediaIdentity) -> Option<String> {
+    let id = identity.id.as_str();
+    if !valid_video_id(id) {
+        return None;
+    }
+    if id.starts_with("tt") {
+        if let Some(title) = id.split(':').next().filter(|title| valid_imdb(title)) {
+            return Some(title.to_owned());
+        }
+    }
+    Some(id.to_owned())
+}
+
 fn identity_imdb(identity: &MediaIdentity, parent: Option<&MediaIdentity>) -> Option<String> {
     let mut found: Vec<String> = Vec::new();
     for id in identity
@@ -974,10 +1012,11 @@ fn identity_imdb(identity: &MediaIdentity, parent: Option<&MediaIdentity>) -> Op
     (found.len() == 1).then(|| found.remove(0))
 }
 
-fn parse_simkl_identity(
-    identity: &MediaIdentity,
+fn parse_simkl_raw(
+    raw: &str,
+    coords: Option<(u32, u32)>,
 ) -> Option<(String, u64, Option<(u32, u32)>)> {
-    let parts: Vec<&str> = identity.id.split(':').collect();
+    let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() != 3 && parts.len() != 5 {
         return None;
     }
@@ -986,7 +1025,7 @@ fn parse_simkl_identity(
     }
     let category = match parts[1] {
         "movie" | "movies" => "movie".to_owned(),
-        "tv" => "tv".to_owned(),
+        "tv" | "shows" | "tv_shows" => "tv".to_owned(),
         "anime" => "anime".to_owned(),
         _ => return None,
     };
@@ -998,11 +1037,75 @@ fn parse_simkl_identity(
     } else {
         None
     };
+    Some((category, id, coords.or(parsed)))
+}
+
+fn parse_simkl_identity(
+    identity: &MediaIdentity,
+) -> Option<(String, u64, Option<(u32, u32)>)> {
     let coords = identity
         .episode
         .as_ref()
         .map(|episode| (episode.season_number(), episode.episode));
-    Some((category, id, coords.or(parsed)))
+    parse_simkl_raw(&identity.id, coords)
+}
+
+async fn resolve_library_target(
+    job: &Job,
+    videos: &[LibraryVideo],
+) -> Option<(String, Vec<String>)> {
+    let mut resolved = Vec::new();
+    let mut push_unique = |value: String| {
+        if valid_video_id(&value) && !resolved.contains(&value) {
+            resolved.push(value);
+        }
+    };
+    if job.identity.id.starts_with("simkl:") {
+        let (category, id, _) = parse_simkl_identity(&job.identity)?;
+        let imdb = resolve_simkl_imdb(job, &category, id).await?;
+        if !valid_imdb(&imdb) {
+            return None;
+        }
+        if videos.is_empty() {
+            return Some((imdb, Vec::new()));
+        }
+        for video in videos {
+            let coords = video
+                .season
+                .zip(video.episode)
+                .or_else(|| parse_simkl_raw(&video.id, None).and_then(|(_, _, coords)| coords));
+            if let Some((season, episode)) = coords {
+                push_unique(format!("{imdb}:{season}:{episode}"));
+            }
+        }
+        // Never downgrade an unmappable episode mark into a whole-title mark.
+        if resolved.is_empty() {
+            return None;
+        }
+        return Some((imdb, resolved));
+    }
+    let meta_id = own_meta_id(&job.identity)?;
+    if videos.is_empty() {
+        return Some((meta_id, Vec::new()));
+    }
+    for video in videos {
+        if !valid_video_id(&video.id) {
+            continue;
+        }
+        let formatted = if video.id.starts_with("tt") && valid_imdb(&meta_id) {
+            match video.season.zip(video.episode) {
+                Some((season, episode)) => format!("{meta_id}:{season}:{episode}"),
+                None => video.id.clone(),
+            }
+        } else {
+            video.id.clone()
+        };
+        push_unique(formatted);
+    }
+    if resolved.is_empty() {
+        return None;
+    }
+    Some((meta_id, resolved))
 }
 
 async fn resolve_video_id(job: &Job, event_type: &str) -> Option<String> {
@@ -1053,7 +1156,8 @@ fn build_url(
     manifest_url: &str,
     event: &TrackingEvent,
     event_type: &str,
-    video_id: &str,
+    target_id: &str,
+    resolved_videos: &[String],
 ) -> Option<String> {
     match event {
         TrackingEvent::Player {
@@ -1064,7 +1168,7 @@ fn build_url(
             if !matches!(action.as_str(), "start" | "pause" | "stop") {
                 return None;
             }
-            let endpoint = Addons::endpoint(manifest_url, &["player", event_type, video_id]).ok()?;
+            let endpoint = Addons::endpoint(manifest_url, &["player", event_type, target_id]).ok()?;
             let mut url = url::Url::parse(&endpoint).ok()?;
             let path = format!(
                 "{}/action={}&currentTime={}&duration={}.json",
@@ -1076,24 +1180,25 @@ fn build_url(
             url.set_path(&path);
             Some(url.to_string())
         }
-        TrackingEvent::Library { action, video_ids } => {
+        TrackingEvent::Library { action, .. } => {
             if !matches!(
                 action.as_str(),
                 "libraryAdd" | "libraryRemove" | "watched" | "unwatched"
             ) {
                 return None;
             }
-            let endpoint = Addons::endpoint(manifest_url, &["library", event_type, video_id]).ok()?;
+            let endpoint =
+                Addons::endpoint(manifest_url, &["library", event_type, target_id]).ok()?;
             let mut url = url::Url::parse(&endpoint).ok()?;
             let mut path = format!(
                 "{}/action={}",
                 url.path().trim_end_matches('/'),
                 action
             );
-            if !video_ids.is_empty() {
-                let encoded = video_ids
+            if !resolved_videos.is_empty() {
+                let encoded = resolved_videos
                     .iter()
-                    .take(100)
+                    .take(LIBRARY_EVENT_VIDEOS_COUNT)
                     .map(|value| {
                         url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
                     })
@@ -1308,6 +1413,132 @@ pub(crate) fn enqueue_player_event(
         };
         app.addons.tracking_queue.enqueue(profile, job);
         queued += 1;
+    }
+    queued
+}
+
+pub(crate) fn enqueue_library_event(
+    app: &crate::App,
+    profile: i64,
+    identity: &MediaIdentity,
+    action: &str,
+    videos: &[LibraryVideo],
+) -> usize {
+    if !matches!(
+        action,
+        "libraryAdd" | "libraryRemove" | "watched" | "unwatched"
+    ) {
+        return 0;
+    }
+    let Some(account) = app.identity().account_id() else {
+        return 0;
+    };
+    let Some(event_type) = event_type(identity) else {
+        return 0;
+    };
+    let mut meta_identity = identity.clone();
+    meta_identity.episode = None;
+    let batches: Vec<Vec<LibraryVideo>> = if videos.is_empty() {
+        vec![Vec::new()]
+    } else {
+        let mut deduped: Vec<LibraryVideo> = Vec::with_capacity(videos.len());
+        let mut seen = std::collections::HashSet::with_capacity(videos.len());
+        for video in videos {
+            if valid_video_id(&video.id) && seen.insert(video.id.clone()) {
+                deduped.push(video.clone());
+            }
+        }
+        if deduped.is_empty() {
+            return 0;
+        }
+        deduped
+            .chunks(LIBRARY_EVENT_VIDEOS_COUNT)
+            .map(|chunk| chunk.to_vec())
+            .collect()
+    };
+    let list = {
+        let Ok(db) = app.db.lock() else {
+            return 0;
+        };
+        let Ok(list) = candidates(
+            &db,
+            app.addons.vault.as_deref(),
+            account,
+            profile,
+            true,
+        ) else {
+            return 0;
+        };
+        list
+    };
+    if list.is_empty() {
+        return 0;
+    }
+    let is_simkl = meta_identity.id.starts_with("simkl:");
+    let own_id = if is_simkl {
+        None
+    } else {
+        own_meta_id(&meta_identity)
+    };
+    let fixture = app.addons.fixture_transport();
+    let vault = app.addons.vault.clone();
+    let simkl = app.simkl.clone();
+    let cross_ids = app.cross_ids.clone();
+    let mut queued = 0;
+    for candidate in list {
+        let Some(scope) = candidate.scope.library.as_ref() else {
+            continue;
+        };
+        if !scope
+            .types
+            .as_ref()
+            .is_none_or(|types| types.iter().any(|t| t == event_type))
+        {
+            continue;
+        }
+        if is_simkl {
+            if !scope.id_prefixes.as_ref().is_none_or(|prefixes| {
+                prefixes
+                    .iter()
+                    .any(|p| p.is_empty() || "tt".starts_with(p.as_str()) || p.starts_with("tt"))
+            }) {
+                continue;
+            }
+        } else {
+            let Some(meta_id) = own_id.as_deref() else {
+                continue;
+            };
+            if !candidate
+                .scope
+                .wants(TrackingEvents::Library, event_type, meta_id)
+            {
+                continue;
+            }
+        }
+        let fingerprint = candidate.scope.fingerprint();
+        for batch in &batches {
+            let job = Job {
+                account_id: account,
+                profile_id: profile,
+                addon_id: candidate.addon_id,
+                event: TrackingEvent::Library {
+                    action: action.to_owned(),
+                    videos: batch.clone(),
+                },
+                identity: meta_identity.clone(),
+                parent_identity: None,
+                scope_fingerprint: fingerprint.clone(),
+                provider_id: candidate.provider.clone(),
+                fixture,
+                vault: vault.clone(),
+                simkl: simkl.clone(),
+                cross_ids: cross_ids.clone(),
+                coalesce_key: None,
+                ready_at: Instant::now(),
+            };
+            app.addons.tracking_queue.enqueue(profile, job);
+            queued += 1;
+        }
     }
     queued
 }
