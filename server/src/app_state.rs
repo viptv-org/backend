@@ -138,6 +138,10 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn is_structured(&self) -> bool {
+        self.1.starts_with(STRUCTURED_PREFIX)
+    }
+
     pub(crate) fn structured(status: StatusCode, body: Value) -> Self {
         ApiError(status, format!("{STRUCTURED_PREFIX}{}", body.to_string()))
     }

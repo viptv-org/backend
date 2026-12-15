@@ -169,6 +169,7 @@ pub(crate) fn security_summary(
         json!(password_login_disabled),
     );
     obj.insert("passkeys".into(), json!(passkeys));
+    obj.insert("totp_enabled".into(), json!(super::totp::enabled(db, account_id)?));
     obj.insert(
         "recovery_code_set".into(),
         json!(!recovery_hash.trim().is_empty()),
@@ -251,7 +252,7 @@ fn step_up_fail_bucket(account_id: i64) -> String {
     format!("auth:stepup:fail:{account_id}")
 }
 
-fn check_step_up_lockout(db: &Connection, account_id: i64) -> Result<(), (ApiError, Option<i64>)> {
+pub(crate) fn check_step_up_lockout(db: &Connection, account_id: i64) -> Result<(), (ApiError, Option<i64>)> {
     let bucket = step_up_fail_bucket(account_id);
     let ts = now();
     let row = db
@@ -273,7 +274,7 @@ fn check_step_up_lockout(db: &Connection, account_id: i64) -> Result<(), (ApiErr
     Ok(())
 }
 
-fn record_step_up_failure(db: &Connection, account_id: i64) -> Result<Option<i64>, ApiError> {
+pub(crate) fn record_step_up_failure(db: &Connection, account_id: i64) -> Result<Option<i64>, ApiError> {
     let bucket = step_up_fail_bucket(account_id);
     let ts = now();
     db.execute("DELETE FROM auth_limits WHERE expires<=?1", [ts])
@@ -520,6 +521,12 @@ async fn step_up_password(
                 ApiError(StatusCode::BAD_REQUEST, MSG_PASSWORD_INCORRECT.into()),
                 None,
             ));
+        }
+        if let Some(reply) =
+            super::totp::second_factor(&tx, &app, account_id, &v).map_err(|e| (e, None))?
+        {
+            tx.commit().map_err(|e| (crate::db_error(e), None))?;
+            return Err(reply.into_error());
         }
         clear_step_up_failures(&tx, account_id).map_err(|e| (e, None))?;
         let expires_at =
