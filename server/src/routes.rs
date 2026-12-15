@@ -219,6 +219,11 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             "/addons",
             get(addon::http_v2::list).post(addon::http_v2::create),
         )
+        .route("/addons/preview", post(addon::http_v2::preview))
+        .route(
+            "/profiles/:id/addons/:addon/tracking-consent",
+            get(addon::tracking_http::get).put(addon::tracking_http::update),
+        )
         .route("/addons/order", axum::routing::put(addon::http_v2::reorder))
         .route(
             "/addons/:id",

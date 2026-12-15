@@ -22,7 +22,8 @@ mod subtitle_text;
 mod subtitle_encoding;
 mod subtitles;
 pub use manifest::{
-    Catalog, Manifest, catalog_url, manifest_url, meta_url, parse_manifest, search_urls,
+    Catalog, Manifest, TrackingEvents, TrackingResource, catalog_url, manifest_url, meta_url,
+    parse_manifest, search_urls,
 };
 pub use media::{cards, detail, detail_page, episode_cards};
 pub use streams::{PlayableSource, SourceCandidate, SourcePresentation, read_streams, stream_url};

@@ -325,6 +325,8 @@ pub(crate) async fn update(
         .map_err(|_| ApiError::from("Invalid profile configuration"))?;
     tx.execute("INSERT INTO engine_profile_configuration VALUES(?1,?2,?3,?4) ON CONFLICT(profile_id) DO UPDATE SET revision=excluded.revision,value=excluded.value",params![profile,lease.principal.account_id(),configuration.scope.revision,stored]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
+    drop(db);
+    app.addons.tracking_queue.purge_profile(profile);
     clamp_assignments(&mut configuration, &connections);
     Ok(axum::Json(json!({"configuration":configuration})))
 }

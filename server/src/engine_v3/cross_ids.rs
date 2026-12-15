@@ -303,6 +303,13 @@ impl Service {
         Self::new(base.into()).unwrap()
     }
 
+    pub(crate) fn is_loopback_fixture(&self) -> bool {
+        url::Url::parse(&self.base).ok().is_some_and(|url| {
+            url.host_str().is_some_and(|host| host == "localhost")
+                || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        })
+    }
+
     pub(crate) async fn resolve(&self, ids: &[ExternalId]) -> CrossIds {
         let mut cross = CrossIds::default();
         for id in ids {

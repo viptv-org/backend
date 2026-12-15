@@ -95,6 +95,11 @@ pub(super) fn save_token(
             "Simkl link changed. Start again.".into(),
         ));
     }
+    let _ = db.execute(
+        "UPDATE addon_tracking_consents SET native_overlap_opt_in=0 WHERE profile_id=?1",
+        [profile],
+    );
+    app.addons.tracking_queue.purge_profile_provider(profile, "simkl");
     Ok(())
 }
 

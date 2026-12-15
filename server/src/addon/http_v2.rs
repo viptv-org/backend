@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     account_api::{self, Error},
-    App, ResourceLease,
+    ApiError, App, ResourceLease,
 };
 use axum::{
     extract::{
@@ -20,7 +20,7 @@ use zeroize::Zeroize;
 fn storage(_: rusqlite::Error) -> Error {
     Error::Code("addon_storage_unavailable")
 }
-fn own(db: &Connection, account: i64, id: i64) -> Result<(), Error> {
+pub(super) fn own(db: &Connection, account: i64, id: i64) -> Result<(), Error> {
     let exists: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM addons WHERE id=?1 AND account_id=?2)",
@@ -38,6 +38,7 @@ pub(super) fn record(
     db: &Connection,
     vault: Option<&crate::secret_store::Vault>,
     account: i64,
+    profile: Option<i64>,
     id: i64,
     fixture: bool,
 ) -> Result<Value, Error> {
@@ -48,16 +49,36 @@ pub(super) fn record(
             if let Some(path) = super::logo::path(id, &manifest, fixture) {
                 value["logo"] = json!(path);
             }
+            match super::tracking::status(
+                db,
+                account,
+                profile,
+                id,
+                value["enabled"].as_bool().unwrap_or(true),
+                &url,
+                &manifest,
+            ) {
+                Ok(tracking) => {
+                    value["tracking_state"] = tracking["state"].clone();
+                    value["tracking"] = tracking;
+                }
+                Err(_) => {
+                    value["tracking_state"] = Value::Null;
+                    value["tracking"] = Value::Null;
+                }
+            }
         }
         Err(code) => {
             value["configurable"] = json!(false);
             value["configuration_error_code"] = json!(code);
             value["configuration_error"] = json!(account_api::description(code));
+            value["tracking_state"] = Value::Null;
+            value["tracking"] = Value::Null;
         }
     }
     Ok(value)
 }
-fn stored(
+pub(super) fn stored(
     db: &Connection,
     vault: Option<&crate::secret_store::Vault>,
     account: i64,
@@ -143,6 +164,12 @@ pub(crate) async fn logo(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Registration {
     manifest_url: String,
+    #[serde(default, alias = "tracking_consent", alias = "allow_watch_activity", alias = "consent_watch_activity")]
+    allow_tracking: bool,
+    #[serde(default, alias = "native_overlap_opt_in", alias = "send_watch_activity_as_well")]
+    overlap_opt_in: bool,
+    #[serde(default)]
+    scope_fingerprint: Option<String>,
 }
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -155,6 +182,10 @@ pub(crate) async fn create(
     body: Result<Json<Registration>, JsonRejection>,
 ) -> Result<Json<Value>, Error> {
     let Json(input) = body.map_err(|_| Error::Code("invalid_addon_endpoint"))?;
+    let profile = super::tracking::profile_of(&lease.principal);
+    let allow_tracking = input.allow_tracking;
+    let overlap_opt_in = input.overlap_opt_in;
+    let expected_scope = input.scope_fingerprint.clone();
     let account = account_api::run(app.clone(), lease.clone(), |_, account| Ok(account)).await?;
     let vault = app
         .secret_vault
@@ -184,9 +215,119 @@ pub(crate) async fn create(
     let (url, manifest) = addons.prepare_manifest(&url).await.map_err(|e| {
         Error::Code(crate::service_errors::addon(&e).unwrap_or("addon_unavailable"))
     })?;
+    let scope = super::tracking::parse_tracking_scope(&manifest);
+    let manifest_fingerprint = scope.fingerprint();
+    let provider = super::tracking::provider_identity(&manifest, &url);
     account_api::run(app, lease, move |db, account| {
+        if scope.is_tracking() {
+            if let Some(profile) = profile {
+                let owns: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM profile_owners WHERE account_id=?1 AND profile_id=?2)",
+                        params![account, profile],
+                        |r| r.get(0),
+                    )
+                    .map_err(storage)?;
+                if !owns {
+                    return Err(Error::Auth(ApiError(StatusCode::FORBIDDEN, "Profile access denied".into())));
+                }
+                if super::tracking::profile_is_kids(db, profile).map_err(storage)? {
+                    return Err(Error::Code("tracking_kids_blocked"));
+                }
+            }
+            if let Some(expected) = &expected_scope {
+                if expected != &manifest_fingerprint {
+                    return Err(Error::Code("tracking_scope_changed"));
+                }
+            }
+            if allow_tracking && profile.is_none() {
+                return Err(Error::Auth(ApiError(
+                    StatusCode::FORBIDDEN,
+                    crate::app_state::MSG_PROFILE_REQUIRED.into(),
+                )));
+            }
+        }
         let id = credentials_v2::store_checked(db, &vault, account, &url, &manifest, &expected)?;
-        record(db, Some(&vault), account, id, fixture)
+        if scope.is_tracking() && allow_tracking {
+            if let Some(profile) = profile {
+                let linked = provider == Some("simkl")
+                    && super::tracking::simkl_linked(db, account, profile).map_err(storage)?;
+                let opt_in = overlap_opt_in && linked;
+                super::tracking::grant_consent(
+                    db,
+                    profile,
+                    id,
+                    &scope,
+                    Some(opt_in),
+                    crate::util::now(),
+                )
+                .map_err(storage)?;
+            }
+        }
+        record(db, Some(&vault), account, profile, id, fixture)
+    })
+    .await
+    .map(Json)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Preview {
+    manifest_url: String,
+}
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.manifest_url.zeroize();
+    }
+}
+pub(crate) async fn preview(
+    State(app): State<App>,
+    Extension(lease): Extension<ResourceLease>,
+    body: Result<Json<Preview>, JsonRejection>,
+) -> Result<Json<Value>, Error> {
+    let Json(input) = body.map_err(|_| Error::Code("invalid_addon_endpoint"))?;
+    let profile = super::tracking::profile_of(&lease.principal);
+    let account = account_api::read(app.clone(), lease.clone(), |_, account| Ok(account)).await?;
+    let addons = app
+        .addons
+        .clone()
+        .for_account(account)
+        .with_protected_fetch();
+    if input.manifest_url.len() > 4096 {
+        return Err(Error::Code("invalid_addon_endpoint"));
+    }
+    let url = addons
+        .manifest_url(&input.manifest_url)
+        .map_err(|e| {
+            Error::Code(crate::service_errors::addon(&e).unwrap_or("invalid_addon_endpoint"))
+        })?
+        .to_string();
+    let (url, manifest) = addons.prepare_manifest(&url).await.map_err(|e| {
+        Error::Code(crate::service_errors::addon(&e).unwrap_or("addon_unavailable"))
+    })?;
+    let scope = super::tracking::parse_tracking_scope(&manifest);
+    let name = manifest["name"].as_str().unwrap_or("Unnamed addon").chars().take(256).collect::<String>();
+    let id = manifest["id"].as_str().unwrap_or_default().chars().take(256).collect::<String>();
+    let version = manifest["version"].as_str().map(str::to_owned);
+    let scoped = app.clone().with_lease(lease.clone());
+    account_api::read(app, lease, move |db, account| {
+        if let Some(profile) = profile {
+            scoped.require_profile(db, profile).map_err(Error::from)?;
+        }
+        let tracking = super::tracking::scope_preview(
+            &scope,
+            &manifest,
+            &url,
+            profile,
+            Some(db),
+            Some(account),
+        );
+        Ok(json!({
+            "name": name,
+            "id": id,
+            "version": version,
+            "resources": super::tracking::resource_names(&manifest),
+            "tracking": tracking,
+        }))
     })
     .await
     .map(Json)
@@ -212,6 +353,7 @@ pub(crate) async fn list(
     }
     let vault = app.secret_vault.clone();
     let fixture = app.addons.fixture_transport();
+    let profile = super::tracking::profile_of(&lease.principal);
     account_api::work(app, lease, move |db, account| {
         let after = q
             .cursor
@@ -240,7 +382,7 @@ pub(crate) async fn list(
         };
         let items = rows
             .into_iter()
-            .map(|(_, id)| record(db, vault.as_deref(), account, id, fixture))
+            .map(|(_, id)| record(db, vault.as_deref(), account, profile, id, fixture))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(json!({"items":items,"next_cursor":next}))
     })
@@ -273,6 +415,7 @@ fn ordered(
     db: &Connection,
     vault: Option<&crate::secret_store::Vault>,
     account: i64,
+    profile: Option<i64>,
     fixture: bool,
 ) -> Result<Vec<Value>, Error> {
     db.prepare("SELECT id FROM addons WHERE account_id=?1 ORDER BY priority,id")
@@ -282,7 +425,7 @@ fn ordered(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(storage)?
         .into_iter()
-        .map(|id| record(db, vault, account, id, fixture))
+        .map(|id| record(db, vault, account, profile, id, fixture))
         .collect()
 }
 #[derive(Deserialize)]
@@ -302,6 +445,7 @@ pub(crate) async fn reorder(
     }
     let vault = app.secret_vault.clone();
     let fixture = app.addons.fixture_transport();
+    let profile = super::tracking::profile_of(&lease.principal);
     account_api::work(app, lease, move |db, account| {
         let tx = db.unchecked_transaction().map_err(storage)?;
         for &id in &order.addon_ids {
@@ -324,7 +468,7 @@ pub(crate) async fn reorder(
             .map_err(storage)?;
         }
         tx.commit().map_err(storage)?;
-        Ok(json!({"items":ordered(db, vault.as_deref(), account, fixture)?}))
+        Ok(json!({"items":ordered(db, vault.as_deref(), account, profile, fixture)?}))
     })
     .await
 }
@@ -342,17 +486,20 @@ pub(crate) async fn update(
     let Json(patch) = body.map_err(|_| Error::Code("invalid_addon_configuration"))?;
     let vault = app.secret_vault.clone();
     let fixture = app.addons.fixture_transport();
-    account_api::run(app, lease, move |db, account| {
+    let profile = super::tracking::profile_of(&lease.principal);
+    let queue = app.addons.tracking_queue.clone();
+    let value = account_api::run(app, lease, move |db, account| {
         own(db, account, id)?;
         db.execute(
             "UPDATE addons SET enabled=?2 WHERE id=?1 AND account_id=?3",
             params![id, patch.enabled, account],
         )
         .map_err(storage)?;
-        record(db, vault.as_deref(), account, id, fixture)
+        record(db, vault.as_deref(), account, profile, id, fixture)
     })
-    .await
-    .map(Json)
+    .await?;
+    queue.purge_addon(id);
+    Ok(Json(value))
 }
 pub(crate) async fn configure_link(
     State(app): State<App>,
@@ -403,9 +550,11 @@ pub(crate) async fn delete(
     Extension(lease): Extension<ResourceLease>,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, Error> {
-    account_api::run(app, lease, move |db, account| {
+    let queue = app.addons.tracking_queue.clone();
+    let value = account_api::run(app, lease, move |db, account| {
         let tx = db.unchecked_transaction().map_err(storage)?;
         own(&tx, account, id)?;
+        super::tracking::clear_addon_consents(&tx, id).map_err(storage)?;
         tx.execute("DELETE FROM addon_credentials_v2 WHERE addon_id=?1", [id])
             .map_err(storage)?;
         tx.execute(
@@ -418,6 +567,7 @@ pub(crate) async fn delete(
         tx.commit().map_err(storage)?;
         Ok(json!({"ok":true}))
     })
-    .await
-    .map(Json)
+    .await?;
+    queue.purge_addon(id);
+    Ok(Json(value))
 }

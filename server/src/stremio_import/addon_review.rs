@@ -7,6 +7,7 @@ pub(super) struct SourceAddon {
     pub id: String,
     pub name: String,
     pub resources: Vec<String>,
+    pub tracking: Vec<String>,
     pub manifest_id: Option<String>,
     pub url: Option<String>,
 }
@@ -40,18 +41,31 @@ pub(super) fn parse_collection(value: Value) -> Result<Vec<SourceAddon>, Error> 
     Ok(descriptors
         .iter()
         .map(|v| {
-            let resources = v["manifest"]["resources"]
+            let all_resources: Vec<String> = v["manifest"]["resources"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|resource| resource.as_str().or_else(|| resource["name"].as_str()))
-                .filter(|r| matches!(*r, "catalog" | "meta" | "stream" | "subtitles"))
+                .filter(|r| matches!(*r, "catalog" | "meta" | "stream" | "subtitles" | "player" | "library"))
                 .map(str::to_owned)
                 .collect();
+            let mut resources: Vec<String> = Vec::new();
+            let mut tracking: Vec<String> = Vec::new();
+            for resource in all_resources {
+                if matches!(resource.as_str(), "player" | "library") {
+                    if !tracking.contains(&resource) {
+                        tracking.push(resource.clone());
+                    }
+                }
+                if !resources.contains(&resource) {
+                    resources.push(resource);
+                }
+            }
             SourceAddon {
                 id: Uuid::new_v4().simple().to_string(),
                 name: safe_name(&v["manifest"]["name"]),
                 resources,
+                tracking,
                 manifest_id: v["manifest"]["id"]
                     .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 256)
@@ -89,7 +103,7 @@ pub(super) fn display(
                 }
             }
         };
-        Ok(json!({"item_id":addon.id,"name":addon.name,"resources":addon.resources,"status":status,"reason":reason}))
+        Ok(json!({"item_id":addon.id,"name":addon.name,"resources":addon.resources,"tracking":!addon.tracking.is_empty(),"tracking_events":addon.tracking,"status":status,"reason":reason}))
     }).collect()
 }
 
