@@ -514,6 +514,7 @@ fn video_to_episode(
         .filter(|s| !s.is_empty() && s.len() <= 4096)
         .map(str::to_owned);
     let episode = Card {
+        direct_play: false,
         metadata_origin: metadata_origin.cloned(),
         identity: MediaIdentity {
             id: video_id.to_owned(),

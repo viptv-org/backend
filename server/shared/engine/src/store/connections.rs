@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) fn init(db: &Connection) -> Result<(), Error> {
+    let has_order: bool = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('engine_connections') WHERE name='sort_order')", [], |r| r.get(0))
+        .map_err(|_| Error::Storage)?;
+    if !has_order {
+        db.execute_batch("ALTER TABLE engine_connections ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+          UPDATE engine_connections SET sort_order=(SELECT COUNT(*) FROM engine_connections older WHERE older.account=engine_connections.account AND older.id<engine_connections.id);")
+            .map_err(|_| Error::Storage)?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn set_assignment(
         &mut self,
@@ -114,7 +126,7 @@ impl Store {
     pub fn connections(&self, account: &str) -> Result<Vec<IntegrationConnection>, Error> {
         let mut query = self
             .db
-            .prepare("SELECT value FROM engine_connections WHERE account=?1 ORDER BY id LIMIT 64")
+            .prepare("SELECT value FROM engine_connections WHERE account=?1 ORDER BY sort_order,id LIMIT 64")
             .map_err(|_| Error::Storage)?;
         let rows = query
             .query_map([account], |r| r.get::<_, String>(0))
@@ -165,7 +177,7 @@ impl Store {
             return Err(Error::Conflict);
         }
         tx.execute(
-            "INSERT INTO engine_connections(id,account,value) VALUES(?1,'local',?2)",
+            "INSERT INTO engine_connections(id,account,value,sort_order) VALUES(?1,'local',?2,(SELECT COALESCE(MAX(sort_order),-1)+1 FROM engine_connections WHERE account='local'))",
             params![
                 connection.id,
                 serde_json::to_string(connection).map_err(|_| Error::Storage)?
@@ -178,6 +190,39 @@ impl Store {
 }
 
 impl Store {
+    pub fn reorder_connections(&mut self, account: &str, ordered_ids: &[String]) -> Result<(), Error> {
+        let mut current: Vec<String> = self.connections(account)?.into_iter().map(|c| c.id).collect();
+        let mut requested = ordered_ids.to_vec();
+        current.sort();
+        requested.sort();
+        if current != requested {
+            return Err(Error::InvalidQuery);
+        }
+        let tx = self.db.transaction().map_err(|_| Error::Storage)?;
+        for (position, id) in ordered_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE engine_connections SET sort_order=?3 WHERE id=?1 AND account=?2",
+                params![id, account, position as i64],
+            )
+            .map_err(|_| Error::Storage)?;
+        }
+        let profiles = {
+            let mut q = tx.prepare("SELECT connection,profile,revision,value FROM engine_profiles WHERE account=?1").map_err(|_| Error::Storage)?;
+            q.query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?, r.get::<_, String>(3)?)))
+                .map_err(|_| Error::Storage)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| Error::Storage)?
+        };
+        for (connection, profile_id, revision, raw) in profiles {
+            let mut profile: ProfileConfiguration = serde_json::from_str(&raw).map_err(|_| Error::Storage)?;
+            profile.scope.revision = revision.checked_add(1).ok_or(Error::Conflict)?;
+            tx.execute("UPDATE engine_profiles SET revision=?4,value=?5 WHERE connection=?1 AND account=?2 AND profile=?3",params![connection,account,profile_id,profile.scope.revision,serde_json::to_string(&profile).map_err(|_|Error::Storage)?]).map_err(|_|Error::Storage)?;
+        }
+        tx.execute("DELETE FROM engine_catalog_cache WHERE account=?1", [account])
+            .map_err(|_| Error::Storage)?;
+        tx.commit().map_err(|_| Error::Storage)
+    }
+
     /// Replace profile-private source credentials without exposing vault data or losing assignments.
     pub fn replace_source_connection(
         &mut self,
@@ -236,5 +281,116 @@ impl Store {
         )
         .map_err(|_| Error::Storage)?;
         tx.commit().map_err(|_| Error::Storage)
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use crate::{capabilities::Capability, presentation::Card};
+
+    fn addon(id: &str) -> IntegrationConnection {
+        IntegrationConnection {
+            id: id.into(),
+            plugin_id: "stremio".into(),
+            account_id: "local".into(),
+            private_profile_id: None,
+            name: id.into(),
+            enabled: true,
+            revision: 0,
+            capabilities: vec![Capability::Discovery],
+        }
+    }
+
+    fn ids(store: &Store) -> Vec<String> {
+        store.connections("local").unwrap().into_iter().map(|c| c.id).collect()
+    }
+
+    fn with_profile(store: &mut Store) -> Scope {
+        let profile = ProfileConfiguration::local("local".into(), "default".into(), "Default".into());
+        store.save_profile(&profile, None).unwrap();
+        profile.scope
+    }
+
+    #[test]
+    fn installs_append_in_installation_order() {
+        let mut store = Store::memory().unwrap();
+        with_profile(&mut store);
+        for id in ["addon:z", "addon:a", "addon:m"] {
+            store.install("default", &addon(id)).unwrap();
+        }
+        assert_eq!(ids(&store), ["addon:z", "addon:a", "addon:m"]);
+    }
+
+    #[test]
+    fn reorder_persists_across_restart_and_invalidates_catalog_cache() {
+        let path = std::env::temp_dir().join(format!("viptv-order-{}-{:?}.sqlite", std::process::id(), std::thread::current().id()));
+        {
+            let mut store = Store::open(&path).unwrap();
+            let scope = with_profile(&mut store);
+            for id in ["addon:a", "addon:b", "addon:c"] {
+                store.install("default", &addon(id)).unwrap();
+            }
+            let scope = store.profile(&scope).unwrap().unwrap().scope;
+            store.cache_catalog(&scope, "row", &[] as &[Card], 1).unwrap();
+            store
+                .reorder_connections("local", &["addon:c".into(), "addon:a".into(), "addon:b".into()])
+                .unwrap();
+            let after = store.profile(&scope).unwrap().unwrap().scope;
+            assert_eq!(after.revision, scope.revision + 1);
+            let cached: i64 = store.db.query_row("SELECT COUNT(*) FROM engine_catalog_cache", [], |r| r.get(0)).unwrap();
+            assert_eq!(cached, 0);
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(ids(&store), ["addon:c", "addon:a", "addon:b"]);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reorder_rejects_duplicate_unknown_and_missing_ids_without_changes() {
+        let mut store = Store::memory().unwrap();
+        let scope = with_profile(&mut store);
+        for id in ["addon:a", "addon:b"] {
+            store.install("default", &addon(id)).unwrap();
+        }
+        let revision = store.profile(&scope).unwrap().unwrap().scope.revision;
+        for bad in [
+            vec!["addon:a", "addon:a"],
+            vec!["addon:b", "addon:x"],
+            vec!["addon:b"],
+            vec!["addon:b", "addon:a", "addon:x"],
+        ] {
+            let bad: Vec<String> = bad.into_iter().map(Into::into).collect();
+            assert_eq!(store.reorder_connections("local", &bad), Err(Error::InvalidQuery));
+        }
+        assert_eq!(ids(&store), ["addon:a", "addon:b"]);
+        assert_eq!(store.profile(&scope).unwrap().unwrap().scope.revision, revision);
+    }
+
+    #[test]
+    fn legacy_table_migrates_keeping_rows_in_their_previous_order() {
+        let path = std::env::temp_dir().join(format!("viptv-legacy-{}-{:?}.sqlite", std::process::id(), std::thread::current().id()));
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE engine_connections(id TEXT PRIMARY KEY, account TEXT NOT NULL, value TEXT NOT NULL);").unwrap();
+            for id in ["addon:b", "addon:a", "addon:c"] {
+                db.execute(
+                    "INSERT INTO engine_connections VALUES(?1,'local',?2)",
+                    params![id, serde_json::to_string(&addon(id)).unwrap()],
+                )
+                .unwrap();
+            }
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(ids(&store), ["addon:a", "addon:b", "addon:c"]);
+        with_profile(&mut store);
+        store.install("default", &addon("addon:0")).unwrap();
+        assert_eq!(ids(&store), ["addon:a", "addon:b", "addon:c", "addon:0"]);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(ids(&store), ["addon:a", "addon:b", "addon:c", "addon:0"]);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 }

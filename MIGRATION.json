@@ -134,7 +134,9 @@
     {
       "source": "server/assets/character-avatars.json",
       "destination": "server/assets/character-avatars.json",
-      "sha256": "c4173dcf60f5ee3a026a7247e89c23b80e3b467173c0d209c551566dfd94daa5"
+      "sha256": "c4173dcf60f5ee3a026a7247e89c23b80e3b467173c0d209c551566dfd94daa5",
+      "removed": true,
+      "reason": "Replaced by the same-origin avatar catalog in server/assets/avatars."
     },
     {
       "source": "server/examples/family_tv_pilot.rs",

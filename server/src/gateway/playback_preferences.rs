@@ -37,8 +37,13 @@ fn apply_v3(
         match preferences.subtitle_mode {
             SubtitleMode::Never => request.subtitles_off = true,
             SubtitleMode::Always => request.preferred_subtitle_language = preferences.preferred_subtitle_language.clone(),
-            SubtitleMode::Foreign if request.client.can_play_direct => {}
-            SubtitleMode::Foreign => request.preferred_subtitle_language = preferences.preferred_subtitle_language.clone(),
+            SubtitleMode::Foreign => {
+                if !request.client.can_play_direct {
+                    request.preferred_subtitle_language = preferences.preferred_subtitle_language.clone();
+                }
+                request.foreign_subtitles = true;
+                request.foreign_subtitle_language = preferences.preferred_subtitle_language.clone();
+            }
         }
     }
     request.subtitle_appearance = Some(
@@ -85,9 +90,16 @@ mod tests {
         apply_v3(&mut gateway, &prefs).unwrap_or_else(|_| panic!("foreign admitted on a gateway"));
         assert_eq!(gateway.preferred_subtitle_language.as_deref(), Some("en"));
         assert!(!gateway.subtitles_off);
+        assert!(gateway.foreign_subtitles);
         let mut direct: Start = serde_json::from_value(json!({"request_id":"preferences","stream_id":"source","client":{"platform":"android","can_play_direct":true,"max_width":1080,"max_height":2412,"video_codecs":["h264"],"audio_codecs":["aac"]}})).unwrap();
         apply_v3(&mut direct, &prefs).unwrap_or_else(|_| panic!("foreign admitted for direct play"));
         assert!(direct.preferred_subtitle_language.is_none());
         assert!(!direct.subtitles_off);
+        assert!(direct.foreign_subtitles);
+        assert_eq!(direct.foreign_subtitle_language.as_deref(), Some("en"));
+        let mut manual = request();
+        manual.subtitle_track = Some(2);
+        apply_v3(&mut manual, &prefs).unwrap_or_else(|_| panic!("manual choice admitted"));
+        assert!(!manual.foreign_subtitles);
     }
 }

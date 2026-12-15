@@ -111,20 +111,35 @@ pub(crate) async fn action(
             Ok(permit) => permit,
             Err(error) => return auth_error(error),
         };
+    let sign_in = matches!(path.as_str(), "/auth/login" | "/auth/device/login");
     let result = tokio::task::spawn_blocking(move || {
         let snapshot = {
-            let db = app.db.lock().map_err(|_| unauthorized())?;
-            login_snapshot(&db, &path, &v, p.as_ref().and_then(|value| value.0.account_id()))?
+            let db = app.db.lock().map_err(|_| (unauthorized(), None))?;
+            if sign_in {
+                if let Some(bucket) = sign_in_bucket(&db, &v).map_err(|e| (e, None))? {
+                    super::lockout::check(&db, &bucket)?;
+                }
+            }
+            login_snapshot(&db, &path, &v, p.as_ref().and_then(|value| value.0.account_id()))
+                .map_err(|e| (e, None))?
         };
-        let prepared = prepare_auth(&path, &v, snapshot)?;
+        let prepared = prepare_auth(&path, &v, snapshot).map_err(|e| (e, None))?;
         if path == "/auth/profile" {
             if let Some(principal) = p.as_ref() {
-                crate::kids::profile_pin::leave_gate(&app, &principal.0, &v)?;
+                crate::kids::profile_pin::leave_gate(&app, &principal.0, &v).map_err(|e| (e, None))?;
             }
         }
         drop(permit);
-        let mut db = app.db.lock().map_err(|_| unauthorized())?;
-        let tx = db.transaction().map_err(crate::db_error)?;
+        let mut db = app.db.lock().map_err(|_| (unauthorized(), None))?;
+        let tx = db.transaction().map_err(|e| (crate::db_error(e), None))?;
+        let lock_bucket = if sign_in {
+            sign_in_bucket(&tx, &v).map_err(|e| (e, None))?
+        } else {
+            None
+        };
+        if let Some(bucket) = &lock_bucket {
+            super::lockout::check(&tx, bucket)?;
+        }
         let authority = match p.as_ref() {
             Some(principal) => principal.0.validate_scope(&tx),
             None => Ok(()),
@@ -140,34 +155,51 @@ pub(crate) async fn action(
             });
         match result {
             Ok(result) => {
-                tx.commit().map_err(crate::db_error)?;
+                if let Some(bucket) = &lock_bucket {
+                    super::lockout::clear(&tx, bucket).map_err(|e| (e, None))?;
+                }
+                tx.commit().map_err(|e| (crate::db_error(e), None))?;
                 Ok(result)
             }
             Err(e) if super::totp::is_challenge(&e) => {
-                tx.commit().map_err(crate::db_error)?;
-                Err(e)
+                tx.commit().map_err(|e| (crate::db_error(e), None))?;
+                Err((e, None))
             }
             Err(e) => {
                 if e.1 == "Refresh token reuse detected" {
-                    tx.commit().map_err(crate::db_error)?;
+                    tx.commit().map_err(|e| (crate::db_error(e), None))?;
                 } else {
                     drop(tx);
                 }
-                event(&db, "auth_rejected", None)?;
-                Err(e)
+                event(&db, "auth_rejected", None).map_err(|e| (e, None))?;
+                if let Some(bucket) = lock_bucket.filter(|_| e.0 == StatusCode::UNAUTHORIZED) {
+                    if let Some(retry) =
+                        super::lockout::record_failure(&db, &bucket).map_err(|e| (e, None))?
+                    {
+                        return Err((super::lockout::locked(), Some(retry)));
+                    }
+                }
+                Err((e, None))
             }
         }
     })
     .await;
     match result {
         Ok(Ok((v, c))) => response(v, c),
-        Ok(Err(e)) => auth_error(e),
+        Ok(Err((e, retry))) => auth_error_with_retry(e, retry),
         Err(_) => ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Authentication worker failed".into(),
         )
         .into_response(),
     }
+}
+
+fn sign_in_bucket(db: &Connection, v: &Value) -> Result<Option<String>, ApiError> {
+    username(v)
+        .ok()
+        .map(|name| super::lockout::sign_in_bucket(db, &name))
+        .transpose()
 }
 #[cfg(test)]
 pub(crate) fn dispatch(

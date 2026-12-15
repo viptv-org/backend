@@ -12,26 +12,38 @@ pub struct MetadataOrigin {
 }
 impl MetadataOrigin {
     pub fn validate(&self) -> Result<(), Error> {
-        if self.provider_id == "simkl" && self.connection_id.is_none() && self.incarnation.is_none()
-        {
-            return Ok(());
+        let incarnation = |value: &str| {
+            value.len() == 32
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        let valid = match self.provider_id.as_str() {
+            "simkl" => self.connection_id.is_none() && self.incarnation.is_none(),
+            "stremio" => {
+                self.connection_id.as_deref().is_some_and(|id| {
+                    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+                }) && self.incarnation.as_deref().is_some_and(incarnation)
+            }
+            "iptv" => {
+                self.connection_id
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("iptv:"))
+                    .is_some_and(|id| {
+                        id.len() <= 19
+                            && id
+                                .parse::<u64>()
+                                .is_ok_and(|n| n > 0 && n.to_string() == id)
+                    })
+                    && self.incarnation.as_deref().is_none_or(incarnation)
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::InvalidQuery)
         }
-        if self.provider_id != "stremio" {
-            return Err(Error::InvalidQuery);
-        }
-        let id = self.connection_id.as_deref().ok_or(Error::InvalidQuery)?;
-        let incarnation = self.incarnation.as_deref().ok_or(Error::InvalidQuery)?;
-        if id.is_empty()
-            || id.len() > 128
-            || id.chars().any(char::is_control)
-            || incarnation.len() != 32
-            || !incarnation
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err(Error::InvalidQuery);
-        }
-        Ok(())
     }
     pub fn key(&self) -> Result<String, Error> {
         self.validate()?;

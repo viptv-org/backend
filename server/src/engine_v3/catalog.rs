@@ -128,6 +128,16 @@ async fn discover_one(
     Extension(lease): Extension<ResourceLease>,
     Query(q): Query<crate::handlers_catalog::Discover>,
 ) -> ApiResult {
+    if let Some((provider, kind)) = q
+        .catalog
+        .as_deref()
+        .and_then(super::iptv_catalog::parse_catalog)
+    {
+        if kind != q.kind {
+            return Err("Invalid discovery type".into());
+        }
+        return super::iptv_catalog::discover(app, lease, provider, q).await;
+    }
     let capability = if q.is_search() {
         viptv_engine::capabilities::Capability::Search
     } else {
@@ -341,6 +351,9 @@ async fn resolve(
     }
     let auth::Principal::Account { profile_id, .. } = &lease.principal;
     let profile = profile_id.ok_or_else(auth::forbidden)?;
+    if id.starts_with("iptv:") {
+        return super::iptv_catalog::detail(app, lease, profile, kind, id, &page).await;
+    }
     let app = app.with_lease(lease.clone());
     let id = crate::simkl::key::media(&kind, &id).into_owned();
     let mut expected = super::origins::parse_card(page.card.as_deref())?;

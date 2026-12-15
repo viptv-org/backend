@@ -879,3 +879,21 @@ async fn a_finished_or_up_next_entry_announces_no_next_episode() {
     assert_eq!(entry["card"]["identity"]["id"], "tt100:1:2", "{entry}");
     assert!(entry["next_episode"].is_null(), "{entry}");
 }
+
+#[tokio::test]
+async fn a_refresh_cancelled_with_its_runtime_does_not_stall_the_next_wait() {
+    let app = fixture();
+    let other = app.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { super::releases::schedule(&other, &lease(), 1) });
+    })
+    .join()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), super::releases::wait(&app, 1))
+        .await
+        .expect("a cancelled refresh left its profile marked as running");
+}

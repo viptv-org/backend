@@ -29,6 +29,10 @@ enum Plan {
         catalog: String,
         title: String,
     },
+    Iptv {
+        provider: super::iptv_catalog::Provider,
+        kind: &'static str,
+    },
 }
 impl Plan {
     fn identity(&self) -> (String, String, &'static str, Option<i64>) {
@@ -44,6 +48,18 @@ impl Plan {
                 "stremio",
                 Some(*addon),
             ),
+            Self::Iptv { provider, kind } => (
+                format!("iptv:{}:{kind}", provider.id),
+                provider.row_title(kind),
+                "iptv",
+                None,
+            ),
+        }
+    }
+    fn provider(&self) -> String {
+        match self {
+            Self::Addon { addon, .. } => format!("addon:{addon}"),
+            Self::Iptv { provider, .. } => format!("iptv:{}", provider.id),
         }
     }
     fn row(&self, cards: Vec<Card>, failed: bool, denied: bool) -> Value {
@@ -324,6 +340,27 @@ fn prepare(
             title,
         });
     }
+    if parent_scope.is_none() {
+        let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        if !kids::restricted(&db, &lease.principal)? {
+            let ids = selected
+                .iter()
+                .filter(|connection| connection.plugin_id == "xtream")
+                .filter_map(|connection| super::iptv_catalog::connection_provider(&connection.id));
+            for provider in super::iptv_catalog::providers(&db, account, ids)? {
+                for kind in provider.kinds().collect::<Vec<_>>() {
+                    plans.push(Plan::Iptv {
+                        provider: provider.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
+    }
     Ok(Search {
         app: addons,
         lease,
@@ -435,9 +472,7 @@ async fn complete_row(
         Ok(loaded) => loaded,
         Err(_) => return plan.row(vec![], true, false),
     };
-    let provider = match plan {
-        Plan::Addon { addon, .. } => format!("addon:{addon}"),
-    };
+    let provider = plan.provider();
     match super::origins::stamp(app, &mut cards, &provider) {
         Ok(()) => {
             dedupe_display_names(&mut cards);
@@ -510,6 +545,13 @@ async fn load(
             }
             viptv_engine::search::rank(&mut cards, query);
             Ok((cards, failed, denied))
+        }
+        Plan::Iptv { provider, kind } => {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            Ok((super::iptv_catalog::search(&db, provider, kind, query)?, false, false))
         }
     }
 }
@@ -744,6 +786,7 @@ mod tests {
     use viptv_engine::{identity::MediaIdentity, presentation::CardMetadata};
     fn card(kind: &str, title: &str, year: Option<u32>) -> Card {
         Card {
+            direct_play: false,
             metadata_origin: None,
             identity: MediaIdentity {
                 id: format!("{kind}:{title}:{year:?}"),

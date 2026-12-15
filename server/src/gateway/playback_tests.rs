@@ -458,7 +458,7 @@ async fn setup() -> (App, Peer) {
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
-        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)
@@ -1209,6 +1209,42 @@ async fn v3_profile_preferences_reach_gateway_and_decoder_without_rewriting_retr
     assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/preferences",json!({"revision":1,"preferences":preferences})).await.0,StatusCode::OK);
     let (_, repeated) = request(&app,"member-token-1","POST","/api/playback",start).await;
     assert_eq!(repeated["delivery"]["subtitle_appearance"]["font_scale"],1.25);
+}
+
+#[tokio::test]
+async fn foreign_subtitle_mode_reaches_gateways_that_advertise_it() {
+    for (legacy, platform, expected, language) in [
+        (false, "roku", json!("foreign"), json!("en")),
+        (true, "roku", Value::Null, json!("en")),
+        (false, "android", json!("foreign"), json!("en")),
+        (true, "android", Value::Null, Value::Null),
+    ] {
+        let (app, peer) = setup().await;
+        let source = source(&app);
+        gateway(&app, "first", 0);
+        if legacy {
+            peer.mode.store(11, Ordering::SeqCst);
+        }
+        let (_, defaults) = request(&app,"member-token-1","GET","/api/profiles/1/preferences",Value::Null).await;
+        let mut preferences = defaults["preferences"].clone();
+        preferences["preferred_audio_language"] = json!("en");
+        preferences["preferred_subtitle_language"] = json!("en");
+        preferences["subtitle_mode"] = json!("foreign");
+        assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/preferences",json!({"revision":0,"preferences":preferences})).await.0,StatusCode::OK);
+        let (_, admission) = request(&app,"member-token-1","POST","/api/playback",{
+            let mut start = body(&source,"foreign_mode",platform);
+            start["client"]["can_play_direct"] = json!(platform != "roku");
+            start["force_gateway"] = json!(true);
+            start
+        }).await;
+        let ready = settled(&app,admission["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"],"ready","{ready}");
+        let output = peer.outputs.lock().unwrap()[0].clone();
+        assert_eq!(output["subtitle_mode"], expected, "legacy={legacy} {platform}");
+        assert_eq!(output["preferred_audio_language"], "en");
+        assert_eq!(output["preferred_subtitle_language"], language, "legacy={legacy} {platform}");
+        assert_eq!(output["subtitles_off"], false);
+    }
 }
 
 #[tokio::test]
