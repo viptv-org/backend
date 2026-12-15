@@ -1213,7 +1213,12 @@ async fn v3_profile_preferences_reach_gateway_and_decoder_without_rewriting_retr
 
 #[tokio::test]
 async fn foreign_subtitle_mode_reaches_gateways_that_advertise_it() {
-    for (legacy, expected) in [(false, json!("foreign")), (true, Value::Null)] {
+    for (legacy, platform, expected, language) in [
+        (false, "roku", json!("foreign"), json!("en")),
+        (true, "roku", Value::Null, json!("en")),
+        (false, "android", json!("foreign"), json!("en")),
+        (true, "android", Value::Null, Value::Null),
+    ] {
         let (app, peer) = setup().await;
         let source = source(&app);
         gateway(&app, "first", 0);
@@ -1226,13 +1231,18 @@ async fn foreign_subtitle_mode_reaches_gateways_that_advertise_it() {
         preferences["preferred_subtitle_language"] = json!("en");
         preferences["subtitle_mode"] = json!("foreign");
         assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/preferences",json!({"revision":0,"preferences":preferences})).await.0,StatusCode::OK);
-        let (_, admission) = request(&app,"member-token-1","POST","/api/playback",body(&source,"foreign_mode","roku")).await;
+        let (_, admission) = request(&app,"member-token-1","POST","/api/playback",{
+            let mut start = body(&source,"foreign_mode",platform);
+            start["client"]["can_play_direct"] = json!(platform != "roku");
+            start["force_gateway"] = json!(true);
+            start
+        }).await;
         let ready = settled(&app,admission["id"].as_str().unwrap()).await;
         assert_eq!(ready["status"],"ready","{ready}");
         let output = peer.outputs.lock().unwrap()[0].clone();
-        assert_eq!(output["subtitle_mode"], expected, "legacy={legacy}");
+        assert_eq!(output["subtitle_mode"], expected, "legacy={legacy} {platform}");
         assert_eq!(output["preferred_audio_language"], "en");
-        assert_eq!(output["preferred_subtitle_language"], "en");
+        assert_eq!(output["preferred_subtitle_language"], language, "legacy={legacy} {platform}");
         assert_eq!(output["subtitles_off"], false);
     }
 }

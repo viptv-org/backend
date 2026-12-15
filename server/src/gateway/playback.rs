@@ -199,6 +199,8 @@ pub(crate) struct Start {
     #[serde(skip)]
     foreign_subtitles: bool,
     #[serde(skip)]
+    foreign_subtitle_language: Option<String>,
+    #[serde(skip)]
     decoder_start: bool,
     #[serde(default)]
     conversion: Conversion,
@@ -2199,6 +2201,9 @@ async fn prepare(
         }
         if request.foreign_subtitles && capabilities.as_ref().is_some_and(|caps| caps.subtitle_mode) {
             body["output"]["subtitle_mode"] = json!("foreign");
+            if request.preferred_subtitle_language.is_none() {
+                body["output"]["preferred_subtitle_language"] = json!(request.foreign_subtitle_language);
+            }
         }
         if request.audio_track.is_none() {
             if let Some(index) = source.required_audio_index {

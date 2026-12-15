@@ -37,10 +37,12 @@ fn apply_v3(
         match preferences.subtitle_mode {
             SubtitleMode::Never => request.subtitles_off = true,
             SubtitleMode::Always => request.preferred_subtitle_language = preferences.preferred_subtitle_language.clone(),
-            SubtitleMode::Foreign if request.client.can_play_direct => {}
             SubtitleMode::Foreign => {
-                request.preferred_subtitle_language = preferences.preferred_subtitle_language.clone();
+                if !request.client.can_play_direct {
+                    request.preferred_subtitle_language = preferences.preferred_subtitle_language.clone();
+                }
                 request.foreign_subtitles = true;
+                request.foreign_subtitle_language = preferences.preferred_subtitle_language.clone();
             }
         }
     }
@@ -93,7 +95,8 @@ mod tests {
         apply_v3(&mut direct, &prefs).unwrap_or_else(|_| panic!("foreign admitted for direct play"));
         assert!(direct.preferred_subtitle_language.is_none());
         assert!(!direct.subtitles_off);
-        assert!(!direct.foreign_subtitles);
+        assert!(direct.foreign_subtitles);
+        assert_eq!(direct.foreign_subtitle_language.as_deref(), Some("en"));
         let mut manual = request();
         manual.subtitle_track = Some(2);
         apply_v3(&mut manual, &prefs).unwrap_or_else(|_| panic!("manual choice admitted"));
