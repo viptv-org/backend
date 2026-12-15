@@ -412,7 +412,7 @@ pub(crate) fn prepare_auth(
     login_hash: Option<String>,
 ) -> Result<PreparedAuth, ApiError> {
     let new_hash = match path {
-        "/auth/register" | "/auth/recover" => Some(password(v)?),
+        "/auth/register" | "/auth/device/register" | "/auth/recover" => Some(password(v)?),
         "/auth/password" => Some(new_password(v)?),
         _ => None,
     };
@@ -448,7 +448,7 @@ pub(crate) fn prepare_auth(
 }
 pub(crate) fn endpoint_global_limit(path: &str) -> i64 {
     match path {
-        "/auth/register" => 100,
+        "/auth/register" | "/auth/device/register" => 100,
         "/auth/login" | "/auth/device/login" => 600,
         "/auth/recover" => 100,
         "/auth/password" => 100,

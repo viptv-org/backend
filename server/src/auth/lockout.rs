@@ -23,8 +23,24 @@ pub(crate) fn sign_in_bucket(db: &Connection, username: &str) -> Result<String, 
     })
 }
 
-pub(crate) fn locked() -> ApiError {
-    ApiError(StatusCode::TOO_MANY_REQUESTS, "Try again later".into())
+pub(crate) fn retry_message(retry_after_secs: i64) -> String {
+    let minutes = (retry_after_secs.max(1) + 59) / 60;
+    if minutes == 1 {
+        "Too many attempts. Wait 1 minute and try again.".into()
+    } else {
+        format!("Too many attempts. Wait {minutes} minutes and try again.")
+    }
+}
+
+pub(crate) fn locked(retry_after_secs: i64) -> ApiError {
+    let seconds = retry_after_secs.max(1);
+    ApiError::structured(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({
+            "error": retry_message(seconds),
+            "error_code": "rate_limited",
+        }),
+    )
 }
 
 pub(crate) fn check(db: &Connection, bucket: &str) -> Result<(), (ApiError, Option<i64>)> {
@@ -38,7 +54,10 @@ pub(crate) fn check(db: &Connection, bucket: &str) -> Result<(), (ApiError, Opti
         .optional()
         .map_err(|e| (crate::db_error(e), None))?;
     match row {
-        Some((count, expires)) if count >= MAX_FAILURES => Err((locked(), Some((expires - ts).max(1)))),
+        Some((count, expires)) if count >= MAX_FAILURES => {
+            let retry = (expires - ts).max(1);
+            Err((locked(retry), Some(retry)))
+        }
         _ => Ok(()),
     }
 }

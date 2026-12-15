@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS auth_pairing_profiles(code_hash TEXT NOT NULL REFEREN
 CREATE TABLE IF NOT EXISTS auth_session_activity(session_id TEXT PRIMARY KEY REFERENCES auth_sessions(id) ON DELETE CASCADE,client TEXT,last_request INTEGER NOT NULL,last_progress INTEGER);
 CREATE TABLE IF NOT EXISTS auth_device_profiles(session_id TEXT NOT NULL REFERENCES auth_sessions(id) ON DELETE CASCADE,profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,PRIMARY KEY(session_id,profile_id));
 CREATE TABLE IF NOT EXISTS auth_refresh_used(hash TEXT PRIMARY KEY,family TEXT NOT NULL,account_id INTEGER,csrf_hash TEXT NOT NULL,kind TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS server_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auth_onboarding(account_id INTEGER PRIMARY KEY REFERENCES auth_accounts(id) ON DELETE CASCADE,state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auth_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS auth_events(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,account_id INTEGER,created_at INTEGER NOT NULL);")?;

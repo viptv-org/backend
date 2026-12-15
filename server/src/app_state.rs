@@ -52,6 +52,8 @@ pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
     "Only the account owner can change household settings.";
 pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
 pub(crate) const MSG_PASSKEY_ONLY: &str = "This account signs in with a passkey.";
+pub(crate) const MSG_USERNAME_TAKEN: &str = "That username is unavailable. Choose another.";
+pub(crate) const MSG_REGISTRATION_DISABLED: &str = "This server isn't accepting new accounts.";
 pub(crate) const MSG_PASSKEY_REQUIRED: &str = "Add a passkey first.";
 pub(crate) const MSG_RECOVERY_CODE_REQUIRED: &str = "Make a recovery code first.";
 pub(crate) const MSG_LAST_PASSKEY_REQUIRED: &str =
@@ -88,6 +90,8 @@ pub(crate) const CODE_INVALID_CHALLENGE: &str = "invalid_challenge";
 pub(crate) const CODE_INVALID_PASSKEY_NAME: &str = "invalid_passkey_name";
 pub(crate) const CODE_PASSKEY_VERIFICATION_FAILED: &str = "passkey_verification_failed";
 pub(crate) const CODE_WEBAUTHN_NOT_CONFIGURED: &str = "webauthn_not_configured";
+pub(crate) const CODE_USERNAME_TAKEN: &str = "username_taken";
+pub(crate) const CODE_REGISTRATION_DISABLED: &str = "registration_disabled";
 const STRUCTURED_PREFIX: &str = "\u{1f}";
 impl ApiError {
     pub(crate) fn api_error_code(&self) -> Option<&'static str> {
@@ -123,6 +127,8 @@ impl ApiError {
             MSG_PASSWORD_TOO_SHORT => Some(CODE_PASSWORD_TOO_SHORT),
             MSG_STEP_UP_REQUIRED => Some(CODE_STEP_UP_REQUIRED),
             MSG_PASSKEY_ONLY => Some(CODE_PASSKEY_ONLY),
+            MSG_USERNAME_TAKEN => Some(CODE_USERNAME_TAKEN),
+            MSG_REGISTRATION_DISABLED => Some(CODE_REGISTRATION_DISABLED),
             MSG_PASSKEY_REQUIRED => Some(CODE_PASSKEY_REQUIRED),
             MSG_RECOVERY_CODE_REQUIRED => Some(CODE_RECOVERY_CODE_REQUIRED),
             MSG_LAST_PASSKEY_REQUIRED => Some(CODE_LAST_PASSKEY_REQUIRED),

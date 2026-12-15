@@ -11,7 +11,7 @@ pub(crate) fn forbidden() -> ApiError {
     ApiError(StatusCode::FORBIDDEN, "Forbidden".into())
 }
 // Compared by value: a &str const pattern matches the reference, not the text.
-const EXPOSED_CODES: [&str; 25] = [
+const EXPOSED_CODES: [&str; 27] = [
     MSG_AUTHORIZATION_PENDING,
     MSG_ACCESS_DENIED,
     MSG_EXPIRED_TOKEN,
@@ -37,6 +37,8 @@ const EXPOSED_CODES: [&str; 25] = [
     CODE_WEBAUTHN_NOT_CONFIGURED,
     "leave_pin_required",
     "leave_pin_invalid",
+    CODE_USERNAME_TAKEN,
+    CODE_REGISTRATION_DISABLED,
 ];
 pub(crate) fn auth_error(error: ApiError) -> Response {
     auth_error_with_retry(error, None)
@@ -73,7 +75,7 @@ pub(crate) fn auth_error_with_retry(error: ApiError, retry_after: Option<i64>) -
             _ => "auth_error",
         }
     };
-    let mut r = (error.0, Json(json!({"error":error.1,"error_code":code}))).into_response();
+    let mut r = (error.0, Json(json!({"error":error.1,"error_code":code,"code":code}))).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Some(seconds) = retry_after {
@@ -159,6 +161,7 @@ pub(crate) fn device_path(path: &str) -> bool {
             | "/auth/logout"
             | "/auth/device/code"
             | "/auth/device/login"
+            | "/auth/device/register"
             | "/auth/device/token"
             | "/auth/device/refresh"
             | "/auth/device/revoke"
@@ -288,6 +291,7 @@ pub(crate) fn public(path: &str, method: &Method) -> bool {
             && matches!(
                 path,
                 "/auth/register"
+                    | "/auth/device/register"
                     | "/auth/login"
                     | "/auth/login/totp"
                     | "/auth/device/login"
@@ -377,6 +381,7 @@ pub fn router() -> Router<App> {
         "logout",
         "profile",
         "device/login",
+        "device/register",
         "device/code",
         "device/lookup",
         "device/approve",
@@ -404,6 +409,7 @@ pub fn router() -> Router<App> {
         .route("/devices/:id", axum::routing::delete(remove))
         .route("/admin/devices", get(info))
         .route("/admin/devices/:id", axum::routing::delete(remove))
+        .route("/auth/admin/settings", get(info).patch(action))
         .route("/accounts", get(info))
         .route("/onboarding", get(info).patch(action))
         .merge(super::passkeys::router())
