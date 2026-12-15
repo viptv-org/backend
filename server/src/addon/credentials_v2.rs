@@ -303,7 +303,7 @@ fn store_rows(
         tx.execute("INSERT INTO addon_identity_v2 DEFAULT VALUES", [])
             .map_err(storage)?;
         let id = tx.last_insert_rowid();
-        tx.execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id,credentials_version) VALUES(?1,?2,?3,'{}',?4,1)",params![id,manifest["name"].as_str().ok_or("Invalid addon manifest")?,format!("sealed:addon:{id}"),account]).map_err(storage)?;
+        tx.execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id,credentials_version,priority) VALUES(?1,?2,?3,'{}',?4,1,(SELECT COALESCE(MAX(priority),-1)+1 FROM addons WHERE account_id=?4))",params![id,manifest["name"].as_str().ok_or("Invalid addon manifest")?,format!("sealed:addon:{id}"),account]).map_err(storage)?;
         id
     };
     tx.execute("INSERT INTO addon_credentials_v2(addon_id,account_id,secret) VALUES(?1,?2,?3) ON CONFLICT(addon_id) DO UPDATE SET account_id=excluded.account_id,secret=excluded.secret",params![id,account,seal(vault,account,id,url,manifest)?]).map_err(storage)?;

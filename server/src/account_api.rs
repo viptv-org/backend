@@ -126,6 +126,7 @@ pub(crate) fn details(code: &str) -> (StatusCode, &'static str) {
         "invalid_addon_endpoint" => (StatusCode::BAD_REQUEST,"Use a valid HTTP or HTTPS addon manifest URL without embedded user credentials or fragments."),
         "addon_private_destination" => (StatusCode::BAD_REQUEST,"The addon uses a private or reserved network address, which the server's source policy does not allow."),
         "invalid_addon_configuration" => (StatusCode::BAD_REQUEST,"Use a valid addon manifest and supported settings."),
+        "invalid_addon_order" => (StatusCode::BAD_REQUEST,"List each of your addon IDs at most once to set their order."),
         "addon_not_found" => (StatusCode::NOT_FOUND,"This addon is unavailable in your account."),
         "addon_configure_unavailable" => (StatusCode::NOT_FOUND,"This addon configuration link is unavailable or expired. Open the addon again and request a new link."),
         "addon_logo_unavailable" => (StatusCode::NOT_FOUND,"This addon has no logo to show."),
