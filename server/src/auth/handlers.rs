@@ -101,6 +101,7 @@ pub(crate) async fn info(
             ).map_err(crate::db_error)?;
             let profiles = list_profiles(&db, *account_id)?;
             let csrf_token = p.session_id().map(|session_id| issue_csrf(&db, session_id)).transpose()?;
+            let security = super::passkeys::security_summary(&db, *account_id, p.session_id())?;
             let presentation_required = profiles.is_empty() || profiles.iter().any(|profile| profile["setup_complete"] != true);
             json!({
                 "account_id":account_id.to_string(),
@@ -111,6 +112,7 @@ pub(crate) async fn info(
                 "restricted":crate::kids::restricted(&db,&p)?,
                 "profiles":profiles,
                 "capabilities":account_capabilities(&db, &p),
+                "security":security,
                 "can_create_profile":true,
                 "can_manage_profiles":true,
                 "profile_setup_required":presentation_required,

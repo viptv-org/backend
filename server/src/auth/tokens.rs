@@ -14,7 +14,7 @@ pub(crate) fn identifier(v: &Value, key: &str) -> Result<i64, ApiError> {
         .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
         .ok_or_else(|| ApiError::from(format!("Invalid {key}")))
 }
-fn hash_password(p: &str) -> Result<String, ApiError> {
+pub(crate) fn hash_password(p: &str) -> Result<String, ApiError> {
     Argon2::default()
         .hash_password(p.as_bytes(), &SaltString::generate(&mut OsRng))
         .map(|v| v.to_string())
@@ -346,23 +346,25 @@ pub(crate) fn login_snapshot(
     let hash = match path {
         "/auth/login" | "/auth/device/login" => db
             .query_row(
-                "SELECT password_hash FROM auth_accounts WHERE username=?1 AND disabled=0",
+                "SELECT CASE WHEN password_login_disabled<>0 THEN NULL ELSE password_hash END FROM auth_accounts WHERE username=?1 AND disabled=0",
                 [username(v)?],
-                |r| r.get(0),
+                |r| r.get::<_, Option<String>>(0),
             )
             .optional()
-            .map_err(crate::db_error)?,
+            .map_err(crate::db_error)?
+            .flatten(),
         "/auth/password" => account_id
             .map(|id| {
                 db.query_row(
-                    "SELECT password_hash FROM auth_accounts WHERE id=?1 AND disabled=0",
+                    "SELECT CASE WHEN password_login_disabled<>0 THEN NULL ELSE password_hash END FROM auth_accounts WHERE id=?1 AND disabled=0",
                     [id],
-                    |r| r.get(0),
+                    |r| r.get::<_, Option<String>>(0),
                 )
                 .optional()
                 .map_err(crate::db_error)
             })
             .transpose()?
+            .flatten()
             .flatten(),
         _ => None,
     };

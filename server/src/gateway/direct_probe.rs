@@ -26,6 +26,8 @@ pub(crate) struct Probe {
     #[cfg(test)]
     pub fixture_containers: std::collections::HashMap<String, SniffedContainer>,
     #[cfg(test)]
+    pub fixture_redirects: std::collections::HashMap<String, String>,
+    #[cfg(test)]
     pub resolves: std::sync::atomic::AtomicUsize,
 }
 impl Default for Probe {
@@ -36,6 +38,8 @@ impl Default for Probe {
             fixture_stub: false,
             #[cfg(test)]
             fixture_containers: std::collections::HashMap::new(),
+            #[cfg(test)]
+            fixture_redirects: std::collections::HashMap::new(),
             #[cfg(test)]
             resolves: Default::default(),
         }
@@ -56,6 +60,18 @@ impl Probe {
         Self {
             fixture_stub: true,
             fixture_containers: containers,
+            ..Self::default()
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_with_mapping(
+        containers: std::collections::HashMap<String, SniffedContainer>,
+        redirects: std::collections::HashMap<String, String>,
+    ) -> Self {
+        Self {
+            fixture_stub: true,
+            fixture_containers: containers,
+            fixture_redirects: redirects,
             ..Self::default()
         }
     }
@@ -90,7 +106,11 @@ impl Probe {
         #[cfg(test)]
         if self.fixture_stub {
             return Ok(Some(Destination {
-                url: raw.into(),
+                url: self
+                    .fixture_redirects
+                    .get(raw)
+                    .cloned()
+                    .unwrap_or_else(|| raw.into()),
                 headers: headers.clone(),
                 size: None,
                 container: self
@@ -137,7 +157,11 @@ impl Probe {
         #[cfg(test)]
         if self.fixture_stub {
             return Ok(Some(Destination {
-                url: raw.into(),
+                url: self
+                    .fixture_redirects
+                    .get(raw)
+                    .cloned()
+                    .unwrap_or_else(|| raw.into()),
                 headers: headers.clone(),
                 size: None,
                 container: self

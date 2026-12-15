@@ -11,7 +11,7 @@ pub(crate) fn forbidden() -> ApiError {
     ApiError(StatusCode::FORBIDDEN, "Forbidden".into())
 }
 // Compared by value: a &str const pattern matches the reference, not the text.
-const EXPOSED_CODES: [&str; 13] = [
+const EXPOSED_CODES: [&str; 26] = [
     MSG_AUTHORIZATION_PENDING,
     MSG_ACCESS_DENIED,
     MSG_EXPIRED_TOKEN,
@@ -22,6 +22,19 @@ const EXPOSED_CODES: [&str; 13] = [
     CODE_OWNER_REQUIRED,
     CODE_PASSWORD_INCORRECT,
     CODE_PASSWORD_TOO_SHORT,
+    CODE_STEP_UP_REQUIRED,
+    CODE_PASSKEY_ONLY,
+    CODE_PASSKEY_REQUIRED,
+    CODE_RECOVERY_CODE_REQUIRED,
+    CODE_LAST_PASSKEY_REQUIRED,
+    CODE_PASSKEY_LIMIT_REACHED,
+    CODE_PASSKEY_ALREADY_REGISTERED,
+    CODE_PASSKEY_NOT_FOUND,
+    CODE_CHALLENGE_EXPIRED,
+    CODE_INVALID_CHALLENGE,
+    CODE_INVALID_PASSKEY_NAME,
+    CODE_PASSKEY_VERIFICATION_FAILED,
+    CODE_WEBAUTHN_NOT_CONFIGURED,
     "leave_pin_required",
     "leave_pin_invalid",
     "device_not_found",
@@ -271,6 +284,8 @@ pub(crate) fn public(path: &str, method: &Method) -> bool {
                     | "/auth/device/code"
                     | "/auth/device/token"
                     | "/auth/device/refresh"
+                    | "/auth/passkeys/login/start"
+                    | "/auth/passkeys/login/finish"
             ))
 }
 pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) -> Response {
@@ -375,6 +390,7 @@ pub fn router() -> Router<App> {
         .route("/admin/devices/:id", axum::routing::delete(remove))
         .route("/accounts", get(info))
         .route("/onboarding", get(info).patch(action))
+        .merge(super::passkeys::router())
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .layer(axum::middleware::from_fn(no_store))
 }
