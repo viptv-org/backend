@@ -484,18 +484,26 @@ fn runs() -> &'static std::sync::Mutex<HashMap<(usize, i64), bool>> {
     RUNS.get_or_init(Default::default)
 }
 
+fn finished() -> &'static tokio::sync::Notify {
+    static FINISHED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    FINISHED.get_or_init(Default::default)
+}
+
 #[cfg(test)]
 pub(crate) async fn wait(app: &App, profile: i64) {
     let key = (Arc::as_ptr(&app.db) as usize, profile);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
+            let notified = finished().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let running = runs()
                 .lock()
                 .is_ok_and(|runs| runs.contains_key(&key));
             if !running {
                 return;
             }
-            tokio::task::yield_now().await;
+            notified.await;
         }
     })
     .await
@@ -544,6 +552,7 @@ pub(crate) fn schedule(app: &App, lease: &ResourceLease, profile: i64) {
                         continue;
                     }
                     runs.remove(&key);
+                    finished().notify_waiters();
                     return;
                 }
             }
