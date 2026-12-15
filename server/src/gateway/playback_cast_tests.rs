@@ -606,7 +606,15 @@ fn register_fixture_source(app: &App, stream: Value) -> String {
 
 #[tokio::test]
 async fn roku_direct_plays_clean_https_and_falls_back_to_gateway_with_receiver_otherwise() {
-    let (app, peer) = setup().await;
+    let (mut app, peer) = setup().await;
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_containers(
+            std::collections::HashMap::from([(
+                "https://source.fixture.invalid/clean-4k.mp4".to_owned(),
+                crate::gateway::direct_probe::SniffedContainer::Mp4,
+            )]),
+        ),
+    );
     gateway(&app, "first", 1);
 
     let video = json!([
@@ -800,4 +808,244 @@ async fn roku_mkv_direct_play_exposes_sniffed_container_and_rejects_avi() {
     assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
     assert_eq!(peer.outputs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn direct_https_delivery_keeps_the_original_url_only_for_ip_pinned_non_resolver_redirects() {
+    let (mut app, peer) = setup().await;
+    let ip_pinned_original = "https://source.fixture.invalid/play/locked-opaque";
+    let ip_pinned_redirected = "https://cdn.fixture.invalid/signed/locked-opaque.mp4?ip=203.0.113.10&sig=abc";
+    let plain_original = "https://source.fixture.invalid/play/plain-redirect";
+    let plain_redirected = "https://cdn.fixture.invalid/media/plain-redirect.mp4";
+    let resolver_original = "https://addon.fixture.invalid/resolve/realdebrid/SECRET_API_KEY/abc123/0/movie.mp4";
+    let resolver_redirected = "https://cdn.fixture.invalid/d/token/movie.mp4?ip=203.0.113.10";
+    let header_original = "http://source.fixture.invalid/play/locked-header";
+    let header_redirected = "http://cdn.fixture.invalid/signed/locked-header.mp4?ip=203.0.113.10";
+    app.direct_probe = std::sync::Arc::new(
+        crate::gateway::direct_probe::Probe::fixture_with_mapping(
+            std::collections::HashMap::from([
+                (ip_pinned_original.to_owned(), crate::gateway::direct_probe::SniffedContainer::Mp4),
+                (plain_original.to_owned(), crate::gateway::direct_probe::SniffedContainer::Mp4),
+                (resolver_original.to_owned(), crate::gateway::direct_probe::SniffedContainer::Mp4),
+                (header_original.to_owned(), crate::gateway::direct_probe::SniffedContainer::Mp4),
+            ]),
+            std::collections::HashMap::from([
+                (ip_pinned_original.to_owned(), ip_pinned_redirected.to_owned()),
+                (plain_original.to_owned(), plain_redirected.to_owned()),
+                (resolver_original.to_owned(), resolver_redirected.to_owned()),
+                (header_original.to_owned(), header_redirected.to_owned()),
+            ]),
+        ),
+    );
+
+    let roku_client = || {
+        json!({
+            "platform": "roku",
+            "can_play_direct": true,
+            "containers": ["hls_fmp4", "mp4"],
+            "video": [{"codec": "h264", "max_height": 1080}],
+            "audio_codecs": ["aac", "ac3", "eac3"]
+        })
+    };
+
+    let ip_pinned_source = register_fixture_source(&app, json!({"url": ip_pinned_original, "name": "IP-locked CDN"}));
+    let roku_start = admit(&app, json!({
+        "request_id": "roku-ip-pinned-redirect",
+        "stream_id": ip_pinned_source,
+        "client": roku_client(),
+        "position": 0
+    })).await;
+    let ready = settled(&app, roku_start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["url"], ip_pinned_original, "{ready}");
+
+    let plain_source = register_fixture_source(&app, json!({"url": plain_original, "name": "Plain redirect"}));
+    let plain_start = admit(&app, json!({
+        "request_id": "roku-plain-redirect",
+        "stream_id": plain_source,
+        "client": roku_client(),
+        "position": 0
+    })).await;
+    let ready = settled(&app, plain_start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["url"], plain_redirected, "{ready}");
+
+    let resolver_source = register_fixture_source(&app, json!({"url": resolver_original, "name": "Debrid resolver"}));
+    let resolver_start = admit(&app, json!({
+        "request_id": "roku-resolver-redirect",
+        "stream_id": resolver_source,
+        "client": roku_client(),
+        "position": 0
+    })).await;
+    let ready = settled(&app, resolver_start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["url"], resolver_redirected, "{ready}");
+    assert!(!ready.to_string().contains("SECRET_API_KEY"), "{ready}");
+
+    let header_source = register_fixture_source(
+        &app,
+        json!({
+            "url": header_original,
+            "name": "Header-gated source",
+            "behaviorHints": {"proxyHeaders": {"request": {"Authorization": "Bearer fixture-token"}}}
+        }),
+    );
+    let desktop_start = admit(
+        &app,
+        json!({
+            "request_id": "desktop-redirect-headers",
+            "stream_id": header_source,
+            "client": {
+                "platform": "desktop",
+                "can_play_direct": true,
+                "max_width": 1920,
+                "max_height": 1080,
+                "video_codecs": ["h264"],
+                "audio_codecs": ["aac"]
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, desktop_start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["url"], header_redirected, "{ready}");
+    assert_eq!(
+        ready["delivery"]["headers"]["authorization"],
+        "Bearer fixture-token",
+        "{ready}"
+    );
+    assert!(peer.outputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_sniffed_container_blocks_browser_and_roku_but_allows_desktop_and_android() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = register_fixture_source(
+        &app,
+        json!({"url": "https://source.fixture.invalid/opaque-no-extension", "name": "Opaque"}),
+    );
+    for platform in ["roku", "web"] {
+        let start = admit(
+            &app,
+            json!({
+                "request_id": format!("{platform}-unknown-container"),
+                "stream_id": source,
+                "client": {
+                    "platform": platform,
+                    "can_play_direct": true,
+                    "containers": ["hls_fmp4", "mp4"],
+                    "video": [{"codec": "h264", "max_height": 1080}],
+                    "audio_codecs": ["aac"]
+                },
+                "position": 0
+            }),
+        )
+        .await;
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{platform}: {ready}");
+        assert_eq!(ready["delivery"]["kind"], "gateway", "{platform}: {ready}");
+    }
+    assert_eq!(peer.outputs.lock().unwrap().len(), 2);
+
+    for platform in ["desktop", "android", "android_tv"] {
+        let start = admit(
+            &app,
+            json!({
+                "request_id": format!("{platform}-unknown-container"),
+                "stream_id": source,
+                "client": {
+                    "platform": platform,
+                    "can_play_direct": true,
+                    "containers": ["hls_fmp4", "mp4", "mkv"],
+                    "video": [{"codec": "h264", "max_height": 1080}],
+                    "audio_codecs": ["aac"]
+                },
+                "position": 0
+            }),
+        )
+        .await;
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{platform}: {ready}");
+        assert_eq!(ready["delivery"]["kind"], "direct", "{platform}: {ready}");
+    }
+    assert_eq!(peer.outputs.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn cast_admission_emits_hls_segment_format_and_resumed_timeline_offset() {
+    let (app, _peer) = setup().await;
+    gateway(&app, "first", 1);
+    let vod = source(&app);
+    let h264 = json!([{"codec": "h264", "max_height": 1080}]);
+
+    let mut fmp4_req = cast_body(&vod, "cast-fmp4-resumed", h264.clone(), json!(["aac"]));
+    fmp4_req["position"] = json!(120.5);
+    let start = admit(&app, fmp4_req).await;
+    assert_eq!(start["hls_segment_format"], "fmp4", "{start}");
+    assert_eq!(start["timeline_offset_seconds"], 120.5, "{start}");
+    let id = start["id"].as_str().unwrap();
+    let token = start["cast_token"].as_str().unwrap();
+    let ready = settled(&app, id).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["hls_segment_format"], "fmp4", "{ready}");
+    let (status, frame) = cast_call(&app, token, "POST", &format!("/api/playback/{id}/first-frame"), Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{frame}");
+    assert_eq!(frame["timeline_offset_seconds"], 120.5, "{frame}");
+
+    let mut ts_req = cast_body(&vod, "cast-ts-only", h264.clone(), json!(["aac"]));
+    ts_req["client"]["containers"] = json!(["hls_ts"]);
+    let ts_start = admit(&app, ts_req).await;
+    assert_eq!(ts_start["hls_segment_format"], "ts", "{ts_start}");
+    assert!(ts_start.get("timeline_offset_seconds").is_none(), "{ts_start}");
+    let ts_ready = settled(&app, ts_start["id"].as_str().unwrap()).await;
+    assert_eq!(ts_ready["status"], "ready", "{ts_ready}");
+    assert_eq!(ts_ready["delivery"]["hls_segment_format"], "ts", "{ts_ready}");
+
+    let live = live_source_fixture(&app).await;
+    let mut live_cc_req = cast_body(&live, "cast-live-subtitles", h264, json!(["aac"]));
+    live_cc_req["subtitle_track"] = json!(1);
+    let live_cc_start = admit(&app, live_cc_req).await;
+    assert_eq!(live_cc_start["hls_segment_format"], "ts", "{live_cc_start}");
+}
+
+#[tokio::test]
+async fn roku_receiver_forwards_eac3_channels_to_gateway() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = register_fixture_source(
+        &app,
+        json!({"url": "https://source.fixture.invalid/movie.mkv", "name": "Atmos Movie"}),
+    );
+    let start = admit(
+        &app,
+        json!({
+            "request_id": "roku-eac3-8ch",
+            "stream_id": source,
+            "force_gateway": true,
+            "client": {
+                "platform": "roku",
+                "can_play_direct": false,
+                "containers": ["hls_fmp4", "mp4"],
+                "video": [
+                    {"codec": "h264", "max_height": 1080},
+                    {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": ["hdr10"]}
+                ],
+                "audio_codecs": ["aac", "ac3", "eac3"],
+                "eac3_channels": 8
+            },
+            "position": 0
+        }),
+    )
+    .await;
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    let outputs = peer.outputs.lock().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["receiver"]["eac3_channels"], 8);
 }
