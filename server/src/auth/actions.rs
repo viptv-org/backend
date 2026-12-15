@@ -129,13 +129,23 @@ pub(crate) async fn action(
             Some(principal) => principal.0.validate_scope(&tx),
             None => Ok(()),
         };
-        let result = authority.and_then(|()| {
-            dispatch_prepared(&tx, &path, p.map(|p| p.0), &h, &v, &prepared)
-        });
+        let result = authority
+            .and_then(|()| dispatch_prepared(&tx, &path, p.map(|p| p.0), &h, &v, &prepared))
+            .and_then(|result| {
+                if path == "/auth/register" {
+                    let account = result.0["account_id"].as_i64().ok_or_else(unauthorized)?;
+                    seed_cinemeta(&tx, app.secret_vault.as_deref(), account)?;
+                }
+                Ok(result)
+            });
         match result {
             Ok(result) => {
                 tx.commit().map_err(crate::db_error)?;
                 Ok(result)
+            }
+            Err(e) if super::totp::is_challenge(&e) => {
+                tx.commit().map_err(crate::db_error)?;
+                Err(e)
             }
             Err(e) => {
                 if e.1 == "Refresh token reuse detected" {
@@ -344,7 +354,27 @@ pub(crate) fn dispatch_prepared(
             if !valid {
                 return Err(unauthorized());
             }
-            let id = row.unwrap().0;
+            let (id, password_hash, _, _) = row.unwrap();
+            let native = path == "/auth/device/login";
+            let device_name = if native {
+                let name = v["device_name"].as_str().unwrap_or("VIPTV Android").trim();
+                if name.is_empty() || name.len() > 100 {
+                    return Err("Invalid device name".into());
+                }
+                name.to_owned()
+            } else {
+                super::installations::browser_name(v)?
+            };
+            if !recover {
+                super::totp::challenge(
+                    db,
+                    id,
+                    &password_hash,
+                    if native { "device" } else { "browser" },
+                    &device_name,
+                    installation.as_deref(),
+                )?;
+            }
             let recovery = if recover {
                 let pass = prepared.new_hash.as_ref().ok_or_else(unauthorized)?;
                 let rc = token();
@@ -358,6 +388,7 @@ pub(crate) fn dispatch_prepared(
                     .map_err(crate::db_error)?;
                 db.execute("DELETE FROM auth_pairings WHERE account_id=?1", [id])
                     .map_err(crate::db_error)?;
+                super::totp::clear(db, id)?;
                 Some(rc)
             } else {
                 None
@@ -371,16 +402,6 @@ pub(crate) fn dispatch_prepared(
                 },
                 Some(id),
             )?;
-            let native = path == "/auth/device/login";
-            let device_name = if native {
-                let name = v["device_name"].as_str().unwrap_or("VIPTV Android").trim();
-                if name.is_empty() || name.len() > 100 {
-                    return Err("Invalid device name".into());
-                }
-                name.to_owned()
-            } else {
-                super::installations::browser_name(v)?
-            };
             let (mut out, c) = session_from(
                 db,
                 id,

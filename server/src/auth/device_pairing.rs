@@ -60,6 +60,41 @@ pub(super) fn insert_pairing(
 pub(crate) struct QrQuery {
     code: String,
 }
+pub(super) fn qr_png(text: &str) -> Result<Vec<u8>, ApiError> {
+    let failed = || {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "QR generation failed".into(),
+        )
+    };
+    let qr = qrcode::QrCode::new(text.as_bytes()).map_err(|_| failed())?;
+    let quiet = 4usize;
+    let scale = 8usize;
+    let modules = qr.width();
+    let side = (modules + quiet * 2) * scale;
+    let colors = qr.to_colors();
+    let mut pixels = vec![255u8; side * side];
+    for y in 0..modules {
+        for x in 0..modules {
+            if colors[y * modules + x] == qrcode::Color::Dark {
+                let start_y = (y + quiet) * scale;
+                let start_x = (x + quiet) * scale;
+                for py in start_y..start_y + scale {
+                    pixels[py * side + start_x..py * side + start_x + scale].fill(0);
+                }
+            }
+        }
+    }
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, side as u32, side as u32);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|_| failed())?;
+        writer.write_image_data(&pixels).map_err(|_| failed())?;
+    }
+    Ok(png)
+}
 pub(crate) async fn device_qr(
     State(app): State<App>,
     headers: HeaderMap,
@@ -97,48 +132,7 @@ pub(crate) async fn device_qr(
                     .map(|host| format!("https://{host}"))
             })
             .ok_or_else(forbidden)?;
-        let target = format!("{origin}/device?code={code}");
-        let qr = qrcode::QrCode::new(target.as_bytes()).map_err(|_| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "QR generation failed".into(),
-            )
-        })?;
-        let quiet = 4usize;
-        let scale = 8usize;
-        let modules = qr.width();
-        let side = (modules + quiet * 2) * scale;
-        let colors = qr.to_colors();
-        let mut pixels = vec![255u8; side * side];
-        for y in 0..modules {
-            for x in 0..modules {
-                if colors[y * modules + x] == qrcode::Color::Dark {
-                    let start_y = (y + quiet) * scale;
-                    let start_x = (x + quiet) * scale;
-                    for py in start_y..start_y + scale {
-                        pixels[py * side + start_x..py * side + start_x + scale].fill(0);
-                    }
-                }
-            }
-        }
-        let mut png = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png, side as u32, side as u32);
-            encoder.set_color(png::ColorType::Grayscale);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().map_err(|_| {
-                ApiError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "QR generation failed".into(),
-                )
-            })?;
-            writer.write_image_data(&pixels).map_err(|_| {
-                ApiError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "QR generation failed".into(),
-                )
-            })?;
-        }
+        let png = qr_png(&format!("{origin}/device?code={code}"))?;
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/png")

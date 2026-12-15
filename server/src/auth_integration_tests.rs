@@ -1157,7 +1157,7 @@ async fn addons_are_account_shared_and_cross_account_mutations_are_isolated() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
         assert_eq!(list["items"][0]["id"], owner);
-        assert!(list["items"][0]["priority"].is_null());
+        assert_eq!(list["items"][0]["priority"], 0);
     }
     let (status, error) = request(
         &a,

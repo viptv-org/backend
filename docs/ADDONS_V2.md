@@ -9,7 +9,9 @@ bulk key rotation remain separately unqualified.
 ## V2 management and protected requests
 
 - GET `/api/addons?limit=50&cursor=…` returns `{items,next_cursor}`, with a
-  maximum of 200 and account-bound cursors. Records redact manifest URLs and
+  maximum of 200 and account-bound cursors. Items come in `priority, id` order,
+  the order Home, Discover, Search, metadata fallback, subtitles and Calendar
+  use, and carry their `priority`. Records redact manifest URLs and
   include bounded logo metadata when available. A locked/unreadable configuration
   gets a safe per-record error rather than leaking its URL or blocking the list.
 - POST `/api/addons` accepts only `manifest_url`. It validates and downloads
@@ -19,6 +21,13 @@ bulk key rotation remain separately unqualified.
   online.
   A concurrent deletion/reconfiguration conflicts rather than resurrecting a
   deleted source or overwriting a newer manifest.
+  A new addon is appended after the account's existing ones.
+- PUT `/api/addons/order` accepts `{addon_ids:[…]}`: the listed owned addons
+  take priorities `0, 1, …` in that order and the unlisted ones follow in their
+  current order, in one transaction. It returns `{items}` in the new order. An
+  empty, oversized (over 1000) or duplicated list is `invalid_addon_order`
+  (400); an ID the account doesn't own is `addon_not_found` (404) and changes
+  nothing.
 - PATCH `/api/addons/:id` accepts `enabled`; DELETE removes that owned addon.
   Writes require an account session, not a paired viewing-device session.
 

@@ -1,7 +1,9 @@
 use axum::{extract::Request, middleware::Next, response::Response};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     future::Future,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -17,6 +19,7 @@ tokio::task_local! {
     static RECORD: RefCell<String>;
     static DEVICE: RefCell<(String, String)>;
     static ROUTE: RefCell<String>;
+    static DISCOVERY: RefCell<Option<DiscoverySummary>>;
 }
 
 const CLIENT_PLATFORMS: [&str; 7] = [
@@ -84,6 +87,171 @@ pub(crate) fn timed_sync<T>(stage: &'static str, work: impl FnOnce() -> T) -> T 
     output
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoveryOutcome {
+    Ok,
+    Empty,
+    Timeout,
+    Error,
+}
+
+impl DiscoveryOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Empty => "empty",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveryProducerOutcome {
+    pub(crate) producer: String,
+    pub(crate) outcome: DiscoveryOutcome,
+    pub(crate) streams: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiscoverySummary {
+    pub(crate) producers: Vec<DiscoveryProducerOutcome>,
+}
+
+#[derive(Default)]
+struct OutcomeAccumulator {
+    streams: usize,
+    timed_out: bool,
+    errored: bool,
+}
+
+fn producer_key(source: &str) -> String {
+    let lower = source.to_ascii_lowercase();
+    let safe = !source.is_empty()
+        && source.len() <= 64
+        && !["http", "token", "secret", "password", "api_key", "apikey", "bearer"]
+            .iter()
+            .any(|sensitive| lower.contains(sensitive))
+        && source.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'_' | b'-')
+        });
+    if safe {
+        source.to_owned()
+    } else {
+        format!("producer-{}", tag(source))
+    }
+}
+
+fn is_timeout(code: Option<&str>, error: Option<&str>) -> bool {
+    let matches = |value: &str| {
+        let value = value.to_ascii_lowercase();
+        value.contains("timeout") || value.contains("timed out") || value.contains("deadline")
+    };
+    code.is_some_and(matches) || error.is_some_and(matches)
+}
+
+impl DiscoverySummary {
+    pub(crate) fn from_events(events: &[Value]) -> Self {
+        let mut grouped = BTreeMap::<String, OutcomeAccumulator>::new();
+        for event in events {
+            let Some(source) = event.get("source").and_then(Value::as_str) else {
+                continue;
+            };
+            let streams = event
+                .get("streams")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let code = event
+                .get("error_code")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            let error = event
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            let failed = code.is_some() || error.is_some();
+            if source == "iptv" && streams == 0 && !failed {
+                continue;
+            }
+            let entry = grouped.entry(producer_key(source)).or_default();
+            entry.streams = entry.streams.saturating_add(streams);
+            if failed {
+                if is_timeout(code, error) {
+                    entry.timed_out = true;
+                } else {
+                    entry.errored = true;
+                }
+            }
+        }
+        let producers = grouped
+            .into_iter()
+            .map(|(producer, entry)| {
+                let outcome = if entry.streams > 0 {
+                    DiscoveryOutcome::Ok
+                } else if entry.timed_out {
+                    DiscoveryOutcome::Timeout
+                } else if entry.errored {
+                    DiscoveryOutcome::Error
+                } else {
+                    DiscoveryOutcome::Empty
+                };
+                DiscoveryProducerOutcome {
+                    producer,
+                    outcome,
+                    streams: entry.streams,
+                }
+            })
+            .collect();
+        Self { producers }
+    }
+
+    fn count(&self, outcome: DiscoveryOutcome) -> usize {
+        self.producers
+            .iter()
+            .filter(|producer| producer.outcome == outcome)
+            .count()
+    }
+
+    pub(crate) fn ok(&self) -> usize {
+        self.count(DiscoveryOutcome::Ok)
+    }
+
+    pub(crate) fn empty(&self) -> usize {
+        self.count(DiscoveryOutcome::Empty)
+    }
+
+    pub(crate) fn timeout(&self) -> usize {
+        self.count(DiscoveryOutcome::Timeout)
+    }
+
+    pub(crate) fn error(&self) -> usize {
+        self.count(DiscoveryOutcome::Error)
+    }
+
+    pub(crate) fn streams(&self) -> usize {
+        self.producers.iter().map(|producer| producer.streams).sum()
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.producers
+            .iter()
+            .map(|producer| {
+                format!(
+                    "{}={}({})",
+                    producer.producer,
+                    producer.outcome.as_str(),
+                    producer.streams
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+pub(crate) fn record_discovery_outcomes(outcomes: DiscoverySummary) {
+    let _ = DISCOVERY.try_with(|slot| *slot.borrow_mut() = Some(outcomes));
+}
+
 pub(crate) fn tag(value: &str) -> String {
     Sha256::digest(value.as_bytes())[..8]
         .iter()
@@ -145,7 +313,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
     ROUTE.scope(RefCell::new(String::new()), STAGES
         .scope(
             RefCell::new(Vec::new()),
-            STORAGE.scope(Cell::new(""), PROGRESS.scope(Cell::new((0, 0, false)), RECORD.scope(RefCell::new(String::new()), DEVICE.scope(RefCell::new(Default::default()), async move {
+            STORAGE.scope(Cell::new(""), PROGRESS.scope(Cell::new((0, 0, false)), RECORD.scope(RefCell::new(String::new()), DEVICE.scope(RefCell::new(Default::default()), DISCOVERY.scope(RefCell::new(None), async move {
                 let response = TRACE
                     .scope(
                         trace,
@@ -154,6 +322,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                             let status = response.status().as_u16();
                             let elapsed_ms = started.elapsed().as_millis() as u64;
                             let (device_tag, device) = DEVICE.with(|device| device.borrow().clone());
+                            let discovery = DISCOVERY.with(|slot| slot.borrow().clone());
                             let slowest = STAGES.with(|stages| {
                                 stages
                                     .borrow()
@@ -175,6 +344,18 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                             } else if op == "library_write" {
                                 let storage = STORAGE.with(Cell::get);
                                 tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),profile_tag=%profile,%method,storage,status,elapsed_ms,"API request completed");
+                            } else if op == "source_discovery" && discovery.is_some() {
+                                let discovery = discovery.unwrap();
+                                let text = discovery.text();
+                                let producers_ok = discovery.ok();
+                                let producers_empty = discovery.empty();
+                                let producers_timeout = discovery.timeout();
+                                let producers_error = discovery.error();
+                                let producer_streams = discovery.streams();
+                                match slowest {
+                                    Some((stage, stage_ms)) => tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, producer_outcomes=%text, producers_ok, producers_empty, producers_timeout, producers_error, producer_streams, "API request completed"),
+                                    None => tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, producer_outcomes=%text, producers_ok, producers_empty, producers_timeout, producers_error, producer_streams, "API request completed"),
+                                }
                             } else if op != "api_other" {
                                 match slowest {
                                     Some((stage, stage_ms)) => tracing::info!(operation=op,trace=%event_trace,%device_tag,device=device.as_str(),client=client.as_str(),session_tag=%session,status, elapsed_ms, slowest_stage=stage, slowest_stage_ms=stage_ms, "API request completed"),
@@ -187,7 +368,7 @@ pub(crate) async fn observe(request: Request, next: Next) -> Response {
                     )
                     .await;
                 response
-            })))),
+            }))))),
         ))
         .await
 }
@@ -315,6 +496,132 @@ mod tests {
         assert_eq!(header(&format!("web/{}", "1".repeat(40))).map(|value| value.len()), Some(44));
         assert_eq!(client(&axum::http::HeaderMap::new()), None);
     }
+    #[test]
+    fn discovery_summary_classifies_producers_and_counts_streams() {
+        let events = vec![
+            serde_json::json!({"seq":1,"phase":"preferred"}),
+            serde_json::json!({"seq":2,"source":"addon:1","streams":[{"id":"a"},{"id":"b"}]}),
+            serde_json::json!({"seq":3,"source":"addon:2","streams":[]}),
+            serde_json::json!({"seq":4,"source":"addon:3","streams":[],"error_code":"addon_timeout"}),
+            serde_json::json!({"seq":5,"source":"iptv:1","streams":[],"error_code":"provider_timeout"}),
+            serde_json::json!({"seq":6,"source":"addon:4","streams":[],"error_code":"addon_unavailable"}),
+            serde_json::json!({"seq":7,"source":"vsources:1","streams":[{"id":"v1"}]}),
+            serde_json::json!({"seq":8,"source":"vsources:1","streams":[{"id":"v2"},{"id":"v3"}]}),
+            serde_json::json!({"seq":9,"source":"vsources:1","streams":[]}),
+            serde_json::json!({"seq":10,"source":"iptv","streams":[]}),
+        ];
+        let summary = DiscoverySummary::from_events(&events);
+        assert_eq!(
+            summary.text(),
+            "addon:1=ok(2),addon:2=empty(0),addon:3=timeout(0),addon:4=error(0),iptv:1=timeout(0),vsources:1=ok(3)"
+        );
+        assert_eq!(summary.ok(), 2);
+        assert_eq!(summary.empty(), 1);
+        assert_eq!(summary.timeout(), 2);
+        assert_eq!(summary.error(), 1);
+        assert_eq!(summary.streams(), 5);
+    }
+
+    #[test]
+    fn discovery_summary_never_exposes_urls_queries_or_credentials() {
+        let events = vec![
+            serde_json::json!({"source":"addon:1","streams":[],"error_code":"addon_unavailable","error":"Upstream returned HTTP 502 for https://addon.invalid/private-token?api_key=secret-query"}),
+            serde_json::json!({"source":"https://source.invalid/private-token?token=secret-token","streams":[],"error":"https://error.invalid/private-token?password=secret-password"}),
+        ];
+        let summary = DiscoverySummary::from_events(&events);
+        let text = summary.text();
+        assert!(text.contains("addon:1=error(0)"), "{text}");
+        assert!(text.contains("producer-"), "{text}");
+        for secret in [
+            "http",
+            "://",
+            "addon.invalid",
+            "source.invalid",
+            "error.invalid",
+            "private-token",
+            "api_key",
+            "secret-query",
+            "token=",
+            "secret-token",
+            "password=",
+            "secret-password",
+        ] {
+            assert!(!text.contains(secret), "summary leaked {secret}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn source_discovery_log_includes_producer_outcomes_without_private_values() {
+        let (subscriber, captured) = capture_logs(tracing::Level::INFO);
+        let app = axum::Router::new()
+            .route(
+                "/api/streams/:id",
+                axum::routing::get(|| async {
+                    timed("discovery", async {}).await;
+                    let events = vec![
+                        serde_json::json!({"seq":1,"source":"addon:1","streams":[{"id":"a"},{"id":"b"}]}),
+                        serde_json::json!({"seq":2,"source":"addon:2","streams":[]}),
+                        serde_json::json!({"seq":3,"source":"addon:3","streams":[],"error_code":"addon_timeout"}),
+                        serde_json::json!({"seq":4,"source":"addon:4","streams":[],"error_code":"addon_unavailable","error":"https://addon.invalid/private-token?api_key=secret-query"}),
+                        serde_json::json!({"seq":5,"source":"https://source.invalid/private-token?token=secret-token","streams":[],"error":"Bearer secret-token"}),
+                    ];
+                    record_discovery_outcomes(DiscoverySummary::from_events(&events));
+                    axum::http::StatusCode::OK
+                }),
+            )
+            .layer(axum::middleware::from_fn(observe));
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/streams/job?token=query-secret")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app
+            .oneshot(request)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let logs = captured.text();
+        let line = logs
+            .lines()
+            .find(|line| line.contains("source_discovery") && line.contains("API request completed"))
+            .expect(&logs);
+        for fact in [
+            "status=200",
+            "elapsed_ms",
+            "slowest_stage",
+            "producer_outcomes=",
+            "addon:1=ok(2)",
+            "addon:2=empty(0)",
+            "addon:3=timeout(0)",
+            "addon:4=error(0)",
+            "producer-",
+            "producers_ok=1",
+            "producers_empty=1",
+            "producers_timeout=1",
+            "producers_error=2",
+            "producer_streams=2",
+        ] {
+            assert!(line.contains(fact), "missing {fact} in {line}");
+        }
+        for secret in [
+            "http",
+            "://",
+            "addon.invalid",
+            "source.invalid",
+            "private-token",
+            "api_key",
+            "secret-query",
+            "token=",
+            "secret-token",
+            "password=",
+            "query-secret",
+            "Bearer",
+        ] {
+            assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+        }
+    }
+
     #[test]
     fn diagnostic_fields_do_not_include_paths_queries_or_credentials() {
         assert_eq!(operation("PUT", "/api/profiles/7/progress"), "progress_write");

@@ -160,7 +160,8 @@ function gatewayUrl(value) {
 function probe(context) {
   const can = (mime, codecs, height) => {
     try {
-      return context.canDisplayType(mime, codecs, height ? Math.ceil(height / 9) * 16 : undefined, height, 30);
+      if (!height) return context.canDisplayType(mime, codecs);
+      return context.canDisplayType(mime, codecs, Math.ceil(height / 9) * 16, height, 30);
     } catch (_) {
       return false;
     }
@@ -173,18 +174,19 @@ function probe(context) {
   };
   add("h264", "video/mp4", "avc1.640033");
   if (!video.length) add("h264", "video/mp4", "avc1.42E01E");
-  const main10 = tallest("video/mp4", "hev1.2.6.L150.B0");
+  const hevc10 = "hvc1.2.4.L150.B0";
+  const main10 = tallest("video/mp4", hevc10);
   if (main10) {
     const hdr = [];
-    if (can('video/mp4; codecs="hev1.2.6.L150.B0"; eotf=smpte2084')) hdr.push("hdr10");
-    if (can('video/mp4; codecs="hev1.2.6.L150.B0"; eotf=arib-std-b67')) hdr.push("hlg");
+    if (can('video/mp4; codecs="hvc1.2.4.L150.B0"; eotf=smpte2084')) hdr.push("hdr10");
+    if (can('video/mp4; codecs="hvc1.2.4.L150.B0"; eotf=arib-std-b67')) hdr.push("hlg");
     if (can('video/mp4; codecs="dvhe.05.07"')) hdr.push("dolby_vision");
     video.push({ codec: "hevc", max_height: main10, ten_bit: true, hdr });
   } else {
     add("hevc", "video/mp4", "hev1.1.6.L150.B0");
   }
-  add("vp9", "video/webm", "vp9");
-  add("av1", "video/mp4", "av01.0.08M.08");
+  add("vp9", "video/mp4", "vp09.00.41.08");
+  add("av1", "video/mp4", "av01.0.12M.08");
   const audio = [
     ["aac", "audio/mp4", "mp4a.40.2"],
     ["mp3", "audio/mpeg", ""],
@@ -243,6 +245,9 @@ async function heartbeat(lease) {
     if (!value || !["ready", "starting"].includes(value.status)) {
       return lost(lease, (value && value.error_code) || `http_${response.status}`);
     }
+    if (value.delivery && typeof value.delivery.timeline_offset_seconds === "number" && Number.isFinite(value.delivery.timeline_offset_seconds)) {
+      lease.timelineOffsetSeconds = value.delivery.timeline_offset_seconds;
+    }
     scheduleHeartbeat(lease, value.renew_after_seconds);
   } catch (_) {
     scheduleHeartbeat(lease, 5);
@@ -277,8 +282,9 @@ function reportProgress(lease, ended) {
   const position = receiver.player.getCurrentTimeSec();
   const duration = receiver.player.getDurationSec();
   if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) return;
+  const offset = Number(lease.timelineOffsetSeconds) || 0;
   const record = Object.assign({}, progress.record, {
-    position_millis: Math.round(position * 1000),
+    position_millis: Math.round((position + offset) * 1000),
     duration_millis: Math.round(duration * 1000),
     updated_at_millis: Date.now(),
   });
@@ -312,6 +318,7 @@ function beginLease(media, data) {
     profile: data.profile || {},
     device: text(data.sender_name, 60) || receiver.device,
     subtitleAppearance: data.subtitle_appearance || null,
+    timelineOffsetSeconds: Number(data.timeline_offset_seconds) || 0,
     heartbeat: null,
     progressTimer: null,
     started: false,
@@ -334,7 +341,14 @@ function started(lease) {
   lease.started = true;
   setFill(1);
   showPlaying();
-  api(lease, "POST", `/api/playback/${lease.id}/first-frame`, {}).catch(() => {});
+  api(lease, "POST", `/api/playback/${lease.id}/first-frame`, {})
+    .then((response) => (response && response.ok ? response.json() : null))
+    .then((value) => {
+      if (value && typeof value.timeline_offset_seconds === "number" && Number.isFinite(value.timeline_offset_seconds)) {
+        lease.timelineOffsetSeconds = value.timeline_offset_seconds;
+      }
+    })
+    .catch(() => {});
   const switched = lease.previous;
   if (switched) {
     release(switched);
@@ -430,8 +444,22 @@ function start() {
     const hls = /\.m3u8$/i.test(new URL(url).pathname);
     media.contentType = hls ? "application/x-mpegurl" : "video/mp4";
     if (hls) {
-      media.hlsSegmentFormat = messages.HlsSegmentFormat.FMP4;
-      media.hlsVideoSegmentFormat = messages.HlsVideoSegmentFormat.FMP4;
+      const hint = text(data.hls_segment_format || data.segment_format).toLowerCase();
+      const deliveryFormat = text(data.format || data.delivery_format || data.container).toLowerCase();
+      const mpegts =
+        hint === "mpegts" ||
+        hint === "ts" ||
+        data.mpegts === true ||
+        (!hint && (deliveryFormat.includes("mpegts") || deliveryFormat.includes("hls_ts")));
+      if (mpegts) {
+        if (messages.HlsSegmentFormat.TS) {
+          media.hlsSegmentFormat = messages.HlsSegmentFormat.TS;
+          if (messages.HlsVideoSegmentFormat.TS) media.hlsVideoSegmentFormat = messages.HlsVideoSegmentFormat.TS;
+        }
+      } else {
+        media.hlsSegmentFormat = messages.HlsSegmentFormat.FMP4;
+        media.hlsVideoSegmentFormat = messages.HlsVideoSegmentFormat.FMP4;
+      }
     }
     if (data.live) media.streamType = messages.StreamType.LIVE;
     request.media = media;

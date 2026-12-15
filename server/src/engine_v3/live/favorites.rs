@@ -73,10 +73,14 @@ fn saved(db: &Connection, profile: i64) -> Result<Vec<(String, String, u64)>, Ap
     Ok(rows)
 }
 
+fn channel_not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, MSG_LIVE_CHANNEL_NOT_FOUND.into())
+}
+
 fn known(
     db: &Connection,
     caches: &HashMap<String, Cache>,
-    config: &ProfileConfiguration,
+    account: i64,
     connections: &[IntegrationConnection],
     wanted: &std::collections::HashSet<String>,
 ) -> Result<HashMap<String, (String, u64)>, ApiError> {
@@ -85,13 +89,23 @@ fn known(
         .iter()
         .map(|connection| connection.id.as_str())
         .collect::<std::collections::HashSet<_>>();
+    for id in wanted.iter().filter(|id| id.starts_with("lineup:")) {
+        if lineup::load_merged_channel_details(db, caches, account, connections, id)?.is_some() {
+            found.insert(id.clone(), ("lineup".to_owned(), 0));
+        }
+    }
+    if wanted.iter().any(|id| id.starts_with("combined:")) {
+        let rules = categories::load_rules(db, account)?;
+        let (_, entries) =
+            lineup::build_combined_directory(db, caches, account, connections, &rules)?;
+        for entry in entries.into_iter().filter(|entry| wanted.contains(&entry.id)) {
+            found.insert(entry.id, ("combined".to_owned(), 0));
+        }
+    }
     for connection in connections.iter().filter(|connection| {
         connection.id.starts_with("m3u:") || connection.id.starts_with("xtream:")
     }) {
-        if let Some(cache) = caches
-            .get(&connection.id)
-            .filter(|cache| cache.revision == config.scope.revision as i64)
-        {
+        if let Some(cache) = caches.get(&connection.id) {
             for entry in &cache.channels {
                 if entry.channel.connection_id == connection.id
                     && wanted.contains(&entry.channel.id)
@@ -144,7 +158,20 @@ async fn execute(
         app.require_profile(&db, profile)?;
         kids::require_parent(&db, &lease.principal)?;
     }
+    let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
     let (config, _) = super::super::configuration::read(&app, &lease, profile)?;
+    #[cfg(feature = "live-runtime")]
+    {
+        let connections = {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            allowed(&config, &configuration::connections(&db, account, profile)?)?
+        };
+        super::native::warm_cold(&app, &lease, profile, config.scope.revision, &connections)
+            .await;
+    }
     // No provider IO while the live-cache and DB locks are held.
     let caches = app.live_cache.lock().await;
     let mut db = app
@@ -153,7 +180,6 @@ async fn execute(
         .map_err(|_| ApiError::from("Database unavailable"))?;
     let tx = db.transaction().map_err(db_error)?;
     validate(&tx, &app, &lease, profile, config.scope.revision)?;
-    let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
     let connections = allowed(&config, &configuration::connections(&tx, account, profile)?)?;
     let before = saved(&tx, profile)?;
     let mut wanted = before
@@ -163,12 +189,12 @@ async fn execute(
     if let Some((id, _)) = &change {
         wanted.insert(id.clone());
     }
-    let registry = known(&tx, &caches, &config, &connections, &wanted)?;
+    let registry = known(&tx, &caches, account, &connections, &wanted)?;
     if let Some((id, add)) = change {
-        let existing = before.iter().any(|(channel, _, _)| channel == &id);
         if add {
+            let existing = before.iter().any(|(channel, _, _)| channel == &id);
             let (connection, connection_revision) =
-                registry.get(&id).ok_or_else(auth::forbidden)?;
+                registry.get(&id).ok_or_else(channel_not_found)?;
             if !existing && before.len() >= MAX_FAVORITES {
                 return Err(ApiError(
                     StatusCode::CONFLICT,
@@ -177,9 +203,6 @@ async fn execute(
             }
             tx.execute("INSERT INTO engine_live_favorites(profile_id,channel_id,connection_id,connection_revision)VALUES(?1,?2,?3,?4) ON CONFLICT(profile_id,channel_id) DO UPDATE SET connection_id=excluded.connection_id,connection_revision=excluded.connection_revision",params![profile,id,connection,connection_revision]).map_err(db_error)?;
         } else {
-            if !existing && !registry.contains_key(&id) {
-                return Err(auth::forbidden());
-            }
             tx.execute(
                 "DELETE FROM engine_live_favorites WHERE profile_id=?1 AND channel_id=?2",
                 params![profile, id],
@@ -191,6 +214,13 @@ async fn execute(
         .into_iter()
         .filter(|(id, connection, revision)| {
             registry.get(id) == Some(&(connection.clone(), *revision))
+                || (!caches.contains_key(connection)
+                    && connections.iter().any(|current| {
+                        &current.id == connection
+                            && current.revision == *revision
+                            && (current.id.starts_with("m3u:")
+                                || current.id.starts_with("xtream:"))
+                    }))
         })
         .map(|(id, _, _)| id)
         .collect::<Vec<_>>();
