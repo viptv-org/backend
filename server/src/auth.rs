@@ -13,12 +13,16 @@ mod passkeys_tests;
 mod principal;
 mod profiles_actions;
 mod schema;
+mod security;
 mod session_activity;
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod totp;
+#[cfg(test)]
+mod totp_tests;
 
 pub use middleware::{authenticate, router, router_with_auth};
 pub use principal::Principal;

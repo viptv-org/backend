@@ -137,6 +137,10 @@ pub(crate) async fn action(
                 tx.commit().map_err(crate::db_error)?;
                 Ok(result)
             }
+            Err(e) if super::totp::is_challenge(&e) => {
+                tx.commit().map_err(crate::db_error)?;
+                Err(e)
+            }
             Err(e) => {
                 if e.1 == "Refresh token reuse detected" {
                     tx.commit().map_err(crate::db_error)?;
@@ -333,7 +337,26 @@ pub(crate) fn dispatch_prepared(
             if !valid {
                 return Err(unauthorized());
             }
-            let id = row.unwrap().0;
+            let (id, password_hash, _, _) = row.unwrap();
+            let native = path == "/auth/device/login";
+            let device_name = if native {
+                let name = v["device_name"].as_str().unwrap_or("VIPTV Android").trim();
+                if name.is_empty() || name.len() > 100 {
+                    return Err("Invalid device name".into());
+                }
+                name
+            } else {
+                ""
+            };
+            if !recover {
+                super::totp::challenge(
+                    db,
+                    id,
+                    &password_hash,
+                    if native { "device" } else { "browser" },
+                    device_name,
+                )?;
+            }
             let recovery = if recover {
                 let pass = prepared.new_hash.as_ref().ok_or_else(unauthorized)?;
                 let rc = token();
@@ -347,6 +370,7 @@ pub(crate) fn dispatch_prepared(
                     .map_err(crate::db_error)?;
                 db.execute("DELETE FROM auth_pairings WHERE account_id=?1", [id])
                     .map_err(crate::db_error)?;
+                super::totp::clear(db, id)?;
                 Some(rc)
             } else {
                 None
@@ -360,16 +384,6 @@ pub(crate) fn dispatch_prepared(
                 },
                 Some(id),
             )?;
-            let native = path == "/auth/device/login";
-            let device_name = if native {
-                let name = v["device_name"].as_str().unwrap_or("VIPTV Android").trim();
-                if name.is_empty() || name.len() > 100 {
-                    return Err("Invalid device name".into());
-                }
-                name
-            } else {
-                ""
-            };
             let (mut out, c) = session_from(
                 db,
                 id,
