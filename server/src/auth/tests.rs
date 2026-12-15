@@ -648,7 +648,11 @@ fn recovery_codes_regenerate_and_invalidate_the_previous_code() {
     .unwrap_err();
     assert_eq!(refused.0, StatusCode::FORBIDDEN);
     assert_eq!(refused.api_error_code(), Some("step_up_required"));
-    super::step_up::grant(&db, &sid).unwrap();
+    db.execute(
+        "INSERT INTO auth_session_step_up(session_id,method,expires_at) VALUES(?1,'password',?2)",
+        params![sid, now() + 300],
+    )
+    .unwrap();
     let (out, _) = dispatch(
         &db,
         "/auth/recovery-codes",

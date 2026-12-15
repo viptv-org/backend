@@ -112,9 +112,6 @@ pub(crate) async fn action(
     if path == "/auth/account" {
         return super::delete_account(app, p, v).await;
     }
-    if path == "/auth/step-up" {
-        return super::step_up::confirm(app, p, v).await;
-    }
     let expensive = matches!(
         path.as_str(),
         "/auth/register" | "/auth/login" | "/auth/device/login" | "/auth/recover" | "/auth/password"
@@ -220,15 +217,19 @@ pub(crate) fn dispatch_prepared(
                 profile_id,
                 ..
             } = principal;
-            let stored: Option<String> = db
+            let stored: Option<(String, bool)> = db
                 .query_row(
-                    "SELECT password_hash FROM auth_accounts WHERE id=?1 AND disabled=0",
+                    "SELECT password_hash,password_login_disabled<>0 FROM auth_accounts WHERE id=?1 AND disabled=0",
                     params![account_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(crate::db_error)?;
-            if !prepared.login_valid || stored.as_deref() != prepared.login_hash.as_deref() {
+            if stored.as_ref().is_some_and(|(_, disabled)| *disabled) {
+                return Err(ApiError(StatusCode::FORBIDDEN, MSG_PASSKEY_ONLY.into()));
+            }
+            let stored_hash = stored.map(|(hash, _)| hash);
+            if !prepared.login_valid || stored_hash.as_deref() != prepared.login_hash.as_deref() {
                 return Err(ApiError(
                     StatusCode::BAD_REQUEST,
                     MSG_PASSWORD_INCORRECT.into(),
@@ -269,7 +270,7 @@ pub(crate) fn dispatch_prepared(
         "/auth/recovery-codes" => {
             let principal = p.as_ref().ok_or_else(unauthorized)?;
             let account_id = principal.account_id().ok_or_else(forbidden)?;
-            super::step_up::require(db, principal)?;
+            super::passkeys::require_step_up(db, principal.session_id().ok_or_else(unauthorized)?)?;
             let recovery = token();
             db.execute(
                 "UPDATE auth_accounts SET recovery_hash=?1,recovery_generated_at=?2 WHERE id=?3",
@@ -316,9 +317,26 @@ pub(crate) fn dispatch_prepared(
         }
         "/auth/login" | "/auth/device/login" | "/auth/recover" => {
             let name = username(v)?;
-            let row=db.query_row("SELECT id,password_hash,recovery_hash FROM auth_accounts WHERE username=?1 AND disabled=0",[name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(crate::db_error)?;
+            let row = db
+                .query_row(
+                    "SELECT id,password_hash,recovery_hash,password_login_disabled<>0 FROM auth_accounts WHERE username=?1 AND disabled=0",
+                    [name],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, bool>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(crate::db_error)?;
             let recover = path.ends_with("recover");
-            let valid = if let Some((_, pass, rc)) = &row {
+            if !recover && row.as_ref().is_some_and(|(_, _, _, disabled)| *disabled) {
+                return Err(ApiError(StatusCode::FORBIDDEN, MSG_PASSKEY_ONLY.into()));
+            }
+            let valid = if let Some((_, pass, rc, _)) = &row {
                 if recover {
                     constant_eq(&hash(field(v, "recovery_code", 256)?), rc)
                 } else {
@@ -339,6 +357,7 @@ pub(crate) fn dispatch_prepared(
                     params![pass, hash(&rc), now(), id],
                 )
                 .map_err(crate::db_error)?;
+                super::passkeys::clear_on_recovery(db, id)?;
                 db.execute("DELETE FROM auth_sessions WHERE account_id=?1", [id])
                     .map_err(crate::db_error)?;
                 db.execute("DELETE FROM auth_pairings WHERE account_id=?1", [id])

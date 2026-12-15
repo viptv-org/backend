@@ -4,6 +4,7 @@ ARG GATEWAY_IMAGE
 FROM rust:1.98-trixie AS fixture-build
 WORKDIR /src/server
 COPY server/ ./
+COPY fixtures/ /src/fixtures/
 ENV CARGO_BUILD_JOBS=2
 RUN cargo test --locked --lib --no-run \
     && mkdir /out \

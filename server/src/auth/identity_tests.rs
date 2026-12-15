@@ -158,7 +158,7 @@ fn step_up_row(app: &App, session: &str) -> Option<i64> {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT until FROM auth_step_up WHERE session_id=?1",
+            "SELECT expires_at FROM auth_session_step_up WHERE session_id=?1",
             [session],
             |row| row.get(0),
         )
@@ -347,7 +347,7 @@ async fn an_expired_step_up_is_refused_and_rotation_or_sign_out_never_extend_it(
     let rotated = rotated["access_token"].as_str().unwrap().to_owned();
     a.db.lock()
         .unwrap()
-        .execute("UPDATE auth_step_up SET until=?1", [now() - 1])
+        .execute("UPDATE auth_session_step_up SET expires_at=?1", [now() - 1])
         .unwrap();
     let (status, error) = patch(&a, &rotated, json!({"username":"late"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
@@ -357,78 +357,6 @@ async fn an_expired_step_up_is_refused_and_rotation_or_sign_out_never_extend_it(
     let (status, _) = call(&a, &first, "POST", "/api/auth/logout", json!({})).await;
     assert!(status.is_success(), "{status}");
     assert_eq!(step_up_row(&a, "first"), None, "signing out ends the window");
-}
-
-#[tokio::test]
-async fn five_wrong_passwords_in_15_minutes_lock_step_up_for_15_minutes() {
-    let (a, first, second, other) = household();
-    {
-        let db = a.db.lock().unwrap();
-        for _ in 0..4 {
-            db.execute(
-                "INSERT INTO auth_step_up_failures(account_id,at) VALUES(1,?1)",
-                [now() - 901],
-            )
-            .unwrap();
-        }
-    }
-    let (status, error) = step_up(&a, &first, WRONG).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "failures older than 15 minutes do not count: {error}");
-    for attempt in 2..=5 {
-        let (status, error) = step_up(&a, &first, WRONG).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "attempt {attempt}");
-        assert_eq!(error["error_code"], "password_incorrect", "attempt {attempt}");
-    }
-    assert_eq!(events(&a, "step_up_locked"), 1);
-    for token in [&first, &second] {
-        let (status, headers, error, text) = send(
-            &a,
-            "POST",
-            "/api/auth/step-up",
-            &[("authorization", format!("Bearer {token}"))],
-            json!({"password": PASSWORD}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
-        assert_eq!(error["error_code"], "step_up_locked");
-        let retry: i64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
-        assert!((890..=900).contains(&retry), "{retry}");
-        assert!(!text.contains(PASSWORD));
-    }
-    assert_eq!(step_up_row(&a, "first"), None);
-    assert_eq!(step_up_row(&a, "second"), None);
-    assert_eq!(step_up(&a, &other, PASSWORD).await.0, StatusCode::OK, "the lock is per account");
-    a.db.lock()
-        .unwrap()
-        .execute("UPDATE auth_step_up_locks SET until=?1", [now() - 1])
-        .unwrap();
-    assert_eq!(step_up(&a, &first, PASSWORD).await.0, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn step_up_rejects_a_missing_password_without_counting_it_and_never_echoes_one() {
-    let (a, first, _, _) = household();
-    for body in [json!({}), json!({"password":""}), json!({"password":7}), json!({"password":"x".repeat(257)})] {
-        let (status, error) = call(&a, &first, "POST", "/api/auth/step-up", body.clone()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(error["error_code"], "invalid_request", "{body}");
-    }
-    let (_, _, _, text) = send(
-        &a,
-        "POST",
-        "/api/auth/step-up",
-        &[("authorization", format!("Bearer {first}"))],
-        json!({"password": WRONG}),
-    )
-    .await;
-    assert!(!text.contains(WRONG), "{text}");
-    let failures: i64 = a
-        .db
-        .lock()
-        .unwrap()
-        .query_row("SELECT count(*) FROM auth_step_up_failures", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(failures, 1);
 }
 
 #[tokio::test]
@@ -477,7 +405,6 @@ async fn recovery_codes_need_a_step_up_and_report_when_they_were_made() {
     let security = me(&a, &first).await["security"].clone();
     assert_eq!(security["recovery_code_set"], true);
     assert_eq!(security["password_login"], true);
-    assert_eq!(security["totp_enabled"], false);
     assert_eq!(security["passkeys"], 0);
     assert!(security.get("recovery_generated_at").is_none(), "{security}");
     let (status, error) = call(&a, &first, "POST", "/api/auth/recovery-codes", json!({})).await;
@@ -527,13 +454,9 @@ async fn removing_an_account_removes_its_step_up_and_username_history() {
     let (a, first, _, _) = household();
     assert_eq!(step_up(&a, &first, PASSWORD).await.0, StatusCode::OK);
     assert_eq!(patch(&a, &first, json!({"username":"gone"})).await.0, StatusCode::OK);
-    a.db.lock()
-        .unwrap()
-        .execute("INSERT INTO auth_step_up_failures(account_id,at) VALUES(1,?1)", [now()])
-        .unwrap();
     a.db.lock().unwrap().execute("DELETE FROM auth_accounts WHERE id=1", []).unwrap();
     let db = a.db.lock().unwrap();
-    for table in ["auth_step_up", "auth_step_up_failures", "auth_username_changes"] {
+    for table in ["auth_session_step_up", "auth_username_changes"] {
         let left: i64 = db
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
             .unwrap();

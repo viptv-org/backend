@@ -10,21 +10,23 @@ struct Snapshot {
     username: String,
     role: String,
     password_hash: String,
+    password_login_disabled: bool,
     pin_hash: Option<String>,
     profiles: Vec<i64>,
     providers: Vec<i64>,
 }
 
 fn load_snapshot(db: &Connection, account: i64) -> Result<Snapshot, ApiError> {
-    let (username, role, password_hash) = db
+    let (username, role, password_hash, password_login_disabled) = db
         .query_row(
-            "SELECT username,role,password_hash FROM auth_accounts WHERE id=?1 AND disabled=0",
+            "SELECT username,role,password_hash,password_login_disabled<>0 FROM auth_accounts WHERE id=?1 AND disabled=0",
             [account],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
@@ -60,13 +62,14 @@ fn load_snapshot(db: &Connection, account: i64) -> Result<Snapshot, ApiError> {
         username,
         role,
         password_hash,
+        password_login_disabled,
         pin_hash,
         profiles,
         providers,
     })
 }
 
-pub(crate) fn matches_hash(hash: &str, candidate: &str) -> bool {
+fn matches_hash(hash: &str, candidate: &str) -> bool {
     PasswordHash::new(hash).ok().is_some_and(|parsed| {
         Argon2::default()
             .verify_password(candidate.as_bytes(), &parsed)
@@ -106,15 +109,21 @@ fn delete_owned(tx: &Connection, snapshot: &Snapshot) -> Result<(), ApiError> {
     if snapshot.role == "owner" && stranded > 0 {
         return Err(ApiError(StatusCode::CONFLICT, MSG_LAST_OWNER.into()));
     }
-    let current: Option<(String, Option<String>)> = tx
+    let current: Option<(String, Option<String>, bool)> = tx
         .query_row(
-            "SELECT a.password_hash,(SELECT pin_hash FROM parent_controls WHERE account_id=a.id) FROM auth_accounts a WHERE a.id=?1",
+            "SELECT a.password_hash,(SELECT pin_hash FROM parent_controls WHERE account_id=a.id),a.password_login_disabled<>0 FROM auth_accounts a WHERE a.id=?1",
             [snapshot.account],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(crate::db_error)?;
-    if current != Some((snapshot.password_hash.clone(), snapshot.pin_hash.clone())) {
+    if current
+        != Some((
+            snapshot.password_hash.clone(),
+            snapshot.pin_hash.clone(),
+            snapshot.password_login_disabled,
+        ))
+    {
         return Err(ApiError(StatusCode::CONFLICT, MSG_ACCOUNT_CHANGED.into()));
     }
     let account = snapshot.account;
@@ -193,10 +202,14 @@ pub(crate) async fn delete_account(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let (password_hash, pin_hash) = (snapshot.password_hash.clone(), snapshot.pin_hash.clone());
+    let (password_hash, pin_hash, passkey_only) = (
+        snapshot.password_hash.clone(),
+        snapshot.pin_hash.clone(),
+        snapshot.password_login_disabled,
+    );
     let checked = tokio::task::spawn_blocking(move || {
         drop(permit);
-        let password_matches = matches_hash(&password_hash, &password);
+        let password_matches = !passkey_only && matches_hash(&password_hash, &password);
         let pin_matches = pin_hash
             .as_deref()
             .map(|hash| matches_hash(hash, &pin));
@@ -206,7 +219,7 @@ pub(crate) async fn delete_account(
     let Ok((password_matches, pin_matches)) = checked else {
         return auth_error(worker_failed());
     };
-    if !constant_eq(&snapshot.username, &username) || !password_matches {
+    if !constant_eq(&snapshot.username, &username) || (!snapshot.password_login_disabled && !password_matches) {
         return auth_error(ApiError(
             StatusCode::BAD_REQUEST,
             MSG_ACCOUNT_DELETE_REJECTED.into(),
@@ -223,6 +236,10 @@ pub(crate) async fn delete_account(
         let mut db = worker.db.lock().map_err(|_| unauthorized())?;
         let tx = db.transaction().map_err(crate::db_error)?;
         principal.validate_scope(&tx)?;
+        if snapshot.password_login_disabled {
+            let sid = principal.session_id().ok_or_else(unauthorized)?;
+            super::passkeys::require_passkey_step_up(&tx, sid)?;
+        }
         delete_owned(&tx, &snapshot)?;
         tx.commit().map_err(crate::db_error)
     })

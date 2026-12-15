@@ -3741,7 +3741,7 @@ async fn account_credentials_are_self_service_for_account_and_paired_sessions() 
         a.db.lock()
             .unwrap()
             .execute(
-                "INSERT INTO auth_step_up(session_id,until) SELECT id,?2 FROM auth_sessions WHERE access_hash=?1",
+                "INSERT INTO auth_session_step_up(session_id,method,expires_at) SELECT id,'password',?2 FROM auth_sessions WHERE access_hash=?1",
                 params![auth::hash(token), util::now() + 300],
             )
             .unwrap();

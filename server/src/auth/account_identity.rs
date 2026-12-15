@@ -72,32 +72,6 @@ pub(crate) fn account_summary(db: &Connection, account_id: i64) -> Result<Value,
     .map_err(crate::db_error)
 }
 
-pub(crate) fn security_summary(db: &Connection, principal: &Principal) -> Result<Value, ApiError> {
-    let account_id = principal.account_id().ok_or_else(unauthorized)?;
-    let (recovery_code_set, recovery_generated_at) = db
-        .query_row(
-            "SELECT recovery_hash<>'',recovery_generated_at FROM auth_accounts WHERE id=?1",
-            [account_id],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
-        )
-        .map_err(crate::db_error)?;
-    let mut summary = json!({
-        "password_login": true,
-        "totp_enabled": false,
-        "passkeys": 0,
-        "recovery_code_set": recovery_code_set,
-    });
-    if let Some(at) = recovery_generated_at {
-        summary["recovery_generated_at"] = json!(at);
-    }
-    if let Some(session_id) = principal.session_id() {
-        if let Some(until) = super::step_up::until(db, session_id)? {
-            summary["step_up_until"] = json!(until);
-        }
-    }
-    Ok(summary)
-}
-
 fn username_changes_left(db: &Connection, account_id: i64) -> Result<bool, ApiError> {
     db.execute(
         "DELETE FROM auth_username_changes WHERE account_id=?1 AND changed_at<=?2",
@@ -134,7 +108,7 @@ pub(crate) fn update(db: &Connection, principal: &Principal, v: &Value) -> Resul
         .ok_or_else(unauthorized)?;
     let username = username.filter(|value| *value != current_username);
     if let Some(username) = &username {
-        super::step_up::require(db, principal)?;
+        super::passkeys::require_step_up(db, principal.session_id().ok_or_else(unauthorized)?)?;
         if !username_changes_left(db, account_id)? {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,

@@ -48,7 +48,6 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         [now() + REFRESH],
     )?;
     crate::kids::init(&tx)?;
-    super::step_up::init(&tx)?;
     super::account_identity::init(&tx)?;
     tx.commit()
 }
@@ -199,6 +198,7 @@ CREATE TABLE IF NOT EXISTS auth_events(id INTEGER PRIMARY KEY,kind TEXT NOT NULL
         "INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(4,?1)",
         [now()],
     )?;
+    super::passkeys::init_schema(db)?;
     Ok(())
 }
 pub(crate) fn now() -> i64 {

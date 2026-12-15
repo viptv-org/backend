@@ -7,11 +7,14 @@ mod device_actions;
 mod device_pairing;
 mod handlers;
 mod middleware;
+pub(crate) mod passkeys;
+mod passkeys_crypto;
+#[cfg(test)]
+mod passkeys_tests;
 mod principal;
 mod profiles_actions;
 mod schema;
 mod session_activity;
-mod step_up;
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
@@ -26,7 +29,7 @@ pub use schema::init;
 pub use session_activity::{devices_report, devices_report_read_only};
 pub use tokens::create_owner_offline;
 
-pub(crate) use account_actions::{delete_account, matches_hash};
+pub(crate) use account_actions::delete_account;
 pub(crate) use actions::{action, dispatch_prepared};
 pub(crate) use avatars::{
     avatar_choice, avatar_style, primary_profile, profile_json, selected_avatar_seed,
@@ -37,8 +40,8 @@ pub(crate) use device_pairing::device_qr;
 pub(crate) use handlers::{account_capabilities, info, remove, status};
 pub(crate) use middleware::{
     auth_error, auth_error_with_retry, bearer, canonical_origin, constant_eq, cookie,
-    csrf_for_session, device_origin, device_path, forbidden, issue_csrf, origin, required_origins,
-    unauthorized,
+    csrf_for_session, device_origin, device_path, forbidden, issue_csrf, origin, parse_origin,
+    required_origins, unauthorized,
 };
 pub(crate) use profiles_actions::{
     create_profile, dispatch_profiles, list_profiles, update_profile,
@@ -50,9 +53,9 @@ pub(crate) use schema::{
     MAX_SESSIONS, MAX_SESSIONS_PER_ACCOUNT, PAIRING_TOMBSTONE_SECS, REFRESH,
 };
 pub(crate) use tokens::{
-    acquire_auth_cpu, canonical, endpoint_global_limit, event, field, identifier, login_snapshot,
-    pairing_code, prepare_auth, rate, refresh_expiry, response, retry_after, session, session_from,
-    username, PreparedAuth, AUTH_CPU,
+    acquire_auth_cpu, canonical, endpoint_global_limit, event, field, hash_password, identifier,
+    login_snapshot, pairing_code, prepare_auth, rate, refresh_expiry, response, retry_after,
+    session, session_from, username, PreparedAuth, AUTH_CPU,
 };
 
 #[cfg(test)]
@@ -62,4 +65,4 @@ pub(crate) use avatars::character_avatars;
 #[cfg(test)]
 use axum::http::{HeaderMap, HeaderValue, Method};
 #[cfg(test)]
-pub(crate) use middleware::{check_device_origin, check_origin, parse_origin, public};
+pub(crate) use middleware::{check_device_origin, check_origin, public};
