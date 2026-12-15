@@ -10,10 +10,8 @@ pub(crate) fn manifest() -> Value {
         "id": "com.linvo.cinemeta",
         "version": "3.0.0",
         "name": "Cinemeta",
-        "description": "The official addon for movie and series catalogs",
         "resources": ["catalog", "meta"],
         "types": ["movie", "series"],
-        "idPrefixes": ["tt"],
         "catalogs": [
             {"type": "movie", "id": "top", "name": "Popular movies", "extra": [{"name": "search"}, {"name": "skip"}]},
             {"type": "series", "id": "top", "name": "Popular series", "extra": [{"name": "search"}, {"name": "skip"}]}
