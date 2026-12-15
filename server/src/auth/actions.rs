@@ -176,7 +176,7 @@ pub(crate) async fn action(
                     if let Some(retry) =
                         super::lockout::record_failure(&db, &bucket).map_err(|e| (e, None))?
                     {
-                        return Err((super::lockout::locked(), Some(retry)));
+                        return Err((super::lockout::locked(retry), Some(retry)));
                     }
                 }
                 Err((e, None))

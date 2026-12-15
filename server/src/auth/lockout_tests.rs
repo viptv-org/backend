@@ -104,7 +104,19 @@ fn assert_at_most_five_judged(responses: &[(StatusCode, HeaderMap, Value)], wron
         assert_eq!(body["error_code"], "rate_limited");
         let retry: i64 = headers[header::RETRY_AFTER].to_str().unwrap().parse().unwrap();
         assert!(retry > 0 && retry <= FAIL_WINDOW_SECS, "{retry}");
+        assert_eq!(body["error"], retry_message(retry), "{body}");
     }
+}
+
+#[test]
+fn retry_message_reads_the_wait_in_minutes() {
+    assert_eq!(retry_message(1), "Too many attempts. Wait 1 minute and try again.");
+    assert_eq!(retry_message(60), "Too many attempts. Wait 1 minute and try again.");
+    assert_eq!(retry_message(61), "Too many attempts. Wait 2 minutes and try again.");
+    assert_eq!(retry_message(800), "Too many attempts. Wait 14 minutes and try again.");
+    assert_eq!(retry_message(840), "Too many attempts. Wait 14 minutes and try again.");
+    assert_eq!(retry_message(841), "Too many attempts. Wait 15 minutes and try again.");
+    assert_eq!(retry_message(900), "Too many attempts. Wait 15 minutes and try again.");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -324,6 +336,114 @@ fn wrong_totp_code(secret: &[u8]) -> String {
         .map(|s| super::totp::code_at(secret, s))
         .collect();
     (0..).map(|n| format!("{n:06}")).find(|c| !valid.contains(c)).unwrap()
+}
+
+fn seed_lock(app: &App, bucket: &str, retry_after_secs: i64) {
+    let db = app.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO auth_limits(bucket,count,expires) VALUES(?1,?2,?3)
+         ON CONFLICT(bucket) DO UPDATE SET count=excluded.count,expires=excluded.expires",
+        params![bucket, MAX_FAILURES, now() + retry_after_secs],
+    )
+    .unwrap();
+}
+
+fn assert_locked_wait(response: &(StatusCode, HeaderMap, Value), max_retry: i64) -> i64 {
+    let (status, headers, body) = response;
+    assert_eq!(*status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error_code"], "rate_limited", "{body}");
+    let retry: i64 = headers[header::RETRY_AFTER].to_str().unwrap().parse().unwrap();
+    assert!(retry > max_retry - 20 && retry <= max_retry, "{retry} vs {max_retry}");
+    assert_eq!(body["error"], retry_message(retry), "{body}");
+    retry
+}
+
+#[tokio::test]
+async fn locked_bucket_wait_is_the_same_on_every_entry_point() {
+    let app = crate::test_support::app();
+    let router = crate::router(app.clone());
+    let creds = register(&router, "locked_wait", "locked-wait-password").await;
+    let bucket = account_bucket(creds.account_id);
+    seed_lock(&app, &bucket, 840);
+
+    let login = send(
+        &router,
+        "/api/auth/login",
+        None,
+        json!({"username": "locked_wait", "password": "locked-wait-password"}),
+    )
+    .await;
+    let retry = assert_locked_wait(&login, 840);
+    assert_eq!(login.2["error"], "Too many attempts. Wait 14 minutes and try again.");
+    assert!(retry > 800 && retry <= 840, "{retry}");
+
+    let device = send(
+        &router,
+        "/api/auth/device/login",
+        None,
+        json!({"username": "locked_wait", "password": "locked-wait-password", "device_name": "TV"}),
+    )
+    .await;
+    assert_locked_wait(&device, 840);
+
+    let step_up = send(
+        &router,
+        "/api/auth/step-up",
+        Some(&creds),
+        json!({"password": "locked-wait-password"}),
+    )
+    .await;
+    assert_locked_wait(&step_up, 840);
+
+    let token = "locked-totp-challenge";
+    {
+        let db = app.db.lock().unwrap();
+        let password_hash: String = db
+            .query_row(
+                "SELECT password_hash FROM auth_accounts WHERE id=?1",
+                [creds.account_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO auth_totp(account_id,secret,enabled_at,last_step) VALUES(?1,'sealed',?2,0)",
+            params![creds.account_id, now()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO auth_totp_challenges(token_hash,account_id,password_digest,kind,device_name,failures,expires,created_at)
+             VALUES(?1,?2,?3,'browser','',0,?4,?5)",
+            params![hash(token), creds.account_id, hash(&password_hash), now() + 300, now()],
+        )
+        .unwrap();
+    }
+    let totp = send(
+        &router,
+        "/api/auth/login/totp",
+        None,
+        json!({"challenge_token": token, "code": "000000"}),
+    )
+    .await;
+    assert_locked_wait(&totp, 840);
+}
+
+#[tokio::test]
+async fn short_lockout_uses_the_singular_minute_message() {
+    let app = crate::test_support::app();
+    let router = crate::router(app.clone());
+    let creds = register(&router, "short_wait", "short-wait-password").await;
+    seed_lock(&app, &account_bucket(creds.account_id), 45);
+    let response = send(
+        &router,
+        "/api/auth/login",
+        None,
+        json!({"username": "short_wait", "password": "short-wait-password"}),
+    )
+    .await;
+    assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS, "{}", response.2);
+    let retry: i64 = response.1[header::RETRY_AFTER].to_str().unwrap().parse().unwrap();
+    assert!(retry > 0 && retry <= 45, "{retry}");
+    assert_eq!(response.2["error"], "Too many attempts. Wait 1 minute and try again.");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
