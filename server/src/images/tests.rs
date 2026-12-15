@@ -248,7 +248,7 @@ async fn stable_descriptor_urls_revalidate_and_a_replaced_upstream_image_gets_a_
     let max_age = cache_control
         .split("max-age=")
         .nth(1)
-        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|value| value.split(',').next()?.trim().parse::<u64>().ok())
         .unwrap();
     assert!(
         max_age > 0 && max_age <= MAX_AGE.as_secs(),
@@ -285,5 +285,68 @@ async fn stable_descriptor_urls_revalidate_and_a_replaced_upstream_image_gets_a_
         fetch(Some("\"0000000000000000\"".into())).await.status(),
         StatusCode::OK
     );
+    server.abort();
+}
+#[test]
+fn widths_pick_the_smallest_simkl_variant_that_covers_the_slot_without_exceeding_the_requested_one() {
+    for (folder, asset, width, expected) in [
+        ("posters", "11/abc_m.webp", 150, "11/abc_c.webp"),
+        ("posters", "11/abc_m.webp", 171, "11/abc_ca.webp"),
+        ("posters", "11/abc_m.webp", 1, "11/abc_s.webp"),
+        ("posters", "11/abc_m.webp", 3840, "11/abc_m.webp"),
+        ("posters", "11/abc_c.webp", 340, "11/abc_c.webp"),
+        ("posters", "11/abc_w.webp", 40, "11/abc_w.webp"),
+        ("fanart", "11/abc_w.webp", 64, "11/abc_mobile.webp"),
+        ("fanart", "11/abc_medium.webp", 48, "11/abc_s48.webp"),
+        ("fanart", "11/abc_d.jpg", 2000, "11/abc_d.jpg"),
+        ("fanart", "11/abc_medium.webp", 2000, "11/abc_medium.webp"),
+        ("episodes", "12/abc_w.webp", 200, "12/abc_c.webp"),
+    ] {
+        assert_eq!(
+            descriptor::Image::parts(folder, asset).unwrap().fitting(width).asset,
+            expected,
+            "{folder}/{asset} at {width}"
+        );
+    }
+}
+#[tokio::test]
+async fn sized_proxy_requests_fetch_the_matching_variant_with_long_lived_caching_and_reject_other_parameters() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let upstream = axum::Router::new().route(
+        "/posters/11/abc_c.webp",
+        axum::routing::get(move || {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                ([(header::CONTENT_TYPE, "image/webp")], b"RIFF\x10\0\0\0WEBPsmall".to_vec())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = crate::test_support::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let app = crate::auth_integration_tests::fixture();
+    app.images.deliver_from(url::Url::parse(&format!("http://{address}/")).unwrap());
+    let router = crate::router(app);
+    let get = |uri: &str| {
+        let request = axum::http::Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
+        router.clone().oneshot(request)
+    };
+    for uri in ["/api/images/simkl/posters/11/abc_m.webp?w=150", "/api/images/simkl/posters/11/abc_c.webp?w=170"] {
+        let response = get(uri).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let policy = response.headers()[header::CACHE_CONTROL].to_str().unwrap().to_owned();
+        assert!(policy.contains("max-age=86400") && policy.contains("stale-while-revalidate="), "{policy}");
+        assert!(axum::body::to_bytes(response.into_body(), 1000).await.unwrap().ends_with(b"small"));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    for query in ["w=0", "w=3841", "w=99999", "w=abc", "w=", "h=150", "w=150&blur=20", "w=150&w=170", "blur=20"] {
+        let response = get(&format!("/api/images/simkl/posters/11/abc_m.webp?{query}")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
     server.abort();
 }
