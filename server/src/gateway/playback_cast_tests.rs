@@ -182,6 +182,49 @@ async fn cast_token_reaches_only_its_own_lease_controls_and_is_revoked_on_releas
 }
 
 #[tokio::test]
+async fn every_owner_lease_response_carries_the_cast_admission_while_it_holds_the_lease() {
+    let (app, _peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = source(&app);
+    let cast = admit(&app, cast_body(&source, "cast-poll", json!([{"codec":"h264","max_height":1080}]), json!(["aac"]))).await;
+    let phone = admit(&app, body(&source, "phone-poll", "android")).await;
+    let id = cast["id"].as_str().unwrap();
+    let phone_id = phone["id"].as_str().unwrap();
+    let token = cast["cast_token"].as_str().unwrap();
+    let assert_admission = |label: &str, value: &Value| {
+        assert_eq!(value["cast_token"].as_str(), Some(token), "{label}: {value}");
+        for slot in ["poster", "landscape", "logo"] {
+            assert!(value["cast_artwork"][slot].as_str().unwrap().starts_with(&format!("/api/cast/artwork/{id}/{slot}?exp=")), "{label}: {value}");
+        }
+    };
+    let (status, polled) = request(&app, "member-token-1", "GET", &format!("/api/playback/{id}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{polled}");
+    assert_admission("first poll", &polled);
+    let ready = settled(&app, id).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_admission("settled poll", &ready);
+    let (status, renewed) = request(&app, "member-token-1", "POST", &format!("/api/playback/{id}/heartbeat"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    assert_admission("heartbeat", &renewed);
+    let (status, promoted) = request(&app, "member-token-1", "POST", &format!("/api/playback/{id}/promote"), json!({})).await;
+    assert!(status.is_success(), "{promoted}");
+    assert_admission("promote", &promoted);
+    let (status, replayed) = request(&app, "member-token-1", "POST", "/api/playback", cast_body(&source, "cast-poll", json!([{"codec":"h264","max_height":1080}]), json!(["aac"]))).await;
+    assert!(status.is_success(), "{replayed}");
+    assert_admission("replayed admission", &replayed);
+    let phone_ready = settled(&app, phone_id).await;
+    let (_, phone_renewed) = request(&app, "member-token-1", "POST", &format!("/api/playback/{phone_id}/heartbeat"), Value::Null).await;
+    for value in [&phone, &phone_ready, &phone_renewed] {
+        assert!(value.get("cast_token").is_none() && value.get("cast_artwork").is_none(), "{value}");
+    }
+    let (status, _) = request(&app, "member-token-1", "DELETE", &format!("/api/playback/{id}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, released) = request(&app, "member-token-1", "GET", &format!("/api/playback/{id}"), Value::Null).await;
+    assert_eq!(released["status"], "released", "{released}");
+    assert!(released.get("cast_token").is_none() && released.get("cast_artwork").is_none(), "{released}");
+}
+
+#[tokio::test]
 async fn cast_token_dies_with_the_phone_session() {
     let (app, _peer) = setup().await;
     gateway(&app, "first", 1);
