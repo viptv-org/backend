@@ -542,7 +542,7 @@ async fn ordered_catalogs_raw_pagination_search_constraints_and_meta() {
         0,
     );
     let slow_url = format!("http://{address}/slow/manifest.json");
-    let slow = insert(&addons, "Slow", &slow_url, manifest, -1);
+    let slow = insert(&addons, "Slow", &slow_url, manifest, 1);
     let page = addons
         .discover("movie".into(), None, None, 0, None, None)
         .await
