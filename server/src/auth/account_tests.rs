@@ -300,7 +300,7 @@ fn seed(app: &App, account: i64) {
     db.execute("INSERT INTO addon_encryption_accounts_v2 VALUES(?1)", [account])
         .unwrap();
     db.execute(
-        "INSERT INTO playback_gateways VALUES(?1,?2,'Gateway','https://gateway.example','default',100,1,'sealed-gateway',1)",
+        "INSERT INTO playback_gateways VALUES(?1,?2,'Gateway','https://gateway.example','default',100,1,'sealed-gateway',1,0)",
         params![format!("gateway-{account}"), account],
     )
     .unwrap();

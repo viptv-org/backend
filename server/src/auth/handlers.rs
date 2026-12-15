@@ -10,6 +10,7 @@ pub(crate) fn account_capabilities(db: &Connection, principal: &Principal) -> Va
         "manage_profiles": true,
         "can_manage_profiles": true,
         "manage_account": principal.is_owner(),
+        "manage_own_account": integrations,
         "manage_integrations": integrations,
     })
 }

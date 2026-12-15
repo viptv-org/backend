@@ -47,8 +47,9 @@ pub(crate) const MSG_OWNER_REQUIRED: &str =
     "Only the server owner can manage accounts and devices.";
 pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
     "This live playlist is too large to load.";
-pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
-    "Only the account owner can change household settings.";
+pub(crate) const MSG_SHARE_OWNER_REQUIRED: &str =
+    "Only the server owner can share a gateway with all accounts.";
+pub(crate) const MSG_DEVICE_NOT_FOUND: &str = "This device is unavailable.";
 pub(crate) const CODE_ACCOUNT_DELETE_REJECTED: &str = "account_delete_rejected";
 pub(crate) const CODE_PARENT_PIN_INCORRECT: &str = "parent_pin_incorrect";
 pub(crate) const CODE_LAST_OWNER: &str = "last_owner";
@@ -78,7 +79,8 @@ impl ApiError {
             MSG_LAST_OWNER => Some(CODE_LAST_OWNER),
             MSG_ACCOUNT_SESSION_REQUIRED => Some(CODE_ACCOUNT_SESSION_REQUIRED),
             MSG_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
-            MSG_ACCOUNT_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
+            MSG_SHARE_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
+            MSG_DEVICE_NOT_FOUND => Some("device_not_found"),
             MSG_LIVE_PLAYLIST_TOO_LARGE => Some("live_playlist_too_large"),
             MSG_PROFILE_POLICY_CHANGED => Some("profile_policy_changed"),
             MSG_AUTHORIZATION_PENDING => Some(MSG_AUTHORIZATION_PENDING),

@@ -51,11 +51,11 @@ or approval from the viewing hostname is still forbidden.
 3. A signed-in browser uses `POST /device/lookup {user_code}`, then confirms `POST /device/approve {user_code}` or denies with `POST /device/deny {user_code}`. Approval always binds to the current account; no target account or profile subset is accepted.
 4. The TV polls `POST /device/token {device_code}`. Pending returns `authorization_pending`; approved one-time exchange returns a device access token and rotating refresh token. Exchange succeeds when the account has zero profiles.
 5. The device can list, select, create, edit and delete profiles owned by its account, and change playback preferences for its selected profile. The primary profile cannot be deleted. Deleting a selected secondary profile clears that selection while retaining the device pairing; other viewers remain unaffected. A restricted kids session needs a current parent PIN grant before every profile mutation, including creation. PIN setup and other household configuration need the owner; kids policy management stays with the household's account sessions. Leaving a selected kids profile requires parent PIN authority; signing out and revoking the device's own grant do not, because they end only the caller's session. It cannot manage accounts, providers, addons, matches, or other server settings—even when paired by the owner.
-6. `POST /device/refresh {refresh_token}` rotates the device credential family. `GET /devices` and `DELETE /devices/:id` let the current account list and revoke its TVs. Any session revokes the grant it is presenting with `POST /device/revoke-own {session_id?}` (its own grant when no ID is named; the legacy `POST /auth/device/revoke` accepts the same body); revoking another session needs the owner.
+6. `POST /device/refresh {refresh_token}` rotates the device credential family. `GET /devices` and `DELETE /devices/:id` let the current account list and revoke its TVs. Any session revokes the grant it is presenting with `POST /device/revoke-own {session_id?}` (its own grant when no ID is named; the legacy `POST /auth/device/revoke` accepts the same body); revoking another session on the same account follows the own-account rules below.
 
 ## Device sessions
 
-`POST /auth/device/login {username,password,device_name}` and the pairing flow (`POST /device/token`) both issue a bearer device credential that acts as the account's own session: the owner and member rules above apply exactly as they do to a browser session. A device session's role is the account's role. A native sign-in's refresh token lives 30 days and rotation renews it, the same window as a browser session's; a paired grant is permanent and ends at revocation. `GET /auth/me` reports `capabilities.manage_account`, true for any owner session and false for a member.
+`POST /auth/device/login {username,password,device_name}` and the pairing flow (`POST /device/token`) both issue a bearer device credential that acts as the account's own session: the owner and member rules below apply exactly as they do to a browser session. A device session's role is the account's role. A native sign-in's refresh token lives 30 days and rotation renews it, the same window as a browser session's; a paired grant is permanent and ends at revocation. `GET /auth/me` reports `capabilities.manage_account`, true for any owner session and false for a member, and `capabilities.manage_own_account`.
 
 ## Session caps
 
@@ -81,18 +81,22 @@ when it is the server's only account. The one refusal is an owner whose server
 still holds other accounts: they would be left without an owner, so it answers
 `409 last_owner` until those accounts are deleted.
 
-## Household settings and the owner
+## Own-account settings and the server owner
 
-These writes belong to the server's owner and need an owner account session:
+Every account session, `owner` or `member`, browser, native or paired, writes these for its own `account_id`:
 
 - `PUT /parent/pin` — set, rotate or remove the household PIN.
 - `POST/PATCH/DELETE /addons` — the account's add-on inventory.
 - `POST/PATCH/DELETE /iptv/connections`, `PUT /iptv/connections/:id/credentials`, `POST/DELETE /iptv/connections/:id/refresh`, `PUT /iptv/matches`, `PUT /iptv/live-default` — IPTV connections and match overrides.
-- `POST/PUT/PATCH/DELETE /gateways`, `GET/PUT /gateways/:id/grants` — playback gateways and their grants.
-- `PUT/DELETE /profiles/:id/source-integrations` — the profile's source wiring, which the account owns.
-- `DELETE /account/devices`, `DELETE /account/devices/:id`, `DELETE /auth/sessions`, `DELETE /devices/:id` for another session — signing other devices out.
+- `POST /gateways`, `PUT/PATCH/DELETE /gateways/:id`, `GET/PUT /gateways/:id/grants` — the gateways the account registered and their grants.
+- `PUT/DELETE /profiles/:id/source-integrations` — the profile's source wiring.
+- `DELETE /account/devices`, `DELETE /account/devices/:id`, `DELETE /auth/sessions`, `DELETE /devices/:id`, `POST /device/revoke-own {session_id}` — signing the account's other devices out.
 
-A member session gets `403 owner_required`. Reads stay with any session and list what that session's own `account_id` owns: `GET /addons`, `GET /iptv/connections`, `GET /iptv/matches`, `GET /iptv/live-default`, `GET /gateways`, `GET /parent/status`, `GET /account/devices` and `GET /auth/sessions`. A member may also `POST /gateways/:id/check` a gateway shared with its account, which answers that gateway's capacity without changing it. Pairing, profile routes and parental policy stay open to any account session, so a member keeps its own profiles, limits and devices; only the household configuration is closed to it.
+On a kids profile the household PIN has not unlocked, each of these answers `403 parent_required`; signing out the presenting session never does. An identifier that belongs to another account answers `404` with the resource's not-found code (`device_not_found`, `gateway_not_found`, …), exactly as one that does not exist. `GET /auth/me` and `/bootstrap` report `capabilities.manage_own_account` and `capabilities.manage_integrations`, true when these writes are allowed.
+
+The server owner (`role == "owner"`, `capabilities.manage_account`) adds only server administration — the account directory, any account's devices, the audit log — and sharing its own gateways with all accounts. A member calling one answers `403 owner_required`.
+
+A gateway is usable by the account that registered it, an account it granted, and, while `share_with_all_accounts` is true and the registering account is the server owner, every account on the server. `GET /gateways` returns `share_with_all_accounts` and `can_manage` on each row and never the key or grants. `POST /gateways` and `PUT/PATCH /gateways/:id` accept `share_with_all_accounts`; `true` from a non-owner answers `403 owner_required`, and a `PUT` that omits it keeps the stored value. Writes and grant reads on a gateway the caller did not register answer `404 gateway_not_found`, shared or not; any account that can use it may `POST /gateways/:id/check`.
 
 The credential routes stay self-service: `POST /auth/password`, `POST /auth/recovery-codes` and `DELETE /auth/account` act on the signed-in account for an owner or a member, from a browser, native sign-in or paired session. A member leaves the server by deleting its own account, and `409 last_owner` only refuses an owner while other accounts remain.
 
@@ -100,7 +104,7 @@ The credential routes stay self-service: `POST /auth/password`, `POST /auth/reco
 
 Discovery jobs, registered source handles, playback controls, SSE, and bearerless media capabilities carry a server-authored account/profile/session lease. Every use revalidates the exact credential family, enabled account, selected completed profile, and ownership grant. Revoking any link invalidates the resource. Foreign handles cannot be replayed across sessions.
 
-Status administration (`GET /auth/accounts`, `GET /auth/admin/devices`, `DELETE /admin/devices/:id`) requires the server owner and answers `403 owner_required` to any other session. Account inventory the account can read stays available to its own member sessions; a paired device reads only the add-on inventory.
+Status administration (`GET /auth/accounts`, `GET /auth/admin/devices`, `DELETE /admin/devices/:id`, `GET /auth/events`) requires the server owner and answers `403 owner_required` to any other session. Account inventory the account can read stays available to its own member sessions; a paired device reads only the add-on inventory.
 
 Clients send `X-VIPTV-Client: <platform>/<version>`, platform one of `android-phone`, `android-tv`, `desktop-linux`, `desktop-macos`, `desktop-windows`, `ios`, `web` and version up to 40 characters of `[0-9A-Za-z.+-]`; any other value is dropped. API request log lines carry `device_tag` (a hash of the auth session id), `device` (the session's device name) and `client`. `viptv-server devices` lists each live session's device, account, client, last request and last progress write; it opens `VIPTV_DATABASE` read-only without migrations, so it runs against the live database while the server is up; request times are stored at most once a minute per session unless the client changes.
 

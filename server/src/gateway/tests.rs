@@ -264,8 +264,8 @@ async fn grant_recipient_pages_require_operator_and_own_registration() {
     let id = added["id"].as_str().unwrap();
     let root = format!("/api/gateways/{id}/grants");
     let (status, error) = request(&app, "member-token-2", "GET", &root, Value::Null).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "owner_required");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error_code"], "gateway_not_found");
     {
         let db = app.db.lock().unwrap();
         for account in 3..=253 {
@@ -353,7 +353,7 @@ async fn grant_recipient_pages_require_operator_and_own_registration() {
         request(&app, "member-token-2", "GET", &root, Value::Null)
             .await
             .0,
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     app.db.lock().unwrap().execute_batch("UPDATE auth_accounts SET role='member' WHERE id=1; UPDATE auth_accounts SET role='owner' WHERE id=2;").unwrap();
     let (status, error) = request(&app, "member-token-2", "GET", &root, Value::Null).await;
@@ -372,6 +372,156 @@ async fn grant_recipient_pages_require_operator_and_own_registration() {
         .unwrap();
     let (status, data) = request(&app, "member-token-1", "GET", &root, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{data}");
+}
+
+fn third_account(app: &App) -> &'static str {
+    let token = "member-token-3";
+    let db = app.db.lock().unwrap();
+    db.execute("INSERT INTO auth_accounts(id,username,password_hash,role,recovery_hash,created_at) VALUES(3,'member3','unused','member','unused',0)", []).unwrap();
+    db.execute("INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,kind,device_name,access_expires,refresh_expires,created_at) VALUES('s3',3,?1,'refresh3','unused','browser','test',?2,?2,0)", rusqlite::params![crate::auth::hash(token), crate::util::now() + 3600]).unwrap();
+    token
+}
+async fn listed(app: &App, token: &str) -> Vec<Value> {
+    let (status, body) = request(app, token, "GET", "/api/gateways", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(&key()));
+    body["items"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_member_manages_only_its_own_gateways_and_cannot_share_them_with_all_accounts() {
+    let (app, peer) = setup().await;
+    let mut shared = registration();
+    shared["share_with_all_accounts"] = json!(true);
+    let (status, error) = request(&app, "member-token-2", "POST", "/api/gateways", shared).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error_code"], "owner_required");
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+    assert!(listed(&app, "member-token-2").await.is_empty());
+    let mut private = registration();
+    private["share_with_all_accounts"] = json!(false);
+    let (status, own) = request(&app, "member-token-2", "POST", "/api/gateways", private).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["can_manage"], true);
+    assert_eq!(own["share_with_all_accounts"], false);
+    let id = own["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/gateways/{id}");
+    let grants = format!("{path}/grants");
+    for body in [json!({"share_with_all_accounts":true}), json!({"enabled":false,"share_with_all_accounts":true})] {
+        let (status, error) = request(&app, "member-token-2", "PATCH", &path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        assert_eq!(error["error_code"], "owner_required");
+    }
+    let mut replacement = registration();
+    replacement["name"] = json!("Renamed");
+    replacement["share_with_all_accounts"] = json!(true);
+    let (status, error) = request(&app, "member-token-2", "PUT", &path, replacement.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error_code"], "owner_required");
+    assert_eq!(listed(&app, "member-token-2").await[0]["name"], "Private gateway");
+    assert_eq!(listed(&app, "member-token-2").await[0]["enabled"], true);
+    replacement.as_object_mut().unwrap().remove("share_with_all_accounts");
+    let third = third_account(&app);
+    for (method, url, body) in [
+        ("PATCH", path.as_str(), json!({"enabled":false,"share_with_all_accounts":false})),
+        ("PATCH", path.as_str(), json!({"enabled":true})),
+        ("PUT", path.as_str(), replacement.clone()),
+        ("PUT", grants.as_str(), json!({"account_id":3,"enabled":true})),
+        ("GET", grants.as_str(), Value::Null),
+    ] {
+        let (status, reply) = request(&app, "member-token-2", method, url, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {url}: {reply}");
+    }
+    assert_eq!(listed(&app, "member-token-2").await[0]["name"], "Renamed");
+    for (method, url, body) in [
+        ("PATCH", path.as_str(), json!({"enabled":false})),
+        ("PATCH", path.as_str(), json!({"share_with_all_accounts":true})),
+        ("PUT", path.as_str(), registration()),
+        ("DELETE", path.as_str(), Value::Null),
+        ("GET", grants.as_str(), Value::Null),
+        ("PUT", grants.as_str(), json!({"account_id":1,"enabled":true})),
+        ("POST", &format!("{path}/check"), Value::Null),
+    ] {
+        let (status, error) = request(&app, "member-token-1", method, url, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "owner {method} {url}: {error}");
+        assert_eq!(error["error_code"], "gateway_not_found", "owner {method} {url}");
+    }
+    assert!(listed(&app, "member-token-1").await.is_empty());
+    let granted = listed(&app, third).await;
+    assert_eq!(granted.len(), 1);
+    assert_eq!(granted[0]["can_manage"], false);
+    assert_eq!(granted[0]["enabled"], true);
+    let (status, error) = request(&app, third, "PATCH", &path, json!({"share_with_all_accounts":false})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(request(&app, "member-token-2", "DELETE", &path, Value::Null).await.0, StatusCode::OK);
+    let (status, error) = request(&app, "member-token-2", "DELETE", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error_code"], "gateway_not_found");
+    assert!(listed(&app, third).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_owners_shared_gateway_reaches_every_account_until_sharing_stops() {
+    let (app, peer) = setup().await;
+    let (_, added) = request(&app, "member-token-1", "POST", "/api/gateways", registration()).await;
+    assert_eq!(added["share_with_all_accounts"], false);
+    let id = added["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/gateways/{id}");
+    let check = format!("{path}/check");
+    assert!(listed(&app, "member-token-2").await.is_empty());
+    let (status, error) = request(&app, "member-token-2", "POST", &check, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error_code"], "gateway_not_found");
+    let (status, reply) = request(&app, "member-token-1", "PATCH", &path, json!({"share_with_all_accounts":true})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let owner = listed(&app, "member-token-1").await;
+    assert_eq!(owner[0]["share_with_all_accounts"], true);
+    assert_eq!(owner[0]["can_manage"], true);
+    let third = third_account(&app);
+    for token in ["member-token-2", third] {
+        let rows = listed(&app, token).await;
+        assert_eq!(rows.len(), 1, "{token}");
+        assert_eq!(rows[0]["id"], id.as_str());
+        assert_eq!(rows[0]["can_manage"], false);
+        assert_eq!(rows[0]["share_with_all_accounts"], true);
+        let (status, reply) = request(&app, token, "POST", &check, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{token} {reply}");
+        for (method, url, body) in [
+            ("PATCH", path.as_str(), json!({"enabled":false})),
+            ("PUT", path.as_str(), registration()),
+            ("DELETE", path.as_str(), Value::Null),
+            ("GET", &format!("{path}/grants"), Value::Null),
+            ("PUT", &format!("{path}/grants"), json!({"account_id":2,"enabled":true})),
+        ] {
+            let (status, error) = request(&app, token, method, url, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{token} {method} {url}: {error}");
+            assert_eq!(error["error_code"], "gateway_not_found");
+        }
+    }
+    let mut renamed = registration();
+    renamed["name"] = json!("Household gateway");
+    let (status, reply) = request(&app, "member-token-1", "PUT", &path, renamed).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["share_with_all_accounts"], true, "PUT without the field keeps sharing");
+    let (status, reply) = request(&app, "member-token-1", "PUT", &format!("{path}/grants"), json!({"account_id":2,"enabled":true})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, grants) = request(&app, "member-token-1", "GET", &format!("{path}/grants"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(grants["items"], json!([{"account_id":2,"enabled":true}]));
+    app.db.lock().unwrap().execute("UPDATE auth_accounts SET role='member' WHERE id=1", []).unwrap();
+    assert!(listed(&app, third).await.is_empty(), "sharing needs a registrant who is the server owner");
+    app.db.lock().unwrap().execute("UPDATE auth_accounts SET role='owner' WHERE id=1", []).unwrap();
+    assert_eq!(listed(&app, third).await.len(), 1);
+    let (status, reply) = request(&app, "member-token-1", "PATCH", &path, json!({"share_with_all_accounts":false})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(listed(&app, third).await.is_empty());
+    let (status, error) = request(&app, third, "POST", &check, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error_code"], "gateway_not_found");
+    let granted = listed(&app, "member-token-2").await;
+    assert_eq!(granted.len(), 1, "turning sharing off keeps grants");
+    assert_eq!(granted[0]["share_with_all_accounts"], false);
+    drop(peer);
 }
 
 #[tokio::test]
@@ -529,8 +679,8 @@ async fn gateway_keys_are_encrypted_and_family_gateway_has_no_implicit_public_gr
         json!({"account_id":2,"enabled":true}),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(error["error_code"], "owner_required");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error_code"], "gateway_not_found");
     assert_eq!(
         request(
             &app,
