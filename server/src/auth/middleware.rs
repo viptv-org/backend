@@ -42,6 +42,18 @@ pub(crate) fn auth_error(error: ApiError) -> Response {
     auth_error_with_retry(error, None)
 }
 pub(crate) fn auth_error_with_retry(error: ApiError, retry_after: Option<i64>) -> Response {
+    if error.is_structured() {
+        let mut r = error.into_response();
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(seconds) = retry_after {
+            r.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string()).unwrap(),
+            );
+        }
+        return r;
+    }
     let code = if error.1 == MSG_PARENT_REQUIRED {
         "parent_required"
     } else if error.1 == "Refresh token reuse detected" {
@@ -277,6 +289,7 @@ pub(crate) fn public(path: &str, method: &Method) -> bool {
                 path,
                 "/auth/register"
                     | "/auth/login"
+                    | "/auth/login/totp"
                     | "/auth/device/login"
                     | "/auth/refresh"
                     | "/auth/recover"
@@ -383,6 +396,10 @@ pub fn router() -> Router<App> {
     }
     r.route("/auth/sessions", get(info).delete(remove))
         .route("/auth/account", delete(action))
+        .route("/auth/totp", get(super::totp::status).delete(super::totp::disable))
+        .route("/auth/totp/setup", post(super::totp::setup))
+        .route("/auth/totp/verify", post(super::totp::verify))
+        .route("/auth/login/totp", post(super::totp::login))
         .route("/devices", get(info))
         .route("/devices/:id", axum::routing::delete(remove))
         .route("/admin/devices", get(info))

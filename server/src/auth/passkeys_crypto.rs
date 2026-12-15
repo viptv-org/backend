@@ -10,8 +10,6 @@ pub(crate) const MAX_PASSKEYS_PER_ACCOUNT: i64 = 20;
 pub(crate) const CHALLENGE_TTL_SECS: i64 = 300;
 pub(crate) const MAX_WEBAUTHN_CHALLENGES: i64 = 1024;
 pub(crate) const STEP_UP_TTL_SECS: i64 = 300;
-pub(crate) const STEP_UP_FAIL_WINDOW_SECS: i64 = 900;
-pub(crate) const STEP_UP_MAX_FAILURES: i64 = 5;
 pub(crate) const MAX_PASSKEY_NAME_CHARS: usize = 64;
 pub(crate) const DEFAULT_PASSKEY_NAME: &str = "Passkey";
 

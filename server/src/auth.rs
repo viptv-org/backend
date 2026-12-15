@@ -5,20 +5,27 @@ mod avatars;
 mod device_actions;
 mod device_pairing;
 mod handlers;
+pub(crate) mod lockout;
 mod middleware;
 pub(crate) mod passkeys;
 mod passkeys_crypto;
+#[cfg(test)]
+mod lockout_tests;
 #[cfg(test)]
 mod passkeys_tests;
 mod principal;
 mod profiles_actions;
 mod schema;
+mod security;
 mod session_activity;
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod totp;
+#[cfg(test)]
+mod totp_tests;
 
 pub use middleware::{authenticate, router, router_with_auth};
 pub use principal::Principal;
@@ -52,11 +59,13 @@ pub(crate) use schema::{
 pub(crate) use tokens::{
     acquire_auth_cpu, canonical, endpoint_global_limit, event, field, hash_password, identifier,
     login_snapshot, pairing_code, prepare_auth, rate, refresh_expiry, response, retry_after,
-    session, session_from, username, PreparedAuth, AUTH_CPU,
+    seed_cinemeta, session, session_from, username, PreparedAuth, AUTH_CPU,
 };
 
 #[cfg(test)]
 pub(crate) use actions::dispatch;
+#[cfg(test)]
+pub(crate) use tokens::create_owner;
 #[cfg(test)]
 pub(crate) use avatars::character_avatars;
 #[cfg(test)]

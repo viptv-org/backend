@@ -538,27 +538,49 @@ pub(crate) fn schedule(app: &App, lease: &ResourceLease, profile: i64) {
         }
         runs.insert(key, false);
     }
+    let mut running = Running {
+        key,
+        _db: app.db.clone(),
+        settled: false,
+    };
     let app = app.clone().with_lease(lease.clone());
     let lease = lease.clone();
     tokio::spawn(async move {
+        let running = &mut running;
         loop {
             match claim(&app, &lease, profile) {
                 Ok(batch) if !batch.is_empty() => refresh(&app, &lease, profile, batch).await,
                 _ => {
-                    let Ok(mut runs) = runs().lock() else {
-                        return;
-                    };
+                    let mut runs = runs().lock().unwrap_or_else(|e| e.into_inner());
                     if runs.get(&key) == Some(&true) {
                         runs.insert(key, false);
                         continue;
                     }
                     runs.remove(&key);
-                    finished().notify_waiters();
+                    running.settled = true;
                     return;
                 }
             }
         }
     });
+}
+
+struct Running {
+    key: (usize, i64),
+    _db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    settled: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.settled {
+            runs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
+        finished().notify_waiters();
+    }
 }
 
 fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate>, ApiError> {

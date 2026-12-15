@@ -126,6 +126,12 @@ pub(crate) async fn channels(
         categories::get_settings(&db, account_id)?
     };
     if query.connection_id.is_none() {
+        #[cfg(feature = "live-runtime")]
+        if settings.mode == "combined"
+            || (settings.mode != "lineup" && settings.combine_sources && connections.len() > 1)
+        {
+            native::warm_cold(&app, &lease, profile, config.scope.revision, &connections).await;
+        }
         if settings.mode == "lineup" {
             if let Some(result) = lineup::serve_lineup_page(
                 &app,

@@ -47,6 +47,7 @@ pub(crate) const MSG_OWNER_REQUIRED: &str =
     "Only the server owner can manage accounts and devices.";
 pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
     "This live playlist is too large to load.";
+pub(crate) const MSG_LIVE_CHANNEL_NOT_FOUND: &str = "This channel is no longer available.";
 pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
     "Only the account owner can change household settings.";
 pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
@@ -111,6 +112,7 @@ impl ApiError {
             MSG_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
             MSG_ACCOUNT_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
             MSG_LIVE_PLAYLIST_TOO_LARGE => Some("live_playlist_too_large"),
+            MSG_LIVE_CHANNEL_NOT_FOUND => Some("channel_not_found"),
             MSG_PROFILE_POLICY_CHANGED => Some("profile_policy_changed"),
             MSG_AUTHORIZATION_PENDING => Some(MSG_AUTHORIZATION_PENDING),
             MSG_ACCESS_DENIED => Some(MSG_ACCESS_DENIED),
@@ -134,6 +136,10 @@ impl ApiError {
             MSG_RESUME_RATE_LIMITED => Some("resume_rate_limited"),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_structured(&self) -> bool {
+        self.1.starts_with(STRUCTURED_PREFIX)
     }
 
     pub(crate) fn structured(status: StatusCode, body: Value) -> Self {

@@ -9,7 +9,7 @@ type Flight = tokio::sync::OnceCell<Result<Value, String>>;
 
 pub(super) fn identity(raw: &str) -> Option<(String, String)> {
     let url = url::Url::parse(raw).ok()?;
-    if url.scheme() != "https" || url.host_str()? != "v3-cinemeta.strem.io"
+    if url.scheme() != "https" || url.host_str()? != super::cinemeta::HOST
         || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
         || url.query().is_some() || url.fragment().is_some()
     {
