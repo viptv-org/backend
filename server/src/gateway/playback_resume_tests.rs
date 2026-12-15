@@ -448,7 +448,6 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
         ])
     };
 
-    // Track 0 TrueHD + commentary AC-3 must NOT direct play on an AC-3-only TV.
     let (status, rejected) = request(
         &app,
         "member-token-1",
@@ -460,7 +459,6 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
     assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
     assert_eq!(rejected["error_code"], "gateway_required", "{rejected}");
 
-    // The same track list is fine when AC-3 is the primary track.
     let (status, accepted) = request(
         &app,
         "member-token-1",
@@ -473,7 +471,6 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
     let ready = settled(&app, accepted["id"].as_str().unwrap()).await;
     assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
 
-    // 2160p source on a 1080p client must not direct play.
     let mut limited = client(hd_video(), None);
     limited["max_height"] = json!(1080);
     let (status, rejected) = request(
@@ -487,7 +484,6 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
     assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
     assert_eq!(rejected["error_code"], "gateway_required", "{rejected}");
 
-    // 10-bit HEVC needs a 10-bit-capable client fact.
     let eight_bit = json!([
         {"codec": "h264", "max_height": 1080},
         {"codec": "hevc", "max_height": 2160, "ten_bit": false}
@@ -511,7 +507,6 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
 
-    // HDR10 source requires the matching client HDR format.
     let sdr_video = json!([
         {"codec": "h264", "max_height": 1080},
         {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": []}
@@ -534,7 +529,6 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
-    // hdr_mode: off overrides an otherwise capable display.
     let (status, rejected) = request(
         &app,
         "member-token-1",
@@ -545,7 +539,6 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
 
-    // HLG needs an explicit HLG client fact (hdr10 alone is not enough).
     let hdr10_only = json!([
         {"codec": "h264", "max_height": 1080},
         {"codec": "hevc", "max_height": 2160, "ten_bit": true, "hdr": ["hdr10"]}

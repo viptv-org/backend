@@ -19,6 +19,8 @@ const sent = [];
 const listeners = {};
 const canCalls = [];
 const fetches = [];
+const fetchOverrides = new Map();
+let scheduledHeartbeat = null;
 let customListener = null;
 let loadInterceptor = null;
 const framework = {
@@ -54,9 +56,10 @@ const context = {
   document: { getElementById: (id) => { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); } },
   fetch: (path, options) => {
     fetches.push({ path, options });
-    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ status: "ready" }) });
+    const payload = fetchOverrides.get(path) || { status: "ready" };
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
   },
-  setTimeout: () => 0,
+  setTimeout: (fn) => { scheduledHeartbeat = fn; return 0; },
   clearTimeout() {},
   setInterval: () => 0,
   clearInterval() {},
@@ -77,8 +80,6 @@ assert.equal(idle.length, 1);
 assert.deepEqual({ ...idle[0] }, { type: "state", state: "idle" });
 assert.equal(sent[0].senderId, "phone");
 
-// Capability probes: audio checks must not carry a video framerate, 10-bit HEVC
-// uses RFC 6381 hvc1, and 4K AV1 is probed at Level 5.0.
 const audioProbes = canCalls.filter((call) => String(call[0]).startsWith("audio/"));
 assert.ok(audioProbes.length > 0);
 for (const call of audioProbes) assert.equal(call.length, 2, `audio probe carried video args: ${call}`);
@@ -111,13 +112,11 @@ assert.deepEqual({ ...vod }, { type: "state", playback_id: "lease-2", state: "pl
 listeners.finished({ endedReason: "end" });
 assert.deepEqual({ ...hello()[0] }, { type: "state", state: "idle" });
 
-// Segment format is never forced: no hint leaves Cast to auto-detect, an
-// explicit hint is respected in both directions.
 const plain = loadInterceptor({ media: { contentUrl: "https://gateway.example/base/media/viewer_3/pgm_fixture/index.m3u8", customData: {
-  playback_id: "lease-3", cast_token: "token-3", card: { title: "TS stream" }, profile: { name: "Sam" }, progress: { profile_id: 3, record: {} },
+  playback_id: "lease-3", cast_token: "token-3", card: { title: "Default fMP4 stream" }, profile: { name: "Sam" }, progress: { profile_id: 3, record: {} },
 } } });
-assert.equal(plain.media.hlsSegmentFormat, undefined);
-assert.equal(plain.media.hlsVideoSegmentFormat, undefined);
+assert.equal(plain.media.hlsSegmentFormat, "fmp4");
+assert.equal(plain.media.hlsVideoSegmentFormat, "fmp4");
 
 const fmp4 = loadInterceptor({ media: { contentUrl: "https://gateway.example/base/media/viewer_4/pgm_fixture/index.m3u8", customData: {
   playback_id: "lease-4", cast_token: "token-4", card: { title: "fMP4 stream" }, profile: { name: "Sam" }, progress: { profile_id: 3, record: {} },
@@ -133,8 +132,13 @@ const mpegts = loadInterceptor({ media: { contentUrl: "https://gateway.example/b
 assert.equal(mpegts.media.hlsSegmentFormat, "ts");
 assert.equal(mpegts.media.hlsVideoSegmentFormat, "ts");
 
-// Reported progress is in movie time, not raw media time: the gateway seek
-// offset must be added before posting so resume is not reset to ~0s.
+const explicitTs = loadInterceptor({ media: { contentUrl: "https://gateway.example/base/media/viewer_5b/pgm_fixture/index.m3u8", customData: {
+  playback_id: "lease-5b", cast_token: "token-5b", live: true, channel: { number: "102", name: "News" }, profile: { name: "Sam" },
+  hls_segment_format: "ts",
+} } });
+assert.equal(explicitTs.media.hlsSegmentFormat, "ts");
+assert.equal(explicitTs.media.hlsVideoSegmentFormat, "ts");
+
 loadInterceptor({ media: { contentUrl: "https://gateway.example/base/media/viewer_6/pgm_fixture/index.m3u8", customData: {
   playback_id: "lease-6", cast_token: "token-6", card: { title: "Resumed movie" }, profile: { name: "Sam" },
   progress: { profile_id: 3, record: {} }, timeline_offset_seconds: 120,
@@ -148,4 +152,37 @@ const progress = fetches
 assert.ok(progress, "progress PUT was not sent");
 assert.equal(progress.record.position_millis, (600 + 120) * 1000);
 
-console.log("PASS cast receiver hello state");
+(async () => {
+  fetchOverrides.set("/api/playback/lease-7/first-frame", { ok: true, timeline_offset_seconds: 180 });
+  fetchOverrides.set("/api/playback/lease-7/heartbeat", {
+    status: "ready",
+    renew_after_seconds: 20,
+    delivery: { timeline_offset_seconds: 240 },
+  });
+  loadInterceptor({ media: { contentUrl: "https://gateway.example/base/media/viewer_7/pgm_fixture/index.m3u8", customData: {
+    playback_id: "lease-7", cast_token: "token-7", card: { title: "Server offset movie" }, profile: { name: "Sam" },
+    progress: { profile_id: 3, record: {} },
+  } } });
+  const runHeartbeat = scheduledHeartbeat;
+  listeners.playing();
+  await new Promise((resolve) => setImmediate(resolve));
+  listeners.pause();
+  const fromFirstFrame = fetches
+    .filter((entry) => entry.options && entry.options.method === "PUT" && entry.path === "/api/profiles/3/progress")
+    .map((entry) => JSON.parse(entry.options.body))
+    .pop();
+  assert.equal(fromFirstFrame.record.position_millis, (600 + 180) * 1000);
+
+  await runHeartbeat();
+  listeners.pause();
+  const fromHeartbeat = fetches
+    .filter((entry) => entry.options && entry.options.method === "PUT" && entry.path === "/api/profiles/3/progress")
+    .map((entry) => JSON.parse(entry.options.body))
+    .pop();
+  assert.equal(fromHeartbeat.record.position_millis, (600 + 240) * 1000);
+
+  console.log("PASS cast receiver hello state");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -396,8 +396,6 @@ impl StreamMediaFacts {
     }
 }
 
-/// Height from explicit metadata, the ranked `quality_height`, or a `2160p` /
-/// `1080p` style token in the release name. Unknown stays `None`.
 fn card_height(card: &Value) -> Option<u32> {
     for field in ["height", "quality_height", "resolution"] {
         if let Some(height) = card[field].as_u64().and_then(|value| u32::try_from(value).ok()) {
@@ -427,8 +425,6 @@ fn parse_height(value: &str) -> Option<u32> {
     None
 }
 
-/// Collapse the release-fact vocabulary into the formats Direct Play gates on:
-/// `hdr10` (including `hdr10_plus` / `hdr`), `hlg`, and `dv`.
 fn normalize_hdr_formats(values: &[String]) -> Vec<String> {
     let mut formats = Vec::new();
     for value in values {
@@ -761,8 +757,6 @@ mod stream_media_facts_tests {
             "dv_base_layer": "hdr10"
         }));
         assert_eq!(facts.height, Some(2160));
-        // `dv` is kept because the base layer is HDR10; `hdr10_plus`/`hdr`
-        // collapse into `hdr10`; duplicates are dropped.
         assert_eq!(facts.hdr_formats, vec!["dv", "hdr10", "hlg"]);
         assert!(facts.video_ten_bit);
         assert!(!facts.dv_only, "HDR10 base layer keeps DV non-exclusive");

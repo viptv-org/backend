@@ -2641,23 +2641,25 @@ async fn roku_live_never_requests_demuxed_receiver_audio() {
 }
 
 #[tokio::test]
-async fn gateway_fallback_adds_missing_h264_and_aac_baseline_instead_of_failing() {
+async fn gateway_fallback_returns_delivery_unsupported_when_h264_or_aac_omitted() {
     let (app, peer) = setup().await;
     gateway(&app, "first", 0);
     let source = source(&app);
-    let mut input = body(&source, "baseline-normalize", "android");
-    input["force_gateway"] = json!(true);
-    input["client"]["video_codecs"] = json!(["hevc"]);
-    input["client"]["audio_codecs"] = json!(["ac3"]);
-    let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{start}");
-    let ready = settled(&app, start["id"].as_str().unwrap()).await;
-    assert_eq!(ready["status"], "ready", "{ready}");
-    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
-    let outputs = peer.outputs.lock().unwrap();
-    let output = outputs.last().unwrap();
-    assert_eq!(output["video_codecs"], json!(["hevc", "h264"]), "{output}");
-    assert_eq!(output["audio_codecs"], json!(["ac3", "aac"]), "{output}");
+    for (req_id, video, audio) in [
+        ("missing-h264", json!(["hevc"]), json!(["aac"])),
+        ("missing-aac", json!(["h264"]), json!(["ac3"])),
+    ] {
+        let mut input = body(&source, req_id, "android");
+        input["force_gateway"] = json!(true);
+        input["client"]["video_codecs"] = video;
+        input["client"]["audio_codecs"] = audio;
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let failed = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["error_code"], "delivery_unsupported", "{failed}");
+    }
+    assert!(peer.outputs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -174,7 +174,6 @@ function probe(context) {
   };
   add("h264", "video/mp4", "avc1.640033");
   if (!video.length) add("h264", "video/mp4", "avc1.42E01E");
-  // RFC 6381 Main10 is `hvc1.2.4.*`; `hev1` is an incompatible parameter-set style.
   const hevc10 = "hvc1.2.4.L150.B0";
   const main10 = tallest("video/mp4", hevc10);
   if (main10) {
@@ -186,7 +185,6 @@ function probe(context) {
   } else {
     add("hevc", "video/mp4", "hev1.1.6.L150.B0");
   }
-  // fMP4 HLS carries VP9 in MP4, not WebM: a WebM probe must not gate it.
   add("vp9", "video/mp4", "vp09.00.41.08");
   add("av1", "video/mp4", "av01.0.12M.08");
   const audio = [
@@ -247,6 +245,9 @@ async function heartbeat(lease) {
     if (!value || !["ready", "starting"].includes(value.status)) {
       return lost(lease, (value && value.error_code) || `http_${response.status}`);
     }
+    if (value.delivery && typeof value.delivery.timeline_offset_seconds === "number" && Number.isFinite(value.delivery.timeline_offset_seconds)) {
+      lease.timelineOffsetSeconds = value.delivery.timeline_offset_seconds;
+    }
     scheduleHeartbeat(lease, value.renew_after_seconds);
   } catch (_) {
     scheduleHeartbeat(lease, 5);
@@ -281,9 +282,6 @@ function reportProgress(lease, ended) {
   const position = receiver.player.getCurrentTimeSec();
   const duration = receiver.player.getDurationSec();
   if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) return;
-  // The media timeline may start after the movie's zero point (gateway seek
-  // offsets). Report the movie position, not the raw media timeline, or a
-  // post-seek resume is immediately overwritten with ~0s.
   const offset = Number(lease.timelineOffsetSeconds) || 0;
   const record = Object.assign({}, progress.record, {
     position_millis: Math.round((position + offset) * 1000),
@@ -343,7 +341,14 @@ function started(lease) {
   lease.started = true;
   setFill(1);
   showPlaying();
-  api(lease, "POST", `/api/playback/${lease.id}/first-frame`, {}).catch(() => {});
+  api(lease, "POST", `/api/playback/${lease.id}/first-frame`, {})
+    .then((response) => (response && response.ok ? response.json() : null))
+    .then((value) => {
+      if (value && typeof value.timeline_offset_seconds === "number" && Number.isFinite(value.timeline_offset_seconds)) {
+        lease.timelineOffsetSeconds = value.timeline_offset_seconds;
+      }
+    })
+    .catch(() => {});
   const switched = lease.previous;
   if (switched) {
     release(switched);
@@ -439,23 +444,21 @@ function start() {
     const hls = /\.m3u8$/i.test(new URL(url).pathname);
     media.contentType = hls ? "application/x-mpegurl" : "video/mp4";
     if (hls) {
-      // Only hint an explicit segment format. MPEG-TS (live+captions, safe
-      // baseline, upstream TS) must never be forced to fMP4, and without a
-      // hint Cast's own detection is the safest choice.
       const hint = text(data.hls_segment_format || data.segment_format).toLowerCase();
       const deliveryFormat = text(data.format || data.delivery_format || data.container).toLowerCase();
-      const fmp4 = hint === "fmp4" || data.fmp4 === true || (!hint && deliveryFormat.includes("fmp4"));
       const mpegts =
         hint === "mpegts" ||
         hint === "ts" ||
         data.mpegts === true ||
         (!hint && (deliveryFormat.includes("mpegts") || deliveryFormat.includes("hls_ts")));
-      if (fmp4) {
+      if (mpegts) {
+        if (messages.HlsSegmentFormat.TS) {
+          media.hlsSegmentFormat = messages.HlsSegmentFormat.TS;
+          if (messages.HlsVideoSegmentFormat.TS) media.hlsVideoSegmentFormat = messages.HlsVideoSegmentFormat.TS;
+        }
+      } else {
         media.hlsSegmentFormat = messages.HlsSegmentFormat.FMP4;
         media.hlsVideoSegmentFormat = messages.HlsVideoSegmentFormat.FMP4;
-      } else if (mpegts && messages.HlsSegmentFormat.TS) {
-        media.hlsSegmentFormat = messages.HlsSegmentFormat.TS;
-        if (messages.HlsVideoSegmentFormat.TS) media.hlsVideoSegmentFormat = messages.HlsVideoSegmentFormat.TS;
       }
     }
     if (data.live) media.streamType = messages.StreamType.LIVE;

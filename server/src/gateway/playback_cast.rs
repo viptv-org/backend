@@ -334,10 +334,32 @@ impl CastAccess {
     }
 }
 
+pub(super) fn hls_segment_format(entry: &Entry, value: &Value) -> &'static str {
+    let live_captions = entry.live
+        && value
+            .get("delivery")
+            .and_then(|delivery| delivery.get("selected_subtitle"))
+            .is_some_and(|subtitle| !subtitle.is_null());
+    if entry.cast_hls_fmp4 && !live_captions {
+        "fmp4"
+    } else {
+        "ts"
+    }
+}
+
 pub(super) fn admission(entry: &Entry, mut value: Value) -> Value {
     if let Some(token) = &entry.cast_token {
         value["cast_token"] = json!(token);
         value["cast_artwork"] = artwork_links(&entry.id, util::now() as u64 + ARTWORK_WINDOW);
+        value["hls_segment_format"] = json!(hls_segment_format(entry, &value));
+        let offset = value
+            .get("delivery")
+            .and_then(|delivery| delivery.get("timeline_offset_seconds"))
+            .and_then(Value::as_f64)
+            .unwrap_or(entry.requested_position);
+        if !entry.live && offset.is_finite() && offset > 0.0 {
+            value["timeline_offset_seconds"] = json!(offset);
+        }
     }
     value
 }
