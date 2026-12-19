@@ -2007,6 +2007,47 @@ pub(crate) fn load_merged_channel_details(
     Ok(None)
 }
 
+type MergedChannel = (String, Option<String>, Vec<BackingStream>);
+
+#[cfg_attr(not(feature = "live-runtime"), allow(unused_variables))]
+async fn merged_channel(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    revision: u64,
+    account_id: i64,
+    connections: &[IntegrationConnection],
+    channel: &str,
+) -> Result<(HashMap<String, Cache>, MergedChannel), ApiError> {
+    let lookup = |caches: HashMap<String, Cache>| -> Result<_, ApiError> {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        let found = load_merged_channel_details(&db, &caches, account_id, connections, channel)?;
+        Ok(found.map(|found| (caches, found)))
+    };
+    let snapshot = app.live_cache.lock().await.clone();
+    if let Some(found) = lookup(snapshot)? {
+        return Ok(found);
+    }
+    #[cfg(feature = "live-runtime")]
+    if channel.starts_with("combined:") {
+        super::native::warm_cold(app, lease, profile, revision, connections).await;
+        let snapshot = app.live_cache.lock().await.clone();
+        let cold = connections
+            .iter()
+            .any(|c| super::native::is_native(c) && !snapshot.contains_key(&c.id));
+        if let Some(found) = lookup(snapshot)? {
+            return Ok(found);
+        }
+        if cold {
+            return Err(super::channels_warming());
+        }
+    }
+    Err(super::channel_not_found())
+}
+
 pub(crate) async fn resolve_merged_sources(
     app: App,
     lease: ResourceLease,
@@ -2016,17 +2057,14 @@ pub(crate) async fn resolve_merged_sources(
     channel: String,
 ) -> ApiResult {
     let account_id = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-    let live_cache = app.live_cache.lock().await.clone();
+    let (live_cache, (name, _, streams)) =
+        merged_channel(&app, &lease, profile, revision, account_id, &connections, &channel)
+            .await?;
     let (channel_name, streams, health_map) = {
         let db = app
             .db
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
-        let Some((name, _, streams)) =
-            load_merged_channel_details(&db, &live_cache, account_id, &connections, &channel)?
-        else {
-            return Err(auth::forbidden());
-        };
         let keys: Vec<(String, String)> = streams
             .iter()
             .map(|s| (s.source_id.clone(), s.raw_channel_id.clone()))
@@ -2205,7 +2243,9 @@ pub(crate) async fn resolve_merged_guide(
     window: Option<(i64, i64)>,
 ) -> ApiResult {
     let account_id = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-    let live_cache = app.live_cache.lock().await.clone();
+    let (_, (name, epg_id, streams)) =
+        merged_channel(&app, &lease, profile, revision, account_id, &connections, &channel)
+            .await?;
     let now = util::now();
     let (from, to) = window.unwrap_or((now - 2 * 60 * 60, i64::MAX));
 
@@ -2214,11 +2254,6 @@ pub(crate) async fn resolve_merged_guide(
             .db
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
-        let Some((name, epg_id, streams)) =
-            load_merged_channel_details(&db, &live_cache, account_id, &connections, &channel)?
-        else {
-            return Err(auth::forbidden());
-        };
         let backing: Vec<(String, String)> = streams
             .iter()
             .map(|s| (s.source_id.clone(), s.raw_channel_id.clone()))

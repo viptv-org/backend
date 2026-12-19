@@ -151,6 +151,9 @@ async fn directory(
     caches.insert(connection.id.clone(), cache.clone());
     Ok(cache)
 }
+pub(crate) fn is_native(connection: &IntegrationConnection) -> bool {
+    connection.plugin_id == "m3u" || connection.id.starts_with("xtream:")
+}
 pub(crate) async fn warm_cold(
     app: &App,
     lease: &ResourceLease,
@@ -158,10 +161,7 @@ pub(crate) async fn warm_cold(
     revision: u64,
     connections: &[IntegrationConnection],
 ) {
-    for connection in connections
-        .iter()
-        .filter(|c| c.plugin_id == "m3u" || c.id.starts_with("xtream:"))
-    {
+    for connection in connections.iter().filter(|c| is_native(c)) {
         if app.live_cache.lock().await.contains_key(&connection.id) {
             continue;
         }
@@ -233,7 +233,7 @@ pub(crate) async fn guide(
         .channels
         .iter()
         .find(|c| c.channel.id == channel)
-        .ok_or_else(auth::forbidden)?;
+        .ok_or_else(super::channel_not_found)?;
     let credentials = credential(&app, &lease, profile, &connection)?;
     super::guide_store::refresh_if_due(&app, &lease, profile, revision, &connection, credentials.epg_url.clone());
     if let Some(guide) = super::guide_store::serve(&app, &connection.id, selected)? {
@@ -375,7 +375,7 @@ pub(crate) async fn sources(
         .channels
         .iter()
         .find(|c| c.channel.id == channel)
-        .ok_or_else(auth::forbidden)?;
+        .ok_or_else(super::channel_not_found)?;
     let proof = crate::sources::source_configuration(&app.db.lock().unwrap(), &connection.id)?
         .ok_or_else(auth::forbidden)?;
     let raw=selected.sources.iter().map(|source|json!({"url":source.url,"name":selected.channel.card.title,"behaviorHints":{"proxyHeaders":{"request":source.headers}}})).collect();

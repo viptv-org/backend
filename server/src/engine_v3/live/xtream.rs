@@ -99,7 +99,7 @@ pub(super) async fn guide(
         .channels
         .iter()
         .find(|entry| entry.channel.id == channel)
-        .ok_or_else(auth::forbidden)?;
+        .ok_or_else(super::channel_not_found)?;
     if let Some(guide) = super::guide_store::serve(&app, &connection.id, selected)? {
         if let Ok(credentials) = xtream_configuration::credential(&app, &lease, profile, &connection) {
             super::guide_store::refresh_if_due(&app, &lease, profile, revision, &connection, super::guide_store::xtream_url(&credentials));

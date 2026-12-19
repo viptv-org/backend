@@ -115,7 +115,7 @@ async fn private_xtream_connections_and_cached_channels_stay_with_their_selected
             .iter()
             .all(|entry| entry["id"] != first)
     );
-    let (status, _) = request(
+    let (status, body) = request(
         &app,
         "member-token-2",
         "GET",
@@ -123,7 +123,9 @@ async fn private_xtream_connections_and_cached_channels_stay_with_their_selected
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error_code"], "live_channels_warming", "{body}");
+    assert!(body.get("programs").is_none(), "{body}");
     let (status, _) = request(
         &app,
         "member-token-2",
