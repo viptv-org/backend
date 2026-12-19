@@ -36,6 +36,9 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     health::init(db)?;
     epg_janitor::init(db)
 }
+#[cfg(test)]
+#[path = "live/missing_channel_tests.rs"]
+mod missing_channel_tests;
 #[cfg(feature = "live-runtime")]
 mod native;
 #[cfg(feature = "live-runtime")]
