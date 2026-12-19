@@ -144,11 +144,11 @@ pub(crate) fn security_summary(
     account_id: i64,
     session_id: Option<&str>,
 ) -> Result<Value, ApiError> {
-    let (password_login_disabled, recovery_hash): (bool, String) = db
+    let (password_login_disabled, recovery_hash, recovery_generated_at): (bool, String, Option<i64>) = db
         .query_row(
-            "SELECT password_login_disabled<>0,recovery_hash FROM auth_accounts WHERE id=?1",
+            "SELECT password_login_disabled<>0,recovery_hash,recovery_generated_at FROM auth_accounts WHERE id=?1",
             [account_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(crate::db_error)?;
     let passkeys: i64 = db
@@ -174,6 +174,9 @@ pub(crate) fn security_summary(
         "recovery_code_set".into(),
         json!(!recovery_hash.trim().is_empty()),
     );
+    if let Some(at) = recovery_generated_at {
+        obj.insert("recovery_generated_at".into(), json!(at));
+    }
     if let Some((method, expires_at)) = step_up {
         obj.insert("step_up_until".into(), json!(expires_at));
         obj.insert("step_up_method".into(), json!(method));

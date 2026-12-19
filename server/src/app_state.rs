@@ -72,6 +72,14 @@ pub(crate) const MSG_PASSKEY_VERIFICATION_FAILED: &str =
     "That passkey didn't work. Try again or use another.";
 pub(crate) const MSG_WEBAUTHN_NOT_CONFIGURED: &str =
     "Passkeys are not configured for this server origin.";
+pub(crate) const MSG_NAME_REQUIRED: &str = "Enter a display name.";
+pub(crate) const MSG_NAME_TOO_LONG: &str = "Use at most 80 characters.";
+pub(crate) const MSG_USERNAME_REQUIRED: &str = "Enter a username.";
+pub(crate) const MSG_USERNAME_INVALID: &str = "Use letters, numbers, or . _ - @ only.";
+pub(crate) const MSG_USERNAME_TOO_LONG: &str = "Use at most 80 characters.";
+pub(crate) const MSG_USERNAME_TAKEN_EDIT: &str = "That username is taken.";
+pub(crate) const MSG_USERNAME_CHANGE_LIMITED: &str =
+    "You've changed your username recently. Try again tomorrow.";
 pub(crate) const CODE_ACCOUNT_DELETE_REJECTED: &str = "account_delete_rejected";
 pub(crate) const CODE_PARENT_PIN_INCORRECT: &str = "parent_pin_incorrect";
 pub(crate) const CODE_LAST_OWNER: &str = "last_owner";
@@ -143,6 +151,11 @@ impl ApiError {
             MSG_INVALID_PASSKEY_NAME => Some(CODE_INVALID_PASSKEY_NAME),
             MSG_PASSKEY_VERIFICATION_FAILED => Some(CODE_PASSKEY_VERIFICATION_FAILED),
             MSG_WEBAUTHN_NOT_CONFIGURED => Some(CODE_WEBAUTHN_NOT_CONFIGURED),
+            MSG_NAME_REQUIRED => Some("name_required"),
+            MSG_USERNAME_REQUIRED => Some("username_required"),
+            MSG_USERNAME_INVALID => Some("username_invalid"),
+            MSG_USERNAME_TAKEN_EDIT => Some(CODE_USERNAME_TAKEN),
+            MSG_USERNAME_CHANGE_LIMITED => Some("username_change_limited"),
             "Provider connection limit reached" => Some("provider_connection_limit"),
             MSG_RESUME_RATE_LIMITED => Some("resume_rate_limited"),
             _ => None,

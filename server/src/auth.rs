@@ -1,5 +1,6 @@
 use super::*;
 mod account_actions;
+mod account_identity;
 mod actions;
 mod avatars;
 mod device_actions;
@@ -24,6 +25,8 @@ mod server_settings;
 mod session_activity;
 #[cfg(test)]
 mod account_tests;
+#[cfg(test)]
+mod identity_tests;
 #[cfg(test)]
 mod tests;
 mod tokens;

@@ -11,7 +11,7 @@ pub(crate) fn forbidden() -> ApiError {
     ApiError(StatusCode::FORBIDDEN, "Forbidden".into())
 }
 // Compared by value: a &str const pattern matches the reference, not the text.
-const EXPOSED_CODES: [&str; 28] = [
+const EXPOSED_CODES: [&str; 34] = [
     MSG_AUTHORIZATION_PENDING,
     MSG_ACCESS_DENIED,
     MSG_EXPIRED_TOKEN,
@@ -37,6 +37,12 @@ const EXPOSED_CODES: [&str; 28] = [
     CODE_WEBAUTHN_NOT_CONFIGURED,
     "leave_pin_required",
     "leave_pin_invalid",
+    "name_required",
+    "name_too_long",
+    "username_required",
+    "username_invalid",
+    "username_too_long",
+    "username_change_limited",
     "device_not_found",
     CODE_USERNAME_TAKEN,
     CODE_REGISTRATION_DISABLED,
@@ -401,7 +407,7 @@ pub fn router() -> Router<App> {
         r = r.route(&format!("/device/{p}"), post(action));
     }
     r.route("/auth/sessions", get(info).delete(remove))
-        .route("/auth/account", delete(action))
+        .route("/auth/account", delete(action).patch(action))
         .route("/auth/totp", get(super::totp::status).delete(super::totp::disable))
         .route("/auth/totp/setup", post(super::totp::setup))
         .route("/auth/totp/verify", post(super::totp::verify))

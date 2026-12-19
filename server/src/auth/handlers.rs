@@ -23,9 +23,10 @@ pub(crate) async fn remove(
     state: State<App>,
     uri: OriginalUri,
     p: Option<Extension<Principal>>,
+    method: axum::http::Method,
     h: HeaderMap,
 ) -> Response {
-    action(state, uri, p, h, Json(json!({}))).await
+    action(state, uri, p, method, h, Json(json!({}))).await
 }
 pub(crate) async fn status(
     State(app): State<App>,
@@ -98,11 +99,7 @@ pub(crate) async fn info(
         }
         "/auth/me" => {
             let Principal::Account { account_id, role, profile_id, .. } = &p;
-            let account = db.query_row(
-                "SELECT username,name,role FROM auth_accounts WHERE id=?1",
-                [account_id],
-                |row| Ok(json!({"id":account_id.to_string(),"username":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,"role":row.get::<_,String>(2)?})),
-            ).map_err(crate::db_error)?;
+            let account = super::account_identity::account_summary(&db, *account_id)?;
             let profiles = list_profiles(&db, *account_id)?;
             let csrf_token = p.session_id().map(|session_id| issue_csrf(&db, session_id)).transpose()?;
             let security = super::passkeys::security_summary(&db, *account_id, p.session_id())?;

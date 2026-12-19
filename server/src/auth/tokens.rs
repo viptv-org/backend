@@ -97,7 +97,7 @@ pub(crate) fn create_owner(
             "Owner already exists".into(),
         ));
     }
-    tx.execute("INSERT INTO auth_accounts(username,name,password_hash,role,recovery_hash,created_at) VALUES(?1,?2,?3,'owner',?4,?5)",params![username,name,password_hash,hash(&recovery),now()]).map_err(crate::db_error)?;
+    tx.execute("INSERT INTO auth_accounts(username,name,password_hash,role,recovery_hash,recovery_generated_at,created_at) VALUES(?1,?2,?3,'owner',?4,?5,?5)",params![username,name,password_hash,hash(&recovery),now()]).map_err(crate::db_error)?;
     let account_id = tx.last_insert_rowid();
     tx.execute("INSERT OR IGNORE INTO profile_owners(profile_id,account_id,created_at) SELECT id,?1,?2 FROM profiles WHERE id NOT IN(SELECT profile_id FROM profile_owners)",params![account_id,now()]).map_err(crate::db_error)?;
     seed_cinemeta(&tx, vault, account_id)?;
