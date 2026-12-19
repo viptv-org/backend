@@ -2242,9 +2242,9 @@ async fn prepare(
                 Some(&body),
                 Some(&entry.id),
                 Duration::from_secs(if source.requires_torrent_gateway {
-                    120
+                    130
                 } else {
-                    35
+                    40
                 }),
             )
         })

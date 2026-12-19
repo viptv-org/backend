@@ -1,15 +1,25 @@
 use std::{path::PathBuf, time::Duration};
 use viptv_server::{router_with_viewers, App};
+fn install_tracing(log_layer: Option<service_telemetry::logs::LogLayer>) {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("viptv_server=info,service_telemetry=warn")
+    });
+    let fmt = tracing_subscriber::fmt::layer().with_ansi(false);
+    match log_layer {
+        Some(logs) => tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt)
+            .with(logs)
+            .init(),
+        None => tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt)
+            .init(),
+    }
+}
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("viptv_server=info,service_telemetry=warn")
-            }),
-        )
-        .init();
     let database = std::env::var("VIPTV_DATABASE").unwrap_or_else(|_| "data/viptv.sqlite".into());
     if std::env::args().nth(1).as_deref() == Some("devices") {
         print!("{}", viptv_server::auth::devices_report_read_only(std::path::Path::new(&database))?);
@@ -83,18 +93,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("observability-budget.json");
-    let telemetry = match service_telemetry::Telemetry::initialize(
+    let initialized = service_telemetry::Telemetry::initialize(
         service_telemetry::Service::Api,
         std::env::current_dir()?.join(budget_path),
     )
-    .await
-    {
-        Ok(telemetry) => telemetry,
-        Err(reason) => {
-            tracing::warn!(?reason, "Optional observability disabled");
-            service_telemetry::Telemetry::default()
-        }
+    .await;
+    let (telemetry, observability_warning) = match initialized {
+        Ok(telemetry) => (telemetry, None),
+        Err(reason) => (service_telemetry::Telemetry::default(), Some(reason)),
     };
+    install_tracing(telemetry.log_layer());
+    if let Some(reason) = observability_warning {
+        tracing::warn!(?reason, "Optional observability disabled");
+    }
     tracing::info!(
         observability_enabled = telemetry.enabled(),
         "Optional observability configured"

@@ -144,6 +144,7 @@ fn compact_identity(id: &viptv_engine::identity::MediaIdentity) -> Value {
     }
     if let Some(ep) = &id.episode {
         let mut e = serde_json::Map::new();
+        e.insert("order".into(), json!(ep.order));
         if let Some(s) = ep.season {
             e.insert("season".into(), json!(s));
         }
@@ -2442,5 +2443,24 @@ mod tests {
         assert!(settings["preferences"].is_object());
         assert!(settings["profile_management"].is_object());
         assert!(settings["account_capabilities"].is_object());
+    }
+
+    #[test]
+    fn compact_identity_keeps_episode_order() {
+        let id = viptv_engine::identity::MediaIdentity {
+            id: "tt1:3:9".into(),
+            kind: "series".into(),
+            ids: vec![],
+            episode: Some(viptv_engine::identity::EpisodeCoordinates {
+                order: "special".into(),
+                season: Some(3),
+                episode: 9,
+            }),
+            edition: None,
+        };
+        let value = crate::engine_v3::v4::compact_identity(&id);
+        assert_eq!(value["episode"]["order"], "special");
+        assert_eq!(value["episode"]["season"], 3);
+        assert_eq!(value["episode"]["episode"], 9);
     }
 }
