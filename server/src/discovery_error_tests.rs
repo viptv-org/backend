@@ -207,7 +207,7 @@ async fn mixed_addon_torrent_sources_validate_private_input_without_losing_http_
     let source_url = "https://fixture.invalid/private-source.torrent?credential=fixture-private";
     let raw = json!([
         {"url":"https://fixture.invalid/movie.mp4","name":"HTTP"},
-        {"infoHash":hash,"fileIdx":2,"name":"Hash","sources":[format!("dht:{hash}"),"tracker:udp://tracker.fixture.invalid:80"]},
+        {"infoHash":hash,"fileIdx":2,"name":"Hash","sources":[format!("dht:{hash}"),"tracker:udp://tracker.fixture.invalid:80","tracker:wss://tracker.fixture.invalid"]},
         {"url":format!("magnet:?xt=urn:btih:{hash}"),"name":"Magnet","description":hash,"behaviorHints":{"filename":format!("{hash}.mkv"),"bingeGroup":hash}},
         {"url":source_url,"name":"Metainfo","fileIdx":0,"title":source_url,"behaviorHints":{"proxyHeaders":{"request":{"Authorization":"Bearer fixture-private"}}}},
         {"url":"https://fixture.invalid/movie.RAR?key=fixture-private","name":"Archive"},
