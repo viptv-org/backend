@@ -19,6 +19,26 @@ pub(crate) fn web_compression() -> CompressionLayer<impl Predicate> {
         ))
 }
 
+/// Fast compression for JSON API payloads > 1 KiB (keeps `/api/health`, SSE, images, and ranges uncompressed).
+pub(crate) fn api_compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new()
+        .no_deflate()
+        .no_zstd()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(SizeAbove::new(1024).and(
+            |status: StatusCode, _: axum::http::Version, headers: &axum::http::HeaderMap, _: &axum::http::Extensions| {
+                status.is_success()
+                    && headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|ct| {
+                            let essence = ct.split(';').next().unwrap_or_default().trim();
+                            essence == "application/json"
+                        })
+            },
+        ))
+}
+
 fn compressible_web_type(content_type: &str) -> bool {
     let essence = content_type.split(';').next().unwrap_or_default().trim();
     essence.starts_with("text/")
@@ -139,102 +159,143 @@ pub(crate) async fn authorize_resources(
     let Some(principal) = req.extensions().get::<auth::Principal>().cloned() else {
         return auth::unauthorized().into_response();
     };
-    let credential = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::to_owned)
-        .or_else(|| {
-            req.headers()
-                .get(header::COOKIE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|cookies| {
-                    cookies
-                        .split(';')
-                        .filter_map(|value| value.trim().split_once('='))
-                        .find(|(name, _)| *name == "viptv_session")
-                        .map(|(_, value)| value.to_owned())
-                })
-        });
-    let worker_app = app.clone();
-    let worker_principal = principal.clone();
-    let cast = req.extensions().get::<crate::gateway::playback::CastAccess>().cloned();
-    let lease =
+    let cast = req
+        .extensions()
+        .get::<crate::gateway::playback::CastAccess>()
+        .cloned();
+    let verified = req
+        .extensions()
+        .get::<auth::VerifiedAuthContext>()
+        .cloned();
+    let (lease, restricted_hint) = if let (None, Some(ctx)) = (&cast, verified) {
+        if !ctx.profile_complete {
+            return ApiError(StatusCode::FORBIDDEN, "Forbidden".into()).into_response();
+        }
+        (ctx.lease, Some(ctx.restricted))
+    } else {
+        let credential = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::to_owned)
+            .or_else(|| {
+                req.headers()
+                    .get(header::COOKIE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|cookies| {
+                        cookies
+                            .split(';')
+                            .filter_map(|value| value.trim().split_once('='))
+                            .find(|(name, _)| *name == "viptv_session")
+                            .map(|(_, value)| value.to_owned())
+                    })
+            });
+        let worker_app = app.clone();
+        let worker_principal = principal.clone();
         match blocking(move || match cast {
             Some(cast) => cast_lease(&worker_app, cast),
             None => capture_lease(&worker_app, credential.as_deref(), worker_principal),
         })
         .await
         {
-            Ok(lease) => lease,
+            Ok(lease) => (lease, None),
             Err(error) => return error.into_response(),
-        };
+        }
+    };
     req.extensions_mut().insert(lease.clone());
     app = app.with_lease(lease);
-    let worker_app = app.clone();
-    let worker_principal = principal.clone();
     let path = req
         .uri()
         .path()
         .strip_prefix("/api")
         .unwrap_or(req.uri().path())
         .to_owned();
-    let result = blocking(move || {
-        let segments: Vec<_> = path.trim_matches('/').split('/').collect();
-        let media_route = matches!(
-            segments.as_slice(),
-            ["catalogs", ..] | ["discover", ..] | ["meta", ..]
-        );
-        if media_route
-            && matches!(
-                &worker_principal,
-                auth::Principal::Account {
-                    profile_id: None,
-                    ..
-                }
-            )
-        {
-            return Err(ApiError(StatusCode::FORBIDDEN, MSG_PROFILE_REQUIRED.into()));
-        }
-        match segments.as_slice() {
-            ["profiles", id, "favorites", ..]
-            | ["profiles", id, "progress", ..]
-            | ["profiles", id, "continue", ..]
-            | ["profiles", id, "preferences", ..]
-            | ["profiles", id, "revisions"] => {
-                let profile = id
-                    .parse::<i64>()
-                    .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid profile id".into()))?;
-                let db = worker_app.db.lock().map_err(|_| {
-                    ApiError(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Database unavailable".into(),
-                    )
-                })?;
-                worker_app.require_profile(&db, profile)?;
+    let segments: Vec<_> = path.trim_matches('/').split('/').collect();
+    let media_route = matches!(
+        segments.as_slice(),
+        ["catalogs", ..] | ["discover", ..] | ["meta", ..]
+    );
+    if media_route
+        && matches!(
+            &principal,
+            auth::Principal::Account {
+                profile_id: None,
+                ..
             }
-            _ => {}
-        }
-        Ok(())
-    })
-    .await;
-    if let Err(error) = result {
-        return error.into_response();
+        )
+    {
+        return ApiError(StatusCode::FORBIDDEN, MSG_PROFILE_REQUIRED.into()).into_response();
     }
-    let policy_path = req
-        .uri()
-        .path()
-        .strip_prefix("/api")
-        .unwrap_or(req.uri().path())
-        .to_owned();
-    match kids::before(&app, &mut req).await {
+    match segments.as_slice() {
+        ["profiles", id, "favorites", ..]
+        | ["profiles", id, "progress", ..]
+        | ["profiles", id, "continue", ..]
+        | ["profiles", id, "preferences", ..]
+        | ["profiles", id, "revisions"] => {
+            let Ok(profile) = id.parse::<i64>() else {
+                return ApiError(StatusCode::BAD_REQUEST, "Invalid profile id".into())
+                    .into_response();
+            };
+            if restricted_hint.is_some() {
+                match principal.profile_id() {
+                    None => {
+                        return ApiError(StatusCode::FORBIDDEN, MSG_PROFILE_REQUIRED.into())
+                            .into_response();
+                    }
+                    Some(selected) if selected != profile => {
+                        return ApiError(StatusCode::FORBIDDEN, "Forbidden".into()).into_response();
+                    }
+                    _ => {}
+                }
+            } else {
+                let worker_app = app.clone();
+                if let Err(error) = blocking(move || {
+                    let db = worker_app.db.lock().map_err(|_| {
+                        ApiError(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Database unavailable".into(),
+                        )
+                    })?;
+                    worker_app.require_profile(&db, profile)
+                })
+                .await
+                {
+                    return error.into_response();
+                }
+            }
+        }
+        _ => {}
+    }
+    let method = req.method().clone();
+    let policy_path = path;
+    match kids::before_with_hint(&app, &mut req, restricted_hint).await {
         Ok(Some(value)) => return axum::Json(value).into_response(),
         Ok(None) => (),
         Err(error) => return error.into_response(),
     }
     let response = next.run(req).await;
-    kids::after(&app, &policy_path, response).await
+    // Immediately invalidate cached read models for this account/profile after any mutating request.
+    if app.read_pool.is_pooled()
+        && !matches!(
+            method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        )
+        && !matches!(
+            policy_path.as_str(),
+            "/v4/boot" | "/resume" | "/streams"
+        )
+        && !policy_path.ends_with("/viewing-action")
+        && !policy_path.ends_with("/live/guides")
+        && !policy_path.ends_with("/source-ranking")
+    {
+        app.caches
+            .invalidate_scope(principal.account_id(), principal.profile_id());
+        if let Some(pid) = principal.profile_id() {
+            crate::engine_v3::art::invalidate_clean(pid);
+        }
+    }
+    kids::after_with_hint(&app, &policy_path, response, restricted_hint).await
 }
 
 #[cfg(test)]

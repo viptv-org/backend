@@ -260,6 +260,9 @@ pub(crate) fn db_error(_: rusqlite::Error) -> ApiError {
 #[derive(Clone)]
 pub struct App {
     pub db: Arc<Mutex<Connection>>,
+    pub(crate) read_pool: db_pool::DbReadPool,
+    pub(crate) caches: Arc<db_pool::ReadModelCaches>,
+    pub(crate) session_activity: Arc<db_pool::SessionActivityBuffer>,
     pub addons: Addons,
     pub providers: ProviderService,
     pub(crate) secret_vault: Option<Arc<secret_store::Vault>>,
@@ -341,7 +344,7 @@ impl ResourceLease {
             ..
         } = &self.principal;
         let outcome: String = db
-            .query_row(
+            .prepare_cached(
                 "SELECT CASE
                     WHEN NOT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id
                         WHERE s.id=?1 AND s.account_id=?2 AND s.profile_id IS ?3
@@ -354,16 +357,20 @@ impl ResourceLease {
                     WHEN COALESCE((SELECT revision FROM kids_profiles WHERE profile_id=?3),0) <> ?6
                         THEN 'policy'
                     ELSE 'ok' END",
-                params![
-                    session_id,
-                    account_id,
-                    profile_id,
-                    util::now(),
-                    role,
-                    self.policy_revision
-                ],
-                |r| r.get(0),
             )
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    params![
+                        session_id,
+                        account_id,
+                        profile_id,
+                        util::now(),
+                        role,
+                        self.policy_revision
+                    ],
+                    |r| r.get(0),
+                )
+            })
             .map_err(db_error)?;
         match outcome.as_str() {
             "ok" => Ok(()),
@@ -543,9 +550,9 @@ impl StreamEntry {
 impl App {
     pub fn new(db: Connection, client: reqwest::Client) -> Result<Self, String> {
         let secret_vault = secret_store::Vault::from_environment()?.map(Arc::new);
-        db.busy_timeout(Duration::from_secs(5))
-            .map_err(|_| "Database setup failed")?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY,name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS favorites(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,id TEXT NOT NULL,type TEXT NOT NULL,name TEXT NOT NULL,poster TEXT,PRIMARY KEY(profile_id,type,id)); CREATE TABLE IF NOT EXISTS progress(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,id TEXT NOT NULL,type TEXT NOT NULL,name TEXT NOT NULL,poster TEXT,position REAL NOT NULL,duration REAL NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(profile_id,type,id));").map_err(|_|"Database initialization failed")?;
+        let db_path = db.path().map(str::to_owned);
+        db_pool::tune_writer(&db).map_err(|_| "Database setup failed")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY,name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS favorites(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,id TEXT NOT NULL,type TEXT NOT NULL,name TEXT NOT NULL,poster TEXT,PRIMARY KEY(profile_id,type,id)); CREATE TABLE IF NOT EXISTS progress(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,id TEXT NOT NULL,type TEXT NOT NULL,name TEXT NOT NULL,poster TEXT,position REAL NOT NULL,duration REAL NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(profile_id,type,id));").map_err(|_|"Database initialization failed")?;
         library::init(&db).map_err(|_| "Library database migration failed")?;
         init_progress_context(&db).map_err(|_| "Progress database migration failed")?;
         preferences::init(&db).map_err(|_| "Playback preferences migration failed")?;
@@ -584,6 +591,34 @@ impl App {
         let db = Arc::new(Mutex::new(db));
         let mut addons = Addons::new(db.clone())?;
         addons.vault = secret_vault.clone();
+        if let Ok(guard) = db.lock() {
+            let _ = db_pool::init_performance_indexes(&guard);
+        }
+        let read_pool = db_pool::DbReadPool::open(db.clone(), db_path.as_deref());
+        addons.read_pool = Some(read_pool.clone());
+        let caches = Arc::new(db_pool::ReadModelCaches::default());
+        let session_activity = Arc::new(db_pool::SessionActivityBuffer::default());
+        if read_pool.is_pooled() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let db_weak = Arc::downgrade(&db);
+                let activity = session_activity.clone();
+                rt.spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        let Some(db_strong) = db_weak.upgrade() else {
+                            break;
+                        };
+                        let buf = activity.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = db_strong.lock() {
+                                buf.flush_to(&mut guard);
+                            }
+                        })
+                        .await;
+                    }
+                });
+            }
+        }
         let mut providers = ProviderService::new(db.clone(), client);
         providers.vault = secret_vault.clone();
         provider::refresh_v2::start(&providers);
@@ -591,6 +626,9 @@ impl App {
         let gateway_playbacks = gateway::playback::Registry::new(db.clone());
         Ok(Self {
             db,
+            read_pool,
+            caches,
+            session_activity,
             addons,
             providers,
             secret_vault,

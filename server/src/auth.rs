@@ -38,7 +38,7 @@ pub use session_activity::{devices_report, devices_report_read_only};
 pub use tokens::create_owner_offline;
 
 pub(crate) use account_actions::delete_account;
-pub(crate) use actions::{action, dispatch_prepared};
+pub(crate) use actions::{action, boot_cookie_headers, dispatch_prepared, refresh_for_boot};
 pub(crate) use avatars::{
     avatar_catalog_json, avatar_choice, avatar_image, avatar_style, primary_profile, profile_json,
     selected_avatar_seed, validate_profile_payload,
@@ -51,7 +51,7 @@ pub(crate) use installations::{clean_name, MAX_DEVICE_NAME};
 pub(crate) use middleware::{
     auth_error, auth_error_with_retry, bearer, canonical_origin, constant_eq, cookie,
     csrf_for_session, device_origin, device_path, forbidden, issue_csrf, origin, parse_origin,
-    required_origins, unauthorized,
+    required_origins, unauthorized, VerifiedAuthContext,
 };
 pub(crate) use profiles_actions::{
     create_profile, dispatch_profiles, list_profiles, update_profile,

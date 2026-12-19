@@ -389,27 +389,36 @@ async fn refresh_inner(
     let db = app.db.clone();
     let (etag, modified) = (fetched.etag, fetched.last_modified);
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let mut db = db.lock().map_err(|_| "database_unavailable")?;
-        let tx = db.transaction().map_err(|_| "database_unavailable")?;
-        tx.execute("DELETE FROM live_source_schedule_v1 WHERE source=?1", [&source])
-            .map_err(|_| "database_unavailable")?;
         {
-            let mut insert = tx
-                .prepare("INSERT OR IGNORE INTO live_source_schedule_v1(source,epg_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
+            let mut db = db.lock().map_err(|_| "database_unavailable")?;
+            let tx = db.transaction().map_err(|_| "database_unavailable")?;
+            tx.execute("DELETE FROM live_source_schedule_v1 WHERE source=?1", [&source])
                 .map_err(|_| "database_unavailable")?;
-            for row in &rows {
-                insert
-                    .execute(params![source, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
-                    .map_err(|_| "database_unavailable")?;
-            }
+            tx.commit().map_err(|_| "database_unavailable")?;
         }
-        tx.execute(
+        for chunk in rows.chunks(5000) {
+            let mut db = db.lock().map_err(|_| "database_unavailable")?;
+            let tx = db.transaction().map_err(|_| "database_unavailable")?;
+            {
+                let mut insert = tx
+                    .prepare_cached("INSERT OR IGNORE INTO live_source_schedule_v1(source,epg_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
+                    .map_err(|_| "database_unavailable")?;
+                for row in chunk {
+                    insert
+                        .execute(params![source, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
+                        .map_err(|_| "database_unavailable")?;
+                }
+            }
+            tx.commit().map_err(|_| "database_unavailable")?;
+        }
+        let db = db.lock().map_err(|_| "database_unavailable")?;
+        db.execute(
             "INSERT INTO live_source_fetch_v1(source,checked_at,fetched_at,etag,last_modified,failure) VALUES(?1,?2,?2,?3,?4,NULL)
              ON CONFLICT(source) DO UPDATE SET checked_at=excluded.checked_at,fetched_at=excluded.fetched_at,etag=excluded.etag,last_modified=excluded.last_modified,failure=NULL",
             params![source, now, etag, modified],
         )
         .map_err(|_| "database_unavailable")?;
-        tx.commit().map_err(|_| "database_unavailable".to_owned())
+        Ok(())
     })
     .await
     .map_err(|_| "database_unavailable")??;

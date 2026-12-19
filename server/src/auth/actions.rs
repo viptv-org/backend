@@ -125,6 +125,9 @@ pub(crate) async fn action(
             Err(error) => return auth_error(error),
         };
     let sign_in = matches!(path.as_str(), "/auth/login" | "/auth/device/login");
+    let caches = app.caches.clone();
+    let is_pooled = app.read_pool.is_pooled();
+    let principal_account = p.as_ref().and_then(|value| value.0.account_id());
     let result = tokio::task::spawn_blocking(move || {
         let snapshot = {
             let db = app.db.lock().map_err(|_| (unauthorized(), None))?;
@@ -198,7 +201,16 @@ pub(crate) async fn action(
     })
     .await;
     match result {
-        Ok(Ok((v, c))) => response(v, c),
+        Ok(Ok((v, c))) => {
+            if is_pooled {
+                let account_id = v["account_id"]
+                    .as_i64()
+                    .or_else(|| v["account_id"].as_str().and_then(|s| s.parse().ok()))
+                    .or(principal_account);
+                caches.invalidate_scope(account_id, None);
+            }
+            response(v, c)
+        }
         Ok(Err((e, retry))) => auth_error_with_retry(e, retry),
         Err(_) => ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -566,4 +578,44 @@ pub(crate) fn dispatch_prepared(
         }
         _ => dispatch_profiles(db, path, p, h, v, prepared),
     }
+}
+
+/// Perform inline refresh rotation for `POST /api/v4/boot` using the exact same
+/// token rotation, replay tombstone, and cookie semantics as `/auth/refresh` and
+/// `/auth/device/refresh`.
+pub(crate) fn refresh_for_boot(
+    db: &mut Connection,
+    h: &HeaderMap,
+    device: bool,
+    refresh_token: Option<&str>,
+) -> Result<(Value, Option<(String, String)>), ApiError> {
+    let path = if device {
+        "/auth/device/refresh"
+    } else {
+        "/auth/refresh"
+    };
+    let body = match refresh_token {
+        Some(rt) => json!({ "refresh_token": rt }),
+        None => json!({}),
+    };
+    let tx = db.transaction().map_err(crate::db_error)?;
+    let prepared = PreparedAuth::default();
+    let result = dispatch_prepared(&tx, path, None, h, &body, &prepared)?;
+    tx.commit().map_err(crate::db_error)?;
+    Ok(result)
+}
+
+pub(crate) fn boot_cookie_headers(access: &str, refresh: &str) -> Result<Vec<axum::http::HeaderValue>, ApiError> {
+    let cookies = [
+        format!(
+            "viptv_session={access}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={ACCESS}"
+        ),
+        format!(
+            "viptv_refresh={refresh}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={REFRESH}"
+        ),
+    ];
+    cookies
+        .into_iter()
+        .map(|c| axum::http::HeaderValue::from_str(&c).map_err(|_| ApiError::from("Invalid cookie")))
+        .collect()
 }

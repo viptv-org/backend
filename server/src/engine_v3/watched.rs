@@ -92,12 +92,28 @@ impl Watched {
         Ok(watched)
     }
 
-    pub(crate) fn for_profile(app: &App, profile: i64) -> Self {
-        app.db
-            .lock()
-            .ok()
-            .and_then(|db| Self::load(&db, profile).ok())
-            .unwrap_or_default()
+    pub(crate) fn for_profile(app: &App, profile: i64) -> Arc<Self> {
+        let res = app.read_pool.with(|db| -> Result<Arc<Self>, ApiError> {
+            let lib_rev = super::history::revision(db, profile).unwrap_or(0);
+            let fp: u64 = db
+                .prepare_cached(
+                    "SELECT
+                        COALESCE((SELECT COUNT(*) * 131 + COALESCE(MAX(updated_at), 0) + COALESCE(SUM(CAST(position AS INTEGER)), 0) FROM progress WHERE profile_id=?1), 0)
+                        + COALESCE((SELECT COUNT(*) * 997 FROM simkl_import_entries WHERE profile_id=?1), 0)
+                        + COALESCE((SELECT COUNT(*) * 313 FROM continuation_releases WHERE profile_id=?1), 0)
+                        + COALESCE((SELECT COUNT(*) * 521 FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback'), 0)",
+                )
+                .and_then(|mut s| s.query_row([profile], |r| r.get::<_, i64>(0)))
+                .unwrap_or(0) as u64;
+            let key = (profile, lib_rev, fp);
+            if let Some(cached) = app.caches.get_watched(key) {
+                return Ok(cached);
+            }
+            let loaded = Arc::new(Self::load(db, profile)?);
+            app.caches.put_watched(key, loaded.clone());
+            Ok(loaded)
+        });
+        res.ok().and_then(|inner| inner.ok()).unwrap_or_default()
     }
 
     fn insert(&mut self, kind: &str, id: &str, context: &Value) {

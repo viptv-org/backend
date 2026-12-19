@@ -58,6 +58,11 @@ impl Principal {
             Self::Account { account_id, .. } => Some(*account_id),
         }
     }
+    pub fn profile_id(&self) -> Option<i64> {
+        match self {
+            Self::Account { profile_id, .. } => *profile_id,
+        }
+    }
     pub fn is_owner(&self) -> bool {
         matches!(self, Self::Account {role,..} if role == "owner")
     }

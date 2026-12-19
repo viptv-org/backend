@@ -6,7 +6,7 @@ use viptv_engine::{
 
 pub(super) struct PresentedHome {
     pub snapshot: HomeSnapshot,
-    previews: Vec<Vec<Value>>,
+    pub(super) previews: Vec<Vec<Value>>,
 }
 impl PresentedHome {
     pub fn attach(&self, value: &mut Value) {
@@ -29,6 +29,15 @@ pub(super) async fn load(
     lease: ResourceLease,
     profile: i64,
 ) -> Result<PresentedHome, ApiError> {
+    load_with_continuation(app, lease, profile, None).await
+}
+
+pub(super) async fn load_with_continuation(
+    app: App,
+    lease: ResourceLease,
+    profile: i64,
+    preloaded_continuation: Option<viptv_engine::continuation::ContinuationPage>,
+) -> Result<PresentedHome, ApiError> {
     let app = app.with_lease(lease.clone());
     let (app, configuration_revision) = configuration::apply(
         app,
@@ -39,25 +48,25 @@ pub(super) async fn load(
     let home_addon_revision = app.addons.revision()?;
     crate::simkl::imports::schedule(&app, &lease, profile);
     super::continuation::releases::schedule(&app, &lease, profile);
-    // This snapshot takes its own DB lock; never call it while holding the favorites lock.
-    let continuation = super::continuation::snapshot(&app, &lease, profile, 0, 12)?;
+    // Reuse continuation if bootstrap already computed it; avoids duplicate 50k-row progress scan.
+    let continuation = match preloaded_continuation {
+        Some(existing) => existing,
+        None => super::continuation::snapshot(&app, &lease, profile, 0, 12)?,
+    };
     let queue = continuation
         .entries
         .iter()
         .map(|entry| entry.card.clone())
         .collect();
-    let (favorites, revision) = {
-        let db = app
-            .db
-            .lock()
-            .map_err(|_| ApiError::from("Database unavailable"))?;
-        app.require_profile(&db, profile)?;
-        (
-            super::scoped_library::home_favorites_db(&db, &app, profile)?,
-            configuration_revision.saturating_add(super::history::revision(&db, profile)?),
-        )
-    };
-    let (_configuration, _) = configuration::read(&app, &lease, profile)?;
+    let (favorites, revision) = app
+        .read_pool
+        .with(|db| {
+            app.require_profile(db, profile)?;
+            Ok::<_, ApiError>((
+                super::scoped_library::home_favorites_db(db, &app, profile)?,
+                configuration_revision.saturating_add(super::history::revision(db, profile)?),
+            ))
+        })??;
     let catalogs = app.addons.catalogs()?;
     let mut browse_actions = HashMap::from([
         (
@@ -170,25 +179,28 @@ pub(super) async fn load(
     }
     for row in &mut snapshot.rows {
         row.browse = browse_actions.remove(&row.id);
-        super::source_integrations::merge_cached(
+        super::source_integrations::merge_cached_revision(
             &app,
             &lease,
             configuration_revision,
+            home_addon_revision.clone(),
             &mut row.cards,
         );
     }
     if let Some(hero) = &mut snapshot.hero {
-        super::source_integrations::merge_cached(
+        super::source_integrations::merge_cached_revision(
             &app,
             &lease,
             configuration_revision,
+            home_addon_revision.clone(),
             std::slice::from_mut(hero),
         );
     }
-    super::source_integrations::merge_cached(
+    super::source_integrations::merge_cached_revision(
         &app,
         &lease,
         configuration_revision,
+        home_addon_revision.clone(),
         &mut snapshot.featured,
     );
     snapshot.hero = snapshot.featured.first().cloned();
@@ -207,12 +219,7 @@ pub(super) async fn load(
         }
     }
     watched.mark_all(snapshot.hero.iter_mut().chain(snapshot.featured.iter_mut()));
-    lease.validate(
-        &*app
-            .db
-            .lock()
-            .map_err(|_| ApiError::from("Database unavailable"))?,
-    )?;
+    app.read_pool.with(|db| lease.validate(db))??;
     let parents = snapshot.rows.iter().flat_map(|row| &row.cards).filter_map(|card| {
         let parent = card.parent_identity.as_ref()?;
         let mut preview = card.clone();
@@ -222,7 +229,13 @@ pub(super) async fn load(
         Some((preview_key(card), preview))
     }).collect::<Vec<_>>();
     let (keys, mut parents): (Vec<_>, Vec<_>) = parents.into_iter().unzip();
-    super::source_integrations::merge_cached(&app, &lease, configuration_revision, &mut parents);
+    super::source_integrations::merge_cached_revision(
+        &app,
+        &lease,
+        configuration_revision,
+        home_addon_revision.clone(),
+        &mut parents,
+    );
     let backgrounds = keys.into_iter().zip(parents.into_iter().map(|card| card.landscape)).collect::<HashMap<_,_>>();
     let previews = snapshot.rows.iter_mut().map(|row| {
         let continuing = row.id == "continue";

@@ -169,7 +169,7 @@ impl Addons {
             |(index, u)| {
                 let this_owner = endpoint_owners.get(&u).cloned();
                 let s = self.clone();
-                async move { (index, this_owner, s.fetch(&u, 300).await) }
+                async move { (index, this_owner, s.fetch_swr(&u, 300, 21_600).await) }
             },
         ))
         .buffer_unordered(8);

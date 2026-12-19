@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let bind = std::env::var("VIPTV_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = bind_high_backlog_listener(&bind).await?;
     let budget_path = std::path::Path::new(&database)
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -125,4 +125,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     telemetry.shutdown().await;
     result?;
     Ok(())
+}
+
+/// Bind a TCP listener with a 4,096-connection listen backlog (vs Tokio/std default 128)
+/// so bursts of 1,000+ simultaneous connections do not overflow the kernel SYN queue.
+async fn bind_high_backlog_listener(
+    bind: &str,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let mut last_err = None;
+    for addr in tokio::net::lookup_host(bind).await? {
+        let socket = match addr {
+            std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+            std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+        };
+        match socket.and_then(|s| {
+            let _ = s.set_reuseaddr(true);
+            s.bind(addr)?;
+            s.listen(4096)
+        }) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => tokio::net::TcpListener::bind(bind).await,
+    }
 }
