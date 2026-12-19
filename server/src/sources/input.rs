@@ -105,10 +105,14 @@ impl Input {
                     return None;
                 }
                 if let Some(tracker) = hint.strip_prefix("tracker:") {
-                    validate_tracker(tracker)?;
-                    let tracker = Url::parse(tracker).ok()?.to_string();
-                    if !trackers.contains(&tracker) {
-                        trackers.push(tracker)
+                    if matches!(
+                        validate_tracker(tracker)?,
+                        TrackerSupport::Supported
+                    ) {
+                        let tracker = Url::parse(tracker).ok()?.to_string();
+                        if !trackers.contains(&tracker) {
+                            trackers.push(tracker)
+                        }
                     }
                 } else {
                     let dht = hint.strip_prefix("dht:")?;
@@ -131,10 +135,14 @@ impl Input {
         if torrent && url.starts_with("magnet:") {
             for (key, value) in Url::parse(&url).ok()?.query_pairs() {
                 if key == "tr" {
-                    validate_tracker(&value)?;
-                    let tracker = Url::parse(&value).ok()?.to_string();
-                    if !trackers.contains(&tracker) {
-                        trackers.push(tracker)
+                    if matches!(
+                        validate_tracker(&value)?,
+                        TrackerSupport::Supported
+                    ) {
+                        let tracker = Url::parse(&value).ok()?.to_string();
+                        if !trackers.contains(&tracker) {
+                            trackers.push(tracker)
+                        }
                     }
                 }
             }
@@ -171,14 +179,25 @@ fn canonical_url(value: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-fn validate_tracker(value: &str) -> Option<()> {
+enum TrackerSupport {
+    Supported,
+    Unsupported,
+}
+
+fn validate_tracker(value: &str) -> Option<TrackerSupport> {
     let url = Url::parse(value).ok()?;
-    (matches!(url.scheme(), "http" | "https" | "udp")
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none())
-    .then_some(())
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(if matches!(url.scheme(), "http" | "https" | "udp") {
+        TrackerSupport::Supported
+    } else {
+        TrackerSupport::Unsupported
+    })
 }
 
 fn magnet_hash(value: &str) -> Option<String> {
@@ -211,7 +230,9 @@ fn magnet_hash(value: &str) -> Option<String> {
                 }
                 hash = Some(value.to_owned());
             }
-            "tr" => validate_tracker(&value)?,
+            "tr" => {
+                validate_tracker(&value)?;
+            }
             "dn" => {}
             _ => return None,
         }
@@ -236,5 +257,72 @@ mod tests {
             .iter()
             .any(|value| value.starts_with("tracker:")));
         assert!(!parsed.url.contains("dht:"));
+    }
+
+    #[test]
+    fn unsupported_tracker_schemes_are_skipped_without_dropping_the_stream() {
+        let hash = "a".repeat(40);
+        let parsed = Input::parse(
+            &json!({
+                "infoHash": hash,
+                "sources": [
+                    "tracker:udp://tracker.fixture.invalid:1337/announce",
+                    "tracker:wss://tracker.fixture.invalid",
+                    format!("dht:{hash}")
+                ]
+            }),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.trackers,
+            vec!["udp://tracker.fixture.invalid:1337/announce"]
+        );
+        assert!(parsed
+            .private_values
+            .iter()
+            .any(|value| value == "tracker:wss://tracker.fixture.invalid"));
+
+        let magnet = Input::parse(
+            &json!({"url": format!("magnet:?xt=urn:btih:{hash}&tr=udp://tracker.fixture.invalid:1337/announce&tr=wss://tracker.fixture.invalid")}),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            magnet.trackers,
+            vec!["udp://tracker.fixture.invalid:1337/announce"]
+        );
+    }
+
+    #[test]
+    fn malformed_and_mismatched_hints_still_drop_the_stream() {
+        let hash = "a".repeat(40);
+        for hint in [
+            "tracker:https://user:secret@tracker.fixture.invalid/announce",
+            "tracker:udp://tracker.fixture.invalid:1337/announce#fragment",
+            "tracker:wss://",
+            "tracker:wss://user:secret@tracker.fixture.invalid",
+            "tracker:not a url",
+            "peer:127.0.0.1:1",
+        ] {
+            assert!(
+                Input::parse(&json!({"infoHash": hash, "sources": [hint]}), true, false).is_none(),
+                "{hint}"
+            );
+        }
+        assert!(Input::parse(
+            &json!({"infoHash": hash, "sources": [format!("dht:{}", "b".repeat(40))]}),
+            true,
+            false,
+        )
+        .is_none());
+        assert!(Input::parse(
+            &json!({"url": format!("magnet:?xt=urn:btih:{hash}&tr=udp://tracker.fixture.invalid:1337/announce#fragment")}),
+            true,
+            false,
+        )
+        .is_none());
     }
 }
