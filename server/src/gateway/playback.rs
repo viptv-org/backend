@@ -398,8 +398,14 @@ pub(crate) struct Registry {
     negotiated: Mutex<HashSet<(String, String)>>,
     runtime_negotiated: Mutex<HashSet<(String, String)>>,
     casts: Mutex<HashMap<[u8; 32], String>>,
+    #[cfg(test)]
+    sweeps: Arc<tokio::sync::Mutex<()>>,
 }
 impl Registry {
+    #[cfg(test)]
+    pub(super) async fn pause_sweeps(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.sweeps.clone().lock_owned().await
+    }
     #[cfg(test)]
     pub(super) fn frame_authority_facts(&self, id: &str) -> (Instant, u64, bool) {
         let entries = self.entries.lock().unwrap();
@@ -427,6 +433,8 @@ impl Registry {
             negotiated: Mutex::new(HashSet::new()),
             runtime_negotiated: Mutex::new(HashSet::new()),
             casts: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            sweeps: Arc::default(),
         });
         let weak = Arc::downgrade(&registry);
         tokio::spawn(async move {
@@ -435,6 +443,8 @@ impl Registry {
                 let Some(registry) = weak.upgrade() else {
                     break;
                 };
+                #[cfg(test)]
+                let _sweep = registry.sweeps.clone().lock_owned().await;
                 let facts = registry
                     .entries
                     .lock()

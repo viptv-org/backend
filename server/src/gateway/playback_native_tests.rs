@@ -888,6 +888,7 @@ async fn children_negotiate_cancel_and_keep_duplicate_validation_while_title_pol
         .1,
         json!({"ok":true})
     );
+    let sweeps = app.gateway_playbacks.pause_sweeps().await;
     app.db
         .lock()
         .unwrap()
@@ -904,6 +905,7 @@ async fn children_negotiate_cancel_and_keep_duplicate_validation_while_title_pol
         Value::Null,
     )
     .await;
+    drop(sweeps);
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!refused.to_string().contains("magnet:"));
 }

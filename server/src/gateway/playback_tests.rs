@@ -326,6 +326,7 @@ async fn source_revoked_during_live_gateway_start_never_records_recent() {
     })
     .await
     .unwrap();
+    let sweeps = app.gateway_playbacks.pause_sweeps().await;
     app.db
         .lock()
         .unwrap()
@@ -340,6 +341,7 @@ async fn source_revoked_during_live_gateway_start_never_records_recent() {
     .await
     .unwrap();
     let failed = settled(&app, start["id"].as_str().unwrap()).await;
+    drop(sweeps);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["error_code"], "source_not_found");
     assert_eq!(
@@ -1431,6 +1433,7 @@ async fn gateway_selection_affinity_renewal_and_grant_revocation_are_scoped() {
     )
     .await;
     assert_eq!(settled(&app, id2).await["status"], "ready");
+    let sweeps = app.gateway_playbacks.pause_sweeps().await;
     registry::update(
         &app.db.lock().unwrap(),
         1,
@@ -1450,6 +1453,7 @@ async fn gateway_selection_affinity_renewal_and_grant_revocation_are_scoped() {
         .0,
         StatusCode::NOT_FOUND
     );
+    drop(sweeps);
     tokio::time::timeout(Duration::from_secs(3), async {
         while peer.stops.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
