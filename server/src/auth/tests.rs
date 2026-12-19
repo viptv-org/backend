@@ -1215,7 +1215,7 @@ fn member_confirmation_binds_device_to_current_account_only() {
 }
 #[tokio::test]
 async fn argon_admission_times_out_but_cheap_actions_bypass_the_queue() {
-    let semaphore = tokio::sync::Semaphore::new(0);
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let start = std::time::Instant::now();
     let error = acquire_auth_cpu(true, &semaphore, std::time::Duration::from_millis(10))
         .await

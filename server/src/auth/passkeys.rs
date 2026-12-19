@@ -422,7 +422,7 @@ async fn step_up_password(
             ))
         }
     };
-    let permit = match acquire_auth_cpu(true, &AUTH_CPU, Duration::from_secs(2)).await {
+    let permit = match acquire_auth_cpu(true, &app.auth_cpu_gate, Duration::from_secs(2)).await {
         Ok(permit) => permit,
         Err(error) => return auth_error(error),
     };
@@ -1694,7 +1694,7 @@ async fn set_password_login(
         }
     }
 
-    let permit = match acquire_auth_cpu(true, &AUTH_CPU, Duration::from_secs(2)).await {
+    let permit = match acquire_auth_cpu(true, &app.auth_cpu_gate, Duration::from_secs(2)).await {
         Ok(permit) => permit,
         Err(error) => return auth_error(error),
     };

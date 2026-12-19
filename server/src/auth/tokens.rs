@@ -4,7 +4,6 @@ use argon2::{
     Argon2,
 };
 use axum::{http::HeaderValue, Json};
-use std::sync::LazyLock;
 
 pub(crate) fn field<'a>(v: &'a Value, k: &str, max: usize) -> Result<&'a str, ApiError> {
     crate::text(v, k, max)
@@ -349,18 +348,20 @@ pub(crate) fn canonical(path: &str, v: &mut Value) -> Result<String, ApiError> {
         _ => path.into(),
     })
 }
-pub(crate) static AUTH_CPU: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
-    tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(1, |value| value.get()))
-});
+pub(crate) fn auth_cpu_gate() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(
+        std::thread::available_parallelism().map_or(1, |value| value.get()),
+    ))
+}
 pub(crate) async fn acquire_auth_cpu(
     expensive: bool,
-    semaphore: &tokio::sync::Semaphore,
+    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
     wait: std::time::Duration,
-) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, ApiError> {
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ApiError> {
     if !expensive {
         return Ok(None);
     }
-    match tokio::time::timeout(wait, semaphore.acquire()).await {
+    match tokio::time::timeout(wait, semaphore.clone().acquire_owned()).await {
         Ok(Ok(permit)) => Ok(Some(permit)),
         Ok(Err(_)) | Err(_) => Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
