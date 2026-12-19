@@ -35,7 +35,7 @@ fn apply_v3(
         || request.preferred_subtitle_language.is_some();
     if !explicit {
         match preferences.subtitle_mode {
-            SubtitleMode::Never => request.subtitles_off = true,
+            SubtitleMode::Never => request.profile_subtitles_off = true,
             SubtitleMode::Always => request.preferred_subtitle_language = preferences.preferred_subtitle_language.clone(),
             SubtitleMode::Foreign => {
                 if !request.client.can_play_direct {
@@ -71,7 +71,8 @@ mod tests {
         prefs.subtitle_mode = viptv_engine::preferences::SubtitleMode::Never;
         let mut start = request();
         apply_v3(&mut start, &prefs).unwrap_or_else(|_| panic!("never supported"));
-        assert!(start.subtitles_off);
+        assert!(start.profile_subtitles_off);
+        assert!(!start.subtitles_off);
         let mut start = request();
         start.subtitle_track = Some(3);
         apply_v3(&mut start, &prefs).unwrap_or_else(|_| panic!("explicit supported"));
