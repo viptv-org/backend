@@ -323,7 +323,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 1);
 
     let (status, _) = request(
@@ -350,7 +350,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 2);
 
     let (status, _) = request(
@@ -406,7 +406,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 5);
 
     let (status, _) = request(
@@ -432,7 +432,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     let calls = tracker.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 6);
     assert!(calls.iter().all(|c| c.method == "GET"), "{calls:?}");
@@ -488,7 +488,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 1);
 
     let (status, _) = request(
@@ -524,7 +524,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 3);
 
     let (status, _) = request(
@@ -578,7 +578,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 6);
 
     let (status, _) = request(
@@ -622,7 +622,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 7);
 
     let (status, _) = request(
@@ -683,7 +683,7 @@ async fn episode_batching_splits_at_100_and_sends_only_changed_episodes() {
     assert_eq!(body["changed"], 250);
 
     let calls = wait_calls(&tracker.calls, 3).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 3);
     let batch_sizes: Vec<usize> = calls.iter().map(|c| decode_video_ids(&c.uri).len()).collect();
     assert_eq!(batch_sizes, vec![100, 100, 50]);
@@ -713,7 +713,7 @@ async fn episode_batching_splits_at_100_and_sends_only_changed_episodes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["changed"], 0);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 3);
 
     let subset: Vec<Value> = episodes[..50].to_vec();
@@ -1490,7 +1490,7 @@ async fn scoped_library_save_and_remove_dispatch_change_only_library_events() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 1);
 
     let origin_q = url::form_urlencoded::byte_serialize(
@@ -1512,7 +1512,7 @@ async fn scoped_library_save_and_remove_dispatch_change_only_library_events() {
 
     let (status, body) = request(&app, "member-token-1", "DELETE", &remove_path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 2);
 }
 

@@ -416,7 +416,7 @@ async fn resource_type_and_prefix_filtering_and_addon_episode_id_survive() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let (status, _) = playback(
@@ -533,7 +533,7 @@ async fn simkl_identities_map_only_through_verified_imdb_mappings() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 1);
 
     let (status, _) = playback(
@@ -594,7 +594,7 @@ async fn per_profile_consent_revoke_and_scope_upgrade_manage_reconsent() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let consent_path = format!("/api/profiles/2/addons/{addon_id}/tracking-consent");
@@ -653,7 +653,7 @@ async fn per_profile_consent_revoke_and_scope_upgrade_manage_reconsent() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 1);
     let (status, _) = playback(
         &app,
@@ -706,7 +706,7 @@ async fn per_profile_consent_revoke_and_scope_upgrade_manage_reconsent() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 2);
 
     let listed = list(&app, "member-token-1").await;
@@ -856,7 +856,7 @@ async fn kids_profiles_never_consent_install_or_dispatch() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let second = fake_addon(player_manifest(
@@ -913,7 +913,7 @@ async fn simkl_overlap_defaults_off_when_opted_in_dispatches_and_non_simkl_addon
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let consent_path = format!("/api/profiles/1/addons/{addon_id}/tracking-consent");
@@ -971,7 +971,7 @@ async fn simkl_overlap_defaults_off_when_opted_in_dispatches_and_non_simkl_addon
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 1);
 
     app.db
@@ -1071,6 +1071,7 @@ async fn rapid_seeks_on_one_attempt_coalesce_to_the_latest_position() {
     .await;
     assert_eq!(status, StatusCode::OK);
     wait_calls(&addon.calls, 1).await;
+    let held = app.addons.tracking_queue.hold_dispatch().await;
     for sequence in 2..=13 {
         let (status, _) = playback(
             &app,
@@ -1089,8 +1090,10 @@ async fn rapid_seeks_on_one_attempt_coalesce_to_the_latest_position() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
+    assert_eq!(app.addons.tracking_queue.pending_len(1), 1);
+    drop(held);
     wait_calls(&addon.calls, 2).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(app.addons.tracking_queue.pending_len(1), 0);
     let calls = addon.calls.lock().unwrap().clone();
     let pauses: Vec<_> = calls
         .iter()
@@ -1233,7 +1236,7 @@ async fn preview_engine_projection_profile_disable_and_uninstall_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let (status, enabled) = request(

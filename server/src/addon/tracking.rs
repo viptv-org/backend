@@ -689,6 +689,8 @@ struct ProfileQueue {
 pub(crate) struct Queue {
     db: Arc<Mutex<Connection>>,
     queues: Mutex<HashMap<i64, ProfileQueue>>,
+    #[cfg(test)]
+    held: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Queue {
@@ -696,7 +698,23 @@ impl Queue {
         Self {
             db,
             queues: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            held: Arc::default(),
         }
+    }
+    #[cfg(test)]
+    pub(crate) async fn hold_dispatch(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.held.clone().lock_owned().await
+    }
+    #[cfg(test)]
+    pub(crate) async fn drained(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.queues.lock().is_ok_and(|queues| !queues.is_empty()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("tracking queue drains");
     }
     fn enqueue(self: &Arc<Self>, profile: i64, mut job: Job) {
         job.ready_at = if job.coalesce_key.is_some() {
@@ -751,6 +769,11 @@ impl Queue {
                 };
                 if let Some(wait) = wait {
                     tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
+                    continue;
+                }
+                #[cfg(test)]
+                if self.held.try_lock().is_err() {
+                    drop(self.held.lock().await);
                     continue;
                 }
                 let Ok(mut queues) = self.queues.lock() else {
