@@ -73,10 +73,6 @@ fn saved(db: &Connection, profile: i64) -> Result<Vec<(String, String, u64)>, Ap
     Ok(rows)
 }
 
-fn channel_not_found() -> ApiError {
-    ApiError(StatusCode::NOT_FOUND, MSG_LIVE_CHANNEL_NOT_FOUND.into())
-}
-
 fn known(
     db: &Connection,
     caches: &HashMap<String, Cache>,
@@ -194,7 +190,7 @@ async fn execute(
         if add {
             let existing = before.iter().any(|(channel, _, _)| channel == &id);
             let (connection, connection_revision) =
-                registry.get(&id).ok_or_else(channel_not_found)?;
+                registry.get(&id).ok_or_else(super::channel_not_found)?;
             if !existing && before.len() >= MAX_FAVORITES {
                 return Err(ApiError(
                     StatusCode::CONFLICT,

@@ -36,6 +36,9 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     health::init(db)?;
     epg_janitor::init(db)
 }
+#[cfg(test)]
+#[path = "live/missing_channel_tests.rs"]
+mod missing_channel_tests;
 #[cfg(feature = "live-runtime")]
 mod native;
 #[cfg(feature = "live-runtime")]
@@ -438,17 +441,40 @@ async fn connection_for(
             }
         }
     }
-    let cache = app.live_cache.lock().await;
-    let connection = connections
-        .iter()
-        .find(|c| {
-            cache
-                .get(&c.id)
-                .is_some_and(|cache| cache.channels.iter().any(|c| c.channel.id == channel))
-        })
-        .cloned()
-        .ok_or_else(auth::forbidden)?;
-    Ok((config.scope.revision, connection))
+    let cached = |caches: &HashMap<String, Cache>| {
+        connections
+            .iter()
+            .find(|c| {
+                caches
+                    .get(&c.id)
+                    .is_some_and(|cache| cache.channels.iter().any(|c| c.channel.id == channel))
+            })
+            .cloned()
+    };
+    if let Some(connection) = cached(&*app.live_cache.lock().await) {
+        return Ok((config.scope.revision, connection));
+    }
+    #[cfg(feature = "live-runtime")]
+    {
+        native::warm_cold(app, lease, profile, config.scope.revision, &connections).await;
+        let caches = app.live_cache.lock().await;
+        if let Some(connection) = cached(&caches) {
+            return Ok((config.scope.revision, connection));
+        }
+        if connections
+            .iter()
+            .any(|c| native::is_native(c) && !caches.contains_key(&c.id))
+        {
+            return Err(channels_warming());
+        }
+    }
+    Err(channel_not_found())
+}
+pub(crate) fn channel_not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, MSG_LIVE_CHANNEL_NOT_FOUND.into())
+}
+pub(crate) fn channels_warming() -> ApiError {
+    ApiError(StatusCode::SERVICE_UNAVAILABLE, MSG_LIVE_CHANNELS_WARMING.into())
 }
 pub(crate) async fn guide(
     State(app): State<App>,
@@ -555,7 +581,11 @@ pub(crate) async fn guides(
                         Ok(axum::Json(value)) => serde_json::from_value(value)
                             .ok()
                             .map(|guide| windowed(guide, from, to)),
-                        Err(error) if error.0 == StatusCode::FORBIDDEN => None,
+                        Err(error)
+                            if matches!(error.0, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) =>
+                        {
+                            None
+                        }
                         Err(_) => Some(unavailable_guide(&channel)),
                     }
                 }

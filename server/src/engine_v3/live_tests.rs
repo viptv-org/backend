@@ -102,18 +102,16 @@ async fn live_channels_and_real_guide_timestamps_remain_profile_assigned_and_sou
     .await;
     assert_eq!(page["availability"], "NeedsConfiguration");
     assert_eq!(page["paging"],json!({"origin":"0","limit":100,"page_size":100,"previous":null,"next":null}));
-    assert_eq!(
-        request(
-            &app,
-            "member-token-1",
-            "POST",
-            "/api/profiles/1/live/opaque-live/sources",
-            Value::Null
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
+    let (status, body) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/profiles/1/live/opaque-live/sources",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error_code"], "channel_not_found", "{body}");
 }
 #[tokio::test]
 async fn healthy_source_without_programmes_reports_unsupported_guide_and_named_channels() {

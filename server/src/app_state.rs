@@ -51,6 +51,7 @@ pub(crate) const MSG_SHARE_OWNER_REQUIRED: &str =
     "Only the server owner can share a gateway with all accounts.";
 pub(crate) const MSG_DEVICE_NOT_FOUND: &str = "This device is unavailable.";
 pub(crate) const MSG_LIVE_CHANNEL_NOT_FOUND: &str = "This channel is no longer available.";
+pub(crate) const MSG_LIVE_CHANNELS_WARMING: &str = "Live channels are still loading. Try again in a moment.";
 pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
 pub(crate) const MSG_PASSKEY_ONLY: &str = "This account signs in with a passkey.";
 pub(crate) const MSG_USERNAME_TAKEN: &str = "That username is unavailable. Choose another.";
@@ -120,6 +121,7 @@ impl ApiError {
             MSG_SHARE_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
             MSG_LIVE_PLAYLIST_TOO_LARGE => Some("live_playlist_too_large"),
             MSG_LIVE_CHANNEL_NOT_FOUND => Some("channel_not_found"),
+            MSG_LIVE_CHANNELS_WARMING => Some("live_channels_warming"),
             MSG_PROFILE_POLICY_CHANGED => Some("profile_policy_changed"),
             MSG_AUTHORIZATION_PENDING => Some(MSG_AUTHORIZATION_PENDING),
             MSG_ACCESS_DENIED => Some(MSG_ACCESS_DENIED),
