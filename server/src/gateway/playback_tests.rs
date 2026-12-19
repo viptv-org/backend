@@ -1225,6 +1225,44 @@ async fn v3_profile_preferences_reach_gateway_and_decoder_without_rewriting_retr
 }
 
 #[tokio::test]
+async fn never_subtitle_mode_keeps_direct_play_and_turns_subtitles_off_on_gateways() {
+    let (app, peer) = setup().await;
+    let scoped = app.clone().with_lease(lease());
+    let _ = source(&app);
+    let (https_sources, _) = scoped.register(
+        "addon:1",
+        vec![json!({"url":"https://source.fixture.invalid/movie.mp4","name":"Fixture HTTPS"})],
+        "movie",
+    );
+    let https_src = https_sources[0]["id"].as_str().unwrap().to_owned();
+    let (_, defaults) = request(&app,"member-token-1","GET","/api/profiles/1/preferences",Value::Null).await;
+    let mut preferences = defaults["preferences"].clone();
+    preferences["preferred_subtitle_language"] = json!("en");
+    preferences["subtitle_mode"] = json!("never");
+    assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/preferences",json!({"revision":0,"preferences":preferences})).await.0,StatusCode::OK);
+    for platform in ["android", "android_tv", "desktop", "web"] {
+        let (status, admission) = request(&app,"member-token-1","POST","/api/playback",body(&https_src,&format!("never_direct_{platform}"),platform)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{platform} {admission}");
+        let ready = settled(&app,admission["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"],"ready","{platform} {ready}");
+        assert_eq!(ready["delivery"]["kind"],"direct","{platform} {ready}");
+        assert_eq!(ready["delivery"]["preferences"]["subtitles_enabled"],false,"{platform}");
+    }
+    gateway(&app, "first", 0);
+    for (index, (platform, can_play_direct)) in [("android", true), ("roku", false)].into_iter().enumerate() {
+        let mut start = body(&https_src,&format!("never_gateway_{platform}"),platform);
+        start["client"]["can_play_direct"] = json!(can_play_direct);
+        start["force_gateway"] = json!(true);
+        let (_, admission) = request(&app,"member-token-1","POST","/api/playback",start).await;
+        let ready = settled(&app,admission["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"],"ready","{platform} {ready}");
+        let output = peer.outputs.lock().unwrap()[index].clone();
+        assert_eq!(output["subtitles_off"], true, "{platform}");
+        assert!(output["preferred_subtitle_language"].is_null(), "{platform}");
+    }
+}
+
+#[tokio::test]
 async fn foreign_subtitle_mode_reaches_gateways_that_advertise_it() {
     for (legacy, platform, expected, language) in [
         (false, "roku", json!("foreign"), json!("en")),

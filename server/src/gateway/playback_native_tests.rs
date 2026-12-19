@@ -974,3 +974,16 @@ async fn failed_private_metainfo_preparation_settles_without_input_or_gateway_fa
     }
     panic!("metainfo preparation did not settle");
 }
+
+#[tokio::test]
+async fn never_subtitle_mode_keeps_native_torrent_admission() {
+    let app = setup().await;
+    let source = torrent(&app, Some(0));
+    let (_, defaults) = request(&app, "member-token-1", "GET", "/api/profiles/1/preferences", Value::Null).await;
+    let mut preferences = defaults["preferences"].clone();
+    preferences["subtitle_mode"] = json!("never");
+    let (status, saved) = request(&app, "member-token-1", "PUT", "/api/profiles/1/preferences", json!({"revision":0,"preferences":preferences})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let native = ready(&app, body(&source, "never_native")).await;
+    assert!(native["delivery"]["grant"]["id"].is_string(), "{native}");
+}
