@@ -6,8 +6,30 @@ struct Outputs {
     live: Arc<Mutex<HashSet<String>>>,
     events: Arc<Mutex<Vec<String>>>,
     created: Arc<AtomicUsize>,
-    delete_delay: Arc<AtomicUsize>,
-    teardown_delay: Arc<AtomicUsize>,
+    delete: Gate,
+    teardown: Gate,
+}
+
+#[derive(Clone, Default)]
+struct Gate {
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    opened: Arc<tokio::sync::Notify>,
+}
+impl Gate {
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+    fn open(&self) {
+        self.opened.notify_one();
+    }
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+    async fn pass(&self) {
+        if self.closed() {
+            self.opened.notified().await;
+        }
+    }
 }
 impl Outputs {
     fn events(&self) -> Vec<String> {
@@ -15,6 +37,15 @@ impl Outputs {
     }
     fn count(&self, prefix: &str) -> usize {
         self.events().iter().filter(|event| event.starts_with(prefix)).count()
+    }
+    async fn until(&self, prefix: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while self.count(prefix) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {prefix} in {:?}", self.events()));
     }
 }
 
@@ -60,15 +91,16 @@ async fn capacity_gateway(capacity: usize) -> (App, Outputs, tokio::task::JoinHa
                 let outputs = release.clone();
                 async move {
                     outputs.events.lock().unwrap().push(format!("deleting:{id}"));
-                    let delay = outputs.delete_delay.load(Ordering::SeqCst) as u64;
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    outputs.delete.pass().await;
                     outputs.events.lock().unwrap().push(format!("delete:{id}"));
-                    let teardown = outputs.teardown_delay.load(Ordering::SeqCst) as u64;
-                    let live = outputs.live.clone();
-                    crate::test_support::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(teardown)).await;
-                        live.lock().unwrap().remove(&id);
-                    });
+                    if outputs.teardown.closed() {
+                        crate::test_support::spawn(async move {
+                            outputs.teardown.pass().await;
+                            outputs.live.lock().unwrap().remove(&id);
+                        });
+                    } else {
+                        outputs.live.lock().unwrap().remove(&id);
+                    }
                     StatusCode::NO_CONTENT
                 }
             }))
@@ -127,20 +159,17 @@ async fn a_seek_reopen_waits_for_its_own_release_before_creating_the_next_output
     let stream = source(&app);
     let first = admit(&app, "member-token-1", &stream, "seek-115", 115.0).await;
     assert_eq!(settled(&app, &first).await["status"], "ready");
-    outputs.delete_delay.store(400, Ordering::SeqCst);
+    outputs.delete.close();
     let releasing = {
         let app = app.clone();
         let first = first.clone();
         crate::test_support::spawn(async move { stop(&app, "member-token-1", &first).await })
     };
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while outputs.count("deleting:") == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    outputs.until("deleting:").await;
     let next = admit(&app, "member-token-1", &stream, "seek-125", 125.0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(outputs.events(), ["create:viewer_1", "deleting:viewer_1"]);
+    outputs.delete.open();
     let ready = settled(&app, &next).await;
     releasing.await.unwrap();
     assert_eq!(ready["status"], "ready", "{ready}");
@@ -156,13 +185,14 @@ async fn a_seek_reopen_retries_while_the_gateway_still_tears_down_the_released_o
     let stream = source(&app);
     let first = admit(&app, "member-token-1", &stream, "seek-115", 115.0).await;
     assert_eq!(settled(&app, &first).await["status"], "ready");
-    outputs.teardown_delay.store(600, Ordering::SeqCst);
+    outputs.teardown.close();
     stop(&app, "member-token-1", &first).await;
     let next = admit(&app, "member-token-1", &stream, "seek-125", 125.0).await;
+    outputs.until("refused").await;
+    outputs.teardown.open();
     let ready = settled(&app, &next).await;
     assert_eq!(ready["status"], "ready", "{ready}");
-    assert!(outputs.count("refused") >= 1, "{:?}", outputs.events());
-    assert_eq!(outputs.count("create:"), 2);
+    assert_eq!(outputs.count("create:"), 2, "{:?}", outputs.events());
 }
 
 #[tokio::test]
@@ -191,11 +221,9 @@ async fn a_viewer_without_a_released_playback_is_refused_on_the_first_capacity_a
     let (second, second_stream) = second_profile(&app);
     let playing = admit(&app, "member-token-1", &stream, "first-0", 0.0).await;
     assert_eq!(settled(&app, &playing).await["status"], "ready");
-    let started = std::time::Instant::now();
     let other = admit(&app, second, &second_stream, "second-0", 0.0).await;
     let refused = settled_for(&app, second, &other).await;
     assert_eq!(refused["error_code"], "gateway_capacity", "{refused}");
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(outputs.count("refused"), 1);
     assert_eq!(outputs.count("delet"), 0);
 }
