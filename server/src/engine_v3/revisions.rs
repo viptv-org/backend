@@ -102,8 +102,8 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
 }
 
 fn scalar(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<i64, ApiError> {
-    db.query_row(sql, params, |r| r.get(0))
-        .optional()
+    db.prepare_cached(sql)
+        .and_then(|mut s| s.query_row(params, |r| r.get(0)).optional())
         .map_err(db_error)
         .map(|v| v.unwrap_or(0))
 }
@@ -158,12 +158,10 @@ pub(crate) fn read(db: &Connection, app: &App, profile: i64) -> Result<Value, Ap
 }
 
 pub(crate) fn snapshot(app: &App, profile: i64) -> Result<Value, ApiError> {
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    app.require_profile(&db, profile)?;
-    read(&db, app, profile)
+    app.read_pool.with(|db| {
+        app.require_profile(db, profile)?;
+        read(db, app, profile)
+    })?
 }
 
 pub(crate) async fn get(

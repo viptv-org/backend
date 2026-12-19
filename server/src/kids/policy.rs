@@ -212,6 +212,37 @@ fn decide_request(
             ["profiles", _, "revisions"] if method == axum::http::Method::GET => {
                 return Ok(PolicyDecision::Pass)
             }
+            ["v4", "profiles", _, "home", "rows"]
+            | ["v4", "profiles", _, "sync"]
+            | ["v4", "profiles", _, "browse"]
+            | ["v4", "profiles", _, "history"]
+            | ["v4", "profiles", _, "settings", "summary"]
+                if method == axum::http::Method::GET =>
+            {
+                return Ok(PolicyDecision::Pass)
+            }
+            ["v4", "profiles", _, "library"]
+                if method == axum::http::Method::GET || method == axum::http::Method::PUT =>
+            {
+                return Ok(PolicyDecision::Pass)
+            }
+            ["v4", "profiles", _, "library", _, _] if method == axum::http::Method::DELETE => {
+                return Ok(PolicyDecision::Pass)
+            }
+            ["v4", "profiles", _, "playback", _, "state"]
+                if method == axum::http::Method::PUT =>
+            {
+                return Ok(PolicyDecision::Pass)
+            }
+            ["v4", "profiles", _, "detail", kind, id]
+            | ["v4", "profiles", _, "detail", kind, id, "recommendations"]
+                if method == axum::http::Method::GET =>
+            {
+                if !q.contains_key("metadata_origin") {
+                    require_item(&db, &p, kind, &decode_path(id)?)?;
+                }
+                return Ok(PolicyDecision::Pass);
+            }
             ["profiles", _, "favorites" | "progress" | "continue", ..] => {}
             ["catalogs"] => {
                 return Ok(PolicyDecision::Respond(json!([])))
@@ -322,6 +353,16 @@ fn sanitize_request(app: &App, path: &str, mut value: Value) -> Result<Value, Ap
     }
     Ok(value)
 }
+pub(crate) async fn before_with_hint(
+    app: &App,
+    req: &mut Request,
+    restricted_hint: Option<bool>,
+) -> Result<Option<Value>, ApiError> {
+    if restricted_hint == Some(false) {
+        return Ok(None);
+    }
+    before(app, req).await
+}
 pub(crate) async fn before(app: &App, req: &mut Request) -> Result<Option<Value>, ApiError> {
     let closed_v2_playback = req.uri().path().trim_start_matches("/api") == "/playback";
     let path = policy_path(req.uri().path().trim_start_matches("/api")).to_owned();
@@ -349,6 +390,106 @@ pub(crate) async fn before(app: &App, req: &mut Request) -> Result<Option<Value>
     req.headers_mut().remove(header::CONTENT_LENGTH);
     *req.body_mut() = axum::body::Body::from(value.to_string());
     Ok(None)
+}
+pub(crate) async fn after_with_hint(
+    app: &App,
+    path: &str,
+    response: Response,
+    restricted_hint: Option<bool>,
+) -> Response {
+    let policy_p = policy_path(path);
+    if !response.status().is_success() || policy_p.contains("/events") {
+        return response;
+    }
+    let sensitive = policy_p.starts_with("/streams")
+        || policy_p.starts_with("/playback")
+        || policy_p == "/discover"
+        || policy_p.starts_with("/meta/")
+        || (policy_p.starts_with("/profiles/")
+            && (policy_p.contains("/favorites")
+                || policy_p.contains("/progress")
+                || policy_p.contains("/continue")));
+    if !sensitive {
+        return response;
+    }
+    if restricted_hint == Some(false) {
+        let observe_response = policy_p == "/discover" || policy_p.starts_with("/meta/");
+        if !observe_response {
+            return response;
+        }
+        if app.read_pool.is_pooled() {
+            // Production fast path: never block adult `/discover` or `/meta/` responses on 500 observe writes!
+            let (parts, body) = response.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, 8 * 1024 * 1024).await else {
+                return ApiError::from("Response too large").into_response();
+            };
+            let bg_bytes = bytes.clone();
+            let bg_app = app.clone();
+            let bg_path = policy_p.to_owned();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let Ok(value) = serde_json::from_slice::<Value>(&bg_bytes) else {
+                        return;
+                    };
+                    let Ok(mut guard) = bg_app.db.lock() else {
+                        return;
+                    };
+                    let Ok(db) = guard.transaction() else {
+                        return;
+                    };
+                    let p = bg_app.identity();
+                    let account_id = p.account_id().unwrap_or(0);
+                    if let Some(items) = value["metas"].as_array() {
+                        for item in items.iter().take(500) {
+                            let _ = observe(&db, account_id, item["type"].as_str().unwrap_or("movie"), item, false);
+                        }
+                    }
+                    if let Some(cards) = value["cards"].as_array() {
+                        for card in cards.iter().take(500) {
+                            if let Some(meta) = legacy_meta(card) {
+                                let _ = observe(&db, account_id, card["identity"]["kind"].as_str().unwrap_or("movie"), &meta, false);
+                            }
+                        }
+                    }
+                    if value["meta"].is_object() {
+                        let kind = bg_path.trim_matches('/').split('/').nth(1).unwrap_or("movie");
+                        let _ = observe(&db, account_id, kind, &value["meta"], false);
+                    }
+                    if value["item"].is_object() {
+                        if let Some(mut meta) = legacy_meta(&value["item"]) {
+                            if let Some(episodes) = value["episodes"].as_array() {
+                                let videos: Vec<Value> = episodes
+                                    .iter()
+                                    .filter_map(|episode| {
+                                        let mut meta = legacy_meta(episode)?;
+                                        meta["season"] = episode["identity"]["episode"]["season"].clone();
+                                        meta["episode"] = episode["identity"]["episode"]["episode"].clone();
+                                        Some(meta)
+                                    })
+                                    .take(2000)
+                                    .collect();
+                                if !videos.is_empty() {
+                                    meta["videos"] = json!(videos);
+                                }
+                            }
+                            let _ = observe(
+                                &db,
+                                account_id,
+                                value["item"]["identity"]["kind"].as_str().unwrap_or("movie"),
+                                &meta,
+                                false,
+                            );
+                        }
+                    }
+                    let _ = prune_observations(&db, account_id);
+                    let _ = db.commit();
+                })
+                .await;
+            });
+            return Response::from_parts(parts, axum::body::Body::from(bytes));
+        }
+    }
+    after(app, path, response).await
 }
 pub(crate) async fn after(app: &App, path: &str, response: Response) -> Response {
     let path = policy_path(path);

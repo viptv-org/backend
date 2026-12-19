@@ -129,11 +129,25 @@ pub(crate) fn backfill(db: &Connection, profile: i64, limit: usize) -> Result<us
     if limit == 0 {
         return Ok(0);
     }
-    let filled = saved_titles(db, profile, limit)?;
-    if filled < limit {
-        return Ok(filled + progress_rows(db, profile, limit - filled)?);
+    db.execute_batch("SAVEPOINT art_backfill").map_err(db_error)?;
+    let result = (|| -> Result<usize, ApiError> {
+        let filled = saved_titles(db, profile, limit)?;
+        if filled < limit {
+            Ok(filled + progress_rows(db, profile, limit - filled)?)
+        } else {
+            Ok(filled)
+        }
+    })();
+    match result {
+        Ok(n) => {
+            db.execute_batch("RELEASE SAVEPOINT art_backfill").map_err(db_error)?;
+            Ok(n)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK TO SAVEPOINT art_backfill; RELEASE SAVEPOINT art_backfill;");
+            Err(err)
+        }
     }
-    Ok(filled)
 }
 
 fn saved_titles(db: &Connection, profile: i64, limit: usize) -> Result<usize, ApiError> {
@@ -238,20 +252,22 @@ pub(crate) fn start(app: App) {
 }
 
 pub(crate) async fn backfill_all(app: &App) -> Result<(), ApiError> {
-    for profile in profiles(app)? {
+    for profile in profiles(app).await? {
         let mut total = 0;
         loop {
             let limit = BOOT_ROWS.min(BOOT_TOTAL.saturating_sub(total));
             if limit == 0 {
                 break;
             }
-            let filled = {
-                let db = app
-                    .db
+            let db_arc = app.db.clone();
+            let filled = tokio::task::spawn_blocking(move || {
+                let db = db_arc
                     .lock()
                     .map_err(|_| ApiError::from("Database unavailable"))?;
-                backfill(&db, profile, limit)?
-            };
+                backfill(&db, profile, limit)
+            })
+            .await
+            .map_err(|_| ApiError::from("Database worker failed"))??;
             total += filled;
             if filled < limit {
                 break;
@@ -262,17 +278,18 @@ pub(crate) async fn backfill_all(app: &App) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn profiles(app: &App) -> Result<Vec<i64>, ApiError> {
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let rows = db
-        .prepare("SELECT id FROM profiles ORDER BY id")
-        .map_err(db_error)?
-        .query_map([], |r| r.get::<_, i64>(0))
-        .map_err(db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error)?;
-    Ok(rows)
+async fn profiles(app: &App) -> Result<Vec<i64>, ApiError> {
+    app.read_pool
+        .read(|db| {
+            let mut stmt = db
+                .prepare_cached("SELECT id FROM profiles ORDER BY id")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            Ok(rows)
+        })
+        .await
 }

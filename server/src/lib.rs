@@ -4,6 +4,7 @@ pub mod addon;
 pub mod auth;
 mod continuation;
 mod crash_reports;
+mod db_pool;
 mod engine_v3;
 #[cfg(test)]
 mod discovery_error_tests;

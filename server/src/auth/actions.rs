@@ -567,3 +567,43 @@ pub(crate) fn dispatch_prepared(
         _ => dispatch_profiles(db, path, p, h, v, prepared),
     }
 }
+
+/// Perform inline refresh rotation for `POST /api/v4/boot` using the exact same
+/// token rotation, replay tombstone, and cookie semantics as `/auth/refresh` and
+/// `/auth/device/refresh`.
+pub(crate) fn refresh_for_boot(
+    db: &mut Connection,
+    h: &HeaderMap,
+    device: bool,
+    refresh_token: Option<&str>,
+) -> Result<(Value, Option<(String, String)>), ApiError> {
+    let path = if device {
+        "/auth/device/refresh"
+    } else {
+        "/auth/refresh"
+    };
+    let body = match refresh_token {
+        Some(rt) => json!({ "refresh_token": rt }),
+        None => json!({}),
+    };
+    let tx = db.transaction().map_err(crate::db_error)?;
+    let prepared = PreparedAuth::default();
+    let result = dispatch_prepared(&tx, path, None, h, &body, &prepared)?;
+    tx.commit().map_err(crate::db_error)?;
+    Ok(result)
+}
+
+pub(crate) fn boot_cookie_headers(access: &str, refresh: &str) -> Result<Vec<axum::http::HeaderValue>, ApiError> {
+    let cookies = [
+        format!(
+            "viptv_session={access}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={ACCESS}"
+        ),
+        format!(
+            "viptv_refresh={refresh}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={REFRESH}"
+        ),
+    ];
+    cookies
+        .into_iter()
+        .map(|c| axum::http::HeaderValue::from_str(&c).map_err(|_| ApiError::from("Invalid cookie")))
+        .collect()
+}

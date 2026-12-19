@@ -38,6 +38,7 @@ mod bootstrap_facts_tests;
 pub(crate) mod calendar;
 mod catalog;
 mod controls;
+pub(crate) mod v4;
 pub(crate) mod iptv_catalog;
 #[cfg(test)]
 mod iptv_catalog_tests;
@@ -147,11 +148,20 @@ pub(crate) async fn bootstrap(
             blocking(move || revisions::snapshot(&app, profile))
         })
     };
+    let continuation = {
+        let app = scoped.clone();
+        let lease = lease.clone();
+        when_profile("continuation", profile_id, |profile| {
+            blocking(move || continuation::snapshot(&app, &lease, profile, 0, 12))
+        })
+    }
+    .await?;
     let initial = {
         let app = app.clone();
         let lease = lease.clone();
+        let preloaded = continuation.clone();
         when_profile("home", profile_id, |profile| async move {
-            home::load(app, lease, profile).await
+            home::load_with_continuation(app, lease, profile, preloaded).await
         })
     };
     let bootstrap_library = {
@@ -177,13 +187,6 @@ pub(crate) async fn bootstrap(
         let lease = lease.clone();
         when_profile("membership", profile_id, |profile| {
             blocking(move || library::membership::snapshot(&app, &lease, profile))
-        })
-    };
-    let continuation = {
-        let app = scoped.clone();
-        let lease = lease.clone();
-        when_profile("continuation", profile_id, |profile| {
-            blocking(move || continuation::snapshot(&app, &lease, profile, 0, 12))
         })
     };
     let subtitle_availability = {
@@ -224,7 +227,6 @@ pub(crate) async fn bootstrap(
         initial,
         bootstrap_library,
         membership,
-        continuation,
         subtitle_availability,
         navigation,
         bootstrap_preferences,
@@ -235,7 +237,6 @@ pub(crate) async fn bootstrap(
         initial,
         bootstrap_library,
         membership,
-        continuation,
         subtitle_availability,
         navigation,
         bootstrap_preferences,
@@ -246,18 +247,12 @@ pub(crate) async fn bootstrap(
     let initial = initial?;
     let bootstrap_library = bootstrap_library?;
     let membership = membership?;
-    let continuation = continuation?;
     let subtitle_availability = subtitle_availability?;
     let navigation = navigation?;
     let bootstrap_preferences = bootstrap_preferences?;
     let management = management?;
     let authorize = Instant::now();
-    lease.validate(
-        &*app
-            .db
-            .lock()
-            .map_err(|_| ApiError::from("Database unavailable"))?,
-    )?;
+    app.read_pool.with(|db| lease.validate(db))??;
     tracing::debug!(phase = "authorize", elapsed_ms = authorize.elapsed().as_millis() as u64);
     let mut integrations: Vec<_> = builtins()
         .into_iter()

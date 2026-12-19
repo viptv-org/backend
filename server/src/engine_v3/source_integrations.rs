@@ -501,7 +501,7 @@ pub(crate) fn merge_cached_with_db(
     merge_cached_revision(app, lease, revision, addon_revision, cards);
 }
 
-fn merge_cached_revision(
+pub(crate) fn merge_cached_revision(
     app: &App,
     lease: &ResourceLease,
     revision: u64,
