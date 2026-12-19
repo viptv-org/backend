@@ -92,7 +92,15 @@ pub(crate) fn dispatch_devices(
             if name.is_empty() || name.len() > 100 {
                 return Err("Invalid device name".into());
             }
+            let installation = super::installations::client_device_id(v)?;
             let (user_code, device_code) = device_pairing::create_pairing(db, name)?;
+            if installation.is_some() {
+                db.execute(
+                    "UPDATE auth_pairings SET client_device_id=?1 WHERE device_hash=?2",
+                    params![installation, hash(&device_code)],
+                )
+                .map_err(crate::db_error)?;
+            }
             let origin = canonical_origin()?
                 .map(|origin| origin.to_string().trim_end_matches('/').to_owned())
                 .or_else(|| {
@@ -169,8 +177,8 @@ pub(crate) fn dispatch_devices(
                 .and_then(Value::as_str)
                 .ok_or("Missing device_code")?;
             let device_hash = hash(device_code);
-            let (account_id, device_name) = redeemable_pairing(db, &device_hash)?;
-            let (output, cookies) = session_from(db, account_id, None, "device", &device_name, Some("tv"))?;
+            let (account_id, device_name, installation) = redeemable_pairing(db, &device_hash)?;
+            let (output, cookies) = session_from(db, account_id, None, "device", &device_name, Some("tv"), installation.as_deref())?;
             db.execute(
                 "DELETE FROM auth_pairings WHERE device_hash=?1",
                 [device_hash],
@@ -186,9 +194,7 @@ pub(crate) fn dispatch_devices(
                 Some(_) => field(v, "session_id", 100)?,
                 None => own.ok_or_else(unauthorized)?,
             };
-            if own != Some(target) {
-                principal.require_account_owner()?;
-            }
+            let unavailable = || ApiError(StatusCode::NOT_FOUND, MSG_DEVICE_NOT_FOUND.into());
             let owner = db
                 .query_row(
                     "SELECT account_id FROM auth_sessions WHERE id=?1 AND kind='device'",
@@ -197,11 +203,11 @@ pub(crate) fn dispatch_devices(
                 )
                 .optional()
                 .map_err(crate::db_error)?
-                .ok_or("Unknown device")?;
+                .ok_or_else(unavailable)?;
             if path == "/auth/device/revoke-admin" {
                 principal.require_owner()?;
             } else if principal.account_id() != Some(owner) {
-                return Err(forbidden());
+                return Err(unavailable());
             }
             db.execute(
                 "DELETE FROM auth_sessions WHERE id=?1 AND kind='device'",
@@ -227,10 +233,10 @@ fn sweep_pairings(db: &Connection) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn redeemable_pairing(db: &Connection, device_hash: &str) -> Result<(i64, String), ApiError> {
+fn redeemable_pairing(db: &Connection, device_hash: &str) -> Result<(i64, String, Option<String>), ApiError> {
     let pairing = db
         .query_row(
-            "SELECT p.denied<>0,p.expires<=?2,CASE WHEN a.disabled=0 THEN p.account_id END,p.device_name FROM auth_pairings p LEFT JOIN auth_accounts a ON a.id=p.account_id WHERE p.device_hash=?1",
+            "SELECT p.denied<>0,p.expires<=?2,CASE WHEN a.disabled=0 THEN p.account_id END,p.device_name,p.client_device_id FROM auth_pairings p LEFT JOIN auth_accounts a ON a.id=p.account_id WHERE p.device_hash=?1",
             params![device_hash, now()],
             |r| {
                 Ok((
@@ -238,13 +244,14 @@ fn redeemable_pairing(db: &Connection, device_hash: &str) -> Result<(i64, String
                     r.get::<_, bool>(1)?,
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(crate::db_error)?;
     let error = |message: &str| ApiError(StatusCode::BAD_REQUEST, message.into());
-    let Some((denied, expired, approver, device_name)) = pairing else {
+    let Some((denied, expired, approver, device_name, installation)) = pairing else {
         return Err(error(MSG_AUTHORIZATION_PENDING));
     };
     if denied {
@@ -254,5 +261,5 @@ fn redeemable_pairing(db: &Connection, device_hash: &str) -> Result<(i64, String
         return Err(error(MSG_EXPIRED_TOKEN));
     }
     let account_id = approver.ok_or_else(|| error(MSG_AUTHORIZATION_PENDING))?;
-    Ok((account_id, device_name))
+    Ok((account_id, device_name, installation))
 }

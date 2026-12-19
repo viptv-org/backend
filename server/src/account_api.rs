@@ -41,9 +41,15 @@ impl IntoResponse for Error {
         (status, Json(json!({"error":message,"error_code":code}))).into_response()
     }
 }
-pub(crate) async fn run<T: Send + 'static>(
+#[derive(Clone, Copy)]
+enum Gate {
+    Read,
+    OwnAccount,
+}
+async fn gated<T: Send + 'static>(
     app: App,
     lease: ResourceLease,
+    gate: Gate,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     crate::app_state::spawn_blocking(move || {
@@ -52,7 +58,9 @@ pub(crate) async fn run<T: Send + 'static>(
             .lock()
             .map_err(|_| Error::Code("provider_storage_unavailable"))?;
         lease.validate(&db)?;
-        kids::require_parent(&db, &lease.principal)?;
+        if !matches!(gate, Gate::Read) {
+            kids::require_parent(&db, &lease.principal)?;
+        }
         action(
             &db,
             lease
@@ -64,29 +72,19 @@ pub(crate) async fn run<T: Send + 'static>(
     .await
     .map_err(|_| Error::Code("provider_storage_unavailable"))?
 }
-pub(crate) async fn owner<T: Send + 'static>(
+pub(crate) async fn read<T: Send + 'static>(
     app: App,
     lease: ResourceLease,
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    crate::app_state::spawn_blocking(move || {
-        let db = app
-            .db
-            .lock()
-            .map_err(|_| Error::Code("provider_storage_unavailable"))?;
-        lease.validate(&db)?;
-        lease.principal.require_account_owner()?;
-        kids::require_parent(&db, &lease.principal)?;
-        action(
-            &db,
-            lease
-                .principal
-                .account_id()
-                .ok_or_else(auth::unauthorized)?,
-        )
-    })
-    .await
-    .map_err(|_| Error::Code("provider_storage_unavailable"))?
+    gated(app, lease, Gate::Read, action).await
+}
+pub(crate) async fn run<T: Send + 'static>(
+    app: App,
+    lease: ResourceLease,
+    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    gated(app, lease, Gate::OwnAccount, action).await
 }
 pub(crate) async fn work(
     app: App,
@@ -94,14 +92,6 @@ pub(crate) async fn work(
     action: impl FnOnce(&rusqlite::Connection, i64) -> Result<Value, Error> + Send + 'static,
 ) -> Result<Json<Value>, Error> {
     run(app, lease, action).await.map(Json)
-}
-
-pub(crate) async fn owner_work(
-    app: App,
-    lease: ResourceLease,
-    action: impl FnOnce(&rusqlite::Connection, i64) -> Result<Value, Error> + Send + 'static,
-) -> Result<Json<Value>, Error> {
-    owner(app, lease, action).await.map(Json)
 }
 
 pub(crate) fn description(code: &str) -> &'static str {
@@ -131,6 +121,11 @@ pub(crate) fn details(code: &str) -> (StatusCode, &'static str) {
         "addon_configure_unavailable" => (StatusCode::NOT_FOUND,"This addon configuration link is unavailable or expired. Open the addon again and request a new link."),
         "addon_logo_unavailable" => (StatusCode::NOT_FOUND,"This addon has no logo to show."),
         "addon_configuration_changed" => (StatusCode::CONFLICT,"This addon changed while its manifest was loading. Refresh settings and try again."),
+        "tracking_consent_required" => (StatusCode::BAD_REQUEST,"Allow watch activity first to install this add-on."),
+        "tracking_kids_blocked" => (StatusCode::FORBIDDEN,"Watch activity isn't shared from kids profiles."),
+        "tracking_scope_changed" => (StatusCode::CONFLICT,"This add-on's watch activity permissions changed. Review it and try again."),
+        "tracking_not_supported" => (StatusCode::BAD_REQUEST,"This add-on does not receive watch activity."),
+        "tracking_overlap_unavailable" => (StatusCode::BAD_REQUEST,"Watch activity overlap is unavailable for this add-on."),
         "addon_checks_busy" => (StatusCode::SERVICE_UNAVAILABLE,"Addon checks are busy. Try again shortly."),
         "addon_redirect_rejected" => (StatusCode::BAD_GATEWAY,"The addon returned an unsafe or excessive redirect. Check its final manifest address."),
         "addon_dns_unavailable" => (StatusCode::BAD_GATEWAY,"The addon address could not be resolved. Check its address or try again later."),

@@ -47,10 +47,14 @@ pub(crate) const MSG_OWNER_REQUIRED: &str =
     "Only the server owner can manage accounts and devices.";
 pub(crate) const MSG_LIVE_PLAYLIST_TOO_LARGE: &str =
     "This live playlist is too large to load.";
-pub(crate) const MSG_ACCOUNT_OWNER_REQUIRED: &str =
-    "Only the account owner can change household settings.";
+pub(crate) const MSG_SHARE_OWNER_REQUIRED: &str =
+    "Only the server owner can share a gateway with all accounts.";
+pub(crate) const MSG_DEVICE_NOT_FOUND: &str = "This device is unavailable.";
+pub(crate) const MSG_LIVE_CHANNEL_NOT_FOUND: &str = "This channel is no longer available.";
 pub(crate) const MSG_STEP_UP_REQUIRED: &str = "Confirm it's you to continue.";
 pub(crate) const MSG_PASSKEY_ONLY: &str = "This account signs in with a passkey.";
+pub(crate) const MSG_USERNAME_TAKEN: &str = "That username is unavailable. Choose another.";
+pub(crate) const MSG_REGISTRATION_DISABLED: &str = "This server isn't accepting new accounts.";
 pub(crate) const MSG_PASSKEY_REQUIRED: &str = "Add a passkey first.";
 pub(crate) const MSG_RECOVERY_CODE_REQUIRED: &str = "Make a recovery code first.";
 pub(crate) const MSG_LAST_PASSKEY_REQUIRED: &str =
@@ -68,11 +72,11 @@ pub(crate) const MSG_PASSKEY_VERIFICATION_FAILED: &str =
 pub(crate) const MSG_WEBAUTHN_NOT_CONFIGURED: &str =
     "Passkeys are not configured for this server origin.";
 pub(crate) const MSG_NAME_REQUIRED: &str = "Enter a display name.";
-pub(crate) const MSG_NAME_TOO_LONG: &str = "Display name must be at most 80 bytes.";
+pub(crate) const MSG_NAME_TOO_LONG: &str = "Use at most 80 characters.";
 pub(crate) const MSG_USERNAME_REQUIRED: &str = "Enter a username.";
 pub(crate) const MSG_USERNAME_INVALID: &str = "Use letters, numbers, or . _ - @ only.";
-pub(crate) const MSG_USERNAME_TOO_LONG: &str = "Username must be at most 80 bytes.";
-pub(crate) const MSG_USERNAME_TAKEN: &str = "That username is taken.";
+pub(crate) const MSG_USERNAME_TOO_LONG: &str = "Use at most 80 characters.";
+pub(crate) const MSG_USERNAME_TAKEN_EDIT: &str = "That username is taken.";
 pub(crate) const MSG_USERNAME_CHANGE_LIMITED: &str =
     "You've changed your username recently. Try again tomorrow.";
 pub(crate) const CODE_ACCOUNT_DELETE_REJECTED: &str = "account_delete_rejected";
@@ -95,6 +99,8 @@ pub(crate) const CODE_INVALID_CHALLENGE: &str = "invalid_challenge";
 pub(crate) const CODE_INVALID_PASSKEY_NAME: &str = "invalid_passkey_name";
 pub(crate) const CODE_PASSKEY_VERIFICATION_FAILED: &str = "passkey_verification_failed";
 pub(crate) const CODE_WEBAUTHN_NOT_CONFIGURED: &str = "webauthn_not_configured";
+pub(crate) const CODE_USERNAME_TAKEN: &str = "username_taken";
+pub(crate) const CODE_REGISTRATION_DISABLED: &str = "registration_disabled";
 const STRUCTURED_PREFIX: &str = "\u{1f}";
 impl ApiError {
     pub(crate) fn api_error_code(&self) -> Option<&'static str> {
@@ -103,6 +109,8 @@ impl ApiError {
                 Some("metadata_mapping_unavailable")
             }
             "This title is no longer available." => Some("metadata_not_found"),
+            MSG_DEVICE_NOT_FOUND => Some("device_not_found"),
+            "Use 1 to 80 characters." => Some("device_name_invalid"),
             "Link Simkl for authenticated search"
             | "Enable search for this profile"
             | "Search is not configured for this profile" => Some("search_unavailable"),
@@ -117,8 +125,9 @@ impl ApiError {
             MSG_LAST_OWNER => Some(CODE_LAST_OWNER),
             MSG_ACCOUNT_SESSION_REQUIRED => Some(CODE_ACCOUNT_SESSION_REQUIRED),
             MSG_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
-            MSG_ACCOUNT_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
+            MSG_SHARE_OWNER_REQUIRED => Some(CODE_OWNER_REQUIRED),
             MSG_LIVE_PLAYLIST_TOO_LARGE => Some("live_playlist_too_large"),
+            MSG_LIVE_CHANNEL_NOT_FOUND => Some("channel_not_found"),
             MSG_PROFILE_POLICY_CHANGED => Some("profile_policy_changed"),
             MSG_AUTHORIZATION_PENDING => Some(MSG_AUTHORIZATION_PENDING),
             MSG_ACCESS_DENIED => Some(MSG_ACCESS_DENIED),
@@ -127,6 +136,8 @@ impl ApiError {
             MSG_PASSWORD_TOO_SHORT => Some(CODE_PASSWORD_TOO_SHORT),
             MSG_STEP_UP_REQUIRED => Some(CODE_STEP_UP_REQUIRED),
             MSG_PASSKEY_ONLY => Some(CODE_PASSKEY_ONLY),
+            MSG_USERNAME_TAKEN => Some(CODE_USERNAME_TAKEN),
+            MSG_REGISTRATION_DISABLED => Some(CODE_REGISTRATION_DISABLED),
             MSG_PASSKEY_REQUIRED => Some(CODE_PASSKEY_REQUIRED),
             MSG_RECOVERY_CODE_REQUIRED => Some(CODE_RECOVERY_CODE_REQUIRED),
             MSG_LAST_PASSKEY_REQUIRED => Some(CODE_LAST_PASSKEY_REQUIRED),
@@ -139,16 +150,18 @@ impl ApiError {
             MSG_PASSKEY_VERIFICATION_FAILED => Some(CODE_PASSKEY_VERIFICATION_FAILED),
             MSG_WEBAUTHN_NOT_CONFIGURED => Some(CODE_WEBAUTHN_NOT_CONFIGURED),
             MSG_NAME_REQUIRED => Some("name_required"),
-            MSG_NAME_TOO_LONG => Some("name_too_long"),
             MSG_USERNAME_REQUIRED => Some("username_required"),
             MSG_USERNAME_INVALID => Some("username_invalid"),
-            MSG_USERNAME_TOO_LONG => Some("username_too_long"),
-            MSG_USERNAME_TAKEN => Some("username_taken"),
+            MSG_USERNAME_TAKEN_EDIT => Some(CODE_USERNAME_TAKEN),
             MSG_USERNAME_CHANGE_LIMITED => Some("username_change_limited"),
             "Provider connection limit reached" => Some("provider_connection_limit"),
             MSG_RESUME_RATE_LIMITED => Some("resume_rate_limited"),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_structured(&self) -> bool {
+        self.1.starts_with(STRUCTURED_PREFIX)
     }
 
     pub(crate) fn structured(status: StatusCode, body: Value) -> Self {
@@ -573,6 +586,8 @@ impl App {
         simkl::init(&db).map_err(|_| "Simkl schema initialization failed")?;
         let simkl = Arc::new(simkl::Service::from_env()?);
         provider::v2::init(&db).map_err(|_| "Account IPTV schema initialization failed")?;
+        engine_v3::iptv_catalog::migrate_catalog_capabilities(&db)
+            .map_err(|_| "IPTV catalog capability migration failed")?;
         provider::refresh_v2::prepare(&db).map_err(|_| "IPTV refresh initialization failed")?;
         gateway::playback::init(&db)
             .map_err(|_| "Playback request schema initialization failed")?;

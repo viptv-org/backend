@@ -19,8 +19,14 @@ pub(crate) async fn list(
     Extension(lease): Extension<ResourceLease>,
 ) -> Result<Json<Value>, Error> {
     let configured = app.secret_vault.is_some();
-    account_api::work(app, lease, move |db, account| {
-        Ok(json!({"items":registry::list(db,account)?,"secret_storage_configured":configured}))
+    let principal = lease.principal.clone();
+    account_api::read(app, lease, move |db, account| {
+        let manages = crate::auth::manages_own_account(db, &principal);
+        let mut items = registry::list(db, account)?;
+        for gateway in &mut items {
+            gateway.can_manage &= manages;
+        }
+        Ok(Json(json!({"items":items,"secret_storage_configured":configured})))
     })
     .await
 }
@@ -30,7 +36,15 @@ pub(crate) async fn register(
     body: Result<Json<Registration>, JsonRejection>,
 ) -> Result<Json<Value>, Error> {
     let Json(value) = body.map_err(|_| Error::Code("invalid_gateway_configuration"))?;
-    account_api::owner(app.clone(), lease.clone(), |_, account| Ok(account)).await?;
+    let shares = value.shares();
+    let principal = lease.principal.clone();
+    account_api::run(app.clone(), lease.clone(), move |_, account| {
+        if shares {
+            principal.require_owner_to_share()?;
+        }
+        Ok(account)
+    })
+    .await?;
     let vault = app
         .secret_vault
         .clone()
@@ -43,7 +57,7 @@ pub(crate) async fn register(
             &value.namespace,
         )
         .await?;
-    account_api::owner_work(app, lease, move |db, account| {
+    account_api::work(app, lease, move |db, account| {
         Ok(json!(registry::register(db, &vault, account, value)?))
     })
     .await
@@ -90,12 +104,17 @@ pub(crate) async fn replace(
 ) -> Result<Json<Value>, Error> {
     let Json(value) = body.map_err(|_| Error::Code("invalid_gateway_configuration"))?;
     let checked_id = id.clone();
-    account_api::owner(app.clone(), lease.clone(), move |db, account| {
+    let shares = value.shares();
+    let principal = lease.principal.clone();
+    account_api::run(app.clone(), lease.clone(), move |db, account| {
         if !registry::list(db, account)?
             .iter()
             .any(|gateway| gateway.id == checked_id && gateway.can_manage)
         {
             return Err(Error::Code("gateway_not_found"));
+        }
+        if shares {
+            principal.require_owner_to_share()?;
         }
         Ok(())
     })
@@ -112,7 +131,7 @@ pub(crate) async fn replace(
             &value.namespace,
         )
         .await?;
-    account_api::owner_work(app, lease, move |db, account| {
+    account_api::work(app, lease, move |db, account| {
         Ok(json!(registry::replace(db, &vault, account, &id, value)?))
     })
     .await
@@ -124,7 +143,17 @@ pub(crate) async fn update(
     body: Result<Json<registry::Patch>, JsonRejection>,
 ) -> Result<Json<Value>, Error> {
     let Json(value) = body.map_err(|_| Error::Code("invalid_gateway_configuration"))?;
-    account_api::owner_work(app, lease, move |db, account| {
+    let principal = lease.principal.clone();
+    account_api::work(app, lease, move |db, account| {
+        if value.shares() {
+            if !registry::list(db, account)?
+                .iter()
+                .any(|gateway| gateway.id == id && gateway.can_manage)
+            {
+                return Err(Error::Code("gateway_not_found"));
+            }
+            principal.require_owner_to_share()?;
+        }
         registry::update(db, account, &id, value)?;
         Ok(json!({"ok":true}))
     })
@@ -135,7 +164,7 @@ pub(crate) async fn delete(
     Extension(lease): Extension<ResourceLease>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Error> {
-    account_api::owner_work(app, lease, move |db, account| {
+    account_api::work(app, lease, move |db, account| {
         registry::delete(db, account, &id)?;
         Ok(json!({"ok":true}))
     })
@@ -167,9 +196,7 @@ pub(crate) async fn grants(
     if !(1..=200).contains(&query.limit) {
         return Err(Error::Code("invalid_catalog_query"));
     }
-    let principal = lease.principal.clone();
     account_api::work(app, lease, move |db, owner| {
-        principal.require_account_owner()?;
         let after = if let Some(cursor) = query.cursor {
             if cursor.len() > 512 { return Err(Error::Code("invalid_cursor")); }
             let (account, gateway, after): (i64, String, i64) = serde_json::from_slice(
@@ -197,9 +224,7 @@ pub(crate) async fn grant(
     body: Result<Json<Grant>, JsonRejection>,
 ) -> Result<Json<Value>, Error> {
     let Json(value) = body.map_err(|_| Error::Code("invalid_gateway_configuration"))?;
-    let principal = lease.principal.clone();
     account_api::work(app, lease, move |db, owner| {
-        principal.require_account_owner()?;
         registry::grant(db, owner, &id, value.account_id, value.enabled)?;
         Ok(json!({"ok":true}))
     })

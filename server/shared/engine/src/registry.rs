@@ -1,5 +1,8 @@
 use crate::{Error, capabilities::*, profile::*};
 
+/// Plugins whose catalogs join Discovery next to the browsing plugin but never replace it.
+pub const PROVIDER_CATALOG_PLUGINS: &[&str] = &["xtream"];
+
 #[derive(Default)]
 pub struct Registry {
     plugins: Vec<PluginDescriptor>,
@@ -30,6 +33,7 @@ impl Registry {
             .ok_or(Error::Unavailable)?;
         if !browser.locations.contains(&profile.mode)
             || !browser.capabilities.contains(&Capability::Discovery)
+            || PROVIDER_CATALOG_PLUGINS.contains(&browsing_plugin)
         {
             return Err(Error::Unavailable);
         }
@@ -82,10 +86,14 @@ impl Registry {
                         .assignments
                         .iter()
                         .any(|a| a.connection_id == c.id && a.enabled.contains(&capability))
-                    && (!matches!(
-                        capability,
-                        Capability::Discovery | Capability::Metadata
-                    ) || c.plugin_id == browsing_plugin)
+                    && match capability {
+                        Capability::Metadata => c.plugin_id == browsing_plugin,
+                        Capability::Discovery => {
+                            c.plugin_id == browsing_plugin
+                                || PROVIDER_CATALOG_PLUGINS.contains(&c.plugin_id.as_str())
+                        }
+                        _ => true,
+                    }
             })
             .collect())
     }

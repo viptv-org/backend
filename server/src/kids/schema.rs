@@ -211,7 +211,9 @@ pub(crate) async fn set_policy(
         tx.execute("INSERT INTO kids_profiles(profile_id,enabled,max_age,movie_rating,movie_age,series_rating,series_age,allow_unrated,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1) ON CONFLICT(profile_id) DO UPDATE SET enabled=excluded.enabled,max_age=excluded.max_age,movie_rating=excluded.movie_rating,movie_age=excluded.movie_age,series_rating=excluded.series_rating,series_age=excluded.series_age,allow_unrated=excluded.allow_unrated,revision=kids_profiles.revision+1",params![id,enabled,age,movie.as_ref().map(|v|v.0.clone()),movie.as_ref().map(|v|v.1),series.as_ref().map(|v|v.0.clone()),series.as_ref().map(|v|v.1),unrated]).map_err(db_error)?;
         tx.execute("DELETE FROM parent_grants WHERE session_id IN(SELECT id FROM auth_sessions WHERE profile_id=?1)",[id]).map_err(db_error)?;
         let fields=profile_fields(&tx,id)?;
-        tx.commit().map_err(db_error)?;Ok(axum::Json(fields))
+        tx.commit().map_err(db_error)?;
+        if enabled { app.addons.tracking_queue.purge_profile(id); }
+        Ok(axum::Json(fields))
     }).await
 }
 

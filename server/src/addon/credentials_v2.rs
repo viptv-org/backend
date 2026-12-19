@@ -292,6 +292,24 @@ fn store_rows(
         return Err("addon_configuration_changed");
     }
     let existing = current.map(|(id, _)| id);
+    let old_had_tracking = existing
+        .and_then(|id| {
+            let row = tx
+                .query_row(
+                    "SELECT manifest_url,manifest,credentials_version FROM addons WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .optional()
+                .ok()?;
+            let (old_url, old_manifest, version) = row?;
+            let (_, decoded) =
+                read_inner(tx, Some(vault), account, id, old_url, old_manifest, version, false)
+                    .ok()?;
+            Some(super::tracking::parse_tracking_scope(&decoded).is_tracking())
+        })
+        .unwrap_or(false);
+    let new_tracking = super::tracking::parse_tracking_scope(manifest).is_tracking();
     let id = if let Some(id) = existing {
         id
     } else {
@@ -321,6 +339,9 @@ fn store_rows(
         [account],
     )
     .map_err(storage)?;
+    if (old_had_tracking || existing.is_some()) && !new_tracking {
+        super::tracking::clear_addon_consents(tx, id).map_err(storage)?;
+    }
     Ok(id)
 }
 pub(crate) fn encrypt_legacy(
@@ -538,7 +559,7 @@ mod tests {
         let id = store(&app.db.lock().unwrap(), &vault, 1, url, &manifest).unwrap();
         let entries = addons.entries().unwrap();
         assert_eq!(entries[0], (id, url.to_owned(), manifest.clone()));
-        let public = super::super::http_v2::record(&app.db.lock().unwrap(), Some(&vault), 1, id, false)
+        let public = super::super::http_v2::record(&app.db.lock().unwrap(), Some(&vault), 1, Some(1), id, false)
             .ok()
             .unwrap();
         assert_eq!(public["manifest_url"], Value::Null);

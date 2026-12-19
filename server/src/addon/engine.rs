@@ -31,6 +31,9 @@ impl Addons {
                 if names.contains(&"subtitles") {
                     capabilities.push(Capability::Subtitles);
                 }
+                if super::tracking::parse_tracking_scope(&manifest).is_tracking() {
+                    capabilities.push(Capability::Tracking);
+                }
                 if manifest["catalogs"]
                     .as_array()
                     .is_some_and(|v| !v.is_empty())

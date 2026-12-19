@@ -47,6 +47,7 @@ impl Store {
             profile.avatar_id = None;
             profile.avatar_style = Some(avatar_style.into());
             profile.avatar_choice = Some(avatar_choice);
+            profile.setup_complete = true;
         })
     }
 
@@ -137,16 +138,16 @@ impl Store {
     }
 
     pub fn rename_profile(&mut self, scope: &Scope, name: &str, pin: &str) -> Result<(), Error> {
-        if name.trim().is_empty() || name.chars().count() > 64 {
+        let Some(name) = valid_profile_name(name) else {
             return Err(Error::InvalidQuery);
-        }
+        };
         if self.has_profile_pin(scope)? && !self.verify_profile_pin(scope, pin)? {
             return Err(Error::Forbidden);
         }
         let mut profile = self.profile(scope)?.ok_or(Error::Forbidden)?;
         let old = profile.scope.revision;
         profile.scope.revision = old.checked_add(1).ok_or(Error::Conflict)?;
-        profile.name = name.trim().into();
+        profile.name = name.into();
         self.save_profile(&profile, Some(old))
     }
 

@@ -164,8 +164,12 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             get(engine_v3::account_devices::get).delete(engine_v3::account_devices::remove_all),
         )
         .route(
+            "/account/devices/sign-out-others",
+            post(engine_v3::account_devices::remove_others),
+        )
+        .route(
             "/account/devices/:id",
-            delete(engine_v3::account_devices::remove),
+            delete(engine_v3::account_devices::remove).patch(engine_v3::account_devices::rename),
         )
         .route("/discover", get(engine_v3::discover))
         .route("/search", get(engine_v3::search::get))
@@ -214,6 +218,11 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .route(
             "/addons",
             get(addon::http_v2::list).post(addon::http_v2::create),
+        )
+        .route("/addons/preview", post(addon::http_v2::preview))
+        .route(
+            "/profiles/:id/addons/:addon/tracking-consent",
+            get(addon::tracking_http::get).put(addon::tracking_http::update),
         )
         .route("/addons/order", axum::routing::put(addon::http_v2::reorder))
         .route(
@@ -424,6 +433,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .layer(packaged_tv_cors());
     let mut r = Router::new()
         .route("/api/images/clearlogo/v1/:id", get(images::clearlogo).options(images::options))
+        .route("/api/avatars/:version/:file", get(auth::avatar_image))
         .route(
             "/api/cast/artwork/:id/:slot",
             get(gateway::playback::cast::artwork),
@@ -469,14 +479,22 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
     if let Some(path) = tv_dashboard {
         let root_index = path.join("index.html");
         let web: Router = Router::new()
-            .fallback_service(tower_http::services::ServeDir::new(&path))
+            .fallback_service(
+                tower_http::services::ServeDir::new(&path)
+                    .precompressed_br()
+                    .precompressed_gzip(),
+            )
             .layer(middleware::from_fn_with_state(
                 root_index.clone(),
                 spa_fallback,
             ))
-            .layer(middleware::from_fn(web_asset_cache));
+            .layer(middleware::from_fn(web_asset_cache))
+            .layer(web_compression());
         r = r
-            .route("/", get(move || dashboard_entry(root_index.clone())))
+            .route(
+                "/",
+                get(move || dashboard_entry(root_index.clone())).layer(web_compression()),
+            )
             .fallback_service(web);
     } else {
         r = r.route(
@@ -807,6 +825,114 @@ mod tv_web_mount_tests {
             let response=web_request(&app,path).await;
             assert_eq!(response.status(),StatusCode::OK,"{path}");
             assert_eq!(response.headers()[header::CONTENT_TYPE],content_type,"{path}");
+        }
+    }
+    async fn encoded_request(app:&Router,path:&str,headers:&[(&str,&str)])->Response {
+        let mut request=axum::http::Request::builder().uri(path);
+        for (name,value) in headers { request=request.header(*name,*value); }
+        app.clone().oneshot(request.body(axum::body::Body::empty()).unwrap()).await.unwrap()
+    }
+    fn decode(encoding:Option<&str>,bytes:&[u8])->Vec<u8> {
+        use std::io::Read;
+        let mut out=Vec::new();
+        match encoding {
+            Some("br")=>{brotli::Decompressor::new(bytes,4096).read_to_end(&mut out).unwrap();}
+            Some("gzip")=>{flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).unwrap();}
+            None=>out.extend_from_slice(bytes),
+            Some(other)=>panic!("unexpected encoding {other}"),
+        }
+        out
+    }
+    fn web_bundle()->(tempfile::TempDir,Vec<(&'static str,&'static str,&'static str,Vec<u8>)>) {
+        let web=tempfile::tempdir().unwrap();
+        let shell=format!("<!doctype html><div id=\"viptv-ui-layer\"></div>{}","<script></script>".repeat(200)).into_bytes();
+        let js="function startApp(){return 1}\n".repeat(400).into_bytes();
+        let wasm=[b"\0asm\x01\0\0\0".as_slice(),&[7u8;8192]].concat();
+        let css="body{margin:0}\n".repeat(300).into_bytes();
+        let svg=format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{}</svg>","<rect/>".repeat(300)).into_bytes();
+        let json="{\"name\":\"VIPTV\"}".repeat(200).into_bytes();
+        for (name,body) in [("index.html",&shell),("composeApp.js",&js),("819d242a46ca39e513ca.wasm",&wasm),("app.css",&css),("logo.svg",&svg),("manifest.json",&json)] {
+            std::fs::write(web.path().join(name),body).unwrap();
+        }
+        let assets=vec![
+            ("/","text/html; charset=utf-8","no-store",shell.clone()),
+            ("/device","text/html; charset=utf-8","no-cache",shell),
+            ("/composeApp.js","text/javascript","no-cache",js),
+            ("/819d242a46ca39e513ca.wasm","application/wasm","public, max-age=31536000, immutable",wasm),
+            ("/app.css","text/css","no-cache",css),
+            ("/logo.svg","image/svg+xml","no-cache",svg),
+            ("/manifest.json","application/json","no-cache",json),
+        ];
+        (web,assets)
+    }
+    #[tokio::test]
+    async fn tv_mount_compresses_web_assets_for_clients_that_accept_it() {
+        let (web,assets)=web_bundle();
+        let app=router_with_viewers(crate::auth_integration_tests::fixture(),Some(web.path().into()));
+        for (accept,expected) in [("br, gzip","br"),("gzip","gzip"),("gzip;q=1.0, br;q=0.5","gzip")] {
+            for (path,content_type,cache,body) in &assets {
+                let response=encoded_request(&app,path,&[("accept-encoding",accept)]).await;
+                assert_eq!(response.status(),StatusCode::OK,"{path} {accept}");
+                let headers=response.headers().clone();
+                assert_eq!(headers[header::CONTENT_ENCODING],*expected,"{path} {accept}");
+                assert!(headers.get_all(header::VARY).iter().any(|v|v.to_str().unwrap().to_ascii_lowercase().contains("accept-encoding")),"{path} {accept}");
+                assert_eq!(headers[header::CONTENT_TYPE],*content_type,"{path} {accept}");
+                assert_eq!(headers[header::CACHE_CONTROL],*cache,"{path} {accept}");
+                let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
+                assert!(bytes.len()<body.len()/2,"{path} {accept}: {} of {}",bytes.len(),body.len());
+                assert_eq!(&decode(Some(expected),&bytes),body,"{path} {accept}");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn tv_mount_serves_identity_bytes_without_accept_encoding() {
+        let (web,assets)=web_bundle();
+        let app=router_with_viewers(crate::auth_integration_tests::fixture(),Some(web.path().into()));
+        for headers in [&[][..],&[("accept-encoding","identity")][..]] {
+            for (path,content_type,cache,body) in &assets {
+                let response=encoded_request(&app,path,headers).await;
+                assert_eq!(response.status(),StatusCode::OK,"{path}");
+                assert!(response.headers().get(header::CONTENT_ENCODING).is_none(),"{path}");
+                assert_eq!(response.headers()[header::CONTENT_TYPE],*content_type,"{path}");
+                assert_eq!(response.headers()[header::CACHE_CONTROL],*cache,"{path}");
+                let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
+                assert_eq!(&bytes[..],&body[..],"{path}");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn tv_mount_prefers_precompressed_siblings() {
+        let (web,assets)=web_bundle();
+        let wasm=&assets.iter().find(|asset|asset.0.ends_with(".wasm")).unwrap().3;
+        let mut packed=Vec::new();
+        brotli::BrotliCompress(&mut &wasm[..],&mut packed,&brotli::enc::BrotliEncoderParams{quality:11,..Default::default()}).unwrap();
+        std::fs::write(web.path().join("819d242a46ca39e513ca.wasm.br"),&packed).unwrap();
+        let app=router_with_viewers(crate::auth_integration_tests::fixture(),Some(web.path().into()));
+        let response=encoded_request(&app,"/819d242a46ca39e513ca.wasm",&[("accept-encoding","br, gzip")]).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING],"br");
+        assert_eq!(response.headers()[header::CONTENT_TYPE],"application/wasm");
+        assert_eq!(response.headers()[header::CACHE_CONTROL],"public, max-age=31536000, immutable");
+        assert!(response.headers().get_all(header::VARY).iter().any(|v|v.to_str().unwrap().to_ascii_lowercase().contains("accept-encoding")));
+        let bytes=axum::body::to_bytes(response.into_body(),1<<20).await.unwrap();
+        assert_eq!(&bytes[..],&packed[..]);
+    }
+    #[tokio::test]
+    async fn tv_mount_leaves_ranges_binary_media_and_api_uncompressed() {
+        let (web,_)=web_bundle();
+        std::fs::write(web.path().join("poster.png"),[9u8;4096]).unwrap();
+        std::fs::write(web.path().join("font.woff2"),[9u8;4096]).unwrap();
+        std::fs::write(web.path().join("clip.mp4"),[9u8;4096]).unwrap();
+        let app=router_with_viewers(crate::auth_integration_tests::fixture(),Some(web.path().into()));
+        let accept=("accept-encoding","br, gzip");
+        let response=encoded_request(&app,"/819d242a46ca39e513ca.wasm",&[accept,("range","bytes=0-7")]).await;
+        assert_eq!(response.status(),StatusCode::PARTIAL_CONTENT);
+        assert!(response.headers().get(header::CONTENT_ENCODING).is_none());
+        let bytes=axum::body::to_bytes(response.into_body(),1024).await.unwrap();
+        assert_eq!(&bytes[..],b"\0asm\x01\0\0\0");
+        for path in ["/poster.png","/font.woff2","/clip.mp4","/api/health","/api/images/clearlogo/v1/1","/privacy"] {
+            let response=encoded_request(&app,path,&[accept]).await;
+            assert!(response.headers().get(header::CONTENT_ENCODING).is_none(),"{path}");
         }
     }
     #[tokio::test]

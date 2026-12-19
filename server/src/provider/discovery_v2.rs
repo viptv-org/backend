@@ -101,12 +101,13 @@ pub(crate) async fn poll(
             }}
         }
     }
-    blocking(move || {
+    let (response, outcomes) = blocking(move || {
     app.check_resource(&app.identity(), "job", &path.0)?;
     let job = job(&app,&path.0)?;
     let db = app.db.lock().unwrap();
     app.require_media(&db)?;
     let state = job.state.lock().unwrap();
+    let outcomes = crate::gateway::diagnostics::DiscoverySummary::from_events(&state.events);
     let mut response = axum::Json(json!({"events":state.events.iter().skip(query.after).cloned().collect::<Vec<_>>(),"done":state.pending==0,"phase":state.events.iter().rev().find_map(|e| e["phase"].as_str())}));
     if let Some(events) = response.0["events"].as_array_mut() {
         for event in events {
@@ -132,8 +133,10 @@ pub(crate) async fn poll(
             }
         }
     }
+    Ok((response, outcomes))
+    }).await.map_err(boundary)?;
+    crate::gateway::diagnostics::record_discovery_outcomes(outcomes);
     Ok(response)
-    }).await.map_err(boundary)
 }
 
 pub(crate) async fn guide(

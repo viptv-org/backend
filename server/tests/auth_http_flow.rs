@@ -233,7 +233,7 @@ async fn registration_profile_avatar_and_history_are_account_isolated() {
     assert_eq!(catalog["avatar_choice"], 5);
     assert_eq!(
         catalog["avatar_url"],
-        "https://api.dicebear.com/10.x/pixel-art/png?seed=viptv-pixel-art-5&size=256"
+        "/api/avatars/1/pixel-art-5.png"
     );
     assert_eq!(catalog["avatar_id"], Value::Null);
     assert_eq!(
@@ -453,7 +453,7 @@ async fn canonical_devices_are_account_owned_and_revoke_only_the_callers_device(
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
         bearer_request(
@@ -560,10 +560,10 @@ async fn an_account_at_the_cap_with_only_stale_device_grants_can_sign_in() {
 }
 
 /// The remedy `AUTH.md` promises: any paired device revokes its own grant
-/// without a browser, under either device-facing route spelling; revoking
-/// another session on the account needs the owner and never crosses accounts.
+/// without a browser, under either device-facing route spelling; any account
+/// revokes a sibling session on its own account and never crosses accounts.
 #[tokio::test]
-async fn a_paired_device_revokes_its_own_grant_and_only_an_owner_revokes_a_sibling() {
+async fn a_paired_device_revokes_its_own_grant_and_siblings_but_never_another_accounts() {
     let (app, _root) = owner_application();
     let mut member = register(&app, "member.revoke").await;
     let first = pair_device(&app, &mut member, "Member Roku").await;
@@ -582,13 +582,13 @@ async fn a_paired_device_revokes_its_own_grant_and_only_an_owner_revokes_a_sibli
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::OK
     );
     assert_eq!(
         bearer_request(&app, first_access, "GET", "/api/profiles", Value::Null)
             .await
             .0,
-        StatusCode::OK
+        StatusCode::UNAUTHORIZED
     );
     let (status, body) = bearer_request(
         &app,
@@ -606,14 +606,6 @@ async fn a_paired_device_revokes_its_own_grant_and_only_an_owner_revokes_a_sibli
             .0,
         StatusCode::UNAUTHORIZED
     );
-    // The sibling TV keeps its grant, and a device may name no grant at all
-    // when the one it means is its own credential family.
-    assert_eq!(
-        bearer_request(&app, first_access, "GET", "/api/profiles", Value::Null)
-            .await
-            .0,
-        StatusCode::OK
-    );
     let third = pair_device(&app, &mut member, "Kitchen Roku").await;
     assert_eq!(
         bearer_request(
@@ -628,8 +620,9 @@ async fn a_paired_device_revokes_its_own_grant_and_only_an_owner_revokes_a_sibli
         StatusCode::OK
     );
 
-    // An owner's paired device carries the account's owner permissions, so it
-    // can revoke a sibling on its own account, while still never crossing accounts.
+    let fourth = pair_device(&app, &mut member, "Den Roku").await;
+    let fourth_access = fourth["access_token"].as_str().unwrap();
+    let fourth_id = fourth["session_id"].as_str().unwrap();
     let mut owner = Browser::default();
     assert_eq!(
         browser_request(
@@ -654,14 +647,14 @@ async fn a_paired_device_revokes_its_own_grant_and_only_an_owner_revokes_a_sibli
             owner_second_access,
             "POST",
             "/api/device/revoke-own",
-            json!({"session_id":first_id})
+            json!({"session_id":fourth_id})
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
-        bearer_request(&app, first_access, "GET", "/api/profiles", Value::Null)
+        bearer_request(&app, fourth_access, "GET", "/api/profiles", Value::Null)
             .await
             .0,
         StatusCode::OK

@@ -11,7 +11,7 @@ pub(crate) fn forbidden() -> ApiError {
     ApiError(StatusCode::FORBIDDEN, "Forbidden".into())
 }
 // Compared by value: a &str const pattern matches the reference, not the text.
-const EXPOSED_CODES: [&str; 32] = [
+const EXPOSED_CODES: [&str; 34] = [
     MSG_AUTHORIZATION_PENDING,
     MSG_ACCESS_DENIED,
     MSG_EXPIRED_TOKEN,
@@ -42,13 +42,27 @@ const EXPOSED_CODES: [&str; 32] = [
     "username_required",
     "username_invalid",
     "username_too_long",
-    "username_taken",
     "username_change_limited",
+    "device_not_found",
+    CODE_USERNAME_TAKEN,
+    CODE_REGISTRATION_DISABLED,
 ];
 pub(crate) fn auth_error(error: ApiError) -> Response {
     auth_error_with_retry(error, None)
 }
 pub(crate) fn auth_error_with_retry(error: ApiError, retry_after: Option<i64>) -> Response {
+    if error.is_structured() {
+        let mut r = error.into_response();
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(seconds) = retry_after {
+            r.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string()).unwrap(),
+            );
+        }
+        return r;
+    }
     let code = if error.1 == MSG_PARENT_REQUIRED {
         "parent_required"
     } else if error.1 == "Refresh token reuse detected" {
@@ -68,7 +82,7 @@ pub(crate) fn auth_error_with_retry(error: ApiError, retry_after: Option<i64>) -
             _ => "auth_error",
         }
     };
-    let mut r = (error.0, Json(json!({"error":error.1,"error_code":code}))).into_response();
+    let mut r = (error.0, Json(json!({"error":error.1,"error_code":code,"code":code}))).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Some(seconds) = retry_after {
@@ -154,6 +168,7 @@ pub(crate) fn device_path(path: &str) -> bool {
             | "/auth/logout"
             | "/auth/device/code"
             | "/auth/device/login"
+            | "/auth/device/register"
             | "/auth/device/token"
             | "/auth/device/refresh"
             | "/auth/device/revoke"
@@ -283,7 +298,9 @@ pub(crate) fn public(path: &str, method: &Method) -> bool {
             && matches!(
                 path,
                 "/auth/register"
+                    | "/auth/device/register"
                     | "/auth/login"
+                    | "/auth/login/totp"
                     | "/auth/device/login"
                     | "/auth/refresh"
                     | "/auth/recover"
@@ -371,6 +388,7 @@ pub fn router() -> Router<App> {
         "logout",
         "profile",
         "device/login",
+        "device/register",
         "device/code",
         "device/lookup",
         "device/approve",
@@ -390,10 +408,15 @@ pub fn router() -> Router<App> {
     }
     r.route("/auth/sessions", get(info).delete(remove))
         .route("/auth/account", delete(action).patch(action))
+        .route("/auth/totp", get(super::totp::status).delete(super::totp::disable))
+        .route("/auth/totp/setup", post(super::totp::setup))
+        .route("/auth/totp/verify", post(super::totp::verify))
+        .route("/auth/login/totp", post(super::totp::login))
         .route("/devices", get(info))
         .route("/devices/:id", axum::routing::delete(remove))
         .route("/admin/devices", get(info))
         .route("/admin/devices/:id", axum::routing::delete(remove))
+        .route("/auth/admin/settings", get(info).patch(action))
         .route("/accounts", get(info))
         .route("/onboarding", get(info).patch(action))
         .merge(super::passkeys::router())

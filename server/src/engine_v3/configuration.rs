@@ -114,6 +114,13 @@ fn read_inner(
         &db, account, profile,
     )?);
     connections.extend(super::live::connections(&db, account, profile)?);
+    let (name, setup_complete): (String, bool) = db
+        .query_row(
+            "SELECT name,presentation_complete FROM profiles WHERE id=?1",
+            [profile],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_error)?;
     let stored: Option<(u64, String)> = db
         .query_row(
             "SELECT revision,value FROM engine_profile_configuration WHERE profile_id=?1 AND account_id=?2",
@@ -151,14 +158,11 @@ fn read_inner(
         ProfileConfiguration {
             scope: scope(lease, profile, 0),
             mode: ExecutionMode::Server,
-            name: db
-                .query_row("SELECT name FROM profiles WHERE id=?1", [profile], |r| {
-                    r.get(0)
-                })
-                .map_err(db_error)?,
+            name: name.clone(),
             avatar_id: None,
             avatar_style: None,
             avatar_choice: None,
+            setup_complete,
             browsing_plugin: "stremio".into(),
             assignments: connections
                 .iter()
@@ -170,11 +174,8 @@ fn read_inner(
         }
     };
     clamp_assignments(&mut configuration, &connections);
-    configuration.name = db
-        .query_row("SELECT name FROM profiles WHERE id=?1", [profile], |r| {
-            r.get(0)
-        })
-        .map_err(db_error)?;
+    configuration.name = name;
+    configuration.setup_complete = setup_complete;
     let avatar = super::profiles::avatar_record(&db, profile)?.ok_or_else(auth::forbidden)?;
     avatar.project_into(&mut configuration);
     // Legacy profiles selecting Simkl as the browsing plugin now browse stremio.
@@ -324,6 +325,8 @@ pub(crate) async fn update(
         .map_err(|_| ApiError::from("Invalid profile configuration"))?;
     tx.execute("INSERT INTO engine_profile_configuration VALUES(?1,?2,?3,?4) ON CONFLICT(profile_id) DO UPDATE SET revision=excluded.revision,value=excluded.value",params![profile,lease.principal.account_id(),configuration.scope.revision,stored]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
+    drop(db);
+    app.addons.tracking_queue.purge_profile(profile);
     clamp_assignments(&mut configuration, &connections);
     Ok(axum::Json(json!({"configuration":configuration})))
 }

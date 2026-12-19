@@ -419,9 +419,8 @@ fn store<T: serde::Serialize>(
     }
     Ok(())
 }
-fn delete_key(db: &Connection, profile: i64, kind: &str, key: &Key) -> Result<(), ApiError> {
-    db.execute("DELETE FROM engine_scoped_records WHERE profile_id=?1 AND record_kind=?2 AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![profile,kind,key.0,key.1,key.2]).map_err(db_error)?;
-    Ok(())
+fn delete_key(db: &Connection, profile: i64, kind: &str, key: &Key) -> Result<usize, ApiError> {
+    db.execute("DELETE FROM engine_scoped_records WHERE profile_id=?1 AND record_kind=?2 AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![profile,kind,key.0,key.1,key.2]).map_err(db_error)
 }
 fn clean(mut card: Card) -> Card {
     card.progress = None;
@@ -434,7 +433,7 @@ pub(crate) fn save_db(
     app: &App,
     profile: i64,
     e: &origins::MetadataEvidence,
-) -> Result<(), ApiError> {
+) -> Result<Option<viptv_engine::identity::MediaIdentity>, ApiError> {
     let (card, verified) = evidence(db, app, profile, e)?;
     card.validate_library().map_err(|_| invalid())?;
     let old = lookup_for_write::<Card>(db, profile, "favorite", card, verified)?
@@ -466,6 +465,7 @@ pub(crate) fn save_db(
     } else {
         None
     };
+    let added_now = prior.is_none() && legacy.is_none() && old.is_none();
     let added = if let Some(added) = prior.or(legacy) {
         added
     } else if let Some(old) = &old {
@@ -480,7 +480,7 @@ pub(crate) fn save_db(
         .as_ref()
         .filter(|o| verified && o.key != key && (!o.verified || promotable_simkl(card, &o.key)))
     {
-        delete_key(db, profile, "favorite", &old.key)?
+        delete_key(db, profile, "favorite", &old.key)?;
     }
     if key.0 == "shared" {
         db.execute(
@@ -489,6 +489,7 @@ pub(crate) fn save_db(
         )
         .map_err(db_error)?;
     }
+    let stored_verified = verified || old.is_some_and(|o| o.verified);
     store(
         db,
         profile,
@@ -498,15 +499,27 @@ pub(crate) fn save_db(
         &c,
         added,
         now(),
-        verified || old.is_some_and(|o| o.verified),
-    )
+        stored_verified,
+    )?;
+    if !added_now {
+        return Ok(None);
+    }
+    let mut tracking_identity = c.identity;
+    if key.0 == "shared" {
+        tracking_identity.kind = key.1;
+        tracking_identity.id = key.2;
+    }
+    if !stored_verified && tracking_identity.id.starts_with("simkl:") {
+        tracking_identity.ids.clear();
+    }
+    Ok(Some(tracking_identity))
 }
 pub(crate) fn remove_db(
     db: &Connection,
     app: &App,
     profile: i64,
     card: &Card,
-) -> Result<(), ApiError> {
+) -> Result<Option<viptv_engine::identity::MediaIdentity>, ApiError> {
     app.require_profile(db, profile)?;
     app.request_lease().validate(db)?;
     card.validate_library().map_err(|_| invalid())?;
@@ -522,12 +535,13 @@ pub(crate) fn remove_db(
     } else {
         let key = raw_key(card)?;
         if key.0 != "shared" {
-            return Ok(());
+            return Ok(None);
         }
         kids::scoped::require_card_db(db, &app.identity(), card)?;
         imported_key(db, profile, card)?.unwrap_or(key)
     };
-    delete_key(db, profile, "favorite", &key)?;
+    let removed_scoped = delete_key(db, profile, "favorite", &key)? > 0;
+    let mut removed_legacy = false;
     if key.0 == "shared" {
         db.execute(
             "INSERT OR IGNORE INTO library_removals(profile_id,type,id)VALUES(?1,?2,?3)",
@@ -540,15 +554,30 @@ pub(crate) fn remove_db(
             let public = super::library::card(&item)
                 .is_some_and(|card| raw_key(&card).is_ok_and(|legacy| legacy == key));
             if public {
-                db.execute(
+                removed_legacy = db.execute(
                     "DELETE FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3",
                     params![profile, key.1, key.2],
                 )
-                .map_err(db_error)?;
+                .map_err(db_error)?
+                    > 0;
             }
         }
     }
-    Ok(())
+    if !removed_scoped && !removed_legacy {
+        return Ok(None);
+    }
+    let stored_verified = saved.as_ref().is_some_and(|s| s.verified);
+    let mut tracking_identity = saved
+        .map(|s| s.value.identity)
+        .unwrap_or_else(|| card.identity.clone());
+    if key.0 == "shared" {
+        tracking_identity.kind = key.1;
+        tracking_identity.id = key.2;
+    }
+    if !stored_verified && tracking_identity.id.starts_with("simkl:") {
+        tracking_identity.ids.clear();
+    }
+    Ok(Some(tracking_identity))
 }
 pub(crate) fn record_db(
     db: &Connection,
@@ -653,7 +682,7 @@ pub(crate) fn record_db(
         .as_ref()
         .filter(|o| verified && o.key != key && (!o.verified || promotable_simkl(card, &o.key)))
     {
-        delete_key(db, profile, "playback", &old.key)?
+        delete_key(db, profile, "playback", &old.key)?;
     }
     let mut stored = serde_json::to_value(&value).map_err(|_| invalid())?;
     stored["_current_completed"] = Value::Bool(completed);

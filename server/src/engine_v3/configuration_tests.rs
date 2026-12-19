@@ -86,6 +86,64 @@ async fn dangling_assignments_do_not_take_the_profile_down_and_are_pruned() {
 }
 
 #[tokio::test]
+async fn configuration_projects_presentation_complete_as_setup_complete() {
+    let app = fixture();
+    let configuration = || async {
+        let (status, body) = request(
+            &app,
+            "member-token-1",
+            "GET",
+            "/api/profiles/1/integrations",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["configuration"].clone()
+    };
+    assert_eq!(configuration().await["setup_complete"], true);
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO profiles(id,name,avatar_seed,presentation_complete) VALUES(2,'Imported','fixture-two',0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO profile_owners(profile_id,account_id,created_at) VALUES(2,1,0)",
+            [],
+        )
+        .unwrap();
+    }
+    store_configuration(&app, 2, 1, &[]);
+    let lease = ResourceLease {
+        policy_revision: 0,
+        principal: auth::Principal::Account {
+            account_id: 1,
+            role: "owner".into(),
+            profile_id: Some(1),
+            session_id: Some("s1".into()),
+        },
+        session_id: Some("s1".into()),
+    };
+    let leased = app.clone().with_lease(lease);
+    let parent = crate::kids::parent_scope::ParentScope::new(&leased, 2).unwrap();
+    let setup_complete = |parent: &crate::kids::parent_scope::ParentScope| {
+        super::configuration::read_parent(&leased, parent)
+            .unwrap()
+            .0
+            .setup_complete
+    };
+    assert!(!setup_complete(&parent));
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE profiles SET presentation_complete=1 WHERE id=2", [])
+        .unwrap();
+    let parent = crate::kids::parent_scope::ParentScope::new(&leased, 2).unwrap();
+    assert!(setup_complete(&parent));
+}
+
+#[tokio::test]
 async fn deleting_an_addon_unassigns_it_in_every_profile_of_the_account() {
     let app = fixture();
     {

@@ -68,13 +68,13 @@ impl Principal {
             Err(ApiError(StatusCode::FORBIDDEN, MSG_OWNER_REQUIRED.into()))
         }
     }
-    pub fn require_account_owner(&self) -> Result<(), ApiError> {
+    pub fn require_owner_to_share(&self) -> Result<(), ApiError> {
         if self.is_owner() {
             Ok(())
         } else {
             Err(ApiError(
                 StatusCode::FORBIDDEN,
-                MSG_ACCOUNT_OWNER_REQUIRED.into(),
+                MSG_SHARE_OWNER_REQUIRED.into(),
             ))
         }
     }

@@ -64,8 +64,8 @@ async fn account_devices_list_the_calling_session_first_then_most_recent() {
         ids,
         [
             "newest-browser",
-            "middle-device",
             "oldest-browser",
+            "middle-device",
             "s1"
         ]
     );
@@ -339,7 +339,7 @@ async fn account_devices_cookie_mutations_require_csrf_and_clear_cookies() {
 }
 
 #[tokio::test]
-async fn account_devices_parent_policy_blocks_reads_and_revocation() {
+async fn account_devices_kids_profile_reads_but_cannot_write() {
     let app = fixture();
     session(&app, "own-tv", 1, "device");
     app.db
@@ -350,19 +350,33 @@ async fn account_devices_parent_policy_blocks_reads_and_revocation() {
             [],
         )
         .unwrap();
-    for (method, path) in [
-        ("GET", "/api/account/devices"),
-        ("DELETE", "/api/account/devices/own-tv"),
-        ("DELETE", "/api/account/devices"),
+    let (status, data) = request(&app, "member-token-1", "GET", "/api/account/devices", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["can_sign_out_all"], false);
+    assert_eq!(data["can_sign_out_others"], false);
+    assert!(data["devices"].as_array().unwrap().iter().all(|device| device["can_rename"] == false && device["can_sign_out"] == false));
+    let (_, me) = request(&app, "member-token-1", "GET", "/api/auth/me", Value::Null).await;
+    assert_eq!(me["capabilities"]["manage_own_account"], false, "{me}");
+    for (method, path, body) in [
+        ("DELETE", "/api/account/devices/own-tv", Value::Null),
+        ("DELETE", "/api/account/devices", Value::Null),
+        ("POST", "/api/account/devices/sign-out-others", Value::Null),
+        ("PATCH", "/api/account/devices/own-tv", json!({"name":"Den TV"})),
     ] {
-        assert_eq!(
-            request(&app, "member-token-1", method, path, Value::Null)
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
+        let (status, error) = request(&app, "member-token-1", method, path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(error["error_code"], "parent_required", "{method} {path}");
     }
     let db = app.db.lock().unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM auth_sessions WHERE account_id=1 AND device_name='Fixture device'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM auth_sessions WHERE account_id=1",
@@ -372,4 +386,94 @@ async fn account_devices_parent_policy_blocks_reads_and_revocation() {
         .unwrap(),
         2
     );
+}
+
+#[tokio::test]
+async fn account_devices_project_activity_platform_and_profile() {
+    let app = fixture();
+    session_with_origin(&app, "own-tv", 1, "device", Some("tv"));
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("UPDATE auth_sessions SET profile_id=1,device_name='Fire TV' WHERE id='own-tv'", []).unwrap();
+        db.execute("INSERT INTO auth_session_activity(session_id,client,last_request,last_progress) VALUES('own-tv','android-tv/0.9.1',100,250)", []).unwrap();
+    }
+    let (status, data) = request(&app, "member-token-1", "GET", "/api/account/devices", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    let tv = data["devices"].as_array().unwrap().iter().find(|device| device["id"] == "own-tv").unwrap().clone();
+    assert_eq!(tv["name"], "Fire TV");
+    assert_eq!(tv["origin"], "tv");
+    assert_eq!(tv["client"], "android-tv/0.9.1");
+    assert_eq!(tv["last_active_at"], 250);
+    assert_eq!(tv["created_at"], 1);
+    assert_eq!(tv["profile_id"], "1");
+    assert_eq!(tv["profile_name"], "Owned");
+    assert_eq!(tv["can_rename"], true);
+    assert_eq!(tv["can_sign_out"], true);
+    let current = &data["devices"][0];
+    assert_eq!(current["id"], "s1");
+    assert!(current["last_active_at"].as_i64().unwrap() > 0, "{current}");
+    for leaked in ["hash", "refresh", "member-token", "client_device_id", "ip"] {
+        assert!(!data["devices"].to_string().contains(&format!("\"{leaked}")), "{leaked}");
+    }
+}
+
+#[tokio::test]
+async fn account_devices_rename_own_sessions_for_owner_and_member() {
+    let app = fixture();
+    session(&app, "owner-tv", 1, "device");
+    session(&app, "member-phone", 2, "device");
+    for (token, id) in [("member-token-1", "owner-tv"), ("member-token-2", "member-phone"), ("member-token-2", "s2")] {
+        let (status, data) = request(&app, token, "PATCH", &format!("/api/account/devices/{id}"), json!({"name":"  Bedroom\u{7} TV  "})).await;
+        assert_eq!(status, StatusCode::OK, "{token} {id} {data}");
+        assert_eq!(data["device"]["id"], id);
+        assert_eq!(data["device"]["name"], "Bedroom TV");
+        assert_eq!(data["device"]["current"], id == "s2");
+    }
+    let custom: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM auth_sessions WHERE name_custom=1 AND device_name='Bedroom TV'", [], |row| row.get(0)).unwrap();
+    assert_eq!(custom, 3);
+    for (id, body, status, code) in [
+        ("owner-tv", json!({"name":"Mine now"}), StatusCode::NOT_FOUND, "device_not_found"),
+        ("missing", json!({"name":"Nothing"}), StatusCode::NOT_FOUND, "device_not_found"),
+        ("member-phone", json!({"name":"   "}), StatusCode::BAD_REQUEST, "device_name_invalid"),
+        ("member-phone", json!({"name":"x".repeat(81)}), StatusCode::BAD_REQUEST, "device_name_invalid"),
+        ("member-phone", json!({"label":"Den"}), StatusCode::BAD_REQUEST, "device_name_invalid"),
+    ] {
+        let (actual, error) = request(&app, "member-token-2", "PATCH", &format!("/api/account/devices/{id}"), body).await;
+        assert_eq!(actual, status, "{id} {error}");
+        assert_eq!(error["error_code"], code, "{id} {error}");
+    }
+    let (status, data) = request(&app, "member-token-2", "PATCH", "/api/account/devices/member-phone", json!({"name":"x".repeat(80)})).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    let owner_name: String = app.db.lock().unwrap().query_row("SELECT device_name FROM auth_sessions WHERE id='owner-tv'", [], |row| row.get(0)).unwrap();
+    assert_eq!(owner_name, "Bedroom TV");
+}
+
+#[tokio::test]
+async fn account_devices_members_sign_out_only_their_own_devices() {
+    let app = fixture();
+    session(&app, "owner-tv", 1, "device");
+    session(&app, "member-phone", 2, "device");
+    session(&app, "member-tv", 2, "device");
+    let (status, error) = request(&app, "member-token-2", "DELETE", "/api/account/devices/owner-tv", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error_code"], "device_not_found");
+    let (status, data) = request(&app, "member-token-2", "DELETE", "/api/account/devices/member-phone", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("INSERT INTO auth_pairings(code_hash,device_hash,device_name,expires,account_id) VALUES('member-code','member-device','Pending TV',?1,2)", [auth::now() + 600]).unwrap();
+        db.execute("INSERT INTO auth_pairings(code_hash,device_hash,device_name,expires,account_id) VALUES('owner-code','owner-device','Pending TV',?1,1)", [auth::now() + 600]).unwrap();
+    }
+    let (status, data) = request(&app, "member-token-2", "POST", "/api/account/devices/sign-out-others", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["signed_out"], true);
+    assert_eq!(data["sessions"], 1);
+    assert_eq!(request(&app, "member-token-2", "GET", "/api/auth/me", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(request(&app, "member-tv", "GET", "/api/auth/me", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    for live in ["owner-tv", "member-token-1"] {
+        assert_eq!(request(&app, live, "GET", "/api/auth/me", Value::Null).await.0, StatusCode::OK, "{live}");
+    }
+    let db = app.db.lock().unwrap();
+    let pairings: Vec<i64> = db.prepare("SELECT account_id FROM auth_pairings").unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(pairings, [1]);
 }

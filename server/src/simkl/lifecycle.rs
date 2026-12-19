@@ -50,6 +50,41 @@ pub(super) fn identity_value(
     Ok(value)
 }
 
+fn admit_and_enqueue_player(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    q: &Playback,
+) -> Result<(), ApiError> {
+    {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        app.require_profile(&db, profile)?;
+        let _fence = app.simkl.tracking.events.admit(
+            &db,
+            lease,
+            profile,
+            &q.attempt_id,
+            &q.identity.id,
+            q.sequence,
+            &q.event,
+        )?;
+    }
+    crate::addon::tracking::enqueue_player_event(
+        app,
+        profile,
+        &q.identity,
+        q.parent_identity.as_ref(),
+        &q.attempt_id,
+        &q.event,
+        q.position_millis,
+        q.duration_millis,
+    );
+    Ok(())
+}
+
 pub(crate) async fn playback(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
@@ -80,6 +115,15 @@ pub(crate) async fn playback(
                 "Simkl capability is disabled for this profile" => "tracking_disabled",
                 _ => return Err(error),
             };
+            if crate::addon::tracking::has_eligible_player(
+                &app,
+                profile,
+                &q.identity,
+                q.parent_identity.as_ref(),
+            ) {
+                let _ = identity_value(&q.identity, q.parent_identity.as_ref())?;
+                admit_and_enqueue_player(&app, &lease, profile, &q)?;
+            }
             return Ok(axum::Json(
                 json!({"state":"ignored","provider_id":"simkl","reason":reason}),
             ));
@@ -94,6 +138,16 @@ pub(crate) async fn playback(
     let target = match tracking::target(&app, &value).await {
         Some(target) => target,
         None => {
+            if !q.identity.id.starts_with("simkl:")
+                && crate::addon::tracking::has_eligible_player(
+                    &app,
+                    profile,
+                    &q.identity,
+                    q.parent_identity.as_ref(),
+                )
+            {
+                admit_and_enqueue_player(&app, &lease, profile, &q)?;
+            }
             return Ok(axum::Json(
                 json!({"state":"unavailable","provider_id":"simkl","reason":"metadata_mapping_unavailable"}),
             ))
@@ -130,6 +184,16 @@ pub(crate) async fn playback(
             &q.event,
         )?
     };
+    crate::addon::tracking::enqueue_player_event(
+        &app,
+        profile,
+        &q.identity,
+        q.parent_identity.as_ref(),
+        &q.attempt_id,
+        &q.event,
+        q.position_millis,
+        q.duration_millis,
+    );
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         let _permit = app
             .simkl

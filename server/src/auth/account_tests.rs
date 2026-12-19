@@ -211,7 +211,7 @@ fn seed(app: &App, account: i64) {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO auth_pairings VALUES(?1,?2,'Fixture TV',?3,?4,?5,0)",
+        "INSERT INTO auth_pairings(code_hash,device_hash,device_name,account_id,profile_id,expires,denied) VALUES(?1,?2,'Fixture TV',?3,?4,?5,0)",
         params![pairing, format!("device-{account}"), account, profile, now() + 60],
     )
     .unwrap();
@@ -300,7 +300,7 @@ fn seed(app: &App, account: i64) {
     db.execute("INSERT INTO addon_encryption_accounts_v2 VALUES(?1)", [account])
         .unwrap();
     db.execute(
-        "INSERT INTO playback_gateways VALUES(?1,?2,'Gateway','https://gateway.example','default',100,1,'sealed-gateway',1)",
+        "INSERT INTO playback_gateways VALUES(?1,?2,'Gateway','https://gateway.example','default',100,1,'sealed-gateway',1,0)",
         params![format!("gateway-{account}"), account],
     )
     .unwrap();

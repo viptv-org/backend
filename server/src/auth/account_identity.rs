@@ -28,13 +28,20 @@ fn optional_text<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, ApiErro
     }
 }
 
+fn too_long(message: &str, code: &str) -> ApiError {
+    ApiError::structured(
+        StatusCode::BAD_REQUEST,
+        json!({"error": message, "error_code": code, "code": code}),
+    )
+}
+
 pub(crate) fn display_name(raw: &str) -> Result<&str, ApiError> {
     let name = raw.trim();
     if name.is_empty() {
         return Err(MSG_NAME_REQUIRED.into());
     }
     if name.len() > 80 {
-        return Err(MSG_NAME_TOO_LONG.into());
+        return Err(too_long(MSG_NAME_TOO_LONG, "name_too_long"));
     }
     Ok(name)
 }
@@ -51,7 +58,7 @@ pub(crate) fn normalized_username(raw: &str) -> Result<String, ApiError> {
         return Err(MSG_USERNAME_INVALID.into());
     }
     if username.len() > 80 {
-        return Err(MSG_USERNAME_TOO_LONG.into());
+        return Err(too_long(MSG_USERNAME_TOO_LONG, "username_too_long"));
     }
     Ok(username)
 }
@@ -123,7 +130,7 @@ pub(crate) fn update(db: &Connection, principal: &Principal, v: &Value) -> Resul
             )
             .map_err(crate::db_error)?;
         if taken {
-            return Err(ApiError(StatusCode::CONFLICT, MSG_USERNAME_TAKEN.into()));
+            return Err(ApiError(StatusCode::CONFLICT, MSG_USERNAME_TAKEN_EDIT.into()));
         }
         db.execute(
             "UPDATE auth_accounts SET username=?1 WHERE id=?2",

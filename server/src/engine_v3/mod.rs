@@ -38,6 +38,11 @@ mod bootstrap_facts_tests;
 pub(crate) mod calendar;
 mod catalog;
 mod controls;
+pub(crate) mod iptv_catalog;
+#[cfg(test)]
+mod iptv_catalog_tests;
+#[cfg(test)]
+mod iptv_playback_tests;
 #[cfg(test)]
 mod correction_tests;
 pub(crate) mod live;

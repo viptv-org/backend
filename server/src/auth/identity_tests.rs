@@ -176,6 +176,9 @@ async fn display_name_saves_trimmed_without_a_step_up() {
     assert_eq!(body["account"]["role"], "owner");
     assert_eq!(stored(&a, 1), ("member1".into(), "Ana".into()));
     assert_eq!(me(&a, &second).await["account"]["name"], "Ana");
+    let (status, devices) = call(&a, &first, "GET", "/api/account/devices", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{devices}");
+    assert_eq!(devices["account"]["name"], "Ana");
     assert_eq!(events(&a, "name_changed"), 1);
     let (status, _) = patch(&a, &first, json!({"name":"Ana"})).await;
     assert_eq!(status, StatusCode::OK);
@@ -204,6 +207,7 @@ async fn invalid_identity_values_answer_400_with_a_code_and_change_nothing() {
         let (status, error) = patch(&a, &first, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
         assert_eq!(error["error_code"], code, "{body}: {error}");
+        assert_eq!(error["code"], code, "{body}: {error}");
         assert_eq!(stored(&a, 1), ("member1".into(), "member1".into()), "{body}");
     }
 }
@@ -237,6 +241,9 @@ async fn username_change_needs_a_step_up_bound_to_the_session_that_made_it() {
     assert_eq!(stored(&a, 2).0, "member2");
     assert_eq!(events(&a, "username_changed"), 1);
     assert_eq!(me(&a, &second).await["account"]["username"], "ana.b", "other sessions stay signed in");
+    let (status, devices) = call(&a, &second, "GET", "/api/account/devices", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{devices}");
+    assert_eq!(devices["account"]["username"], "ana.b");
     let db = a.db.lock().unwrap();
     let login = |name: &str| {
         dispatch(

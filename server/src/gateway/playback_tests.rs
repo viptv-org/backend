@@ -458,7 +458,7 @@ async fn setup() -> (App, Peer) {
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
-        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)
@@ -748,8 +748,21 @@ async fn reflected_private_source_headers_are_hidden_in_cards_and_preserved_for_
     }
 }
 
+fn grant_member(db: &rusqlite::Connection, gateway: &str, on: bool) {
+    registry::grant(db, 1, gateway, 2, on).unwrap();
+}
+fn share_with_all(db: &rusqlite::Connection, gateway: &str, on: bool) {
+    registry::update(db, 1, gateway, serde_json::from_value(json!({"share_with_all_accounts":on})).unwrap()).unwrap();
+}
 #[tokio::test]
 async fn playback_never_falls_back_to_another_accounts_gateway_without_a_grant() {
+    member_plays_through_the_owners_gateway_only_while_widened(grant_member).await;
+}
+#[tokio::test]
+async fn playback_uses_the_owners_gateway_shared_with_all_accounts_until_sharing_stops() {
+    member_plays_through_the_owners_gateway_only_while_widened(share_with_all).await;
+}
+async fn member_plays_through_the_owners_gateway_only_while_widened(widen: fn(&rusqlite::Connection, &str, bool)) {
     let (app, peer) = setup().await;
     let gateway = gateway(&app, "first", 0);
     app.db.lock().unwrap().execute_batch("INSERT INTO profiles(id,name,avatar_seed,presentation_complete) VALUES(2,'Second','two',1); INSERT INTO profile_owners VALUES(2,2,0); INSERT INTO auth_profiles VALUES(2,2); UPDATE auth_sessions SET profile_id=2 WHERE account_id=2; INSERT INTO addons(id,name,manifest_url,enabled,manifest,account_id) VALUES(2,'Second','https://second.fixture.invalid/manifest.json',1,'{}',2);").unwrap();
@@ -781,7 +794,7 @@ async fn playback_never_falls_back_to_another_accounts_gateway_without_a_grant()
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(error["error_code"], "gateway_required");
     assert!(peer.starts.lock().unwrap().is_empty());
-    registry::grant(&app.db.lock().unwrap(), 1, &gateway, 2, true).unwrap();
+    widen(&app.db.lock().unwrap(), &gateway, true);
     let (_, start) = request(
         &app,
         "member-token-2",
@@ -795,7 +808,7 @@ async fn playback_never_falls_back_to_another_accounts_gateway_without_a_grant()
         settled_for(&app, "member-token-2", id).await["status"],
         "ready"
     );
-    registry::grant(&app.db.lock().unwrap(), 1, &gateway, 2, false).unwrap();
+    widen(&app.db.lock().unwrap(), &gateway, false);
     let status = request(
         &app,
         "member-token-2",
@@ -1212,6 +1225,42 @@ async fn v3_profile_preferences_reach_gateway_and_decoder_without_rewriting_retr
 }
 
 #[tokio::test]
+async fn foreign_subtitle_mode_reaches_gateways_that_advertise_it() {
+    for (legacy, platform, expected, language) in [
+        (false, "roku", json!("foreign"), json!("en")),
+        (true, "roku", Value::Null, json!("en")),
+        (false, "android", json!("foreign"), json!("en")),
+        (true, "android", Value::Null, Value::Null),
+    ] {
+        let (app, peer) = setup().await;
+        let source = source(&app);
+        gateway(&app, "first", 0);
+        if legacy {
+            peer.mode.store(11, Ordering::SeqCst);
+        }
+        let (_, defaults) = request(&app,"member-token-1","GET","/api/profiles/1/preferences",Value::Null).await;
+        let mut preferences = defaults["preferences"].clone();
+        preferences["preferred_audio_language"] = json!("en");
+        preferences["preferred_subtitle_language"] = json!("en");
+        preferences["subtitle_mode"] = json!("foreign");
+        assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/preferences",json!({"revision":0,"preferences":preferences})).await.0,StatusCode::OK);
+        let (_, admission) = request(&app,"member-token-1","POST","/api/playback",{
+            let mut start = body(&source,"foreign_mode",platform);
+            start["client"]["can_play_direct"] = json!(platform != "roku");
+            start["force_gateway"] = json!(true);
+            start
+        }).await;
+        let ready = settled(&app,admission["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"],"ready","{ready}");
+        let output = peer.outputs.lock().unwrap()[0].clone();
+        assert_eq!(output["subtitle_mode"], expected, "legacy={legacy} {platform}");
+        assert_eq!(output["preferred_audio_language"], "en");
+        assert_eq!(output["preferred_subtitle_language"], language, "legacy={legacy} {platform}");
+        assert_eq!(output["subtitles_off"], false);
+    }
+}
+
+#[tokio::test]
 async fn remote_actions_distinguish_live_delivery_from_vod_and_end_with_the_lease() {
     let contract: Value = serde_json::from_str(include_str!("../../../fixtures/remote-viewing-v3.json")).unwrap();
     let (app, _peer) = setup().await;
@@ -1617,24 +1666,26 @@ async fn gateway_lease_timings_come_from_the_gateway_and_fall_back_when_it_omits
     gateway(&app, "first", 0);
     for (mode, renew_after, window) in [(0, 20u64, 60u64), (17, 10, 20)] {
         peer.mode.store(mode, Ordering::SeqCst);
-        let (_, start) = request(
-            &app,
-            "member-token-1",
-            "POST",
-            "/api/playback",
-            body(&source, &format!("timings-{mode}"), "roku"),
-        )
+        let (ready, issued) = crate::test_support::stamped(async {
+            let (_, start) = request(
+                &app,
+                "member-token-1",
+                "POST",
+                "/api/playback",
+                body(&source, &format!("timings-{mode}"), "roku"),
+            )
+            .await;
+            settled(&app, start["id"].as_str().unwrap()).await
+        })
         .await;
-        let ready = settled(&app, start["id"].as_str().unwrap()).await;
         assert_eq!(ready["status"], "ready", "{ready}");
         assert_eq!(
             ready["renew_after_seconds"], renew_after,
             "the gateway's renewal cadence must reach the app: {ready}"
         );
-        let expires = ready["expires_at"].as_u64().unwrap() as i64;
-        let expected = crate::util::now() + window as i64;
+        let expires = ready["expires_at"].as_u64().unwrap() as i64 - window as i64;
         assert!(
-            (expires - expected).abs() <= 2,
+            issued.contains(&expires),
             "the advertised {window}s lease must bound expiry: {ready}"
         );
     }

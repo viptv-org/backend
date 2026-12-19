@@ -258,7 +258,16 @@ pub(crate) async fn list(
     }
     let mut entries = Vec::new();
     for row in rows.iter().skip(offset).take(limit) {
-        let mut entry = serde_json::to_value(HistoryEntry::from(&row.record))
+        let mut entry = HistoryEntry::from(&row.record);
+        if entry
+            .card
+            .metadata_origin
+            .as_ref()
+            .is_some_and(|origin| origin.provider_id == "iptv")
+        {
+            entry.card.direct_play = true;
+        }
+        let mut entry = serde_json::to_value(entry)
             .map_err(|_| ApiError::from("History unavailable"))?;
         row.watch
             .unwrap_or_else(|| Watch::engine(&row.record))

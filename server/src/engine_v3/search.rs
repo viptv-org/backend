@@ -29,6 +29,10 @@ enum Plan {
         catalog: String,
         title: String,
     },
+    Iptv {
+        provider: super::iptv_catalog::Provider,
+        kind: &'static str,
+    },
 }
 impl Plan {
     fn identity(&self) -> (String, String, &'static str, Option<i64>) {
@@ -44,6 +48,18 @@ impl Plan {
                 "stremio",
                 Some(*addon),
             ),
+            Self::Iptv { provider, kind } => (
+                format!("iptv:{}:{kind}", provider.id),
+                provider.row_title(kind),
+                "iptv",
+                None,
+            ),
+        }
+    }
+    fn provider(&self) -> String {
+        match self {
+            Self::Addon { addon, .. } => format!("addon:{addon}"),
+            Self::Iptv { provider, .. } => format!("iptv:{}", provider.id),
         }
     }
     fn row(&self, cards: Vec<Card>, failed: bool, denied: bool) -> Value {
@@ -324,6 +340,27 @@ fn prepare(
             title,
         });
     }
+    if parent_scope.is_none() {
+        let account = lease.principal.account_id().ok_or_else(auth::forbidden)?;
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        if !kids::restricted(&db, &lease.principal)? {
+            let ids = selected
+                .iter()
+                .filter(|connection| connection.plugin_id == "xtream")
+                .filter_map(|connection| super::iptv_catalog::connection_provider(&connection.id));
+            for provider in super::iptv_catalog::providers(&db, account, ids)? {
+                for kind in provider.kinds().collect::<Vec<_>>() {
+                    plans.push(Plan::Iptv {
+                        provider: provider.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
+    }
     Ok(Search {
         app: addons,
         lease,
@@ -435,9 +472,7 @@ async fn complete_row(
         Ok(loaded) => loaded,
         Err(_) => return plan.row(vec![], true, false),
     };
-    let provider = match plan {
-        Plan::Addon { addon, .. } => format!("addon:{addon}"),
-    };
+    let provider = plan.provider();
     match super::origins::stamp(app, &mut cards, &provider) {
         Ok(()) => {
             dedupe_display_names(&mut cards);
@@ -510,6 +545,13 @@ async fn load(
             }
             viptv_engine::search::rank(&mut cards, query);
             Ok((cards, failed, denied))
+        }
+        Plan::Iptv { provider, kind } => {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            Ok((super::iptv_catalog::search(&db, provider, kind, query)?, false, false))
         }
     }
 }
@@ -611,11 +653,26 @@ fn metadata_scope_inner(
     addon: Option<i64>,
     parent: Option<&crate::kids::parent_scope::ParentScope>,
 ) -> Result<(App, String, u64), ApiError> {
-    if !matches!(provider, "simkl" | "stremio")
+    if !matches!(provider, "simkl" | "stremio" | "iptv")
         || (provider != "stremio" && addon.is_some())
         || addon.is_some_and(|id| id <= 0)
     {
         return Err("Invalid metadata origin".into());
+    }
+    if provider == "iptv" {
+        if parent.is_some() {
+            return Err(auth::forbidden());
+        }
+        let restricted = {
+            let db = app
+                .db
+                .lock()
+                .map_err(|_| ApiError::from("Database unavailable"))?;
+            kids::restricted(&db, &lease.principal)?
+        };
+        if restricted {
+            return Err(auth::forbidden());
+        }
     }
     let (mut configuration, connections) = if let Some(scope) = parent {
         configuration::read_parent(&app, scope)?
@@ -628,6 +685,10 @@ fn metadata_scope_inner(
             .any(|connection| connection.id == assignment.connection_id)
     });
     let revision = configuration.scope.revision;
+    if provider == "iptv" {
+        app.addons = app.addons.with_engine_ids(vec![]);
+        return Ok((app, "iptv".into(), revision));
+    }
     // Legacy stored origins may still name Simkl, but Simkl no longer serves
     // metadata; resolve those titles through the Stremio add-ons instead.
     if provider == "simkl" && addon.is_none() {
@@ -744,6 +805,7 @@ mod tests {
     use viptv_engine::{identity::MediaIdentity, presentation::CardMetadata};
     fn card(kind: &str, title: &str, year: Option<u32>) -> Card {
         Card {
+            direct_play: false,
             metadata_origin: None,
             identity: MediaIdentity {
                 id: format!("{kind}:{title}:{year:?}"),

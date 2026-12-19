@@ -495,8 +495,7 @@ async fn playback_controls_match_the_board_order_and_toggle_copy() {
             "source_selection",
             "max_quality_height",
             "hdr_preference",
-            "match_frame_rate",
-            "subtitle_mode"
+            "match_frame_rate"
         ]
     );
     let next = controls
@@ -513,13 +512,31 @@ async fn playback_controls_match_the_board_order_and_toggle_copy() {
         .iter()
         .find(|control| control["id"] == "subtitle_mode")
         .unwrap();
-    assert_eq!(start_subtitles["label"], "Start with subtitles");
-    assert_eq!(start_subtitles["choices"][0]["value"], "always");
-    assert_eq!(start_subtitles["choices"][1]["value"], "never");
-    assert!(
-        !controls
-            .iter()
-            .any(|control| control["group"] == "subtitles" && control["id"] == "subtitle_mode")
+    assert_eq!(start_subtitles["group"], "subtitles");
+    assert_eq!(start_subtitles["label"], "Subtitles");
+    assert_eq!(
+        start_subtitles["choices"],
+        json!([
+            {"label":"Always","value":"always"},
+            {"label":"When audio isn’t English","value":"foreign","description":"Signs & songs on dubs"},
+            {"label":"Never","value":"never"}
+        ])
+    );
+    let subtitles: Vec<_> = controls
+        .iter()
+        .filter(|control| control["group"] == "subtitles")
+        .map(|control| control["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        subtitles,
+        [
+            "preferred_audio_language",
+            "subtitle_mode",
+            "preferred_subtitle_language",
+            "subtitle_font_scale",
+            "subtitle_background_color",
+            "subtitle_text_color"
+        ]
     );
     let prefs = &snapshot["preferences"];
     assert_eq!(prefs["next_episode_button"], true);
@@ -545,6 +562,54 @@ fn profile_card(list: &Value, id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn incomplete_profile_setup_shows_in_cards_and_clears_once_completed() {
+    let app = fixture();
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE profiles SET presentation_complete=0 WHERE id=1;
+             UPDATE auth_sessions SET profile_id=NULL WHERE id='s1';",
+        )
+        .unwrap();
+    let (status, list) =
+        request(&app, "member-token-1", "GET", "/api/profiles", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(profile_card(&list, "1")["setup_complete"], false);
+    let (_, me) = request(&app, "member-token-1", "GET", "/api/auth/me", Value::Null).await;
+    assert_eq!(me["profile_setup_required"], true);
+    let (status, updated) = request(
+        &app,
+        "member-token-1",
+        "PATCH",
+        "/api/profiles/1",
+        json!({"name":"Owned","avatar_style":"critters","avatar_choice":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["setup_complete"], true);
+    let (_, list) =
+        request(&app, "member-token-1", "GET", "/api/profiles", Value::Null).await;
+    assert_eq!(profile_card(&list, "1")["setup_complete"], true);
+    let (_, me) = request(&app, "member-token-1", "GET", "/api/auth/me", Value::Null).await;
+    assert_eq!(me["profile_setup_required"], false);
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE auth_sessions SET profile_id=1 WHERE id='s1'", [])
+        .unwrap();
+    let (_, config) = request(
+        &app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/integrations",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(config["configuration"]["setup_complete"], true);
+}
+
+#[tokio::test]
 async fn engine_catalog_choice_round_trips_to_the_account_api() {
     let app = fixture();
     let (status, created) = request(
@@ -557,7 +622,7 @@ async fn engine_catalog_choice_round_trips_to_the_account_api() {
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let id = created["id"].as_str().unwrap().to_owned();
-    let disney = auth::character_avatars()["disney"][2]["url"].clone();
+    let disney = "/api/avatars/1/disney-3.png";
     assert_eq!(created["avatar_style"], "disney");
     assert_eq!(created["avatar_choice"], 3);
     assert_eq!(created["avatar_url"], disney);
@@ -580,7 +645,7 @@ async fn engine_catalog_choice_round_trips_to_the_account_api() {
     assert_eq!(updated["name"], "Catalog");
     assert_eq!(updated["avatar_style"], "moods");
     assert_eq!(updated["avatar_choice"], 48);
-    let moods = "https://api.dicebear.com/10.x/moods/png?seed=viptv-moods-48&size=256";
+    let moods = "/api/avatars/1/moods-48.png";
     assert_eq!(updated["avatar_url"], moods);
     let (status, updated) = request(
         &app,
@@ -628,7 +693,7 @@ async fn account_catalog_choice_projects_on_the_engine_route_and_outranks_legacy
         &json!({"avatar_style":"princesses","avatar_choice":2}),
     )
     .unwrap();
-    let princess = auth::character_avatars()["princesses"][1]["url"].clone();
+    let princess = "/api/avatars/1/princesses-2.png";
     let (_, list) = request(&app, "member-token-1", "GET", "/api/profiles", Value::Null).await;
     let card = profile_card(&list, "1");
     assert_eq!(card["avatar_style"], "princesses");
@@ -829,4 +894,91 @@ async fn configurations_stored_before_the_avatar_catalog_keep_loading() {
     assert_eq!(configuration["avatar_style"], "villains");
     assert_eq!(configuration["avatar_choice"], 12);
     assert_ne!(configuration["name"], "Stale name");
+}
+
+fn avatar_urls(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key == "avatar_url" {
+                    found.push(value.as_str().unwrap_or_default().to_owned());
+                }
+                avatar_urls(value, found);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| avatar_urls(item, found)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn avatar_urls_stay_on_the_server_and_profiles_carry_the_catalog() {
+    use tower::ServiceExt;
+    let app = fixture();
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE profiles SET avatar_seed='5d41402abc4b2a76b9719d911017c592' WHERE id=1", [])
+        .unwrap();
+    for body in [
+        json!({"name":"Character","avatar_style":"villains","avatar_choice":12}),
+        json!({"name":"Generated","avatar_style":"notionists","avatar_choice":48}),
+        json!({"name":"No pick"}),
+    ] {
+        let (status, created) =
+            request(&app, "member-token-1", "POST", "/api/profiles", body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+    }
+    let (_, list) = request(&app, "member-token-1", "GET", "/api/profiles", Value::Null).await;
+    let catalog = &list["avatar_catalog"];
+    assert_eq!(catalog["version"], 1, "{catalog}");
+    let worlds = catalog["worlds"].as_array().unwrap();
+    assert_eq!(worlds.len(), viptv_engine::profile::AVATAR_WORLDS.len());
+    assert_eq!(worlds[4], json!({"id":"critters","name":"Creatures","count":48}));
+    assert_eq!(
+        worlds.iter().map(|w| w["count"].as_u64().unwrap()).sum::<u64>(),
+        624
+    );
+    assert_eq!(profile_card(&list, "1")["avatar_url"], "/api/avatars/1/critters-1.png");
+    let mut urls = Vec::new();
+    for path in ["/api/profiles", "/api/auth/me", "/api/bootstrap"] {
+        let (status, body) = request(&app, "member-token-1", "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        avatar_urls(&body, &mut urls);
+    }
+    assert!(urls.len() >= 4, "{urls:?}");
+    for url in &urls {
+        assert!(url.starts_with("/api/avatars/") && !url.contains("//"), "{url}");
+        let response = router(app.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(url)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{url}");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+    }
+    for missing in [
+        "/api/avatars/0/critters-1.png",
+        "/api/avatars/1/critters-49.png",
+        "/api/avatars/1/..%2Fcatalog.json",
+    ] {
+        let response = router(app.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(missing)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{missing}");
+    }
 }

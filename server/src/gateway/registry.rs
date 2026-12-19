@@ -17,7 +17,17 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
         gateway_id TEXT NOT NULL REFERENCES playback_gateways(id) ON DELETE CASCADE,
         account_id INTEGER NOT NULL REFERENCES auth_accounts(id) ON DELETE CASCADE,
         PRIMARY KEY(gateway_id,account_id));
-        CREATE INDEX IF NOT EXISTS playback_gateway_grants_account ON playback_gateway_grants(account_id,gateway_id);")
+        CREATE INDEX IF NOT EXISTS playback_gateway_grants_account ON playback_gateway_grants(account_id,gateway_id);")?;
+    let shared = db
+        .prepare("PRAGMA table_info(playback_gateways)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "share_with_all_accounts");
+    if !shared {
+        db.execute_batch("ALTER TABLE playback_gateways ADD COLUMN share_with_all_accounts INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    Ok(())
 }
 
 fn secret<'de, D: serde::Deserializer<'de>>(
@@ -35,6 +45,7 @@ pub(crate) struct Registration {
     pub priority: i64,
     #[serde(deserialize_with = "secret")]
     pub integration_key: Zeroizing<String>,
+    pub share_with_all_accounts: Option<bool>,
 }
 fn priority() -> i64 {
     100
@@ -82,6 +93,7 @@ pub(crate) struct Gateway {
     pub enabled: bool,
     pub revision: i64,
     pub can_manage: bool,
+    pub share_with_all_accounts: bool,
 }
 impl fmt::Debug for Gateway {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,6 +109,17 @@ pub(crate) struct Patch {
     pub name: Option<String>,
     pub priority: Option<i64>,
     pub enabled: Option<bool>,
+    pub share_with_all_accounts: Option<bool>,
+}
+impl Patch {
+    pub(crate) fn shares(&self) -> bool {
+        self.share_with_all_accounts == Some(true)
+    }
+}
+impl Registration {
+    pub(crate) fn shares(&self) -> bool {
+        self.share_with_all_accounts == Some(true)
+    }
 }
 pub(crate) struct AuthorizedGateway {
     pub gateway: Gateway,
@@ -107,10 +130,10 @@ impl fmt::Debug for AuthorizedGateway {
         f.write_str("AuthorizedGateway(<redacted>)")
     }
 }
-const ALLOWED: &str = "(g.owner_account_id=?1 OR EXISTS(SELECT 1 FROM playback_gateway_grants x WHERE x.gateway_id=g.id AND x.account_id=?1))";
+const ALLOWED: &str = "(g.owner_account_id=?1 OR EXISTS(SELECT 1 FROM playback_gateway_grants x WHERE x.gateway_id=g.id AND x.account_id=?1) OR (g.share_with_all_accounts=1 AND EXISTS(SELECT 1 FROM auth_accounts o WHERE o.id=g.owner_account_id AND o.role='owner' AND o.disabled=0)))";
 
 pub(crate) fn list(db: &Connection, account: i64) -> Result<Vec<Gateway>> {
-    let mut statement=db.prepare(&format!("SELECT g.id,g.name,g.endpoint,g.namespace,g.priority,g.enabled,g.revision,g.owner_account_id=?1 FROM playback_gateways g WHERE {ALLOWED} ORDER BY g.priority,g.id LIMIT 65")).map_err(|_|"gateway_storage_unavailable")?;
+    let mut statement=db.prepare(&format!("SELECT g.id,g.name,g.endpoint,g.namespace,g.priority,g.enabled,g.revision,g.owner_account_id=?1,g.share_with_all_accounts FROM playback_gateways g WHERE {ALLOWED} ORDER BY g.priority,g.id LIMIT 65")).map_err(|_|"gateway_storage_unavailable")?;
     let rows = statement
         .query_map([account], |row| {
             Ok(Gateway {
@@ -122,6 +145,7 @@ pub(crate) fn list(db: &Connection, account: i64) -> Result<Vec<Gateway>> {
                 enabled: row.get(5)?,
                 revision: row.get(6)?,
                 can_manage: row.get(7)?,
+                share_with_all_accounts: row.get(8)?,
             })
         })
         .map_err(|_| "gateway_storage_unavailable")?
@@ -167,7 +191,7 @@ pub(crate) fn register(
     if exists {
         return Err("gateway_already_configured");
     }
-    tx.execute("INSERT INTO playback_gateways(id,owner_account_id,name,endpoint,namespace,priority,secret) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,account,value.name.trim(),endpoint,value.namespace,value.priority,encrypted]).map_err(|_|"gateway_storage_unavailable")?;
+    tx.execute("INSERT INTO playback_gateways(id,owner_account_id,name,endpoint,namespace,priority,secret,share_with_all_accounts) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,account,value.name.trim(),endpoint,value.namespace,value.priority,encrypted,value.shares()]).map_err(|_|"gateway_storage_unavailable")?;
     tx.commit().map_err(|_| "gateway_storage_unavailable")?;
     list(db, account)?
         .into_iter()
@@ -202,7 +226,7 @@ pub(crate) fn replace(
     if exists {
         return Err("gateway_already_configured");
     }
-    let changed=db.execute("UPDATE playback_gateways SET name=?3,endpoint=?4,namespace=?5,priority=?6,secret=?7,revision=revision+1 WHERE id=?2 AND owner_account_id=?1",params![account,id,value.name.trim(),endpoint,value.namespace,value.priority,encrypted]).map_err(|_|"gateway_storage_unavailable")?;
+    let changed=db.execute("UPDATE playback_gateways SET name=?3,endpoint=?4,namespace=?5,priority=?6,secret=?7,share_with_all_accounts=COALESCE(?8,share_with_all_accounts),revision=revision+1 WHERE id=?2 AND owner_account_id=?1",params![account,id,value.name.trim(),endpoint,value.namespace,value.priority,encrypted,value.share_with_all_accounts]).map_err(|_|"gateway_storage_unavailable")?;
     if changed == 0 {
         return Err("gateway_not_found");
     }
@@ -212,7 +236,10 @@ pub(crate) fn replace(
         .ok_or("gateway_not_found")
 }
 pub(crate) fn update(db: &Connection, account: i64, id: &str, value: Patch) -> Result<()> {
-    if (value.name.is_none() && value.priority.is_none() && value.enabled.is_none())
+    if (value.name.is_none()
+        && value.priority.is_none()
+        && value.enabled.is_none()
+        && value.share_with_all_accounts.is_none())
         || value
             .priority
             .is_some_and(|value| !(0..=10000).contains(&value))
@@ -222,18 +249,22 @@ pub(crate) fn update(db: &Connection, account: i64, id: &str, value: Patch) -> R
     {
         return Err("invalid_gateway_configuration");
     }
-    let changed=db.execute("UPDATE playback_gateways SET name=COALESCE(?3,name),priority=COALESCE(?4,priority),revision=revision+CASE WHEN ?5 IS NOT NULL AND enabled!=?5 THEN 1 ELSE 0 END,enabled=COALESCE(?5,enabled) WHERE id=?2 AND owner_account_id=?1",params![account,id,value.name.as_deref().map(str::trim),value.priority,value.enabled]).map_err(|_|"gateway_storage_unavailable")?;
+    let changed=db.execute("UPDATE playback_gateways SET name=COALESCE(?3,name),priority=COALESCE(?4,priority),revision=revision+CASE WHEN ?5 IS NOT NULL AND enabled!=?5 THEN 1 ELSE 0 END,enabled=COALESCE(?5,enabled),share_with_all_accounts=COALESCE(?6,share_with_all_accounts) WHERE id=?2 AND owner_account_id=?1",params![account,id,value.name.as_deref().map(str::trim),value.priority,value.enabled,value.share_with_all_accounts]).map_err(|_|"gateway_storage_unavailable")?;
     if changed == 0 {
         return Err("gateway_not_found");
     }
     Ok(())
 }
 pub(crate) fn delete(db: &Connection, account: i64, id: &str) -> Result<()> {
-    db.execute(
-        "DELETE FROM playback_gateways WHERE id=?2 AND owner_account_id=?1",
-        params![account, id],
-    )
-    .map_err(|_| "gateway_storage_unavailable")?;
+    let changed = db
+        .execute(
+            "DELETE FROM playback_gateways WHERE id=?2 AND owner_account_id=?1",
+            params![account, id],
+        )
+        .map_err(|_| "gateway_storage_unavailable")?;
+    if changed == 0 {
+        return Err("gateway_not_found");
+    }
     Ok(())
 }
 pub(crate) fn grant(

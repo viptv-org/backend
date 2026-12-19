@@ -9,6 +9,9 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+pub(crate) mod cinemeta;
+#[cfg(test)]
+mod cinemeta_tests;
 pub(crate) mod credentials_v2;
 mod discover;
 mod engine;
@@ -19,8 +22,14 @@ mod http_v2_tests;
 pub(crate) mod logo;
 mod public_meta;
 mod subtitles;
+pub(crate) mod tracking;
+pub(crate) mod tracking_http;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tracking_tests;
+#[cfg(test)]
+mod tracking_library_tests;
 
 #[cfg(test)]
 use discover::{enrich_episode_art, episode_art_url};
@@ -76,6 +85,7 @@ pub struct Addons {
     meta_results: CachedMetaResults,
     fetch_failures: CachedFailures,
     search_health: Arc<Mutex<HashMap<i64, SearchHealth>>>,
+    pub(crate) tracking_queue: Arc<tracking::Queue>,
     #[cfg(test)]
     pub(crate) allow_test_loopback: bool,
 }
@@ -86,7 +96,6 @@ impl Addons {
             let tx = db
                 .transaction()
                 .map_err(|_| "Database initialization failed")?;
-            let existed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='addons')", [], |r| r.get(0)).map_err(|_| "Database initialization failed")?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS addons(id INTEGER PRIMARY KEY,name TEXT NOT NULL,manifest_url TEXT UNIQUE NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,manifest TEXT NOT NULL,priority INTEGER NOT NULL DEFAULT 0);").map_err(|_| "Database initialization failed")?;
             let has_priority = {
                 let mut stmt = tx
@@ -107,19 +116,17 @@ impl Addons {
                 )
                 .map_err(|_| "Database initialization failed")?;
             }
-            if !existed {
-                let manifest = json!({"id":"com.linvo.cinemeta","name":"Cinemeta","resources":["catalog","meta"],"types":["movie","series"],"catalogs":[{"type":"movie","id":"top","name":"Popular movies","extra":[{"name":"search"},{"name":"skip"}]},{"type":"series","id":"top","name":"Popular series","extra":[{"name":"search"},{"name":"skip"}]}]});
-                tx.execute("INSERT INTO addons(name,manifest_url,manifest) VALUES('Cinemeta','https://v3-cinemeta.strem.io/manifest.json',?1)", [manifest.to_string()]).map_err(|_| "Database initialization failed")?;
-            }
             let scoped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('addons') WHERE name='account_id')", [], |r| r.get(0)).map_err(|_| "Database initialization failed")?;
             if !scoped {
                 credentials_v2::scope_legacy(&tx)?;
             }
             credentials_v2::init(&tx)?;
+            tracking::init(&tx).map_err(|_| "Tracking consent initialization failed")?;
             public_meta::init(&tx).map_err(|_| "Metadata cache initialization failed")?;
             crate::engine_v3::origins::init(&tx).map_err(|_| "Metadata origin initialization failed")?;
             tx.commit().map_err(|_| "Database initialization failed")?;
         }
+        let tracking_queue = Arc::new(tracking::Queue::new(db.clone()));
         Ok(Self {
             public_meta: Arc::new(public_meta::Cache::new(db.clone())),
             db,
@@ -135,6 +142,7 @@ impl Addons {
             meta_results: Default::default(),
             fetch_failures: Default::default(),
             search_health: Default::default(),
+            tracking_queue,
             #[cfg(test)]
             allow_test_loopback: false,
         })

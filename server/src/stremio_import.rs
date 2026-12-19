@@ -206,13 +206,13 @@ pub(crate) struct Service {
     client: reqwest::Client,
     metadata_service: Option<remap::MetadataService>,
     #[cfg(test)]
-    endpoint: Option<String>,
+    pub(crate) endpoint: Option<String>,
     #[cfg(test)]
-    public_metadata_endpoint: Option<String>,
+    pub(crate) public_metadata_endpoint: Option<String>,
     #[cfg(test)]
     metadata_deadline: Option<Duration>,
     #[cfg(test)]
-    backup_directory: Option<PathBuf>,
+    pub(crate) backup_directory: Option<PathBuf>,
 }
 impl Service {
     pub(crate) fn new() -> Result<Arc<Self>, &'static str> {
@@ -761,6 +761,7 @@ pub(crate) async fn review(
             id,
             name,
             resources: Vec::new(),
+            tracking: Vec::new(),
             manifest_id,
             url,
         })
@@ -843,6 +844,7 @@ pub(crate) async fn review(
                     "existing_preserved":0,"already_imported":0},"selectable":false}));
         }
         let count = verified.iter().filter(|a| a.expected.is_none()).count();
+        let tracking_count = verified.iter().filter(|a| crate::addon::tracking::parse_tracking_scope(&a.manifest).is_tracking()).count();
         let next_revision = preview.review_revision.checked_add(1).ok_or("stremio_preview_stale")?;
         preview.candidates = candidates;
         preview.summary = summary;
@@ -853,7 +855,7 @@ pub(crate) async fn review(
         preview.reviewed = true;
         preview.review_in_progress = false;
         Ok(Json(json!({"stage":"review","preview_id":id,"profile_id":profile,"expires_at":slot.expires,"review_revision":preview.review_revision,
-            "summary":preview.summary,"review_items":rows,"addons_to_add":count})))
+            "summary":preview.summary,"review_items":rows,"addons_to_add":count,"addons_tracking":tracking_count})))
     }).await.map_err(Into::into)
 }
 

@@ -123,12 +123,9 @@ pub(crate) async fn set_pin(
     let (account, existing) = {
         let db = app.db.lock().unwrap();
         app.request_lease().validate(&db)?;
-        app.identity().require_account_owner()?;
+        require_parent(&db, &app.identity())?;
         let account = app.identity().account_id().ok_or("Account required")?;
         let existing = stored_pin(&db, account)?;
-        if existing.is_none() {
-            require_parent(&db, &app.identity())?;
-        }
         (account, existing)
     };
     if existing.is_some() {

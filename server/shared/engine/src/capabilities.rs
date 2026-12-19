@@ -56,7 +56,7 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             "stremio",
             "Stremio addons",
             vec![Local, Server],
-            vec![Discovery, Search, Metadata, Sources, Subtitles],
+            vec![Discovery, Search, Metadata, Sources, Subtitles, Tracking],
         ),
         (
             "simkl",
@@ -69,7 +69,7 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             "xtream",
             "Xtream",
             vec![Local, Server],
-            vec![LiveTv, Sources, Metadata],
+            vec![LiveTv, Sources, Metadata, Discovery, Search],
         ),
         (
             "m3u",
