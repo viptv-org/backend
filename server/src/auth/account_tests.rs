@@ -812,3 +812,107 @@ async fn account_deletion_uses_the_shared_auth_rate_limit_bucket() {
         1
     );
 }
+
+fn parent_pin_failures(app: &App, account: i64) -> i64 {
+    app.db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT failures FROM parent_controls WHERE account_id=?1",
+            [account],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+async fn unlock(app: &App, token: &str, pin: &str) -> StatusCode {
+    send(
+        app,
+        "POST",
+        "/api/parent/unlock",
+        &[("authorization", format!("Bearer {token}"))],
+        json!({ "pin": pin }),
+    )
+    .await
+    .0
+}
+
+fn account_exists(app: &App, account: i64) -> bool {
+    app.db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_accounts WHERE id=?1)",
+            [account],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn wrong_parent_pins_on_account_deletion_lock_like_the_other_pin_endpoints() {
+    let mut a = app();
+    configure_vault(&mut a);
+    let token = account(&a, 1, "member1", "member");
+    seed(&a, 1);
+    let wrong = json!({"username":"member1","password":PASSWORD,"pin":"1111"});
+    let correct = json!({"username":"member1","password":PASSWORD,"pin":PIN});
+    let (status, _, text) = delete(
+        &a,
+        &token,
+        json!({"username":"member1","password":"wrong-password","pin":"1111"}),
+    )
+    .await;
+    assert_eq!(code(&text), "account_delete_rejected", "{status} {text}");
+    assert_eq!(parent_pin_failures(&a, 1), 0, "an unjudged PIN was counted");
+    for attempt in 1..=4 {
+        let (status, _, text) = delete(&a, &token, wrong.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{attempt}: {text}");
+        assert_eq!(code(&text), "parent_pin_incorrect", "{attempt}");
+        assert_eq!(parent_pin_failures(&a, 1), attempt);
+    }
+    assert_eq!(unlock(&a, &token, PIN).await, StatusCode::OK);
+    assert_eq!(parent_pin_failures(&a, 1), 0, "a correct PIN must clear");
+    for attempt in 1..=5 {
+        let (status, _, text) = delete(&a, &token, wrong.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{attempt}: {text}");
+    }
+    let (status, headers, text) = delete(&a, &token, correct).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert_eq!(code(&text), "rate_limited");
+    let retry = headers["retry-after"].to_str().unwrap().parse::<i64>().unwrap();
+    assert!((1..=300).contains(&retry), "{retry}");
+    assert!(!text.contains(PIN));
+    assert!(account_exists(&a, 1));
+    assert_eq!(unlock(&a, &token, PIN).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn wrong_parent_pins_elsewhere_lock_account_deletion() {
+    let mut a = app();
+    configure_vault(&mut a);
+    let token = account(&a, 1, "member1", "member");
+    seed(&a, 1);
+    for _ in 0..3 {
+        assert_eq!(unlock(&a, &token, "1111").await, StatusCode::FORBIDDEN);
+    }
+    for _ in 0..2 {
+        let (status, _, text) = delete(
+            &a,
+            &token,
+            json!({"username":"member1","password":PASSWORD,"pin":"1111"}),
+        )
+        .await;
+        assert_eq!(code(&text), "parent_pin_incorrect", "{status} {text}");
+    }
+    assert_eq!(unlock(&a, &token, PIN).await, StatusCode::TOO_MANY_REQUESTS);
+    let (status, headers, _) = delete(
+        &a,
+        &token,
+        json!({"username":"member1","password":PASSWORD,"pin":PIN}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    assert!(account_exists(&a, 1));
+}

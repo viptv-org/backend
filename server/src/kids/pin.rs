@@ -47,37 +47,70 @@ pub(super) fn new_hash(pin: &str) -> Result<String, ApiError> {
         .map(|value| value.to_string())
         .map_err(|_| ApiError::from("PIN could not be saved"))
 }
+const PIN_LOCK_SECS: i64 = 300;
+pub(crate) fn parent_pin_lock(db: &Connection, account: i64) -> Result<(), (ApiError, i64)> {
+    let blocked: i64 = db
+        .query_row(
+            "SELECT blocked_until FROM parent_controls WHERE account_id=?1",
+            [account],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| (db_error(e), 0))?
+        .unwrap_or(0);
+    let now = util::now();
+    if blocked > now {
+        return Err((
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many PIN attempts. Try again in five minutes".into(),
+            ),
+            blocked - now,
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn record_parent_pin_failure(db: &Connection, account: i64) -> Result<(), ApiError> {
+    let row: Option<(i64, i64)> = db
+        .query_row(
+            "SELECT failures,blocked_until FROM parent_controls WHERE account_id=?1",
+            [account],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some((failures, blocked)) = row else {
+        return Ok(());
+    };
+    let attempts = if blocked > 0 { 1 } else { failures + 1 };
+    db.execute(
+        "UPDATE parent_controls SET failures=?1,blocked_until=?2 WHERE account_id=?3",
+        params![
+            attempts,
+            if attempts >= 5 { util::now() + PIN_LOCK_SECS } else { 0 },
+            account
+        ],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+pub(crate) fn clear_parent_pin_failures(db: &Connection, account: i64) -> Result<(), ApiError> {
+    db.execute(
+        "UPDATE parent_controls SET failures=0,blocked_until=0 WHERE account_id=?1",
+        [account],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
 async fn verify_pin(app: &App, pin: String) -> Result<String, ApiError> {
     let p = app.identity();
     let account = p.account_id().ok_or("Account required")?;
     let snapshot = {
         let db = app.db.lock().unwrap();
         app.request_lease().validate(&db)?;
-        let row: Option<(String, i64, i64)> = db
-            .query_row(
-                "SELECT pin_hash,failures,blocked_until FROM parent_controls WHERE account_id=?1",
-                [account],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        let (hash, failures, blocked) = row.ok_or_else(parent_required)?;
-        if blocked > util::now() {
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many PIN attempts. Try again in five minutes".into(),
-            ));
-        }
-        let attempts = if blocked > 0 { 1 } else { failures + 1 };
-        db.execute(
-            "UPDATE parent_controls SET failures=?1,blocked_until=?2 WHERE account_id=?3",
-            params![
-                attempts,
-                if attempts >= 5 { util::now() + 300 } else { 0 },
-                account
-            ],
-        )
-        .map_err(db_error)?;
+        let hash = stored_pin(&db, account)?.ok_or_else(parent_required)?;
+        parent_pin_lock(&db, account).map_err(|(error, _)| error)?;
+        record_parent_pin_failure(&db, account)?;
         hash
     };
     let hash = snapshot.clone();
@@ -91,11 +124,7 @@ async fn verify_pin(app: &App, pin: String) -> Result<String, ApiError> {
             MSG_PARENT_PIN_INVALID.into(),
         ));
     }
-    db.execute(
-        "UPDATE parent_controls SET failures=0,blocked_until=0 WHERE account_id=?1",
-        [account],
-    )
-    .map_err(db_error)?;
+    clear_parent_pin_failures(&db, account)?;
     Ok(snapshot)
 }
 pub(crate) async fn unlock(
