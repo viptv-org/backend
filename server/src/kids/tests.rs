@@ -857,8 +857,14 @@ fn sqlite_steps<T>(db: &rusqlite::Connection, run: impl FnOnce() -> T) -> (T, us
 
 struct SeriesCost {
     observe_steps: usize,
-    observe_time: std::time::Duration,
+    observe_cpu: std::time::Duration,
     check_steps: usize,
+}
+
+fn thread_cpu_time() -> std::time::Duration {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) }, 0);
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 fn observe_series(episodes: usize) -> SeriesCost {
@@ -881,13 +887,13 @@ fn observe_series(episodes: usize) -> SeriesCost {
         })
         .collect();
     let meta = json!({"id":"large","type":"series","contentRating":"TV-Y","videos":(0..episodes).map(|n|json!({"id":format!("large-{n}"),"season":1,"episode":n+1,"description":"x".repeat(512),"contentRating":"TV-Y"})).collect::<Vec<_>>()});
-    let started = std::time::Instant::now();
+    let started = thread_cpu_time();
     let ((), observe_steps) = sqlite_steps(&db, || {
         for _ in 0..2 {
             scoped::observe_document(&db, 1, &parent, &cards, &meta).unwrap();
         }
     });
-    let observe_time = started.elapsed();
+    let observe_cpu = thread_cpu_time() - started;
     let stored: usize = db
         .query_row(
             "SELECT count(*) FROM kids_origin_media WHERE account_id=1 AND current=1",
@@ -907,7 +913,7 @@ fn observe_series(episodes: usize) -> SeriesCost {
     assert!(allowed.is_ok());
     SeriesCost {
         observe_steps,
-        observe_time,
+        observe_cpu,
         check_steps,
     }
 }
@@ -917,7 +923,7 @@ async fn observing_a_large_series_scales_linearly_with_its_episodes() {
     let fastest = |episodes| {
         (0..3)
             .map(|_| observe_series(episodes))
-            .min_by_key(|cost| cost.observe_time)
+            .min_by_key(|cost| cost.observe_cpu)
             .unwrap()
     };
     let small = fastest(250);
@@ -929,15 +935,15 @@ async fn observing_a_large_series_scales_linearly_with_its_episodes() {
         large.observe_steps
     );
     assert!(
-        large.observe_time <= small.observe_time * 24,
-        "observe time grew {:?} -> {:?} for 16x the episodes",
-        small.observe_time,
-        large.observe_time
+        large.observe_cpu <= small.observe_cpu * 24,
+        "observe CPU time grew {:?} -> {:?} for 16x the episodes",
+        small.observe_cpu,
+        large.observe_cpu
     );
     assert!(
-        large.observe_time < std::time::Duration::from_secs(20),
+        large.observe_cpu < std::time::Duration::from_secs(20),
         "{:?}",
-        large.observe_time
+        large.observe_cpu
     );
     assert!(
         large.check_steps <= small.check_steps + 2,

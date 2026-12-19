@@ -199,7 +199,7 @@ async fn a_slow_page_misses_the_budget_but_lands_in_the_cache() {
     let fake = fake(false, Duration::from_millis(400)).await;
     let service = Arc::new(Service::fixture(&fake.base, Duration::ZERO));
     assert!(service.lookup(&names(&["Naruto Shippuden"]), Duration::from_millis(100)).await.is_none());
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(service.lookup(&names(&["Naruto Shippuden"]), Duration::from_millis(100)).await.is_some());
+    assert!(service.lookup(&names(&["Naruto Shippuden"]), Duration::from_secs(30)).await.is_some());
+    assert!(service.lookup(&names(&["Naruto Shippuden"]), Duration::ZERO).await.is_some());
     assert_eq!(fake.count("/shows/naruto-shippuden"), 1);
 }
