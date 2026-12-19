@@ -29,6 +29,7 @@ pub(crate) const MSG_PARENT_REQUIRED: &str = "Parent PIN required";
 pub(crate) const MSG_PARENT_PIN_INVALID: &str = "Incorrect parent PIN";
 pub(crate) const MSG_LEAVE_PIN_REQUIRED: &str = "Profile PIN required";
 pub(crate) const MSG_LEAVE_PIN_INVALID: &str = "Incorrect profile PIN";
+pub(crate) const MSG_PIN_LOCKED: &str = "Too many PIN attempts. Try again in five minutes";
 pub(crate) const MSG_PROFILE_POLICY_CHANGED: &str = "Profile policy changed";
 pub(crate) const MSG_AUTHORIZATION_PENDING: &str = "authorization_pending";
 pub(crate) const MSG_ACCESS_DENIED: &str = "access_denied";
@@ -121,6 +122,7 @@ impl ApiError {
             MSG_PARENT_PIN_INVALID => Some("parent_pin_invalid"),
             MSG_LEAVE_PIN_REQUIRED => Some("leave_pin_required"),
             MSG_LEAVE_PIN_INVALID => Some("leave_pin_invalid"),
+            MSG_PIN_LOCKED => Some("rate_limited"),
             MSG_PARENT_PIN_INCORRECT => Some(CODE_PARENT_PIN_INCORRECT),
             MSG_ACCOUNT_DELETE_REJECTED => Some(CODE_ACCOUNT_DELETE_REJECTED),
             MSG_LAST_OWNER => Some(CODE_LAST_OWNER),
