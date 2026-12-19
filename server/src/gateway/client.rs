@@ -11,6 +11,20 @@ use std::{
 use url::{Host, Url};
 
 type Result<T> = std::result::Result<T, &'static str>;
+fn failure_status_code(status: u16) -> &'static str {
+    match status {
+        401 => "gateway_key_rejected",
+        403 => "gateway_scope_missing",
+        400 | 413 => "invalid_playback_request",
+        404 | 405 => "gateway_protocol_invalid",
+        406 | 422 => "delivery_unsupported",
+        409 => "playback_starting",
+        410 => "playback_expired",
+        429 => "gateway_capacity",
+        504 => "gateway_startup_timeout",
+        _ => "gateway_unavailable",
+    }
+}
 pub(crate) fn endpoint(raw: &str) -> Result<Url> {
     if raw.len() > 2048 || raw.chars().any(char::is_control) {
         return Err("invalid_gateway_endpoint");
@@ -258,8 +272,13 @@ impl Client {
             }
             stage = "send";
             let mut response = request.send().await.map_err(|error| {
-                tracing::warn!(timeout = error.is_timeout(), connect = error.is_connect(), "Gateway transport failed");
-                "gateway_unavailable"
+                let timeout = error.is_timeout();
+                tracing::warn!(operation, timeout, connect = error.is_connect(), "Gateway transport failed");
+                if timeout && operation == "create" {
+                    "gateway_startup_timeout"
+                } else {
+                    "gateway_unavailable"
+                }
             })?;
             let status = response.status().as_u16();
             http_status = status;
@@ -274,7 +293,16 @@ impl Client {
                 return Err("gateway_protocol_invalid");
             }
             let mut data = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| "gateway_unavailable")? {
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                tracing::warn!(operation, timeout = error.is_timeout(), status, "Gateway response read failed");
+                if !(200..300).contains(&status) {
+                    failure_status_code(status)
+                } else if error.is_timeout() && operation == "create" {
+                    "gateway_startup_timeout"
+                } else {
+                    "gateway_unavailable"
+                }
+            })? {
                 if data.len() + chunk.len() > 65536 {
                     return Err("gateway_protocol_invalid");
                 }
@@ -295,17 +323,7 @@ impl Client {
                         .pointer("/error/code")
                         .and_then(serde_json::Value::as_str),
                 )
-                .unwrap_or(match status {
-                    401 => "gateway_key_rejected",
-                    403 => "gateway_scope_missing",
-                    400 | 413 => "invalid_playback_request",
-                    404 | 405 => "gateway_protocol_invalid",
-                    410 => "playback_expired",
-                    422 => "delivery_unsupported",
-                    429 => "gateway_capacity",
-                    409 => "playback_starting",
-                    _ => "gateway_unavailable",
-                }));
+                .unwrap_or_else(|| failure_status_code(status)));
             }
             Ok(value)
             }).await;
@@ -499,5 +517,18 @@ mod dns_tests {
             Some("gateway_private_destination")
         );
         assert!(client.dns.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failure_status_code;
+    #[test]
+    fn status_fallbacks_preserve_gateway_and_delivery_failures() {
+        assert_eq!(failure_status_code(504), "gateway_startup_timeout");
+        assert_eq!(failure_status_code(406), "delivery_unsupported");
+        assert_eq!(failure_status_code(422), "delivery_unsupported");
+        assert_eq!(failure_status_code(503), "gateway_unavailable");
+        assert_eq!(failure_status_code(410), "playback_expired");
     }
 }

@@ -21,7 +21,9 @@ pub(crate) fn failure_code(code: Option<&str>) -> Option<&'static str> {
         "source_preparation_failed" | "source_unavailable" | "egress_unavailable" => {
             "source_unavailable"
         },
-        "unsupported_output" | "unsupported_media" => "delivery_unsupported",
+        "unsupported_output" | "unsupported_media" | "compatible_delivery_required" => {
+            "delivery_unsupported"
+        }
         "startup_timeout" => "gateway_startup_timeout",
         "torrent_no_peers" => "native_no_peers",
         "torrent_metadata_timeout" => "native_metadata_timeout",
