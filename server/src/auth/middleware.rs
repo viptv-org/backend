@@ -336,60 +336,102 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
     let method = req.method().clone();
     let operation = crate::gateway::diagnostics::operation(method.as_str(), req.uri().path());
     let activity_app = app.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let from_cookie = bearer(&headers).is_none();
-        let t = bearer(&headers)
-            .or_else(|| cookie(&headers, "viptv_session"))
-            .ok_or_else(unauthorized)?;
-        let token_hash = hash(t);
-        let session = app
-            .read_pool
-            .with(|db| {
-                let s = crate::db_pool::lookup_session_and_lease(db, &token_hash)?
-                    .ok_or_else(unauthorized)?;
-                if from_cookie && s.kind != "browser" {
-                    return Err(unauthorized());
-                }
-                if from_cookie && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
-                    csrf_for_session(db, &headers, &s.session_id, &s.csrf_hash)?;
-                }
-                Ok(s)
-            })
-            .map_err(|_| unauthorized())??;
-        let client_label = crate::gateway::diagnostics::client(&headers);
-        if app.read_pool.is_pooled() {
+    // Ultra-fast lock-free-style auth cache path for pooled production DBs (0 spawn_blocking, 0 DB locks!):
+    let is_read_method = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let fast_bearer = bearer(&headers);
+    let fast_cookie = if fast_bearer.is_none() {
+        cookie(&headers, "viptv_session")
+    } else {
+        None
+    };
+    let fast_hit = if app.read_pool.is_pooled() && (fast_bearer.is_some() || (fast_cookie.is_some() && is_read_method)) {
+        fast_bearer.or(fast_cookie).and_then(|t| {
+            let token_hash = hash(t);
+            let s = app.caches.get_session(&token_hash)?;
+            if fast_bearer.is_none() && s.kind != "browser" {
+                return None;
+            }
+            let client_label = crate::gateway::diagnostics::client(&headers);
             app.session_activity
-                .note_request(&session.session_id, client_label.as_deref().unwrap_or(""));
-        } else if let Ok(db) = app.db.lock() {
-            let prev: Option<(Option<String>, Option<i64>)> = db
-                .prepare_cached("SELECT client,last_request FROM auth_session_activity WHERE session_id=?1")
-                .and_then(|mut s| s.query_row([&session.session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
-                .ok()
-                .flatten();
-            let (prev_client, prev_last) = prev.unwrap_or((None, None));
-            super::session_activity::request_seen(
-                &db,
-                &session.session_id,
-                client_label,
-                prev_client.as_deref(),
-                prev_last,
-            );
-        }
-        let device = (session.session_id.clone(), session.device_name.clone());
-        let lease = crate::ResourceLease {
-            policy_revision: session.policy_revision,
-            principal: session.principal.clone(),
-            session_id: Some(session.session_id.clone()),
-        };
-        let verified = VerifiedAuthContext {
-            lease,
-            restricted: session.restricted,
-            profile_complete: session.profile_presentation_complete,
-        };
-        Ok((session.principal, device, verified))
-    })
-    .await
-    .unwrap_or_else(|_| Err(unauthorized()));
+                .note_request(&s.session_id, client_label.as_deref().unwrap_or(""));
+            let device = (s.session_id.clone(), s.device_name.clone());
+            let lease = crate::ResourceLease {
+                policy_revision: s.policy_revision,
+                principal: s.principal.clone(),
+                session_id: Some(s.session_id.clone()),
+            };
+            let verified = VerifiedAuthContext {
+                lease,
+                restricted: s.restricted,
+                profile_complete: s.profile_presentation_complete,
+            };
+            Some((s.principal, device, verified))
+        })
+    } else {
+        None
+    };
+
+    let result = if let Some(hit) = fast_hit {
+        Ok(hit)
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let from_cookie = bearer(&headers).is_none();
+            let t = bearer(&headers)
+                .or_else(|| cookie(&headers, "viptv_session"))
+                .ok_or_else(unauthorized)?;
+            let token_hash = hash(t);
+            let session = app
+                .read_pool
+                .with(|db| {
+                    let s = crate::db_pool::lookup_session_and_lease(db, &token_hash)?
+                        .ok_or_else(unauthorized)?;
+                    if from_cookie && s.kind != "browser" {
+                        return Err(unauthorized());
+                    }
+                    if from_cookie && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+                        csrf_for_session(db, &headers, &s.session_id, &s.csrf_hash)?;
+                    }
+                    Ok(s)
+                })
+                .map_err(|_| unauthorized())??;
+            if app.read_pool.is_pooled() {
+                app.caches.put_session(token_hash, session.clone());
+            }
+            let client_label = crate::gateway::diagnostics::client(&headers);
+            if app.read_pool.is_pooled() {
+                app.session_activity
+                    .note_request(&session.session_id, client_label.as_deref().unwrap_or(""));
+            } else if let Ok(db) = app.db.lock() {
+                let prev: Option<(Option<String>, Option<i64>)> = db
+                    .prepare_cached("SELECT client,last_request FROM auth_session_activity WHERE session_id=?1")
+                    .and_then(|mut s| s.query_row([&session.session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+                    .ok()
+                    .flatten();
+                let (prev_client, prev_last) = prev.unwrap_or((None, None));
+                super::session_activity::request_seen(
+                    &db,
+                    &session.session_id,
+                    client_label,
+                    prev_client.as_deref(),
+                    prev_last,
+                );
+            }
+            let device = (session.session_id.clone(), session.device_name.clone());
+            let lease = crate::ResourceLease {
+                policy_revision: session.policy_revision,
+                principal: session.principal.clone(),
+                session_id: Some(session.session_id.clone()),
+            };
+            let verified = VerifiedAuthContext {
+                lease,
+                restricted: session.restricted,
+                profile_complete: session.profile_presentation_complete,
+            };
+            Ok((session.principal, device, verified))
+        })
+        .await
+        .unwrap_or_else(|_| Err(unauthorized()))
+    };
     match result {
         Ok((p, (session_id, device_name), verified)) => {
             crate::gateway::diagnostics::device(&session_id, &device_name);

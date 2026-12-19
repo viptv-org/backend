@@ -122,6 +122,32 @@ pub(crate) async fn bootstrap(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
 ) -> ApiResult {
+    let auth::Principal::Account { account_id, profile_id, .. } = lease.principal;
+    let scoped = app.clone().with_lease(lease.clone());
+    if app.read_pool.is_pooled() {
+        if let Some(profile) = profile_id {
+            if let Ok(rev) = revisions::snapshot_fast(&scoped, profile).await {
+                let sid = lease.session_id.as_deref().unwrap_or("");
+                let key = format!(
+                    "v3boot:a{account_id}:p{profile}:s{sid}:{}:{}:{}:{}:{}:{}",
+                    rev["library"], rev["configuration"], rev["addons"], rev["policy"], rev["preferences"], rev["profiles"]
+                );
+                let a = app.clone();
+                let l = lease.clone();
+                let cached = app
+                    .caches
+                    .get_or_compute_snapshot(key, move || async move {
+                        compute_bootstrap(a, l).await
+                    })
+                    .await?;
+                return Ok(axum::Json((*cached).clone()));
+            }
+        }
+    }
+    compute_bootstrap(app, lease).await.map(axum::Json)
+}
+
+async fn compute_bootstrap(app: App, lease: ResourceLease) -> Result<Value, ApiError> {
     let started = Instant::now();
     let auth::Principal::Account { profile_id, .. } = lease.principal;
     let scoped = app.clone().with_lease(lease.clone());
@@ -144,8 +170,8 @@ pub(crate) async fn bootstrap(
     };
     let revisions = {
         let app = scoped.clone();
-        when_profile("revisions", profile_id, |profile| {
-            blocking(move || revisions::snapshot(&app, profile))
+        when_profile("revisions", profile_id, |profile| async move {
+            revisions::snapshot_fast(&app, profile).await
         })
     };
     let continuation = {
@@ -297,7 +323,7 @@ pub(crate) async fn bootstrap(
     }
     if let Some(home)=&initial { home.attach(&mut value["home"]); }
     tracing::debug!(phase = "bootstrap", elapsed_ms = started.elapsed().as_millis() as u64);
-    Ok(axum::Json(value))
+    Ok(value)
 }
 
 pub(crate) async fn home(
@@ -305,6 +331,30 @@ pub(crate) async fn home(
     Extension(lease): Extension<ResourceLease>,
     Path(profile): Path<i64>,
 ) -> ApiResult {
+    if app.read_pool.is_pooled() {
+        let scoped = app.clone().with_lease(lease.clone());
+        let account_id = lease.principal.account_id().unwrap_or(0);
+        if let Ok(rev) = revisions::snapshot_fast(&scoped, profile).await {
+            let key = format!(
+                "v3home:a{account_id}:p{profile}:{}:{}:{}:{}:{}",
+                rev["library"], rev["configuration"], rev["addons"], rev["policy"], rev["preferences"]
+            );
+            let a = app.clone();
+            let l = lease.clone();
+            let cached = app
+                .caches
+                .get_or_compute_snapshot(key, move || async move {
+                    let home = home::load(a.clone(), l.clone(), profile).await?;
+                    let mut value = serde_json::to_value(&home.snapshot)
+                        .map_err(|_| ApiError::from("Home unavailable"))?;
+                    viewing_presentation::for_profile(&a, &l, profile, &mut value)?;
+                    home.attach(&mut value);
+                    Ok(value)
+                })
+                .await?;
+            return Ok(axum::Json((*cached).clone()));
+        }
+    }
     let home=home::load(app.clone(),lease.clone(),profile).await?;
     let mut value=serde_json::to_value(&home.snapshot).map_err(|_|ApiError::from("Home unavailable"))?;
     viewing_presentation::for_profile(&app,&lease,profile,&mut value)?;

@@ -472,10 +472,8 @@ async fn load_cached_controls(
     profile: i64,
     kind: Option<String>,
 ) -> Result<(Arc<Value>, String), ApiError> {
-    let rev_json = {
-        let a = app.clone().with_lease(lease.clone());
-        blocking(move || revisions::snapshot(&a, profile)).await?
-    };
+    let scoped = app.clone().with_lease(lease.clone());
+    let rev_json = revisions::snapshot_fast(&scoped, profile).await?;
     let account_id = lease.principal.account_id().unwrap_or(0);
     let config_rev = rev_json["configuration"]
         .as_str()
@@ -620,17 +618,34 @@ pub(crate) async fn boot(
 
     let mut session = if let Some(tok) = active_tok {
         let token_hash = auth::hash(&tok);
-        let pool = app.read_pool.clone();
-        pool.read(move |db| {
-            let s = crate::db_pool::lookup_session_and_lease(db, &token_hash)?;
-            if let Some(ref s) = s {
-                if from_cookie && s.kind != "browser" {
-                    return Ok(None);
-                }
+        let cached_sess = if app.read_pool.is_pooled() {
+            app.caches
+                .get_session(&token_hash)
+                .filter(|s| !(from_cookie && s.kind != "browser"))
+        } else {
+            None
+        };
+        if let Some(hit) = cached_sess {
+            Some(hit)
+        } else {
+            let pool = app.read_pool.clone();
+            let th = token_hash.clone();
+            let loaded = pool
+                .read(move |db| {
+                    let s = crate::db_pool::lookup_session_and_lease(db, &th)?;
+                    if let Some(ref s) = s {
+                        if from_cookie && s.kind != "browser" {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(s)
+                })
+                .await?;
+            if let (true, Some(ref s)) = (app.read_pool.is_pooled(), &loaded) {
+                app.caches.put_session(token_hash, s.clone());
             }
-            Ok(s)
-        })
-        .await?
+            loaded
+        }
     } else {
         None
     };
@@ -685,37 +700,8 @@ pub(crate) async fn boot(
     let scoped = app.clone().with_lease(lease.clone());
 
     let work_start = Instant::now();
-    // Identity + account_capabilities in one fast read
-    let identity_fut = {
-        let app = app.clone();
-        let principal = lease.principal.clone();
-        async move {
-            let response = auth::info(
-                State(app.clone()),
-                OriginalUri("/api/auth/me".parse().expect("valid auth/me uri")),
-                Extension(principal.clone()),
-            )
-            .await?;
-            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                .await
-                .map_err(|_| ApiError::from("Identity unavailable"))?;
-            let mut val = serde_json::from_slice::<Value>(&bytes)
-                .map_err(|_| ApiError::from("Identity unavailable"))?;
-            // Ensure account_capabilities is always present directly on identity.
-            let pool = app.read_pool.clone();
-            let caps = pool
-                .read(move |db| Ok(auth::account_capabilities(db, &principal)))
-                .await?;
-            val["account_capabilities"] = caps;
-            Ok::<Value, ApiError>(val)
-        }
-    };
-
     let revisions_val = match profile_id {
-        Some(p) => {
-            let a = scoped.clone();
-            Some(blocking(move || revisions::snapshot(&a, p)).await?)
-        }
+        Some(p) => Some(revisions::snapshot_fast(&scoped, p).await?),
         None => None,
     };
 
@@ -741,6 +727,129 @@ pub(crate) async fn boot(
     let need_saved = profile_id.is_some() && rev_changed("library");
     let need_discovery = profile_id.is_some()
         && (rev_changed("configuration") || rev_changed("addons") || rev_changed("policy"));
+
+    // Coalesce concurrent identical v4 boot requests via revision-keyed singleflight snapshot cache!
+    if app.read_pool.is_pooled() && refreshed_tokens.is_none() {
+        if let (Some(pid), Some(rev)) = (profile_id, revisions_val.as_ref()) {
+            let account_id = lease.principal.account_id().unwrap_or(0);
+            let mode = if !need_home && !need_prefs && !need_profiles && !need_saved && !need_discovery {
+                "delta0"
+            } else if need_home && need_prefs && need_profiles && need_saved && need_discovery {
+                "full"
+            } else {
+                ""
+            };
+            if !mode.is_empty() {
+                let sid = lease.session_id.as_deref().unwrap_or("");
+                let cache_key = format!(
+                    "v4boot:{mode}:a{account_id}:p{pid}:s{sid}:{client}:{initial_rows}:{cards_per_row}:{}:{}:{}:{}:{}:{}",
+                    rev["library"], rev["configuration"], rev["addons"], rev["policy"], rev["preferences"], rev["profiles"]
+                );
+                if let Some(hit) = app.caches.get_snapshot(&cache_key) {
+                    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let timing = format!("auth;dur={auth_ms:.1}, cache;dur=0.1, total;dur={total_ms:.1}");
+                    return Ok(json_with_headers((*hit).clone(), None, timing, extra_cookies));
+                }
+                let app_c = app.clone();
+                let lease_c = lease.clone();
+                let scoped_c = scoped.clone();
+                let rev_c = revisions_val.clone();
+                let client_c = client.clone();
+                let computed = app
+                    .caches
+                    .get_or_compute_snapshot(cache_key, move || async move {
+                        assemble_v4_boot_payload(
+                            app_c,
+                            lease_c,
+                            scoped_c,
+                            Some(pid),
+                            rev_c,
+                            client_c,
+                            initial_rows,
+                            cards_per_row,
+                            need_home,
+                            need_prefs,
+                            need_profiles,
+                            need_saved,
+                            need_discovery,
+                            None,
+                        )
+                        .await
+                    })
+                    .await?;
+                let work_ms = work_start.elapsed().as_secs_f64() * 1000.0;
+                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let timing = format!("auth;dur={auth_ms:.1}, work;dur={work_ms:.1}, total;dur={total_ms:.1}");
+                return Ok(json_with_headers((*computed).clone(), None, timing, extra_cookies));
+            }
+        }
+    }
+
+    let payload = assemble_v4_boot_payload(
+        app,
+        lease,
+        scoped,
+        profile_id,
+        revisions_val,
+        client,
+        initial_rows,
+        cards_per_row,
+        need_home,
+        need_prefs,
+        need_profiles,
+        need_saved,
+        need_discovery,
+        refreshed_tokens,
+    )
+    .await?;
+
+    let work_ms = work_start.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let timing = format!("auth;dur={auth_ms:.1}, work;dur={work_ms:.1}, total;dur={total_ms:.1}");
+    Ok(json_with_headers(payload, None, timing, extra_cookies))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assemble_v4_boot_payload(
+    app: App,
+    lease: ResourceLease,
+    scoped: App,
+    profile_id: Option<i64>,
+    revisions_val: Option<Value>,
+    client: String,
+    initial_rows: usize,
+    cards_per_row: usize,
+    need_home: bool,
+    need_prefs: bool,
+    need_profiles: bool,
+    need_saved: bool,
+    need_discovery: bool,
+    refreshed_tokens: Option<Value>,
+) -> Result<Value, ApiError> {
+    // Identity + account_capabilities in one fast read
+    let identity_fut = {
+        let app = app.clone();
+        let principal = lease.principal.clone();
+        async move {
+            let response = auth::info(
+                State(app.clone()),
+                OriginalUri("/api/auth/me".parse().expect("valid auth/me uri")),
+                Extension(principal.clone()),
+            )
+            .await?;
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .map_err(|_| ApiError::from("Identity unavailable"))?;
+            let mut val = serde_json::from_slice::<Value>(&bytes)
+                .map_err(|_| ApiError::from("Identity unavailable"))?;
+            let pool = app.read_pool.clone();
+            let caps = pool
+                .read(move |db| Ok(auth::account_capabilities(db, &principal)))
+                .await?;
+            val["account_capabilities"] = caps;
+            Ok::<Value, ApiError>(val)
+        }
+    };
 
     // Compute continuation ONCE (limit 13 so we know `continue_has_more` without a 2nd request!)
     let continuation = if need_home {
@@ -962,10 +1071,7 @@ pub(crate) async fn boot(
         payload["home_shell"] = hs;
     }
 
-    let work_ms = work_start.elapsed().as_secs_f64() * 1000.0;
-    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let timing = format!("auth;dur={auth_ms:.1}, work;dur={work_ms:.1}, total;dur={total_ms:.1}");
-    Ok(json_with_headers(payload, None, timing, extra_cookies))
+    Ok(payload)
 }
 
 // ---------------------------------------------------------------------------
@@ -993,14 +1099,10 @@ pub(crate) async fn home_rows(
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let scoped = app.clone().with_lease(lease.clone());
-    let rev = blocking({
-        let a = scoped.clone();
-        move || revisions::snapshot(&a, profile)
-    })
-    .await?;
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let limit = q.limit.unwrap_or(8).clamp(1, 20);
     let cards_per_row = q.cards_per_row.unwrap_or(12).clamp(4, 30);
-    let client = q.client.as_deref().unwrap_or("tv");
+    let client = q.client.as_deref().unwrap_or("tv").to_owned();
     let etag = weak_etag(&format!(
         "v4rows:{profile}:{}:{}:{}:{}:{}:{}:{}:{}:{client}",
         rev["library"],
@@ -1017,48 +1119,61 @@ pub(crate) async fn home_rows(
         return Ok(not_modified(&etag, format!("total;dur={total:.1}")));
     }
 
-    let continuation = blocking({
-        let a = scoped.clone();
-        let l = lease.clone();
-        move || continuation::snapshot(&a, &l, profile, 0, 12)
-    })
-    .await?;
-    let presented =
-        home::load_with_continuation(app, lease, profile, Some(continuation.clone())).await?;
-    let non_empty = filter_non_empty_rows(&presented.snapshot.rows);
-    let total_rows = non_empty.len();
-    let mut origins = OriginTable::default();
-    let rows: Vec<Value> = non_empty
-        .into_iter()
-        .skip(q.offset)
-        .take(limit)
-        .map(|(orig_idx, row)| {
-            let previews = presented.previews.get(orig_idx).map(Vec::as_slice);
-            compact_row(
-                row,
-                previews,
-                Some(&continuation),
-                &mut origins,
-                client,
-                cards_per_row,
-            )
+    let account_id = lease.principal.account_id().unwrap_or(0);
+    let cache_key = format!("v4rows:a{account_id}:p{profile}:{etag}");
+    let offset = q.offset;
+    let rev_clone = rev.clone();
+    let app_build = app.clone();
+    let build = move || async move {
+        let continuation = blocking({
+            let a = scoped.clone();
+            let l = lease.clone();
+            move || continuation::snapshot(&a, &l, profile, 0, 12)
         })
-        .collect();
-    let next_offset = if q.offset + rows.len() < total_rows {
-        json!(q.offset + rows.len())
-    } else {
-        Value::Null
-    };
-    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    Ok(json_with_headers(
-        json!({
+        .await?;
+        let presented =
+            home::load_with_continuation(app_build, lease, profile, Some(continuation.clone())).await?;
+        let non_empty = filter_non_empty_rows(&presented.snapshot.rows);
+        let total_rows = non_empty.len();
+        let mut origins = OriginTable::default();
+        let rows: Vec<Value> = non_empty
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(orig_idx, row)| {
+                let previews = presented.previews.get(orig_idx).map(Vec::as_slice);
+                compact_row(
+                    row,
+                    previews,
+                    Some(&continuation),
+                    &mut origins,
+                    &client,
+                    cards_per_row,
+                )
+            })
+            .collect();
+        let next_offset = if offset + rows.len() < total_rows {
+            json!(offset + rows.len())
+        } else {
+            Value::Null
+        };
+        Ok(json!({
             "rows": rows,
             "origins": origins.into_json(),
             "next_offset": next_offset,
             "total_rows": total_rows,
             "complete": presented.snapshot.complete,
-            "revisions": rev,
-        }),
+            "revisions": rev_clone,
+        }))
+    };
+    let payload = if app.read_pool.is_pooled() {
+        (*app.caches.get_or_compute_snapshot(cache_key, build).await?).clone()
+    } else {
+        build().await?
+    };
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok(json_with_headers(
+        payload,
         Some(etag),
         format!("total;dur={total_ms:.1}"),
         vec![],
@@ -1095,11 +1210,7 @@ pub(crate) async fn sync(
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let scoped = app.clone().with_lease(lease.clone());
-    let rev = blocking({
-        let a = scoped.clone();
-        move || revisions::snapshot(&a, profile)
-    })
-    .await?;
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
 
     let diff = |param: &Option<String>, key: &str| -> bool {
         param.as_deref() != rev[key].as_str()
@@ -1286,139 +1397,161 @@ pub(crate) async fn detail(
     if lease.principal.profile_id() != Some(profile) {
         return Err(auth::forbidden());
     }
-    let initial_open = page.offset == 0;
     if page.limit.is_none() {
         page.limit = Some(48);
     }
 
-    // Fast detail WITHOUT blocking on Simkl (3s) or genre fallback (2s) recommendations!
-    let mut raw =
-        catalog::resolve_v4(app.clone(), lease.clone(), kind.clone(), id.clone(), page.clone(), false)
-            .await?
-            .0;
+    let scoped = app.clone().with_lease(lease.clone());
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
+    let account_id = lease.principal.account_id().unwrap_or(0);
+    let cache_key = format!(
+        "v4detail:a{account_id}:p{profile}:{kind}:{id}:{}:{:?}:{}:{}:{}:{}",
+        page.offset, page.limit, rev["library"], rev["configuration"], rev["addons"], rev["policy"]
+    );
+    let build = move || async move {
+        let initial_open = page.offset == 0;
+        // Fast detail WITHOUT blocking on Simkl (3s) or genre fallback (2s) recommendations!
+        let mut raw =
+            catalog::resolve_v4(app.clone(), lease.clone(), kind.clone(), id.clone(), page.clone(), false)
+                .await?
+                .0;
 
-    // Server-side target resume/next season resolution: if initial open (offset=0) and
-    // series has a focus_season whose offset != 0, load that season's episodes in the SAME RTT!
-    let mut target_season_offset: Option<usize> = None;
-    let mut resolved_action: Option<Value> = None;
-    if let Ok(item_card) = serde_json::from_value::<Card>(raw["item"].clone()) {
-        if initial_open {
-            if let Ok(action_res) = viewing_action::resolve(
-                State(app.clone()),
-                Extension(lease.clone()),
-                Path(profile),
-                axum::Json(serde_json::from_value(json!({ "card": item_card })).map_err(|_| ApiError::from("Invalid card"))?),
-            )
-            .await
-            {
-                let act = action_res.0;
-                if kind == "series" {
-                    if let Some(target_season) = act["target_card"]["identity"]["episode"]["season"]
-                        .as_u64()
-                        .or_else(|| raw["focus_season"].as_u64())
-                    {
-                        if let Some(seasons) = raw["seasons"].as_array() {
-                            if let Some(sec) = seasons
-                                .iter()
-                                .find(|s| s["season"].as_u64() == Some(target_season))
-                            {
-                                let off = sec["offset"].as_u64().unwrap_or(0) as usize;
-                                if off > 0 {
-                                    target_season_offset = Some(off);
+        // Server-side target resume/next season resolution: if initial open (offset=0) and
+        // series has a focus_season whose offset != 0, load that season's episodes in the SAME RTT!
+        let mut target_season_offset: Option<usize> = None;
+        let mut resolved_action: Option<Value> = None;
+        if let Ok(item_card) = serde_json::from_value::<Card>(raw["item"].clone()) {
+            if initial_open {
+                if let Ok(action_res) = viewing_action::resolve(
+                    State(app.clone()),
+                    Extension(lease.clone()),
+                    Path(profile),
+                    axum::Json(serde_json::from_value(json!({ "card": item_card })).map_err(|_| ApiError::from("Invalid card"))?),
+                )
+                .await
+                {
+                    let act = action_res.0;
+                    if kind == "series" {
+                        if let Some(target_season) = act["target_card"]["identity"]["episode"]["season"]
+                            .as_u64()
+                            .or_else(|| raw["focus_season"].as_u64())
+                        {
+                            if let Some(seasons) = raw["seasons"].as_array() {
+                                if let Some(sec) = seasons
+                                    .iter()
+                                    .find(|s| s["season"].as_u64() == Some(target_season))
+                                {
+                                    let off = sec["offset"].as_u64().unwrap_or(0) as usize;
+                                    if off > 0 {
+                                        target_season_offset = Some(off);
+                                    }
                                 }
                             }
                         }
                     }
+                    resolved_action = Some(act);
                 }
-                resolved_action = Some(act);
             }
         }
-    }
 
-    if let Some(off) = target_season_offset {
-        let mut season_page = page;
-        season_page.offset = off;
-        season_page.limit = Some(96);
-        if let Ok(season_raw) =
-            catalog::resolve_v4(app.clone(), lease.clone(), kind.clone(), id.clone(), season_page, false)
-                .await
-        {
-            raw["episodes"] = season_raw.0["episodes"].clone();
-            raw["next_cursor"] = season_raw.0["next_cursor"].clone();
-            raw["episode_offset"] = json!(off);
+        if let Some(off) = target_season_offset {
+            let mut season_page = page;
+            season_page.offset = off;
+            season_page.limit = Some(96);
+            if let Ok(season_raw) =
+                catalog::resolve_v4(app.clone(), lease.clone(), kind.clone(), id.clone(), season_page, false)
+                    .await
+            {
+                raw["episodes"] = season_raw.0["episodes"].clone();
+                raw["next_cursor"] = season_raw.0["next_cursor"].clone();
+                raw["episode_offset"] = json!(off);
+            }
         }
-    }
 
-    let scoped = app.clone().with_lease(lease.clone());
-    let watched = watched::Watched::for_profile(&scoped, profile);
-    watched.mark_values(&mut raw["item"]);
-    watched.mark_values(&mut raw["episodes"]);
+        let scoped_b = app.clone().with_lease(lease.clone());
+        let (watched, membership) = blocking({
+            let a = scoped_b.clone();
+            let l = lease.clone();
+            move || -> Result<_, ApiError> {
+                let w = watched::Watched::for_profile(&a, profile);
+                let m = library::membership::snapshot(&a, &l, profile)?;
+                Ok((w, m))
+            }
+        })
+        .await?;
+        watched.mark_values(&mut raw["item"]);
+        watched.mark_values(&mut raw["episodes"]);
 
-    let membership = blocking({
-        let a = scoped.clone();
-        let l = lease.clone();
-        move || library::membership::snapshot(&a, &l, profile)
-    })
-    .await?;
-    let saved_set: HashSet<String> = membership_to_saved_ids(&membership).into_iter().collect();
-    let canonical_key = format!(
-        "{}:{}",
-        raw["item"]["identity"]["kind"].as_str().unwrap_or(&kind),
-        raw["item"]["identity"]["id"].as_str().unwrap_or(&id)
-    );
-    let saved = saved_set.contains(&canonical_key);
+        let saved_set: HashSet<String> = membership_to_saved_ids(&membership).into_iter().collect();
+        let canonical_key = format!(
+            "{}:{}",
+            raw["item"]["identity"]["kind"].as_str().unwrap_or(&kind),
+            raw["item"]["identity"]["id"].as_str().unwrap_or(&id)
+        );
+        let saved = saved_set.contains(&canonical_key);
 
-    // Build compact DetailItem + slim episodes (no repeated parent_identity or metadata_origin!)
-    let mut origins = OriginTable::default();
-    let item = compact_card_value(&raw["item"], &mut origins, CardProjection::detail_item());
-    let episodes: Vec<Value> = raw["episodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|ep| compact_card_value(ep, &mut origins, CardProjection::episode()))
-        .collect();
-    let inline_recs: Vec<Value> = raw["recommendations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|r| compact_card_value(r, &mut origins, CardProjection::grid()))
-        .collect();
+        // Build compact DetailItem + slim episodes (no repeated parent_identity or metadata_origin!)
+        let mut origins = OriginTable::default();
+        let item = compact_card_value(&raw["item"], &mut origins, CardProjection::detail_item());
+        let episodes: Vec<Value> = raw["episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|ep| compact_card_value(ep, &mut origins, CardProjection::episode()))
+            .collect();
+        let inline_recs: Vec<Value> = raw["recommendations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| compact_card_value(r, &mut origins, CardProjection::grid()))
+            .collect();
 
-    // Only look up anime filler if the series actually looks like anime (genres/category contains anime)
-    let is_anime = kind == "series"
-        && (raw["item"]["category"].as_str() == Some("anime")
-            || raw["item"]["metadata"]["genres"]
-                .as_array()
-                .is_some_and(|g| {
-                    g.iter()
-                        .filter_map(Value::as_str)
-                        .any(|s| s.eq_ignore_ascii_case("anime") || s.eq_ignore_ascii_case("animation"))
-                }));
+        // Only look up anime filler if the series actually looks like anime (genres/category contains anime)
+        let is_anime = kind == "series"
+            && (raw["item"]["category"].as_str() == Some("anime")
+                || raw["item"]["metadata"]["genres"]
+                    .as_array()
+                    .is_some_and(|g| {
+                        g.iter()
+                            .filter_map(Value::as_str)
+                            .any(|s| s.eq_ignore_ascii_case("anime") || s.eq_ignore_ascii_case("animation"))
+                    }));
 
-    let mut out = json!({
-        "item": item,
-        "saved": saved,
-        "seasons": raw["seasons"],
-        "episodes": episodes,
-        "next_cursor": raw["next_cursor"],
-        "episode_offset": raw.get("episode_offset").cloned().unwrap_or_else(|| json!(0)),
-        "recommendations": inline_recs,
-        "recommendations_deferred": raw["recommendations"].as_array().is_none_or(Vec::is_empty),
-        "is_anime": is_anime,
-        "origins": origins.into_json(),
-    });
-    if let Some(act) = resolved_action {
-        out["viewing_action"] = act;
-    }
-    if !raw["focus_season"].is_null() {
-        out["focus_season"] = raw["focus_season"].clone();
-    }
-    if !raw["focus_episode"].is_null() {
-        out["focus_episode"] = raw["focus_episode"].clone();
-    }
-    if let Some(failures) = raw.get("failures").filter(|f| f.as_array().is_some_and(|a| !a.is_empty())) {
-        out["failures"] = failures.clone();
-    }
+        let mut out = json!({
+            "item": item,
+            "saved": saved,
+            "seasons": raw["seasons"],
+            "episodes": episodes,
+            "next_cursor": raw["next_cursor"],
+            "episode_offset": raw.get("episode_offset").cloned().unwrap_or_else(|| json!(0)),
+            "recommendations": inline_recs,
+            "recommendations_deferred": raw["recommendations"].as_array().is_none_or(Vec::is_empty),
+            "is_anime": is_anime,
+            "origins": origins.into_json(),
+        });
+        if let Some(act) = resolved_action {
+            out["viewing_action"] = act;
+        }
+        if !raw["focus_season"].is_null() {
+            out["focus_season"] = raw["focus_season"].clone();
+        }
+        if !raw["focus_episode"].is_null() {
+            out["focus_episode"] = raw["focus_episode"].clone();
+        }
+        if let Some(failures) = raw.get("failures").filter(|f| f.as_array().is_some_and(|a| !a.is_empty())) {
+            out["failures"] = failures.clone();
+        }
+        Ok(out)
+    };
+    let out = if scoped.read_pool.is_pooled() {
+        (*scoped
+            .caches
+            .get_or_compute_snapshot(cache_key, build)
+            .await?)
+            .clone()
+    } else {
+        build().await?
+    };
 
     let etag = weak_etag(&format!("v4detail:{profile}:{out}"));
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1559,87 +1692,118 @@ pub(crate) async fn browse(
     if lease.principal.profile_id() != Some(profile) {
         return Err(auth::forbidden());
     }
+    let scoped = app.clone().with_lease(lease.clone());
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let (controls_val, controls_etag) =
         load_cached_controls(&app, &lease, profile, Some(q.kind.clone())).await?;
     let include_controls = q.controls_etag.as_deref() != Some(controls_etag.as_str());
 
-    // Pick default first catalog if caller didn't specify one yet
-    let (catalog_id, addon_id) = if q.catalog.is_some() || q.addon_id.is_some() {
-        (q.catalog.clone(), q.addon_id)
-    } else if let Some(first) = controls_val["catalogs"]
-        .as_array()
-        .and_then(|arr| arr.first())
-    {
-        (
-            first["id"].as_str().map(str::to_owned),
-            first["addon_id"].as_i64(),
-        )
-    } else {
-        (None, None)
-    };
-
-    let discover_q = crate::handlers_catalog::Discover {
-        kind: q.kind.clone(),
-        catalog: catalog_id.clone(),
-        addon_id,
-        skip: q.skip,
-        search: None,
-        genre: q.genre.clone(),
-        extras: q.extras.clone(),
-        values: q.values.clone(),
-    };
-
-    let mut raw_page = if catalog_id.is_none()
-        && addon_id.is_none()
-        && controls_val["catalogs"]
+    let account_id = lease.principal.account_id().unwrap_or(0);
+    let cache_key = format!(
+        "v4browse:a{account_id}:p{profile}:{}:{:?}:{:?}:{}:{:?}:{:?}:{:?}:{include_controls}:{:?}:{}:{}:{}:{}",
+        q.kind,
+        q.catalog,
+        q.addon_id,
+        q.skip,
+        q.genre,
+        q.extras,
+        q.values,
+        q.client,
+        rev["library"],
+        rev["configuration"],
+        rev["addons"],
+        rev["policy"]
+    );
+    let build = move || async move {
+        // Pick default first catalog if caller didn't specify one yet
+        let (catalog_id, addon_id) = if q.catalog.is_some() || q.addon_id.is_some() {
+            (q.catalog.clone(), q.addon_id)
+        } else if let Some(first) = controls_val["catalogs"]
             .as_array()
-            .is_none_or(Vec::is_empty)
-    {
-        json!({ "cards": [], "next_cursor": null, "complete": true })
-    } else {
-        catalog::discover_cards(State(app.clone()), Extension(lease.clone()), Query(discover_q))
-            .await?
-            .0
-    };
-    let scoped = app.clone().with_lease(lease.clone());
-    watched::Watched::for_profile(&scoped, profile).mark_values(&mut raw_page["cards"]);
+            .and_then(|arr| arr.first())
+        {
+            (
+                first["id"].as_str().map(str::to_owned),
+                first["addon_id"].as_i64(),
+            )
+        } else {
+            (None, None)
+        };
 
-    let tv_like = matches!(q.client.as_deref(), Some("tv"));
-    let proj = if tv_like {
-        CardProjection {
-            include_teaser: true,
-            include_landscape: false,
-            include_logo: false,
-            include_detail_meta: false,
-            omit_parent_identity: false,
+        let discover_q = crate::handlers_catalog::Discover {
+            kind: q.kind.clone(),
+            catalog: catalog_id.clone(),
+            addon_id,
+            skip: q.skip,
+            search: None,
+            genre: q.genre.clone(),
+            extras: q.extras.clone(),
+            values: q.values.clone(),
+        };
+
+        let mut raw_page = if catalog_id.is_none()
+            && addon_id.is_none()
+            && controls_val["catalogs"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        {
+            json!({ "cards": [], "next_cursor": null, "complete": true })
+        } else {
+            catalog::discover_cards(State(app.clone()), Extension(lease.clone()), Query(discover_q))
+                .await?
+                .0
+        };
+        let scoped_b = app.clone().with_lease(lease.clone());
+        let watched = blocking(move || Ok(watched::Watched::for_profile(&scoped_b, profile))).await?;
+        watched.mark_values(&mut raw_page["cards"]);
+
+        let tv_like = matches!(q.client.as_deref(), Some("tv"));
+        let proj = if tv_like {
+            CardProjection {
+                include_teaser: true,
+                include_landscape: false,
+                include_logo: false,
+                include_detail_meta: false,
+                omit_parent_identity: false,
+            }
+        } else {
+            CardProjection::grid()
+        };
+
+        let mut origins = OriginTable::default();
+        let cards: Vec<Value> = raw_page["cards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| compact_card_value(c, &mut origins, proj))
+            .collect();
+
+        let mut out = json!({
+            "cards": cards,
+            "next_cursor": raw_page["next_cursor"],
+            "complete": raw_page["complete"],
+            "controls_etag": controls_etag,
+            "selected_catalog": catalog_id,
+            "selected_addon_id": addon_id,
+            "origins": origins.into_json(),
+        });
+        if include_controls {
+            out["controls"] = (*controls_val).clone();
         }
-    } else {
-        CardProjection::grid()
+        if let Some(f) = raw_page.get("failures").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+            out["failures"] = f.clone();
+        }
+        Ok(out)
     };
-
-    let mut origins = OriginTable::default();
-    let cards: Vec<Value> = raw_page["cards"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|c| compact_card_value(c, &mut origins, proj))
-        .collect();
-
-    let mut out = json!({
-        "cards": cards,
-        "next_cursor": raw_page["next_cursor"],
-        "complete": raw_page["complete"],
-        "controls_etag": controls_etag,
-        "selected_catalog": catalog_id,
-        "selected_addon_id": addon_id,
-        "origins": origins.into_json(),
-    });
-    if include_controls {
-        out["controls"] = (*controls_val).clone();
-    }
-    if let Some(f) = raw_page.get("failures").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
-        out["failures"] = f.clone();
-    }
+    let out = if scoped.read_pool.is_pooled() {
+        (*scoped
+            .caches
+            .get_or_compute_snapshot(cache_key, build)
+            .await?)
+            .clone()
+    } else {
+        build().await?
+    };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(json_with_headers(
         out,
@@ -1666,11 +1830,7 @@ pub(crate) async fn library_list(
         page.sort = "last_watched".into();
     }
     let scoped = app.clone().with_lease(lease.clone());
-    let rev = blocking({
-        let a = scoped.clone();
-        move || revisions::snapshot(&a, profile)
-    })
-    .await?;
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let etag = weak_etag(&format!(
         "v4lib:{profile}:{}:{}:{}:{}:{:?}:{:?}:{}:{}",
         rev["library"],
@@ -1686,24 +1846,38 @@ pub(crate) async fn library_list(
         let total = started.elapsed().as_secs_f64() * 1000.0;
         return Ok(not_modified(&etag, format!("total;dur={total:.1}")));
     }
-    let mut raw =
-        library::list(State(app), Extension(lease), Path(profile), Query(page))
-            .await?
-            .0;
-    let mut origins = OriginTable::default();
-    let cards: Vec<Value> = raw["cards"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|c| compact_card_value(c, &mut origins, CardProjection::grid()))
-        .collect();
-    if let Some(obj) = raw.as_object_mut() {
-        obj.insert("cards".into(), Value::Array(cards));
-        obj.insert("origins".into(), origins.into_json());
-        // Strip dead fields unused by both `app` and `tv-web`!
-        obj.remove("statistics");
-        obj.remove("sources");
-    }
+    let account_id = lease.principal.account_id().unwrap_or(0);
+    let cache_key = format!("v4lib:a{account_id}:p{profile}:{etag}");
+    let build = move || async move {
+        let mut raw =
+            library::list(State(app), Extension(lease), Path(profile), Query(page))
+                .await?
+                .0;
+        let mut origins = OriginTable::default();
+        let cards: Vec<Value> = raw["cards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| compact_card_value(c, &mut origins, CardProjection::grid()))
+            .collect();
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("cards".into(), Value::Array(cards));
+            obj.insert("origins".into(), origins.into_json());
+            // Strip dead fields unused by both `app` and `tv-web`!
+            obj.remove("statistics");
+            obj.remove("sources");
+        }
+        Ok(raw)
+    };
+    let raw = if scoped.read_pool.is_pooled() {
+        (*scoped
+            .caches
+            .get_or_compute_snapshot(cache_key, build)
+            .await?)
+            .clone()
+    } else {
+        build().await?
+    };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(json_with_headers(
         raw,
@@ -1725,7 +1899,7 @@ pub(crate) async fn library_save_receipt(
             .await?
             .0;
     let scoped = app.with_lease(lease);
-    let rev = blocking(move || revisions::snapshot(&scoped, profile)).await?;
+    let rev = blocking(move || revisions::snapshot_fresh(&scoped, profile)).await?;
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(json_with_headers(
         json!({
@@ -1755,7 +1929,7 @@ pub(crate) async fn library_remove_receipt(
     .await?
     .0;
     let scoped = app.with_lease(lease);
-    let rev = blocking(move || revisions::snapshot(&scoped, profile)).await?;
+    let rev = blocking(move || revisions::snapshot_fresh(&scoped, profile)).await?;
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(json_with_headers(
         json!({
@@ -1782,11 +1956,7 @@ pub(crate) async fn history_list(
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let scoped = app.clone().with_lease(lease.clone());
-    let rev = blocking({
-        let a = scoped.clone();
-        move || revisions::snapshot(&a, profile)
-    })
-    .await?;
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let etag = weak_etag(&format!(
         "v4hist:{profile}:{}:{}:{}",
         rev["library"], page.offset, page.limit
@@ -1795,47 +1965,67 @@ pub(crate) async fn history_list(
         let total = started.elapsed().as_secs_f64() * 1000.0;
         return Ok(not_modified(&etag, format!("total;dur={total:.1}")));
     }
-    let raw = history::list(State(app), Extension(lease), Path(profile), Query(page))
-        .await?
-        .0;
-    let mut origins = OriginTable::default();
-    let entries: Vec<Value> = raw["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|entry| {
-            let card = compact_card_value(
-                &entry["card"],
-                &mut origins,
-                CardProjection {
-                    include_teaser: false,
-                    include_landscape: true,
-                    include_logo: false,
-                    include_detail_meta: false,
-                    omit_parent_identity: false,
-                },
-            );
-            json!({
-                "card": card,
-                "updated_at_millis": entry["updated_at_millis"],
-                "completed_at_millis": entry["completed_at_millis"],
-                "position": entry["position"],
-                "duration": entry["duration"],
-                "watched": entry["watched"],
-                "resume_active": entry["resume_active"],
-                "completion_only": entry["completion_only"],
-                "watch_date_known": entry["watch_date_known"],
+    let account_id = lease.principal.account_id().unwrap_or(0);
+    let cache_key = format!(
+        "v4hist:a{account_id}:p{profile}:{}:{}:{}",
+        rev["library"], page.offset, page.limit
+    );
+    let page_limit = page.limit as usize;
+    let build = move || async move {
+        let raw = history::list(State(app), Extension(lease), Path(profile), Query(page))
+            .await?
+            .0;
+        let mut origins = OriginTable::default();
+        let source_items = raw
+            .as_array()
+            .or_else(|| raw["entries"].as_array())
+            .into_iter()
+            .flatten();
+        let entries: Vec<Value> = source_items
+            .map(|entry| {
+                let card = compact_card_value(
+                    &entry["card"],
+                    &mut origins,
+                    CardProjection {
+                        include_teaser: false,
+                        include_landscape: true,
+                        include_logo: false,
+                        include_detail_meta: false,
+                        omit_parent_identity: false,
+                    },
+                );
+                json!({
+                    "card": card,
+                    "updated_at_millis": entry["updated_at_millis"],
+                    "completed_at_millis": entry["completed_at_millis"],
+                    "position": entry["position"],
+                    "duration": entry["duration"],
+                    "watched": entry["watched"],
+                    "resume_active": entry["resume_active"],
+                    "completion_only": entry["completion_only"],
+                    "watch_date_known": entry["watch_date_known"],
+                })
             })
-        })
-        .collect();
+            .collect();
+        let complete = entries.len() < page_limit;
+        Ok(json!({
+            "entries": entries,
+            "complete": complete,
+            "origins": origins.into_json(),
+        }))
+    };
+    let payload = if scoped.read_pool.is_pooled() {
+        (*scoped
+            .caches
+            .get_or_compute_snapshot(cache_key, build)
+            .await?)
+            .clone()
+    } else {
+        build().await?
+    };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(json_with_headers(
-        json!({
-            "entries": entries,
-            "next_cursor": raw["next_cursor"],
-            "complete": raw["complete"],
-            "origins": origins.into_json(),
-        }),
+        payload,
         Some(etag),
         format!("total;dur={total_ms:.1}"),
         vec![],
@@ -1914,7 +2104,7 @@ pub(crate) async fn playback_state(
     }
     if is_stop {
         let scoped = app.with_lease(lease);
-        let rev = blocking(move || revisions::snapshot(&scoped, profile)).await?;
+        let rev = blocking(move || revisions::snapshot_fresh(&scoped, profile)).await?;
         out.insert("revisions".into(), rev);
     }
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1941,11 +2131,7 @@ pub(crate) async fn settings_summary(
         return Err(auth::forbidden());
     }
     let scoped = app.clone().with_lease(lease.clone());
-    let rev = blocking({
-        let a = scoped.clone();
-        move || revisions::snapshot(&a, profile)
-    })
-    .await?;
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let etag = weak_etag(&format!(
         "v4settings:{profile}:{}:{}:{}:{}",
         rev["preferences"], rev["profiles"], rev["policy"], rev["addons"]
@@ -1955,28 +2141,43 @@ pub(crate) async fn settings_summary(
         return Ok(not_modified(&etag, format!("total;dur={total:.1}")));
     }
 
-    let (prefs, profs, caps, parent) = tokio::join!(
-        preferences::get(State(app.clone()), Extension(lease.clone()), Path(profile)),
-        profiles::list(State(app.clone()), Extension(lease.clone())),
-        app.read_pool.read({
-            let principal = lease.principal.clone();
-            move |db| Ok(auth::account_capabilities(db, &principal))
-        }),
-        kids::status(State(app.clone()), Extension(lease.clone())),
-    );
-    let prefs = prefs?.0;
-    let profs = profs?.0;
-    let caps = caps?;
-    let parent = parent.map(|j| j.0).unwrap_or_else(|_| json!({}));
-    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    Ok(json_with_headers(
-        json!({
+    let account_id = lease.principal.account_id().unwrap_or(0);
+    let cache_key = format!("v4settings:a{account_id}:p{profile}:{etag}");
+    let rev_clone = rev.clone();
+    let build = move || async move {
+        let (prefs, profs, caps, parent) = tokio::join!(
+            preferences::get(State(app.clone()), Extension(lease.clone()), Path(profile)),
+            profiles::list(State(app.clone()), Extension(lease.clone())),
+            app.read_pool.read({
+                let principal = lease.principal.clone();
+                move |db| Ok(auth::account_capabilities(db, &principal))
+            }),
+            kids::status(State(app.clone()), Extension(lease.clone())),
+        );
+        let prefs = prefs?.0;
+        let profs = profs?.0;
+        let caps = caps?;
+        let parent = parent.map(|j| j.0).unwrap_or_else(|_| json!({}));
+        Ok(json!({
             "preferences": prefs,
             "profile_management": profs,
             "account_capabilities": caps,
             "parent_status": parent,
-            "revisions": rev,
-        }),
+            "revisions": rev_clone,
+        }))
+    };
+    let payload = if scoped.read_pool.is_pooled() {
+        (*scoped
+            .caches
+            .get_or_compute_snapshot(cache_key, build)
+            .await?)
+            .clone()
+    } else {
+        build().await?
+    };
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok(json_with_headers(
+        payload,
         Some(etag),
         format!("total;dur={total_ms:.1}"),
         vec![],
@@ -2202,6 +2403,17 @@ mod tests {
         assert_eq!(ls, StatusCode::OK, "{lib}");
         assert!(lib.get("statistics").is_none(), "dead statistics field must be omitted");
 
+        // Record a real watch progress entry and verify v4 history returns it (not empty)
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id)
+                 VALUES(1,'tt0800369','movie','Thor','https://images.metahub.space/poster/small/tt0800369/img',1200.0,6900.0,1700000000,'{}','tt0800369')",
+                [],
+            )
+            .unwrap();
+
         let (hs, hist) = request(
             &app,
             "member-token-1",
@@ -2211,7 +2423,12 @@ mod tests {
         )
         .await;
         assert_eq!(hs, StatusCode::OK, "{hist}");
-        assert!(hist["entries"].is_array());
+        let entries = hist["entries"].as_array().unwrap();
+        assert!(
+            !entries.is_empty(),
+            "v4 history must return recorded progress entries, got: {hist}"
+        );
+        assert_eq!(entries[0]["card"]["title"], "Thor");
 
         let (ss, settings) = request(
             &app,

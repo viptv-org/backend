@@ -157,11 +157,51 @@ pub(crate) fn read(db: &Connection, app: &App, profile: i64) -> Result<Value, Ap
     }))
 }
 
-pub(crate) fn snapshot(app: &App, profile: i64) -> Result<Value, ApiError> {
-    app.read_pool.with(|db| {
+fn cacheable_scope(app: &App, profile: i64) -> Option<i64> {
+    if !app.read_pool.is_pooled() {
+        return None;
+    }
+    let principal = app.identity();
+    if principal.profile_id() == Some(profile) {
+        principal.account_id()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn snapshot_fresh(app: &App, profile: i64) -> Result<Value, ApiError> {
+    let val = app.read_pool.with(|db| {
         app.require_profile(db, profile)?;
         read(db, app, profile)
-    })?
+    })??;
+    if let Some(account_id) = cacheable_scope(app, profile) {
+        app.caches.put_revisions(account_id, profile, Arc::new(val.clone()));
+    }
+    Ok(val)
+}
+
+pub(crate) fn snapshot(app: &App, profile: i64) -> Result<Value, ApiError> {
+    if let Some(account_id) = cacheable_scope(app, profile) {
+        if let Some(hit) = app.caches.get_revisions(account_id, profile) {
+            return Ok((*hit).clone());
+        }
+    }
+    snapshot_fresh(app, profile)
+}
+
+pub(crate) async fn snapshot_fast(app: &App, profile: i64) -> Result<Value, ApiError> {
+    if let Some(account_id) = cacheable_scope(app, profile) {
+        let a = app.clone();
+        let val = app
+            .caches
+            .get_or_compute_revisions(account_id, profile, move || async move {
+                blocking(move || snapshot_fresh(&a, profile)).await
+            })
+            .await?;
+        return Ok((*val).clone());
+    }
+    let a = app.clone();
+    blocking(move || snapshot(&a, profile)).await
 }
 
 pub(crate) async fn get(
@@ -170,5 +210,5 @@ pub(crate) async fn get(
     Path(profile): Path<i64>,
 ) -> ApiResult {
     let app = app.with_lease(lease);
-    blocking(move || snapshot(&app, profile).map(axum::Json)).await
+    snapshot_fast(&app, profile).await.map(axum::Json)
 }

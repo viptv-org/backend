@@ -125,9 +125,31 @@ fn progress_title(id: &str, title_id: &str, context: &Value) -> Option<String> {
         .or_else(|| identity_value(&context["engine_identity"]))
 }
 
+static CLEAN_PROFILES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<i64>>> =
+    std::sync::OnceLock::new();
+
+fn clean_set() -> &'static std::sync::RwLock<std::collections::HashSet<i64>> {
+    CLEAN_PROFILES.get_or_init(Default::default)
+}
+
+pub(crate) fn invalidate_clean(profile: i64) {
+    if let Ok(mut guard) = clean_set().write() {
+        guard.remove(&profile);
+    }
+}
+
 pub(crate) fn backfill(db: &Connection, profile: i64, limit: usize) -> Result<usize, ApiError> {
     if limit == 0 {
         return Ok(0);
+    }
+    // Skip repeated LIKE scans on file-backed DBs once this profile has no missing posters.
+    let file_backed = db.path().is_some_and(|p| !p.is_empty() && p != ":memory:");
+    if file_backed {
+        if let Ok(guard) = clean_set().read() {
+            if guard.contains(&profile) {
+                return Ok(0);
+            }
+        }
     }
     db.execute_batch("SAVEPOINT art_backfill").map_err(db_error)?;
     let result = (|| -> Result<usize, ApiError> {
@@ -141,6 +163,14 @@ pub(crate) fn backfill(db: &Connection, profile: i64, limit: usize) -> Result<us
     match result {
         Ok(n) => {
             db.execute_batch("RELEASE SAVEPOINT art_backfill").map_err(db_error)?;
+            if file_backed && n == 0 {
+                if let Ok(mut guard) = clean_set().write() {
+                    if guard.len() >= 1024 {
+                        guard.clear();
+                    }
+                    guard.insert(profile);
+                }
+            }
             Ok(n)
         }
         Err(err) => {

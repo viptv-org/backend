@@ -125,6 +125,9 @@ pub(crate) async fn action(
             Err(error) => return auth_error(error),
         };
     let sign_in = matches!(path.as_str(), "/auth/login" | "/auth/device/login");
+    let caches = app.caches.clone();
+    let is_pooled = app.read_pool.is_pooled();
+    let principal_account = p.as_ref().and_then(|value| value.0.account_id());
     let result = tokio::task::spawn_blocking(move || {
         let snapshot = {
             let db = app.db.lock().map_err(|_| (unauthorized(), None))?;
@@ -198,7 +201,16 @@ pub(crate) async fn action(
     })
     .await;
     match result {
-        Ok(Ok((v, c))) => response(v, c),
+        Ok(Ok((v, c))) => {
+            if is_pooled {
+                let account_id = v["account_id"]
+                    .as_i64()
+                    .or_else(|| v["account_id"].as_str().and_then(|s| s.parse().ok()))
+                    .or(principal_account);
+                caches.invalidate_scope(account_id, None);
+            }
+            response(v, c)
+        }
         Ok(Err((e, retry))) => auth_error_with_retry(e, retry),
         Err(_) => ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,

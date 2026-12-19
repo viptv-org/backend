@@ -2,7 +2,7 @@ use crate::{auth, db_error, util, ApiError};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const READ_POOL_SIZE: usize = 6;
+const READ_POOL_SIZE: usize = 12;
 
 /// Concurrent WAL read-only connection pool for file-backed SQLite databases,
 /// with transparent fallback to the primary connection for `:memory:` test DBs.
@@ -225,26 +225,31 @@ pub(crate) struct CachedSession {
 #[derive(Default)]
 pub(crate) struct SessionActivityBuffer {
     pending: Mutex<HashMap<String, (String, i64)>>,
-    last_recorded: Mutex<HashMap<String, (String, i64)>>,
+    last_recorded: RwLock<HashMap<String, (String, i64)>>,
 }
 
 impl SessionActivityBuffer {
     pub(crate) fn note_request(&self, session_id: &str, client: &str) {
         let now = util::now();
-        let mut last = match self.last_recorded.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if let Some((prev_client, prev_ts)) = last.get(session_id) {
-            if prev_client == client && now.saturating_sub(*prev_ts) < 60 {
-                return;
+        // Fast lock-free-style read check so 1,000 concurrent requests never contend on a Mutex!
+        if let Ok(last) = self.last_recorded.read() {
+            if let Some((prev_client, prev_ts)) = last.get(session_id) {
+                if prev_client == client && now.saturating_sub(*prev_ts) < 60 {
+                    return;
+                }
             }
         }
-        if last.len() >= 4096 {
-            last.retain(|_, (_, ts)| now.saturating_sub(*ts) < 3600);
+        if let Ok(mut last) = self.last_recorded.write() {
+            if let Some((prev_client, prev_ts)) = last.get(session_id) {
+                if prev_client == client && now.saturating_sub(*prev_ts) < 60 {
+                    return;
+                }
+            }
+            if last.len() >= 4096 {
+                last.retain(|_, (_, ts)| now.saturating_sub(*ts) < 3600);
+            }
+            last.insert(session_id.to_owned(), (client.to_owned(), now));
         }
-        last.insert(session_id.to_owned(), (client.to_owned(), now));
-        drop(last);
         if let Ok(mut pending) = self.pending.lock() {
             pending.insert(session_id.to_owned(), (client.to_owned(), now));
         }
@@ -279,20 +284,213 @@ impl SessionActivityBuffer {
     }
 }
 
-/// Revision-keyed in-memory read-model caches shared across HTTP workers.
+pub(crate) type JsonFlight = tokio::sync::OnceCell<Result<Arc<Value>, ApiError>>;
+
+/// Revision-keyed & mutation-invalidated in-memory read-model caches shared across HTTP workers.
 #[derive(Default)]
 pub(crate) struct ReadModelCaches {
+    /// Short-TTL (2s) authenticated session+lease cache for pooled file DBs (0 DB locks steady-state).
+    pub(crate) sessions: RwLock<HashMap<String, (Instant, CachedSession)>>,
+    /// Short-TTL (2s) revisions cache per (account_id, profile_id) for pooled file DBs (invalidated on writes).
+    pub(crate) revisions: RwLock<HashMap<(i64, i64), (Instant, Arc<Value>)>>,
+    /// Revision-keyed response caches (v4 boot shell, v3 home, v3 bootstrap, v4 history).
+    pub(crate) snapshots: RwLock<HashMap<String, (Instant, Arc<Value>)>>,
+    /// Singleflight map coalescing thundering herds (e.g., 1,000 concurrent cold boot/home hits).
+    pub(crate) flights: Mutex<HashMap<String, std::sync::Weak<JsonFlight>>>,
     /// Cached `Watched` sets keyed by `(profile_id, library_revision, addon_config_revision)`.
     pub(crate) watched: RwLock<HashMap<(i64, u64, u64), Arc<crate::engine_v3::watched::Watched>>>,
     /// Cached `DiscoveryControls` JSON keyed by `(account_id, profile_id, config_rev, addon_rev, policy_rev, kind_key, genre_key)`.
     pub(crate) controls: RwLock<HashMap<(i64, i64, u64, u64, i64, String, String), Arc<Value>>>,
-    /// Cached library membership ID sets keyed by `(profile_id, library_revision)`.
-    pub(crate) saved_ids: RwLock<HashMap<(i64, u64), Arc<HashSet<String>>>>,
     /// Cached recommendations JSON keyed by `(kind, canonical_id)` with timestamp.
     pub(crate) recommendations: RwLock<HashMap<(String, String), (Instant, Arc<Value>)>>,
 }
 
 impl ReadModelCaches {
+    const SESSION_TTL: Duration = Duration::from_secs(2);
+    const REVISION_TTL: Duration = Duration::from_secs(2);
+    const SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+
+    pub(crate) fn get_session(&self, access_hash: &str) -> Option<CachedSession> {
+        let guard = self.sessions.read().ok()?;
+        let (ts, sess) = guard.get(access_hash)?;
+        let now_unix = util::now();
+        if ts.elapsed() < Self::SESSION_TTL
+            && sess.access_expires > now_unix
+            && sess.refresh_expires > now_unix
+        {
+            Some(sess.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn put_session(&self, access_hash: String, sess: CachedSession) {
+        if let Ok(mut guard) = self.sessions.write() {
+            if guard.len() >= 4096 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < Self::SESSION_TTL);
+                if guard.len() >= 4096 {
+                    guard.clear();
+                }
+            }
+            guard.insert(access_hash, (Instant::now(), sess));
+        }
+    }
+
+    pub(crate) fn get_revisions(&self, account_id: i64, profile: i64) -> Option<Arc<Value>> {
+        let guard = self.revisions.read().ok()?;
+        let (ts, val) = guard.get(&(account_id, profile))?;
+        if ts.elapsed() < Self::REVISION_TTL {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn put_revisions(&self, account_id: i64, profile: i64, value: Arc<Value>) {
+        if let Ok(mut guard) = self.revisions.write() {
+            if guard.len() >= 1024 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < Self::REVISION_TTL);
+            }
+            guard.insert((account_id, profile), (Instant::now(), value));
+        }
+    }
+
+    pub(crate) async fn get_or_compute_revisions<F, Fut>(
+        &self,
+        account_id: i64,
+        profile: i64,
+        compute: F,
+    ) -> Result<Arc<Value>, ApiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Value, ApiError>>,
+    {
+        if let Some(hit) = self.get_revisions(account_id, profile) {
+            return Ok(hit);
+        }
+        let key = format!("rev:a{account_id}:p{profile}");
+        let flight = {
+            let mut flights = self.flights.lock().unwrap();
+            flights.retain(|_, f| f.strong_count() > 0);
+            match flights.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(f) => f,
+                None => {
+                    let f = Arc::new(JsonFlight::new());
+                    flights.insert(key, Arc::downgrade(&f));
+                    f
+                }
+            }
+        };
+        let res = flight
+            .get_or_init(|| async move {
+                if let Some(hit) = self.get_revisions(account_id, profile) {
+                    return Ok(hit);
+                }
+                let val = Arc::new(compute().await?);
+                self.put_revisions(account_id, profile, val.clone());
+                Ok(val)
+            })
+            .await;
+        match res {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(ApiError(e.0, e.1.clone())),
+        }
+    }
+
+    pub(crate) fn get_snapshot(&self, key: &str) -> Option<Arc<Value>> {
+        let guard = self.snapshots.read().ok()?;
+        let (ts, val) = guard.get(key)?;
+        if ts.elapsed() < Self::SNAPSHOT_TTL {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn put_snapshot(&self, key: String, value: Arc<Value>) {
+        if let Ok(mut guard) = self.snapshots.write() {
+            if guard.len() >= 512 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < Self::SNAPSHOT_TTL);
+                if guard.len() >= 512 {
+                    guard.clear();
+                }
+            }
+            guard.insert(key, (Instant::now(), value));
+        }
+    }
+
+    pub(crate) async fn get_or_compute_snapshot<F, Fut>(
+        &self,
+        key: String,
+        compute: F,
+    ) -> Result<Arc<Value>, ApiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Value, ApiError>>,
+    {
+        if let Some(hit) = self.get_snapshot(&key) {
+            return Ok(hit);
+        }
+        let flight = {
+            let mut flights = self.flights.lock().unwrap();
+            flights.retain(|_, f| f.strong_count() > 0);
+            match flights.get(&key).and_then(std::sync::Weak::upgrade) {
+                Some(f) => f,
+                None => {
+                    let f = Arc::new(JsonFlight::new());
+                    flights.insert(key.clone(), Arc::downgrade(&f));
+                    f
+                }
+            }
+        };
+        let key_store = key.clone();
+        let res = flight
+            .get_or_init(|| async move {
+                if let Some(hit) = self.get_snapshot(&key_store) {
+                    return Ok(hit);
+                }
+                let val = Arc::new(compute().await?);
+                self.put_snapshot(key_store, val.clone());
+                Ok(val)
+            })
+            .await;
+        match res {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(ApiError(e.0, e.1.clone())),
+        }
+    }
+
+    /// Immediately invalidate cached sessions, revisions, and snapshots for an account/profile
+    /// after any mutating API call so clients never observe stale data after writes.
+    pub(crate) fn invalidate_scope(&self, account_id: Option<i64>, profile_id: Option<i64>) {
+        if let Ok(mut guard) = self.sessions.write() {
+            if let Some(aid) = account_id {
+                guard.retain(|_, (_, s)| s.principal.account_id() != Some(aid));
+            } else {
+                guard.clear();
+            }
+        }
+        if let Ok(mut guard) = self.revisions.write() {
+            if let Some(pid) = profile_id {
+                guard.retain(|(_, p), _| *p != pid);
+            } else if let Some(aid) = account_id {
+                guard.retain(|(a, _), _| *a != aid);
+            } else {
+                guard.clear();
+            }
+        }
+        if let Ok(mut guard) = self.snapshots.write() {
+            if let Some(pid) = profile_id {
+                let needle = format!(":p{pid}:");
+                guard.retain(|k, _| !k.contains(&needle));
+            } else if let Some(aid) = account_id {
+                let needle = format!(":a{aid}:");
+                guard.retain(|k, _| !k.contains(&needle));
+            } else {
+                guard.clear();
+            }
+        }
+    }
     pub(crate) fn get_watched(
         &self,
         key: (i64, u64, u64),

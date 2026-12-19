@@ -267,6 +267,7 @@ pub(crate) async fn authorize_resources(
         }
         _ => {}
     }
+    let method = req.method().clone();
     let policy_path = path;
     match kids::before_with_hint(&app, &mut req, restricted_hint).await {
         Ok(Some(value)) => return axum::Json(value).into_response(),
@@ -274,6 +275,26 @@ pub(crate) async fn authorize_resources(
         Err(error) => return error.into_response(),
     }
     let response = next.run(req).await;
+    // Immediately invalidate cached read models for this account/profile after any mutating request.
+    if app.read_pool.is_pooled()
+        && !matches!(
+            method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        )
+        && !matches!(
+            policy_path.as_str(),
+            "/v4/boot" | "/resume" | "/streams"
+        )
+        && !policy_path.ends_with("/viewing-action")
+        && !policy_path.ends_with("/live/guides")
+        && !policy_path.ends_with("/source-ranking")
+    {
+        app.caches
+            .invalidate_scope(principal.account_id(), principal.profile_id());
+        if let Some(pid) = principal.profile_id() {
+            crate::engine_v3::art::invalidate_clean(pid);
+        }
+    }
     kids::after_with_hint(&app, &policy_path, response, restricted_hint).await
 }
 
