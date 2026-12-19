@@ -154,6 +154,11 @@ async fn run(service: ProviderService, guard: Guard) {
         Ok(())
     }).await;
 }
+static REFRESH_WAKE: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+fn refresh_wake() -> &'static Arc<tokio::sync::Notify> {
+    REFRESH_WAKE.get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+}
+
 pub(crate) fn start(service: &ProviderService) {
     if service.vault.is_none() {
         if let Ok(db) = service.db.lock() {
@@ -182,7 +187,11 @@ pub(crate) fn start(service: &ProviderService) {
                 if let Ok(Some(guard))=next {jobs.spawn(run(service,guard));continue;}
             }
             if db.strong_count()==0 {break;}
-            tokio::select! {_=tokio::time::sleep(Duration::from_millis(250))=>{},_=jobs.join_next(),if !jobs.is_empty()=>{}}
+            tokio::select! {
+                _ = refresh_wake().notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                _ = jobs.join_next(), if !jobs.is_empty() => {}
+            }
         }
     });
 }
@@ -218,6 +227,7 @@ pub(crate) async fn request(
             return Err(Error::Code("catalog_unavailable"));
         }
         enqueue(db, account, id, false)?;
+        refresh_wake().notify_one();
         Ok(status(db, id)?)
     })
     .await?;

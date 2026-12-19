@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -43,6 +43,8 @@ pub(super) use extras::MAX_EXTRA_OPTION;
 use extras::{bounded_exact_text, bounded_text, catalog_extras, CatalogExtra};
 
 type CachedResponses = Arc<Mutex<HashMap<String, (i64, Value, usize)>>>;
+type CachedEntriesValue = Arc<(Vec<(i64, String, Value)>, Vec<(i64, String)>)>;
+type CachedEntries = Arc<RwLock<HashMap<i64, (String, i64, i64, CachedEntriesValue)>>>;
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct MetaLookupKey {
     account: i64,
@@ -72,7 +74,9 @@ struct SearchHealth {
 #[derive(Clone)]
 pub struct Addons {
     db: Arc<Mutex<Connection>>,
+    pub(crate) read_pool: Option<crate::db_pool::DbReadPool>,
     cache: CachedResponses,
+    entries_cache: CachedEntries,
     flights: Arc<Mutex<HashMap<String, Weak<FetchFlight>>>>,
     gate: Arc<Semaphore>,
     manifest_gate: Arc<Semaphore>,
@@ -130,7 +134,9 @@ impl Addons {
         Ok(Self {
             public_meta: Arc::new(public_meta::Cache::new(db.clone())),
             db,
+            read_pool: None,
             cache: Default::default(),
+            entries_cache: Default::default(),
             flights: Default::default(),
             gate: Arc::new(Semaphore::new(12)),
             manifest_gate: Arc::new(Semaphore::new(2)),
@@ -205,17 +211,26 @@ impl Addons {
         self.cache.lock().unwrap().clear();
         self.meta_results.lock().unwrap().clear();
         self.fetch_failures.lock().unwrap().clear();
+        if let Ok(mut guard) = self.entries_cache.write() {
+            guard.clear();
+        }
     }
     pub(crate) fn revision(&self) -> Result<String, String> {
-        let db = self.db.lock().map_err(|_| "Database unavailable")?;
-        self.revision_db(&db)
+        if let Some(pool) = &self.read_pool {
+            pool.with(|db| self.revision_db(db))
+                .map_err(|_| "Database unavailable".to_owned())?
+        } else {
+            let db = self.db.lock().map_err(|_| "Database unavailable")?;
+            self.revision_db(&db)
+        }
     }
     pub(crate) fn revision_db(&self, db: &Connection) -> Result<String, String> {
-        let revision: String = db.query_row(
-            "SELECT COALESCE((SELECT revision FROM addon_config_revisions WHERE account_id=?1),'00000000000000000000000000000000')",
-            [self.account_id],
-            |row| row.get(0),
-        ).map_err(|_| "Database query failed")?;
+        let revision: String = db
+            .prepare_cached(
+                "SELECT COALESCE((SELECT revision FROM addon_config_revisions WHERE account_id=?1),'00000000000000000000000000000000')",
+            )
+            .and_then(|mut s| s.query_row([self.account_id], |row| row.get(0)))
+            .map_err(|_| "Database query failed")?;
         Ok(revision)
     }
     fn cache_key(&self, url: &str) -> Result<String, String> {
@@ -306,47 +321,92 @@ impl Addons {
     pub(crate) fn entries_with_errors(
         &self,
     ) -> Result<(Vec<(i64, String, Value)>, Vec<(i64, String)>), String> {
-        let db = self.db.lock().map_err(|_| "Database unavailable")?;
-        let mut q = db
-            .prepare(
-                "SELECT id,manifest_url,manifest,credentials_version FROM addons WHERE enabled=1 AND account_id=?1 ORDER BY priority,id",
-            )
-            .map_err(|_| "Database query failed")?;
-        let rows = q
-            .query_map([self.account_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(|_| "Database query failed")?;
-        let mut entries = vec![];
-        let mut errors = vec![];
-        for r in rows {
-            let (i, u, m, version) = r.map_err(|_| "Database query failed")?;
-            if self
-                .engine_ids
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&i))
-            {
-                continue;
+        let load = |db: &Connection| -> Result<CachedEntriesValue, String> {
+            let (rev, count, checksum): (String, i64, i64) = db
+                .prepare_cached(
+                    "SELECT COALESCE((SELECT revision FROM addon_config_revisions WHERE account_id=?1),'00000000000000000000000000000000'),
+                            COUNT(*),
+                            COALESCE(SUM(id*31 + enabled*7 + priority*13 + length(manifest) + length(manifest_url)*5 + credentials_version*3), 0)
+                     FROM addons WHERE account_id=?1",
+                )
+                .and_then(|mut s| {
+                    s.query_row([self.account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                })
+                .map_err(|_| "Database query failed")?;
+            if let Ok(guard) = self.entries_cache.read() {
+                if let Some((cached_rev, cached_count, cached_sum, cached)) =
+                    guard.get(&self.account_id)
+                {
+                    if *cached_rev == rev && *cached_count == count && *cached_sum == checksum {
+                        return Ok(cached.clone());
+                    }
+                }
             }
-            match credentials_v2::read(
-                &db,
-                self.vault.as_deref(),
-                self.account_id,
-                i,
-                u,
-                m,
-                version,
-            ) {
-                Ok((u, m)) => entries.push((i, u, m)),
-                Err(error) => errors.push((i, error.into())),
+            let mut q = db
+                .prepare_cached(
+                    "SELECT id,manifest_url,manifest,credentials_version FROM addons WHERE enabled=1 AND account_id=?1 ORDER BY priority,id",
+                )
+                .map_err(|_| "Database query failed")?;
+            let rows = q
+                .query_map([self.account_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|_| "Database query failed")?;
+            let mut entries = vec![];
+            let mut errors = vec![];
+            for r in rows {
+                let (i, u, m, version) = r.map_err(|_| "Database query failed")?;
+                match credentials_v2::read(
+                    db,
+                    self.vault.as_deref(),
+                    self.account_id,
+                    i,
+                    u,
+                    m,
+                    version,
+                ) {
+                    Ok((u, m)) => entries.push((i, u, m)),
+                    Err(error) => errors.push((i, error.into())),
+                }
             }
+            let arc = Arc::new((entries, errors));
+            if let Ok(mut guard) = self.entries_cache.write() {
+                if guard.len() >= 128 {
+                    guard.clear();
+                }
+                guard.insert(self.account_id, (rev, count, checksum, arc.clone()));
+            }
+            Ok(arc)
+        };
+        let all = if let Some(pool) = &self.read_pool {
+            pool.with(load)
+                .map_err(|_| "Database unavailable".to_owned())??
+        } else {
+            let db = self.db.lock().map_err(|_| "Database unavailable")?;
+            load(&db)?
+        };
+        if let Some(ids) = &self.engine_ids {
+            let entries = all
+                .0
+                .iter()
+                .filter(|(i, _, _)| ids.contains(i))
+                .cloned()
+                .collect();
+            let errors = all
+                .1
+                .iter()
+                .filter(|(i, _)| ids.contains(i))
+                .cloned()
+                .collect();
+            Ok((entries, errors))
+        } else {
+            Ok((all.0.clone(), all.1.clone()))
         }
-        Ok((entries, errors))
     }
     async fn async_entries(&self) -> Result<Vec<(i64, String, Value)>, String> {
         let this = self.clone();
@@ -391,14 +451,29 @@ impl Addons {
         Ok(Value::Array(out))
     }
     pub(crate) fn available(db: &Connection, account: i64, id: i64) -> bool {
-        db.query_row(
+        db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM addons WHERE id=?1 AND account_id=?2 AND enabled=1)",
-            params![id, account],
-            |r| r.get::<_, bool>(0),
         )
+        .and_then(|mut s| s.query_row(params![id, account], |r| r.get::<_, bool>(0)))
         .unwrap_or(false)
     }
     async fn fetch(&self, url: &str, ttl: i64) -> Result<Value, String> {
+        self.fetch_with_swr(url, ttl, ttl).await
+    }
+    pub(crate) async fn fetch_swr(
+        &self,
+        url: &str,
+        fresh_ttl: i64,
+        stale_ttl: i64,
+    ) -> Result<Value, String> {
+        self.fetch_with_swr(url, fresh_ttl, stale_ttl.max(fresh_ttl)).await
+    }
+    async fn fetch_with_swr(
+        &self,
+        url: &str,
+        fresh_ttl: i64,
+        stale_ttl: i64,
+    ) -> Result<Value, String> {
         self.checked_url(url)?;
         if public_meta::identity(url).is_some() {
             let this = self.clone();
@@ -411,37 +486,95 @@ impl Addons {
             }).await;
         }
         let key = self.cache_key(url)?;
-        if let Some((expiry, v, _)) = self.cache.lock().unwrap().get(&key) {
-            if *expiry > now() {
+        let ts = now();
+        let stale_extra = stale_ttl.saturating_sub(fresh_ttl);
+        let mut stale_hit: Option<Value> = None;
+        if let Some((fresh_until, v, _)) = self.cache.lock().unwrap().get(&key) {
+            if *fresh_until > ts {
                 return Ok(v.clone());
             }
+            if fresh_until.saturating_add(stale_extra) > ts {
+                stale_hit = Some(v.clone());
+            }
+        }
+        // L2 persistent SWR cache for file-backed production DBs (warm across server restarts).
+        if stale_hit.is_none() && stale_extra > 0 {
+            if let Some(pool) = self.read_pool.clone().filter(|p| p.is_pooled()) {
+                let l2_key = format!("addon_swr:{key}");
+                if let Ok(Some((val, is_fresh))) = pool
+                    .read(move |db| Ok(crate::db_pool::swr_read(db, &l2_key)))
+                    .await
+                {
+                    let size = val.to_string().len();
+                    self.cache.lock().unwrap().insert(
+                        key.clone(),
+                        (
+                            if is_fresh { ts + 60 } else { ts },
+                            val.clone(),
+                            size,
+                        ),
+                    );
+                    if is_fresh {
+                        return Ok(val);
+                    }
+                    stale_hit = Some(val);
+                }
+            }
+        }
+        if let Some(stale) = stale_hit {
+            let neg_cooldown = self
+                .fetch_failures
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|(retry, _)| *retry > ts);
+            if !neg_cooldown {
+                let flight = self.get_flight(&key);
+                let this = self.clone();
+                let url_owned = url.to_owned();
+                let key_owned = key.clone();
+                tokio::spawn(async move {
+                    let _ = flight
+                        .get_or_init(|| this.fetch_uncached(&url_owned, fresh_ttl, stale_ttl, &key_owned))
+                        .await;
+                });
+            }
+            return Ok(stale);
         }
         if let Some((retry, error)) = self.fetch_failures.lock().unwrap().get(&key) {
-            if *retry > now() {
+            if *retry > ts {
                 return Err(error.clone());
             }
         }
-        let flight = {
-            let mut flights = self.flights.lock().unwrap();
-            flights.retain(|_, flight| flight.strong_count() > 0);
-            match flights.get(&key).and_then(Weak::upgrade) {
-                Some(flight) => flight,
-                None => {
-                    let flight = Arc::new(FetchFlight::new());
-                    flights.insert(key.clone(), Arc::downgrade(&flight));
-                    flight
-                }
-            }
-        };
+        let flight = self.get_flight(&key);
         flight
-            .get_or_init(|| self.fetch_uncached(url, ttl, &key))
+            .get_or_init(|| self.fetch_uncached(url, fresh_ttl, stale_ttl, &key))
             .await
             .clone()
     }
-    async fn fetch_uncached(&self, url: &str, ttl: i64, key: &str) -> Result<Value, String> {
+    fn get_flight(&self, key: &str) -> Arc<FetchFlight> {
+        let mut flights = self.flights.lock().unwrap();
+        flights.retain(|_, flight| flight.strong_count() > 0);
+        match flights.get(key).and_then(Weak::upgrade) {
+            Some(flight) => flight,
+            None => {
+                let flight = Arc::new(FetchFlight::new());
+                flights.insert(key.to_owned(), Arc::downgrade(&flight));
+                flight
+            }
+        }
+    }
+    async fn fetch_uncached(
+        &self,
+        url: &str,
+        fresh_ttl: i64,
+        stale_ttl: i64,
+        key: &str,
+    ) -> Result<Value, String> {
         let _permit = self.gate.acquire().await.map_err(|_| "Service stopping")?;
-        if let Some((expiry, value, _)) = self.cache.lock().unwrap().get(key) {
-            if *expiry > now() {
+        let ts = now();
+        if let Some((fresh_until, value, _)) = self.cache.lock().unwrap().get(key) {
+            if *fresh_until > ts {
                 return Ok(value.clone());
             }
         }
@@ -463,8 +596,10 @@ impl Addons {
             }
             Ok(v) => v,
         };
+        let ts = now();
+        let stale_extra = stale_ttl.saturating_sub(fresh_ttl);
         let mut cache = self.cache.lock().unwrap();
-        cache.retain(|_, (e, _, _)| *e > now());
+        cache.retain(|_, (e, _, _)| e.saturating_add(stale_extra) > ts);
         let size = v.to_string().len();
         let mut bytes = cache.values().map(|(_, _, size)| *size).sum::<usize>();
         while cache.len() >= 256 || bytes + size > 64 * 1024 * 1024 {
@@ -479,7 +614,21 @@ impl Addons {
                 bytes -= removed;
             }
         }
-        cache.insert(key.into(), (now() + ttl, v.clone(), size));
+        cache.insert(key.into(), (ts + fresh_ttl, v.clone(), size));
+        drop(cache);
+        if stale_extra > 0 && self.read_pool.as_ref().is_some_and(|p| p.is_pooled()) {
+            let db_arc = self.db.clone();
+            let l2_key = format!("addon_swr:{key}");
+            let val_clone = v.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(db) = db_arc.lock() {
+                        crate::db_pool::swr_write(&db, &l2_key, &val_clone, fresh_ttl, stale_ttl);
+                    }
+                })
+                .await;
+            });
+        }
         Ok(v)
     }
     pub(crate) async fn metadata_from(

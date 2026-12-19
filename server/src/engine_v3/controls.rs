@@ -20,7 +20,7 @@ fn choice(id: &str, label: &str, choices: Vec<Choice>) -> QueryControl {
 #[derive(Deserialize, Default)]
 pub(crate) struct ControlsQuery {
     #[serde(rename = "type")]
-    kind: Option<String>,
+    pub(super) kind: Option<String>,
 }
 fn state(availability: Availability, message: Option<&str>) -> Value {
     json!({"availability":availability,"message":message})
