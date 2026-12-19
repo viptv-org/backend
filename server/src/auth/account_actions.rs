@@ -181,6 +181,9 @@ pub(crate) async fn delete_account(
         if let Err((error, retry)) = super::lockout::check(&db, &super::lockout::account_bucket(account)) {
             return auth_error_with_retry(error, retry);
         }
+        if let Err((error, retry)) = crate::kids::parent_pin_lock(&db, account) {
+            return auth_error_with_retry(error, Some(retry));
+        }
         match load_snapshot(&db, account) {
             Ok(snapshot) => snapshot,
             Err(error) => return auth_error(error),
@@ -231,6 +234,7 @@ pub(crate) async fn delete_account(
         principal.validate_scope(&tx).map_err(|e| (e, None))?;
         let bucket = super::lockout::account_bucket(account);
         super::lockout::check(&tx, &bucket)?;
+        crate::kids::parent_pin_lock(&tx, account).map_err(|(e, retry)| (e, Some(retry)))?;
         if rejected {
             let locked = super::lockout::record_failure(&tx, &bucket).map_err(|e| (e, None))?;
             tx.commit().map_err(|e| (crate::db_error(e), None))?;
@@ -243,6 +247,8 @@ pub(crate) async fn delete_account(
             ));
         }
         if pin_matches == Some(false) {
+            crate::kids::record_parent_pin_failure(&tx, account).map_err(|e| (e, None))?;
+            tx.commit().map_err(|e| (crate::db_error(e), None))?;
             return Err((
                 ApiError(StatusCode::BAD_REQUEST, MSG_PARENT_PIN_INCORRECT.into()),
                 None,
@@ -252,6 +258,7 @@ pub(crate) async fn delete_account(
             let sid = principal.session_id().ok_or_else(|| (unauthorized(), None))?;
             super::passkeys::require_passkey_step_up(&tx, sid).map_err(|e| (e, None))?;
         }
+        crate::kids::clear_parent_pin_failures(&tx, account).map_err(|e| (e, None))?;
         delete_owned(&tx, &snapshot).map_err(|e| (e, None))?;
         super::lockout::clear(&tx, &bucket).map_err(|e| (e, None))?;
         tx.commit().map_err(|e| (crate::db_error(e), None))
