@@ -151,7 +151,7 @@ pub(crate) async fn action(
         let prepared = prepare_auth(&path, &v, snapshot).map_err(|e| (e, None))?;
         if path == "/auth/profile" {
             if let Some(principal) = p.as_ref() {
-                crate::kids::profile_pin::leave_gate(&app, &principal.0, &v).map_err(|e| (e, None))?;
+                crate::kids::profile_pin::leave_gate(&app, &principal.0, &v)?;
             }
         }
         drop(permit);

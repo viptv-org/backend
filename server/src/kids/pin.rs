@@ -48,69 +48,107 @@ pub(super) fn new_hash(pin: &str) -> Result<String, ApiError> {
         .map_err(|_| ApiError::from("PIN could not be saved"))
 }
 const PIN_LOCK_SECS: i64 = 300;
-pub(crate) fn parent_pin_lock(db: &Connection, account: i64) -> Result<(), (ApiError, i64)> {
-    let blocked: i64 = db
-        .query_row(
-            "SELECT blocked_until FROM parent_controls WHERE account_id=?1",
-            [account],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| (db_error(e), 0))?
-        .unwrap_or(0);
-    let now = util::now();
-    if blocked > now {
-        return Err((
-            ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many PIN attempts. Try again in five minutes".into(),
+const PIN_MAX_FAILURES: i64 = 5;
+#[derive(Clone, Copy)]
+pub(crate) enum PinCounter {
+    Parent(i64),
+    Leave(i64),
+}
+impl PinCounter {
+    fn row(self) -> (&'static str, &'static str, i64) {
+        match self {
+            Self::Parent(account) => (
+                "SELECT failures,blocked_until FROM parent_controls WHERE account_id=?1",
+                "UPDATE parent_controls SET failures=?1,blocked_until=?2 WHERE account_id=?3",
+                account,
             ),
-            blocked - now,
-        ));
+            Self::Leave(profile) => (
+                "SELECT leave_failures,leave_blocked_until FROM kids_profiles WHERE profile_id=?1",
+                "UPDATE kids_profiles SET leave_failures=?1,leave_blocked_until=?2 WHERE profile_id=?3",
+                profile,
+            ),
+        }
     }
-    Ok(())
+    fn state(self, db: &Connection) -> Result<Option<(i64, i64)>, ApiError> {
+        let (select, _, key) = self.row();
+        db.query_row(select, [key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(db_error)
+    }
+    fn write(self, db: &Connection, failures: i64, blocked_until: i64) -> Result<(), ApiError> {
+        let (_, update, key) = self.row();
+        db.execute(update, params![failures, blocked_until, key])
+            .map_err(db_error)?;
+        Ok(())
+    }
+    pub(crate) fn check(self, db: &Connection) -> Result<(), PinRejection> {
+        let blocked = self.state(db)?.map_or(0, |(_, blocked)| blocked);
+        let now = util::now();
+        if blocked > now {
+            return Err(PinRejection::locked(blocked - now));
+        }
+        Ok(())
+    }
+    pub(crate) fn record_failure(self, db: &Connection) -> Result<(), ApiError> {
+        let Some((failures, blocked)) = self.state(db)? else {
+            return Ok(());
+        };
+        let attempts = if blocked > 0 { 1 } else { failures + 1 };
+        let until = if attempts >= PIN_MAX_FAILURES {
+            util::now() + PIN_LOCK_SECS
+        } else {
+            0
+        };
+        self.write(db, attempts, until)
+    }
+    pub(crate) fn clear(self, db: &Connection) -> Result<(), ApiError> {
+        self.write(db, 0, 0)
+    }
+    pub(crate) fn charge(self, db: &Connection) -> Result<(), PinRejection> {
+        self.check(db)?;
+        self.record_failure(db)?;
+        Ok(())
+    }
 }
-pub(crate) fn record_parent_pin_failure(db: &Connection, account: i64) -> Result<(), ApiError> {
-    let row: Option<(i64, i64)> = db
-        .query_row(
-            "SELECT failures,blocked_until FROM parent_controls WHERE account_id=?1",
-            [account],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+pub(crate) struct PinRejection(pub(crate) ApiError, pub(crate) Option<i64>);
+impl PinRejection {
+    fn locked(retry_after: i64) -> Self {
+        Self(
+            ApiError(StatusCode::TOO_MANY_REQUESTS, MSG_PIN_LOCKED.into()),
+            Some(retry_after.max(1)),
         )
-        .optional()
-        .map_err(db_error)?;
-    let Some((failures, blocked)) = row else {
-        return Ok(());
-    };
-    let attempts = if blocked > 0 { 1 } else { failures + 1 };
-    db.execute(
-        "UPDATE parent_controls SET failures=?1,blocked_until=?2 WHERE account_id=?3",
-        params![
-            attempts,
-            if attempts >= 5 { util::now() + PIN_LOCK_SECS } else { 0 },
-            account
-        ],
-    )
-    .map_err(db_error)?;
-    Ok(())
+    }
 }
-pub(crate) fn clear_parent_pin_failures(db: &Connection, account: i64) -> Result<(), ApiError> {
-    db.execute(
-        "UPDATE parent_controls SET failures=0,blocked_until=0 WHERE account_id=?1",
-        [account],
-    )
-    .map_err(db_error)?;
-    Ok(())
+impl<E: Into<ApiError>> From<E> for PinRejection {
+    fn from(error: E) -> Self {
+        Self(error.into(), None)
+    }
 }
-async fn verify_pin(app: &App, pin: String) -> Result<String, ApiError> {
+impl From<PinRejection> for (ApiError, Option<i64>) {
+    fn from(rejection: PinRejection) -> Self {
+        (rejection.0, rejection.1)
+    }
+}
+impl IntoResponse for PinRejection {
+    fn into_response(self) -> Response {
+        let mut response = self.0.into_response();
+        if let Some(seconds) = self.1 {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+        }
+        response
+    }
+}
+pub(crate) type PinResult = Result<axum::Json<Value>, PinRejection>;
+async fn verify_pin(app: &App, pin: String) -> Result<String, PinRejection> {
     let p = app.identity();
     let account = p.account_id().ok_or("Account required")?;
     let snapshot = {
         let db = app.db.lock().unwrap();
         app.request_lease().validate(&db)?;
         let hash = stored_pin(&db, account)?.ok_or_else(parent_required)?;
-        parent_pin_lock(&db, account).map_err(|(error, _)| error)?;
-        record_parent_pin_failure(&db, account)?;
+        PinCounter::Parent(account).charge(&db)?;
         hash
     };
     let hash = snapshot.clone();
@@ -119,26 +157,23 @@ async fn verify_pin(app: &App, pin: String) -> Result<String, ApiError> {
     app.request_lease().validate(&db)?;
     let current = stored_pin(&db, account)?;
     if !valid || current.as_deref() != Some(snapshot.as_str()) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            MSG_PARENT_PIN_INVALID.into(),
-        ));
+        return Err(ApiError(StatusCode::FORBIDDEN, MSG_PARENT_PIN_INVALID.into()).into());
     }
-    clear_parent_pin_failures(&db, account)?;
+    PinCounter::Parent(account).clear(&db)?;
     Ok(snapshot)
 }
 pub(crate) async fn unlock(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
     axum::Json(value): axum::Json<Value>,
-) -> ApiResult {
+) -> PinResult {
     let app = app.with_lease(lease);
     let verified = verify_pin(&app, pin_text(&value, "pin")?).await?;
     let db = app.db.lock().unwrap();
     app.request_lease().validate(&db)?;
     let current = stored_pin(&db, app.identity().account_id())?;
     if current.as_deref() != Some(verified.as_str()) {
-        return Err(parent_required());
+        return Err(parent_required().into());
     }
     db.execute("INSERT INTO parent_grants(session_id,expires) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET expires=excluded.expires",params![app.identity().session_id(),util::now()+120]).map_err(db_error)?;
     Ok(axum::Json(json!({"unlocked":true})))
@@ -147,7 +182,7 @@ pub(crate) async fn set_pin(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
     axum::Json(value): axum::Json<Value>,
-) -> ApiResult {
+) -> PinResult {
     let app = app.with_lease(lease);
     let (account, existing) = {
         let db = app.db.lock().unwrap();
@@ -172,10 +207,7 @@ pub(crate) async fn set_pin(
     app.request_lease().validate(&tx)?;
     let current = stored_pin(&tx, account)?;
     if current != existing {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "PIN changed. Try again".into(),
-        ));
+        return Err(ApiError(StatusCode::CONFLICT, "PIN changed. Try again".into()).into());
     }
     if let Some(hash) = next {
         tx.execute("INSERT INTO parent_controls(account_id,pin_hash) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET pin_hash=excluded.pin_hash,failures=0,blocked_until=0",params![account,hash]).map_err(db_error)?;
@@ -185,7 +217,8 @@ pub(crate) async fn set_pin(
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "Disable kids profiles before removing the PIN".into(),
-            ));
+            )
+            .into());
         }
         tx.execute("DELETE FROM parent_controls WHERE account_id=?1", [account])
             .map_err(db_error)?;
