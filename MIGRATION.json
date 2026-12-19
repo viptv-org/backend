@@ -13,22 +13,22 @@
       "source": ".env.example",
       "destination": ".env.example",
       "sha256": "8d2fe214b35ca561c77bf82afed1e9e47b368671702389ebad8f39c272c57863",
-      "extracted_sha256": "c2aab43cf94d9c2f35631a508fd96b6e6bf754874c853db46a0e66999a273f01",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained."
+      "extracted_sha256": "8295221c36c3a8f554768103e98890610b64fb54641c343a16e6d83469bce04a",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained. Optional bounded New Relic OTLP monitoring settings."
     },
     {
       "source": "DEPLOYMENT.md",
       "destination": "DEPLOYMENT.md",
       "sha256": "98cd9bbe715ecb7cfe7321e75810601ad5e4bcc9d8a812cab22c725277491606",
-      "extracted_sha256": "2217207d6bba1cf8db4d10c042981d5f159a21c140a864a04edba0b38084336f",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained."
+      "extracted_sha256": "3ec111fcd09f55e97d895a788b8acc20df1b36a30b7965bfffa9629b6de9813a",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained. Android, runtime cutover and Cast receiver deployment notes; current API routes without /api/v2 or archived clients."
     },
     {
       "source": "Dockerfile",
       "destination": "Dockerfile",
       "sha256": "76f6a1644769cc429a3ecb381758f62c7e13d975e5fec26a4a7b8abf132720e3",
-      "extracted_sha256": "9e42b50789fd57d39eecf11bae2c0712242464470786c98ccc752929381bfe53",
-      "reason": "packaging: drops the dashboard-build node stage and copies the checksummed web-dist/ bundle BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained."
+      "extracted_sha256": "cd53d51dfcd431f6313e94bb02ca66d7a4157a7c0abe77e14bcb2f61e5294bf5",
+      "reason": "packaging: drops the dashboard-build node stage and copies the checksummed web-dist/ bundle BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained. Dashboard and TV-web frontend builds removed; KMP owns UI routes, with single-worker acceptance and immutable deployment asset tags before that."
     },
     {
       "source": "compose.qsv.yaml",
@@ -62,8 +62,8 @@
       "source": "compose.yaml",
       "destination": "compose.yaml",
       "sha256": "72bdee95cc933de4ce780f15996fdff4cc40d50e2f7e80ef724e4ead8f009787",
-      "extracted_sha256": "c8a8c682bd74b1e3593437c7f03bac071e0f29628fac5485193af854e922a38a",
-      "reason": "packaging: names the volume viptv_viptv_data so a renamed checkout keeps the same data BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained."
+      "extracted_sha256": "82189ffe4d7abbadbaf1c7ae6ffe7013063dcca14618823e33cb663f6b5c1027",
+      "reason": "packaging: names the volume viptv_viptv_data so a renamed checkout keeps the same data BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained. Optional New Relic monitoring, KMP-only frontend and Cast receiver service."
     },
     {
       "source": "deploy/warp/Dockerfile",
@@ -103,33 +103,37 @@
     {
       "source": "server/.gitignore",
       "destination": "server/.gitignore",
-      "sha256": "7a86dbcfb930eaa8af4a945e968af3f22e9621f6b54f124e1f501c037cef5cb7"
+      "sha256": "7a86dbcfb930eaa8af4a945e968af3f22e9621f6b54f124e1f501c037cef5cb7",
+      "extracted_sha256": "7a4a07178654c2773ce63071b740913c22a5a9d5ead23b772e053973bc73f70a",
+      "reason": "Vendored portable core sources explicitly unignored."
     },
     {
       "source": "server/AUTH.md",
       "destination": "server/AUTH.md",
-      "sha256": "c58dd016b1768ed3542bea781d2b74bad8377f65020c4bfc675633ff106c007e"
+      "sha256": "c58dd016b1768ed3542bea781d2b74bad8377f65020c4bfc675633ff106c007e",
+      "extracted_sha256": "7c27f79f04be0995e8b6a1059945091e298af3b3927a2ba2713b1f980c24a55f",
+      "reason": "Edge auth docs: avatars, device pairing and sessions, credentials, household scoping, passkeys, TOTP and username editing."
     },
     {
       "source": "server/Cargo.lock",
       "destination": "server/Cargo.lock",
       "sha256": "ea543c596f0b46e0ef6edc96b45701b4223c8f762d34abf029bcfa657f2e0e1d",
-      "extracted_sha256": "318d928d19774e37a4377f52002c8d1ab326316e2e46e2ff71adb8723ea1c6e0",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "5d2a88cf6a868c845e9e57869ef4325a2e0fa50733adf8f7add24abc120d8450",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge dependencies: shared engine/provider and service-telemetry crates, compressed web serving, passkeys, SQLite and live guide dependencies."
     },
     {
       "source": "server/Cargo.toml",
       "destination": "server/Cargo.toml",
       "sha256": "20a483b26dde4a25fcc509fac8588b5f10ae10425a01813ea8dc7457da3239c7",
-      "extracted_sha256": "2556183e20a3c733a5c0157657955c85fb5f5c14f860afbf1d800e30f33a7937",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "62aa8171c7f477df83b9442241452c9ddf81e55b42073c845b70a809689baf37",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge dependencies and profiles: shared engine/provider crates, service telemetry, brotli compression and SQLite build tuning."
     },
     {
       "source": "server/README.md",
       "destination": "server/README.md",
       "sha256": "d1a0409c5c28bd5f412181b511badd82758c258e5bb24cf5607e46bc3082b36f",
-      "extracted_sha256": "e60eefa859d793fdf6098798e7ef7c9674b97c393055ab909560fdbcd5f3e8ef",
-      "reason": "pre-existing af35a6a/39c1b3e: documents VIPTV_TV_DIST and browser playback capabilities; untouched by the cleanup BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained."
+      "extracted_sha256": "b7835c523e40cb9d00a4eef6af97a2b6acbb9438e6e7d459f6dff3201d6f6435",
+      "reason": "pre-existing af35a6a/39c1b3e: documents VIPTV_TV_DIST and browser playback capabilities; untouched by the cleanup BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained. Documents native torrent admission, unversioned API, viewing mount caching/404 and retired dashboard settings."
     },
     {
       "source": "server/assets/character-avatars.json",
@@ -156,22 +160,22 @@
       "source": "server/src/addon.rs",
       "destination": "server/src/addon.rs",
       "sha256": "2544d3bd448b2db521d055e866c1dab45e56c5e0529739dcdef9d6756bfd281e",
-      "extracted_sha256": "e9a25e99bd05b2dcdd15c42b13e8eccca82b5dfebca768fc62008ff911db3b7c",
-      "reason": " BE-002 engine-free runtime and explicit legacy refusal; coordinated runtime encryption boundary with encrypted-only addon writes and healthy-source isolation; original extraction hash retained."
+      "extracted_sha256": "b3f401090d1a97e7a0074b32226c767ec450460ff8907da06b3a6b9088c340e7",
+      "reason": " BE-002 engine-free runtime and explicit legacy refusal; coordinated runtime encryption boundary with encrypted-only addon writes and healthy-source isolation; original extraction hash retained. Edge add-on changes: v1 routes removed, SDK/engine integration, Simkl tracking, add-on logos/priority/event delivery, SSRF guard, metadata caching/failures and API v4 caches."
     },
     {
       "source": "server/src/auth.rs",
       "destination": "server/src/auth.rs",
       "sha256": "fb815f6c160865687d00c0508375b2632015eb21c3bbfb8affdb9eb85c8e0d15",
-      "extracted_sha256": "f8e6849a4f5c22c56c1e9f480a3b74c2662a72af098f2d4a955d93993a5ee1b0",
-      "reason": "cleanup-only 48bbfa2: pairing_code helper deduplicated, redundant json clone removed BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "365d18ce9ffa26b79222e75262df3de0ad456533da8dfefba0392a1673e09c5c",
+      "reason": "cleanup-only 48bbfa2: pairing_code helper deduplicated, redundant json clone removed BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge auth: avatars, device codes/sessions, credentials and household scoping, passkeys, TOTP, registration, username editing and API v4 caches."
     },
     {
       "source": "server/src/auth_integration_tests.rs",
       "destination": "server/src/auth_integration_tests.rs",
       "sha256": "b04b9dd5f26c06e4660200e9d537c8dc1a19da07739b8cc66f64769ec840e938",
-      "extracted_sha256": "d8b94eb027d6b2342cc107caf8cfccb0b74f33be465b96e2c177fbce91e729ff",
-      "reason": " BE-002 engine-free runtime and explicit legacy refusal; genuine account-source fixtures converted to encrypted credentials for runtime cutover while retaining offline migration cases; integrated eight-digit and legacy pairing expiry/single-use and per-account/global QR admission regressions; original extraction hash retained."
+      "extracted_sha256": "a4369e4ce656f006b33e624830b85a333acae27d08f75a26b143a5dc7a9473bc",
+      "reason": " BE-002 engine-free runtime and explicit legacy refusal; genuine account-source fixtures converted to encrypted credentials for runtime cutover while retaining offline migration cases; integrated eight-digit and legacy pairing expiry/single-use and per-account/global QR admission regressions; original extraction hash retained. Edge auth and integration regressions: encrypted sources, pairing/sessions, households, credentials, passkeys/TOTP, avatars, add-on order, playback probes and API v4."
     },
     {
       "source": "server/src/automation.rs",
@@ -183,14 +187,16 @@
     {
       "source": "server/src/continuation.rs",
       "destination": "server/src/continuation.rs",
-      "sha256": "e35632f32629a18e7204f648f0f15de3aa559e0fbb11eadc3c6afab78a0c4467"
+      "sha256": "e35632f32629a18e7204f648f0f15de3aa559e0fbb11eadc3c6afab78a0c4467",
+      "extracted_sha256": "221580a228d5363bbd92aee523e1598d6c7f50c63d9f1166a950d3d960ffbc2f",
+      "reason": "Edge Continue Watching: Stremio/Simkl imports, next-episode promotion, watched-rule completion and durable keys."
     },
     {
       "source": "server/src/contract_tests.rs",
       "destination": "server/src/contract_tests.rs",
       "sha256": "38a029f8cbbffc92c2771e1a95b5c092727174e9bd055b4788bbc5e66e2fd02d",
-      "extracted_sha256": "28c2901a5786f134697afaf02886d44491ce5be430ed2d010f608e8129649102",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal, reflected credential privacy and required-header classification; genuine source fixtures use encrypted credentials/cache under the runtime migration boundary; retired engine messages are pinned as unclassified; original extraction hash retained."
+      "extracted_sha256": "2d0abe64211762beb6e2bd45c44cf73a5eda1ce906b5d470050510dedf049cb8",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal, reflected credential privacy and required-header classification; genuine source fixtures use encrypted credentials/cache under the runtime migration boundary; retired engine messages are pinned as unclassified; original extraction hash retained. Edge contract tests: unversioned API, Simkl/watchlists, provider names, comment stripping and faster builds."
     },
     {
       "source": "server/src/country_names.json",
@@ -215,22 +221,22 @@
       "source": "server/src/kids.rs",
       "destination": "server/src/kids.rs",
       "sha256": "9ddfb3af4ac82bf9fb3cb0cd5ce013d3026128700a18650dcac584f5326774ce",
-      "extracted_sha256": "137cd0d2051fb9c5ab32d1700ffd97836eea2c74e52a681e8e977aaf4649f9bf",
-      "reason": "cleanup-only 48bbfa2: stored_pin helper deduplicated BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "e1805c896feab56324ccf6ef0778496c378677f328dc3be3a90b33af506d6479",
+      "reason": "cleanup-only 48bbfa2: stored_pin helper deduplicated BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge kids policy: scoped profile management, PIN budget, rating limits/blocked titles/leave PIN, batched projection filters and API v4 caches."
     },
     {
       "source": "server/src/lib.rs",
       "destination": "server/src/lib.rs",
       "sha256": "d87ec5dd27e107bc193bd4551dda6399ecee52a7bc3b4f990875dd655be1450d",
-      "extracted_sha256": "82ff2eab61476ae8b79daff9ec663592b5b7ec6a39e773ec31e97c0214d58c7d",
-      "reason": "cleanup 48bbfa2 (html_page and auth::unauthorized dedup, spare clone removed) on top of af35a6a/39c1b3e TV route and transport changes BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Bounded Stremio profile import module registration; original source hash retained."
+      "extracted_sha256": "5847a5d33886c98c18e3d679caf57ba479b2d6a22d1208baec4e34197957e4d6",
+      "reason": "cleanup 48bbfa2 (html_page and auth::unauthorized dedup, spare clone removed) on top of af35a6a/39c1b3e TV route and transport changes BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Bounded Stremio profile import module registration; original source hash retained. Edge routes/modules: v1 removal, engine v3 and SDK integration, Simkl, images, remote TV intents, App Links, crash reports, Cast receiver, asset 404s and API v4."
     },
     {
       "source": "server/src/library.rs",
       "destination": "server/src/library.rs",
       "sha256": "c2dbefed2f6be2810f5ca11dbafae851b68d2ab5c243d204433ee8a4ca3f8c71",
-      "extracted_sha256": "f094c7b8a54bf6bf112997b2a344b7a561829e5c35f276eaab44543beb6b600c",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "4219430254962bbc76508ee0349f5fcdbe144322b76e73a19b520265c496258a",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge library: Stremio/Simkl imports and history, profile libraries, anime identities, progress corrections, shared watched rule and tracking events."
     },
     {
       "source": "server/src/lineup.rs",
@@ -264,8 +270,8 @@
       "source": "server/src/main.rs",
       "destination": "server/src/main.rs",
       "sha256": "c563d3e821100b68d3e0d7147d9be4687cb0e8cfc9338eee0cbf1a645af2de23",
-      "extracted_sha256": "464f8205b53b6f3694d2b81b4bffdda3242e1198c4645c48ed1bfedd2d774ac2",
-      "reason": "pre-existing af35a6a: serves router_with_tv with VIPTV_TV_DIST; untouched by the cleanup BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "e992135113826c453653b19dbe6a376432d2a94aa5978bbf5578cf42d12fc33b",
+      "reason": "pre-existing af35a6a: serves router_with_tv with VIPTV_TV_DIST; untouched by the cleanup BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge startup: telemetry, remote viewing/Cast, KMP mounts and asset 404s, anime migration, bootstrap latency, device CLI, API v4 backlog and caches."
     },
     {
       "source": "server/src/playback.rs",
@@ -292,15 +298,15 @@
       "source": "server/src/preferences.rs",
       "destination": "server/src/preferences.rs",
       "sha256": "fc76e92adba61e83bb3ca61e13b1c1aa593f822b33299546709037ce2d96bc8c",
-      "extracted_sha256": "b740231e56506e24243b1d8178d32c49ef08bc589ed4225c9fd0970fda8304c9",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "2b8423dcfb7830fa4d14755b2b33ccd3cab7481abc7bfc078ae7fe0603846d42",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Three-way subtitle preference and comment stripping."
     },
     {
       "source": "server/src/provider.rs",
       "destination": "server/src/provider.rs",
       "sha256": "d5a01cd50e58bfadf698d70866c99fb7415f531f9370583c9722522eac74f119",
-      "extracted_sha256": "d96d6618b312d87cdbfc8ed8aaec554b095f866c418e0649c8a07783be14b019",
-      "reason": "cleanup-only 48bbfa2: provider_row and candidate_row helpers deduplicated BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "0c2a1eab228f3144c4e9a3146262037e9a4124a8126a6c5eef2f5a3ff2baa3c6",
+      "reason": "cleanup-only 48bbfa2: provider_row and candidate_row helpers deduplicated BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge provider/live guide: comment stripping, XMLTV schedule storage and public feeds, unified IPTV/Xtream multi-source management and IPTV VOD/series catalogs."
     },
     {
       "source": "server/src/provider/accounts.rs",
@@ -313,8 +319,8 @@
       "source": "server/src/provider/egress.rs",
       "destination": "server/src/provider/egress.rs",
       "sha256": "4549e936a4224c957959bdbcadab35bf4d7bd5624481ae3c8698b92420f4ddff",
-      "extracted_sha256": "2cb47ad4b35cf8ed8449423a1fb56d0778fa1283318b637cf967f2fe6caf8749",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "fc29f068f78220e22e984badc2ebdcddd43ce2a48d71c4ba43eab7a4e9d22721",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Comments stripped from server sources outside engine_v3."
     },
     {
       "source": "server/src/provider/pools.rs",
@@ -369,8 +375,8 @@
       "source": "server/src/util.rs",
       "destination": "server/src/util.rs",
       "sha256": "e8c7fba671bf8aa1a2b166596f9d2af715a29efd2b3e55742ffea11ca096a6ad",
-      "extracted_sha256": "4b07a4c3462c4c8929d8a3f5fab3e89aed0f03546ce14e400e3cd6e7fd185dbc",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "b7c930a36cb64b8f34c086f7ceb4793cd24a61f467284bc4a271c33c18eca8bd",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. SDK source job helpers and universal SSRF/redirect guard for add-on fetches."
     },
     {
       "source": "server/tests/api.rs",
@@ -383,15 +389,15 @@
       "source": "server/tests/auth_http_flow.rs",
       "destination": "server/tests/auth_http_flow.rs",
       "sha256": "722200cd3395415dc2f3809084e8179d492caf51c3a5c35ba9108d005d0501d8",
-      "extracted_sha256": "475d206f6bfec5e6c6e67c4ea41d078afc75524431b2f34b21a67c1930b5d4be",
-      "reason": "cleanup-only 48bbfa2: test_playback fixture deduplicated BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "53744c519c3226bd4675048be07f058e2e9f1b168ac2e7b96e26335c1ae91db9",
+      "reason": "cleanup-only 48bbfa2: test_playback fixture deduplicated BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Edge auth flow coverage: v1 removal, unversioned API, KMP routes, avatars, rate limits, credentials, paired sessions and member management."
     },
     {
       "source": "server/tests/auth_migration.rs",
       "destination": "server/tests/auth_migration.rs",
       "sha256": "d440b0d9cfcc4ea66df3038cd7b2fbbee926b96a60023534c4c5a7773dbeb5dc",
-      "extracted_sha256": "1205dce29ba90b1236647f153d0f236cf67333ad09d2cc68157ba846f88f9a61",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "99bb2998c4702d37dd28c047435ec6a51ab5fc5700cb385c4459094b1881dd97",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Unversioned API migration and IPTV VOD/series catalog tests."
     },
     {
       "source": "server/tests/auth_surface.rs",
@@ -404,8 +410,8 @@
       "source": "server/tests/dashboard_routes.rs",
       "destination": "server/tests/dashboard_routes.rs",
       "sha256": "d576440c299b267e71651725e17ec647edf5bd38c81947ef299c742b6c431603",
-      "extracted_sha256": "db06b652163e55a4c03198c947495fd254f07373e0ebb1b672e849f70b63aeb8",
-      "reason": "cleanup 48bbfa2 (test_playback fixture dedup) on top of af35a6a/39c1b3e TV route tests BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained."
+      "extracted_sha256": "cef80353850a60b15d099f43d0ee94fcf8fc241b7ea1bb62499aab8386ba017c",
+      "reason": "cleanup 48bbfa2 (test_playback fixture dedup) on top of af35a6a/39c1b3e TV route tests BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. Unversioned API migration, App Links route and removal of legacy dashboard/TV-web routes."
     },
     {
       "source": "tests/Dockerfile.integration",
@@ -418,13 +424,15 @@
       "source": "tests/README.md",
       "destination": "tests/README.md",
       "sha256": "aea3887b77e18e27c5014b1e45637a3f59021e5808e4e85467664059e7630eaf",
-      "extracted_sha256": "4a12dcf336bcaf0102410c8ad576f74ff2987dc70ea543a10df19117b66440e4",
-      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained."
+      "extracted_sha256": "4f56824a8590dd001357f74f68ffc86273226ecfe4225aa7fb73337d6161e41e",
+      "reason": " BE-002 engine-free runtime, explicit legacy refusal and backup-first retirement/preservation fixtures; original extraction hash retained. BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained. Current API routes without /api/v2, history sections or archived-client references."
     },
     {
       "source": "tests/account_smoke.py",
       "destination": "tests/account_smoke.py",
-      "sha256": "280cee14d8e767d8b5d1ba1879b97154bdf9da092441b356327306900117391b"
+      "sha256": "280cee14d8e767d8b5d1ba1879b97154bdf9da092441b356327306900117391b",
+      "extracted_sha256": "af4818529491e49daada74f6badb9124b58b9664030a11ad13bf28c6ad326c41",
+      "reason": "Same-origin avatar catalog default avatar assertion instead of DiceBear."
     },
     {
       "source": "tests/generate_long_fixture.sh",
@@ -477,8 +485,8 @@
       "source": "tests/validate_deployment.cjs",
       "destination": "tests/validate_deployment.cjs",
       "sha256": "147c95502b8aab1f27ef770412f20aa5af073378bfb43d9fc4c53d0b157daf47",
-      "extracted_sha256": "8514244a5f9cbc22404249e23e6f00f7d8d138918612036bb24d81e436ecb2d0",
-      "reason": " BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained."
+      "extracted_sha256": "b74aa6c73db489cba873725dadd407b5f23cb656ab024f14a30bb9d3c8679d15",
+      "reason": " BE-002 engine-free public packaging/docs/helper checkpoint; original extraction hash retained. Telemetry/KMP bundle and Cast receiver deployment validation updates."
     }
   ],
   "packaging_changes": [
@@ -494,8 +502,8 @@
     "repinned_cleanup_only": 9,
     "repinned_cleanup_and_earlier": 3,
     "removed": 0,
-    "current_repinned": 28,
-    "current_removed": 35,
+    "current_repinned": 32,
+    "current_removed": 36,
     "note": "Original extraction classification retained above; current counts include reviewed BE-002 checkpoints."
   }
 }
