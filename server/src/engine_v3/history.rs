@@ -126,9 +126,9 @@ pub(super) fn record(item: &Value) -> Option<PlaybackRecord> {
 #[derive(Deserialize)]
 pub(crate) struct Page {
     #[serde(default)]
-    offset: u32,
+    pub(super) offset: u32,
     #[serde(default = "history_limit")]
-    limit: u32,
+    pub(super) limit: u32,
     #[serde(default, rename = "exclude_live")]
     _exclude_live: Option<bool>,
 }

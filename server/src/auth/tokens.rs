@@ -368,6 +368,7 @@ pub(crate) async fn acquire_auth_cpu(
         )),
     }
 }
+#[derive(Default)]
 pub(crate) struct PreparedAuth {
     pub(crate) new_hash: Option<String>,
     pub(crate) login_hash: Option<String>,

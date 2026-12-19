@@ -165,9 +165,9 @@ pub(crate) fn start(service: &ProviderService) {
             service.vault = vault.clone();
             service.semaphore = network.clone();
             service.refresh_due_schedules();
-            if let Ok(db) = service.lock() {
-                let _ = super::public_guide::prune_sources(&db);
-            }
+            let _ = service
+                .blocking(|s| super::public_guide::prune_sources(&*s.lock()?))
+                .await;
             if std::mem::take(&mut first) {
                 service.rematch_public_guide(None);
             } else {
@@ -286,29 +286,38 @@ impl ProviderService {
         let count = rows.len();
         let snapshot = provider.clone();
         self.blocking(move |s| {
-            let mut db = s.lock()?;
-            s.require_owner(&db, id)?;
-            snapshot.ensure_current(&db)?;
-            let tx = db.transaction().map_err(db_error)?;
-            tx.execute("DELETE FROM provider_schedule_v1 WHERE provider_id=?1", [id])
-                .map_err(db_error)?;
             {
-                let mut insert = tx
-                    .prepare("INSERT OR IGNORE INTO provider_schedule_v1(provider_id,epg_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
+                let mut db = s.lock()?;
+                s.require_owner(&db, id)?;
+                snapshot.ensure_current(&db)?;
+                let tx = db.transaction().map_err(db_error)?;
+                tx.execute("DELETE FROM provider_schedule_v1 WHERE provider_id=?1", [id])
                     .map_err(db_error)?;
-                for row in &rows {
-                    insert
-                        .execute(params![id, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
-                        .map_err(db_error)?;
-                }
+                tx.commit().map_err(db_error)?;
             }
-            tx.execute(
+            for chunk in rows.chunks(5000) {
+                let mut db = s.lock()?;
+                let tx = db.transaction().map_err(db_error)?;
+                {
+                    let mut insert = tx
+                        .prepare_cached("INSERT OR IGNORE INTO provider_schedule_v1(provider_id,epg_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
+                        .map_err(db_error)?;
+                    for row in chunk {
+                        insert
+                            .execute(params![id, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
+                            .map_err(db_error)?;
+                    }
+                }
+                tx.commit().map_err(db_error)?;
+            }
+            let db = s.lock()?;
+            db.execute(
                 "INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at,etag,last_modified,failure) VALUES(?1,?2,?2,?3,?4,NULL)
                  ON CONFLICT(provider_id) DO UPDATE SET checked_at=excluded.checked_at,fetched_at=excluded.fetched_at,etag=excluded.etag,last_modified=excluded.last_modified,failure=NULL",
                 params![id, now, validators.etag, validators.last_modified],
             )
             .map_err(db_error)?;
-            tx.commit().map_err(db_error)
+            Ok(())
         })
         .await?;
         Ok(count)

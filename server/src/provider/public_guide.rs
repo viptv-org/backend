@@ -42,12 +42,12 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_public_guide_programme_v1_guide_lower
             ON public_guide_programme_v1(lower(guide_id), start, stop);
-        DROP TABLE IF EXISTS public_guide_match_v2;
         CREATE TABLE IF NOT EXISTS public_guide_match_v2 (
             live_id TEXT PRIMARY KEY, source TEXT NOT NULL, feed TEXT NOT NULL,
             guide_id TEXT NOT NULL, shift_seconds INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS public_guide_match_source ON public_guide_match_v2(source);
+        CREATE INDEX IF NOT EXISTS idx_public_guide_match_feed_guide ON public_guide_match_v2(feed, guide_id);
         CREATE TABLE IF NOT EXISTS live_source_channel_v1 (
             source TEXT NOT NULL, channel_id TEXT NOT NULL, name TEXT NOT NULL, epg_id TEXT, group_name TEXT,
             PRIMARY KEY(source,channel_id)
@@ -147,7 +147,7 @@ pub(crate) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Resu
         return Ok(None);
     };
     let mut statement = db
-        .prepare("SELECT start+?3,stop+?3,title,description,is_new FROM public_guide_programme_v1 WHERE feed=?1 AND guide_id=?2 AND stop+?3>?4 AND start+?3<?5 ORDER BY start LIMIT 200")
+        .prepare_cached("SELECT start+?3,stop+?3,title,description,is_new FROM public_guide_programme_v1 WHERE feed=?1 AND guide_id=?2 AND stop>(?4-?3) AND start<(?5-?3) ORDER BY start LIMIT 200")
         .map_err(db_error)?;
     let rows = statement
         .query_map(params![feed, guide_id, shift, from, to], |r| {
@@ -376,10 +376,10 @@ impl ProviderService {
                 tx.commit().map_err(db_error)?;
             }
             rematch(&s, None)?;
-            let mut db = s.lock()?;
             let wanted: HashSet<String> = {
+                let db = s.lock()?;
                 let mut statement = db
-                    .prepare("SELECT DISTINCT guide_id FROM public_guide_match_v2 WHERE feed=?1")
+                    .prepare_cached("SELECT DISTINCT guide_id FROM public_guide_match_v2 WHERE feed=?1")
                     .map_err(db_error)?;
                 let ids = statement
                     .query_map([&feed], |r| r.get(0))
@@ -388,25 +388,40 @@ impl ProviderService {
                     .map_err(db_error)?;
                 ids
             };
-            let tx = db.transaction().map_err(db_error)?;
-            tx.execute("DELETE FROM public_guide_programme_v1 WHERE feed=?1", [&feed]).map_err(db_error)?;
             {
-                let mut insert = tx
-                    .prepare("INSERT OR IGNORE INTO public_guide_programme_v1(feed,guide_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
-                    .map_err(db_error)?;
-                for row in parsed.rows.iter().filter(|row| wanted.contains(&row.epg_id)) {
-                    insert
-                        .execute(params![feed, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
-                        .map_err(db_error)?;
-                }
+                let mut db = s.lock()?;
+                let tx = db.transaction().map_err(db_error)?;
+                tx.execute("DELETE FROM public_guide_programme_v1 WHERE feed=?1", [&feed]).map_err(db_error)?;
+                tx.commit().map_err(db_error)?;
             }
-            tx.execute(
+            let filtered: Vec<_> = parsed
+                .rows
+                .iter()
+                .filter(|row| wanted.contains(&row.epg_id))
+                .collect();
+            for chunk in filtered.chunks(5000) {
+                let mut db = s.lock()?;
+                let tx = db.transaction().map_err(db_error)?;
+                {
+                    let mut insert = tx
+                        .prepare_cached("INSERT OR IGNORE INTO public_guide_programme_v1(feed,guide_id,start,stop,title,description,is_new) VALUES(?1,?2,?3,?4,?5,?6,?7)")
+                        .map_err(db_error)?;
+                    for row in chunk {
+                        insert
+                            .execute(params![feed, row.epg_id, row.start, row.stop, row.title, row.description, row.new])
+                            .map_err(db_error)?;
+                    }
+                }
+                tx.commit().map_err(db_error)?;
+            }
+            let db = s.lock()?;
+            db.execute(
                 "INSERT INTO public_guide_feed_v1(feed,checked_at,fetched_at,etag,last_modified,failure) VALUES(?1,?2,?2,?3,?4,NULL)
                  ON CONFLICT(feed) DO UPDATE SET checked_at=excluded.checked_at,fetched_at=excluded.fetched_at,etag=excluded.etag,last_modified=excluded.last_modified,failure=NULL",
                 params![feed, now, validators.etag, validators.last_modified],
             )
             .map_err(db_error)?;
-            tx.commit().map_err(db_error)
+            Ok(())
         })
         .await
     }

@@ -18,7 +18,7 @@ pub(crate) async fn discover(
     Ok(page)
 }
 
-async fn discover_cards(
+pub(super) async fn discover_cards(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
     Query(q): Query<crate::handlers_catalog::Discover>,
@@ -284,7 +284,7 @@ fn search_unavailable() -> ApiError {
     )
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct DetailPage {
     #[serde(default)]
     pub(crate) offset: usize,
@@ -315,6 +315,17 @@ pub(crate) async fn detail(
 
 pub(crate) async fn action_detail(State(app): State<App>, Extension(lease): Extension<ResourceLease>, Path((kind,id)): Path<(String,String)>, Query(page): Query<DetailPage>) -> ApiResult {
     resolve(app, lease, kind, id, page, false).await
+}
+
+pub(crate) async fn resolve_v4(
+    app: App,
+    lease: ResourceLease,
+    kind: String,
+    id: String,
+    page: DetailPage,
+    with_recommendations: bool,
+) -> ApiResult {
+    resolve(app, lease, kind, id, page, with_recommendations).await
 }
 
 pub(crate) async fn title_card(

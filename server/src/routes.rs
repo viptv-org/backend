@@ -414,11 +414,41 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             "/iptv/live/epg-pin",
             axum::routing::put(engine_v3::live::organize_http::put_epg_pin),
         )
+        // Tailored API v4 endpoints (compact wire format, ETag/304, Server-Timing, single-RTT screens)
+        .route("/v4/profiles/:id/home/rows", get(engine_v3::v4::home_rows))
+        .route("/v4/profiles/:id/sync", get(engine_v3::v4::sync))
+        .route(
+            "/v4/profiles/:id/detail/:kind/:item",
+            get(engine_v3::v4::detail),
+        )
+        .route(
+            "/v4/profiles/:id/detail/:kind/:item/recommendations",
+            get(engine_v3::v4::detail_recommendations),
+        )
+        .route("/v4/profiles/:id/browse", get(engine_v3::v4::browse))
+        .route(
+            "/v4/profiles/:id/library",
+            get(engine_v3::v4::library_list).put(engine_v3::v4::library_save_receipt),
+        )
+        .route(
+            "/v4/profiles/:id/library/:kind/:item",
+            delete(engine_v3::v4::library_remove_receipt),
+        )
+        .route("/v4/profiles/:id/history", get(engine_v3::v4::history_list))
+        .route(
+            "/v4/profiles/:id/playback/:session/state",
+            axum::routing::put(engine_v3::v4::playback_state),
+        )
+        .route(
+            "/v4/profiles/:id/settings/summary",
+            get(engine_v3::v4::settings_summary),
+        )
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "API route not found".into()) })
         .route_layer(middleware::from_fn_with_state(
             app.clone(),
             authorize_resources,
         ))
+        .route("/v4/boot", post(engine_v3::v4::boot))
         .merge(auth::router())
         .route_layer(middleware::from_fn_with_state(
             app.clone(),
@@ -427,6 +457,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .route_layer(middleware::from_fn(gateway::diagnostics::matched_route))
         .layer(middleware::from_fn(json_errors))
         .layer(middleware::map_response(private_api_response))
+        .layer(api_compression())
         .layer(middleware::from_fn(gateway::playback::control_deadline))
         .layer(middleware::from_fn(gateway::diagnostics::observe))
         .layer(middleware::from_fn(images::negotiate))

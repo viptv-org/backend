@@ -70,13 +70,16 @@ pub(crate) async fn list(
     } else {
         super::library_stats::entries(&app, &lease, profile, configuration.scope.revision)?
     };
-    for entry in &mut entries {
-        super::source_integrations::merge_cached(
-            &app,
-            &lease,
-            configuration.scope.revision,
-            std::slice::from_mut(&mut entry.card),
-        );
+    if let Ok(addon_revision) = app.addons.revision() {
+        for entry in &mut entries {
+            super::source_integrations::merge_cached_revision(
+                &app,
+                &lease,
+                configuration.scope.revision,
+                addon_revision.clone(),
+                std::slice::from_mut(&mut entry.card),
+            );
+        }
     }
     let revision = configuration
         .scope
