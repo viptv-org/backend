@@ -178,6 +178,9 @@ pub(crate) async fn delete_account(
             Ok(db) => db,
             Err(_) => return auth_error(unauthorized()),
         };
+        if let Err((error, retry)) = super::lockout::check(&db, &super::lockout::account_bucket(account)) {
+            return auth_error_with_retry(error, retry);
+        }
         match load_snapshot(&db, account) {
             Ok(snapshot) => snapshot,
             Err(error) => return auth_error(error),
@@ -219,34 +222,44 @@ pub(crate) async fn delete_account(
     let Ok((password_matches, pin_matches)) = checked else {
         return auth_error(worker_failed());
     };
-    if !constant_eq(&snapshot.username, &username) || (!snapshot.password_login_disabled && !password_matches) {
-        return auth_error(ApiError(
-            StatusCode::BAD_REQUEST,
-            MSG_ACCOUNT_DELETE_REJECTED.into(),
-        ));
-    }
-    if pin_matches == Some(false) {
-        return auth_error(ApiError(
-            StatusCode::BAD_REQUEST,
-            MSG_PARENT_PIN_INCORRECT.into(),
-        ));
-    }
+    let rejected = !constant_eq(&snapshot.username, &username)
+        || (!snapshot.password_login_disabled && !password_matches);
     let worker = app.clone();
     let deleted = tokio::task::spawn_blocking(move || {
-        let mut db = worker.db.lock().map_err(|_| unauthorized())?;
-        let tx = db.transaction().map_err(crate::db_error)?;
-        principal.validate_scope(&tx)?;
-        if snapshot.password_login_disabled {
-            let sid = principal.session_id().ok_or_else(unauthorized)?;
-            super::passkeys::require_passkey_step_up(&tx, sid)?;
+        let mut db = worker.db.lock().map_err(|_| (unauthorized(), None))?;
+        let tx = db.transaction().map_err(|e| (crate::db_error(e), None))?;
+        principal.validate_scope(&tx).map_err(|e| (e, None))?;
+        let bucket = super::lockout::account_bucket(account);
+        super::lockout::check(&tx, &bucket)?;
+        if rejected {
+            let locked = super::lockout::record_failure(&tx, &bucket).map_err(|e| (e, None))?;
+            tx.commit().map_err(|e| (crate::db_error(e), None))?;
+            if let Some(retry) = locked {
+                return Err((super::lockout::locked(retry), Some(retry)));
+            }
+            return Err((
+                ApiError(StatusCode::BAD_REQUEST, MSG_ACCOUNT_DELETE_REJECTED.into()),
+                None,
+            ));
         }
-        delete_owned(&tx, &snapshot)?;
-        tx.commit().map_err(crate::db_error)
+        if pin_matches == Some(false) {
+            return Err((
+                ApiError(StatusCode::BAD_REQUEST, MSG_PARENT_PIN_INCORRECT.into()),
+                None,
+            ));
+        }
+        if snapshot.password_login_disabled {
+            let sid = principal.session_id().ok_or_else(|| (unauthorized(), None))?;
+            super::passkeys::require_passkey_step_up(&tx, sid).map_err(|e| (e, None))?;
+        }
+        delete_owned(&tx, &snapshot).map_err(|e| (e, None))?;
+        super::lockout::clear(&tx, &bucket).map_err(|e| (e, None))?;
+        tx.commit().map_err(|e| (crate::db_error(e), None))
     })
     .await;
     match deleted {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => return auth_error(error),
+        Ok(Err((error, retry))) => return auth_error_with_retry(error, retry),
         Err(_) => return auth_error(worker_failed()),
     }
     app.release_resources(|principal| principal.account_id() == Some(account));

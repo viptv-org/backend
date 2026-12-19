@@ -134,17 +134,16 @@ pub(crate) async fn action(
             Ok(permit) => permit,
             Err(error) => return auth_error(error),
         };
-    let sign_in = matches!(path.as_str(), "/auth/login" | "/auth/device/login");
     let caches = app.caches.clone();
     let is_pooled = app.read_pool.is_pooled();
     let principal_account = p.as_ref().and_then(|value| value.0.account_id());
     let result = tokio::task::spawn_blocking(move || {
         let snapshot = {
             let db = app.db.lock().map_err(|_| (unauthorized(), None))?;
-            if sign_in {
-                if let Some(bucket) = sign_in_bucket(&db, &v).map_err(|e| (e, None))? {
-                    super::lockout::check(&db, &bucket)?;
-                }
+            if let Some(bucket) =
+                failure_bucket(&db, &path, &v, principal_account).map_err(|e| (e, None))?
+            {
+                super::lockout::check(&db, &bucket)?;
             }
             login_snapshot(&db, &path, &v, p.as_ref().and_then(|value| value.0.account_id()))
                 .map_err(|e| (e, None))?
@@ -158,11 +157,8 @@ pub(crate) async fn action(
         drop(permit);
         let mut db = app.db.lock().map_err(|_| (unauthorized(), None))?;
         let tx = db.transaction().map_err(|e| (crate::db_error(e), None))?;
-        let lock_bucket = if sign_in {
-            sign_in_bucket(&tx, &v).map_err(|e| (e, None))?
-        } else {
-            None
-        };
+        let lock_bucket =
+            failure_bucket(&tx, &path, &v, principal_account).map_err(|e| (e, None))?;
         if let Some(bucket) = &lock_bucket {
             super::lockout::check(&tx, bucket)?;
         }
@@ -198,7 +194,7 @@ pub(crate) async fn action(
                     drop(tx);
                 }
                 event(&db, "auth_rejected", None).map_err(|e| (e, None))?;
-                if let Some(bucket) = lock_bucket.filter(|_| e.0 == StatusCode::UNAUTHORIZED) {
+                if let Some(bucket) = lock_bucket.filter(|_| wrong_secret(&path, &e)) {
                     if let Some(retry) =
                         super::lockout::record_failure(&db, &bucket).map_err(|e| (e, None))?
                     {
@@ -230,11 +226,29 @@ pub(crate) async fn action(
     }
 }
 
-fn sign_in_bucket(db: &Connection, v: &Value) -> Result<Option<String>, ApiError> {
-    username(v)
-        .ok()
-        .map(|name| super::lockout::sign_in_bucket(db, &name))
-        .transpose()
+fn failure_bucket(
+    db: &Connection,
+    path: &str,
+    v: &Value,
+    account: Option<i64>,
+) -> Result<Option<String>, ApiError> {
+    match path {
+        "/auth/login" | "/auth/device/login" | "/auth/recover" => username(v)
+            .ok()
+            .map(|name| super::lockout::sign_in_bucket(db, &name))
+            .transpose(),
+        "/auth/password" => Ok(account.map(super::lockout::account_bucket)),
+        _ => Ok(None),
+    }
+}
+
+fn wrong_secret(path: &str, error: &ApiError) -> bool {
+    match path {
+        "/auth/password" => {
+            error.0 == StatusCode::BAD_REQUEST && error.1 == MSG_PASSWORD_INCORRECT
+        }
+        _ => error.0 == StatusCode::UNAUTHORIZED,
+    }
 }
 #[cfg(test)]
 pub(crate) fn dispatch(
