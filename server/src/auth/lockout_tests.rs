@@ -11,6 +11,7 @@ struct Creds {
     csrf: String,
     account_id: i64,
     session_id: String,
+    recovery_code: String,
 }
 
 async fn send(
@@ -19,8 +20,18 @@ async fn send(
     creds: Option<&Creds>,
     body: Value,
 ) -> (StatusCode, HeaderMap, Value) {
+    send_as(router, "POST", path, creds, body).await
+}
+
+async fn send_as(
+    router: &Router,
+    method: &str,
+    path: &str,
+    creds: Option<&Creds>,
+    body: Value,
+) -> (StatusCode, HeaderMap, Value) {
     let mut req = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(path)
         .header(header::HOST, "tv.example")
         .header(header::ORIGIN, "https://tv.example")
@@ -67,6 +78,7 @@ async fn register(router: &Router, username: &str, password: &str) -> Creds {
         csrf: body["csrf_token"].as_str().unwrap().to_owned(),
         account_id: body["account_id"].as_i64().unwrap(),
         session_id: body["session_id"].as_str().unwrap().to_owned(),
+        recovery_code: body["recovery_code"].as_str().unwrap().to_owned(),
     }
 }
 
@@ -83,9 +95,13 @@ fn failures(app: &App, bucket: &str) -> i64 {
 }
 
 async fn burst(router: &Router, path: &str, creds: Option<&Creds>, body: Value) -> Vec<(StatusCode, HeaderMap, Value)> {
+    burst_as(router, "POST", path, creds, body).await
+}
+
+async fn burst_as(router: &Router, method: &str, path: &str, creds: Option<&Creds>, body: Value) -> Vec<(StatusCode, HeaderMap, Value)> {
     AUTH_CPU.add_permits(BURST);
     let responses = futures::future::join_all(
-        (0..BURST).map(|_| send(router, path, creds, body.clone())),
+        (0..BURST).map(|_| send_as(router, method, path, creds, body.clone())),
     )
     .await;
     AUTH_CPU.forget_permits(BURST);
@@ -364,6 +380,18 @@ async fn locked_bucket_wait_is_the_same_on_every_entry_point() {
     let router = crate::router(app.clone());
     let creds = register(&router, "locked_wait", "locked-wait-password").await;
     let bucket = account_bucket(creds.account_id);
+    let stored = |app: &App| -> (String, i64) {
+        app.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT password_hash,(SELECT count(*) FROM auth_accounts) FROM auth_accounts WHERE id=?1",
+                [creds.account_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let before = stored(&app);
     seed_lock(&app, &bucket, 840);
 
     let login = send(
@@ -425,6 +453,195 @@ async fn locked_bucket_wait_is_the_same_on_every_entry_point() {
     )
     .await;
     assert_locked_wait(&totp, 840);
+
+    let password = send(
+        &router,
+        "/api/auth/password",
+        Some(&creds),
+        json!({"current_password": "locked-wait-password", "new_password": "locked-wait-next-password"}),
+    )
+    .await;
+    assert_locked_wait(&password, 840);
+
+    let recover = send(
+        &router,
+        "/api/auth/recover",
+        None,
+        json!({"username": "locked_wait", "recovery_code": creds.recovery_code, "password": "locked-wait-next-password"}),
+    )
+    .await;
+    assert_locked_wait(&recover, 840);
+    assert!(recover.1.get(header::SET_COOKIE).is_none());
+
+    let delete = send_as(
+        &router,
+        "DELETE",
+        "/api/auth/account",
+        Some(&creds),
+        json!({"username": "locked_wait", "password": "locked-wait-password"}),
+    )
+    .await;
+    assert_locked_wait(&delete, 840);
+
+    assert_eq!(stored(&app), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn password_change_burst_of_wrong_current_passwords_gets_at_most_five_judged() {
+    let app = crate::test_support::app();
+    let router = crate::router(app.clone());
+    let creds = register(&router, "burst_change", "burst-change-password").await;
+    let responses = burst(
+        &router,
+        "/api/auth/password",
+        Some(&creds),
+        json!({"current_password": "wrong-password-guess", "new_password": "burst-change-next-password"}),
+    )
+    .await;
+    assert_at_most_five_judged(&responses, StatusCode::BAD_REQUEST);
+    assert_eq!(failures(&app, &account_bucket(creds.account_id)), MAX_FAILURES);
+
+    let (status, _, body) = send(
+        &router,
+        "/api/auth/password",
+        Some(&creds),
+        json!({"current_password": "burst-change-password", "new_password": "burst-change-next-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let (status, _, body) = send(
+        &router,
+        "/api/auth/login",
+        None,
+        json!({"username": "burst_change", "password": "burst-change-next-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_burst_of_wrong_codes_gets_at_most_five_judged() {
+    let app = crate::test_support::app();
+    let router = crate::router(app.clone());
+    let creds = register(&router, "burst_recover", "burst-recover-password").await;
+    let responses = burst(
+        &router,
+        "/api/auth/recover",
+        None,
+        json!({"username": "burst_recover", "recovery_code": "wrong-recovery-code", "password": "burst-recover-next-password"}),
+    )
+    .await;
+    assert_at_most_five_judged(&responses, StatusCode::UNAUTHORIZED);
+    assert_eq!(failures(&app, &account_bucket(creds.account_id)), MAX_FAILURES);
+
+    let (status, headers, body) = send(
+        &router,
+        "/api/auth/recover",
+        None,
+        json!({"username": "burst_recover", "recovery_code": creds.recovery_code, "password": "burst-recover-next-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(headers.get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_delete_burst_of_wrong_passwords_gets_at_most_five_judged() {
+    let app = crate::test_support::app();
+    let router = crate::router(app.clone());
+    let creds = register(&router, "burst_delete", "burst-delete-password").await;
+    let responses = burst_as(
+        &router,
+        "DELETE",
+        "/api/auth/account",
+        Some(&creds),
+        json!({"username": "burst_delete", "password": "wrong-password-guess"}),
+    )
+    .await;
+    assert_at_most_five_judged(&responses, StatusCode::BAD_REQUEST);
+    assert_eq!(failures(&app, &account_bucket(creds.account_id)), MAX_FAILURES);
+
+    let (status, _, body) = send_as(
+        &router,
+        "DELETE",
+        "/api/auth/account",
+        Some(&creds),
+        json!({"username": "burst_delete", "password": "burst-delete-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let accounts: i64 = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM auth_accounts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(accounts, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_recovery_looks_the_same_for_unknown_usernames() {
+    let app = crate::test_support::app();
+    let router = crate::router(app.clone());
+    register(&router, "recover_real", "recover-real-password").await;
+    let attempt = |name: &str| {
+        json!({"username": name, "recovery_code": "wrong-recovery-code", "password": "recover-next-password"})
+    };
+    let real = burst(&router, "/api/auth/recover", None, attempt("recover_real")).await;
+    let ghost = burst(&router, "/api/auth/recover", None, attempt("recover_ghost")).await;
+    assert_at_most_five_judged(&real, StatusCode::UNAUTHORIZED);
+    assert_at_most_five_judged(&ghost, StatusCode::UNAUTHORIZED);
+    let shape = |responses: &[(StatusCode, HeaderMap, Value)]| {
+        let mut bodies: Vec<_> = responses
+            .iter()
+            .map(|(s, _, b)| (s.as_u16(), b.to_string()))
+            .collect();
+        bodies.sort();
+        bodies
+    };
+    assert_eq!(shape(&real), shape(&ghost));
+}
+
+#[tokio::test]
+async fn a_correct_secret_clears_earlier_failures_on_every_entry_point() {
+    let app = crate::test_support::app();
+    let router = crate::router(app.clone());
+    let creds = register(&router, "clears_all", "clears-all-password").await;
+    let bucket = account_bucket(creds.account_id);
+    let wrong = || async {
+        for _ in 0..MAX_FAILURES - 1 {
+            send(
+                &router,
+                "/api/auth/login",
+                None,
+                json!({"username": "clears_all", "password": "wrong-password-guess"}),
+            )
+            .await;
+        }
+        assert_eq!(failures(&app, &bucket), MAX_FAILURES - 1);
+    };
+
+    wrong().await;
+    let (status, _, body) = send(
+        &router,
+        "/api/auth/password",
+        Some(&creds),
+        json!({"current_password": "clears-all-password", "new_password": "clears-all-second-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(failures(&app, &bucket), 0);
+
+    wrong().await;
+    let (status, _, body) = send(
+        &router,
+        "/api/auth/recover",
+        None,
+        json!({"username": "clears_all", "recovery_code": creds.recovery_code, "password": "clears-all-third-password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(failures(&app, &bucket), 0);
 }
 
 #[tokio::test]
