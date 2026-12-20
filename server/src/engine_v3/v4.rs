@@ -520,16 +520,14 @@ async fn load_cached_controls(
     Ok((compact, etag))
 }
 
-async fn build_discovery_summary(
-    app: &App,
-    lease: &ResourceLease,
-    profile: i64,
-) -> Result<Value, ApiError> {
-    let (ctrl, controls_etag) = load_cached_controls(app, lease, profile, Some("movie".into())).await?;
+fn discovery_summary_from_controls(ctrl: &Value, controls_etag: impl Into<String>) -> Value {
     let media_types = ctrl["media_types"].clone();
-    let calendar_available = ctrl["calendar"]["availability"].as_str() == Some("available");
-    let discovery_available = ctrl["discovery"]["availability"].as_str() == Some("available");
-    let search_available = ctrl["search"]["availability"].as_str() == Some("available");
+    let available = |capability: &str| {
+        ctrl[capability]["availability"].as_str() == Some("Available")
+    };
+    let calendar_available = available("calendar");
+    let discovery_available = available("discovery");
+    let search_available = available("search");
     let mut home_genres: Vec<String> = Vec::new();
     if let Some(controls_arr) = ctrl["controls"].as_array() {
         for c in controls_arr {
@@ -546,14 +544,23 @@ async fn build_discovery_summary(
             }
         }
     }
-    Ok(json!({
+    json!({
         "media_types": media_types,
         "calendar_available": calendar_available,
         "discovery_available": discovery_available,
         "search_available": search_available,
         "home_genres": home_genres,
-        "movie_controls_etag": controls_etag,
-    }))
+        "movie_controls_etag": controls_etag.into(),
+    })
+}
+
+async fn build_discovery_summary(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+) -> Result<Value, ApiError> {
+    let (ctrl, controls_etag) = load_cached_controls(app, lease, profile, Some("movie".into())).await?;
+    Ok(discovery_summary_from_controls(&ctrl, controls_etag))
 }
 
 fn membership_to_saved_ids(membership: &Value) -> Vec<String> {
@@ -2265,6 +2272,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idx_count, 5);
+    }
+
+    #[test]
+    fn discovery_summary_treats_canonical_available_availability_as_available() {
+        let controls = json!({
+            "media_types": ["movie", "series", "anime"],
+            "controls": [{"id": "genre", "choices": ["Action", {"value": "Drama", "label": "Drama"}]}],
+            "calendar": {"availability": "Available"},
+            "discovery": {"availability": "Available"},
+            "search": {"availability": "NeedsConfiguration"}
+        });
+        let summary = super::discovery_summary_from_controls(&controls, "etag-1");
+        assert_eq!(summary["media_types"], json!(["movie", "series", "anime"]));
+        assert_eq!(summary["calendar_available"], json!(true));
+        assert_eq!(summary["discovery_available"], json!(true));
+        assert_eq!(summary["search_available"], json!(false));
+        assert_eq!(summary["home_genres"], json!(["Action", "Drama"]));
+        assert_eq!(summary["movie_controls_etag"], json!("etag-1"));
     }
 
     #[tokio::test]
