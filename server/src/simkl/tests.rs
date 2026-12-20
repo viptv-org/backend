@@ -144,6 +144,23 @@ async fn select_simkl(app: &App) {
     assert_eq!(status, StatusCode::OK, "{saved}");
 }
 
+async fn imported(app: &App) -> Value {
+    tokio::time::timeout(Duration::from_secs(120), super::imports::settled(app))
+        .await
+        .expect("Simkl import did not finish");
+    let (status, state) = request(
+        app,
+        "member-token-1",
+        "GET",
+        "/api/profiles/1/imports/simkl",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(state["running"], false, "{state}");
+    state
+}
+
 mod oauth;
 
 mod revocation;

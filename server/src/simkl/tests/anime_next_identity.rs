@@ -29,24 +29,7 @@ async fn imported_anime_next_rejects_aired_mapping_shared_by_different_absolute_
         .0,
         StatusCode::OK
     );
-    let state = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let (_, state) = request(
-                &app,
-                "member-token-1",
-                "GET",
-                "/api/profiles/1/imports/simkl",
-                Value::Null,
-            )
-            .await;
-            if state["running"] == false {
-                break state;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let state = imported(&app).await;
     assert_eq!(state["availability"], "Available");
     assert_eq!(state["unresolved"], 1);
     let db = app.db.lock().unwrap();

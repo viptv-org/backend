@@ -13,6 +13,8 @@ pub(crate) struct Service {
     base: String,
     pub(super) metadata: super::cache::Cache,
     pub(super) imports: super::imports::Jobs,
+    #[cfg(test)]
+    pub(super) import_finished: tokio::sync::Notify,
     pub(super) watchlists: super::watchlists::Cache,
     pub(super) watchlist_metadata_limit: tokio::sync::Semaphore,
     pub(super) tracking: super::automatic::Queue,
@@ -104,6 +106,8 @@ impl Service {
             metadata: Default::default(),
             watchlists: Default::default(),
             imports: Default::default(),
+            #[cfg(test)]
+            import_finished: Default::default(),
             watchlist_metadata_limit: tokio::sync::Semaphore::new(3),
             tracking: Default::default(),
             next: tokio::sync::Mutex::new(tokio::time::Instant::now()),

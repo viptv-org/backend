@@ -77,25 +77,7 @@ async fn paused_import_scopes_equal_numeric_ids_to_the_explicit_title_category()
             .0,
             StatusCode::OK
         );
-        let status = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let (code, value) = request(
-                    &app,
-                    "member-token-1",
-                    "GET",
-                    "/api/profiles/1/imports/simkl",
-                    Value::Null,
-                )
-                .await;
-                assert_eq!(code, StatusCode::OK);
-                if value["running"] == false {
-                    break value;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let status = imported(&app).await;
         assert_eq!(status["availability"], "Available");
         assert_eq!(
             status["imported_history"],

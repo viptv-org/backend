@@ -46,25 +46,7 @@ async fn paused_episode_import_requires_episode_id_and_aired_mapping_to_agree() 
             .0,
             StatusCode::OK
         );
-        let status = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let (status, value) = request(
-                    &app,
-                    "member-token-1",
-                    "GET",
-                    "/api/profiles/1/imports/simkl",
-                    Value::Null,
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK);
-                if value["running"] == false {
-                    break value;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let status = imported(&app).await;
         assert_eq!(status["availability"], "Available");
         assert_eq!(
             status["imported_history"], expected_history,
