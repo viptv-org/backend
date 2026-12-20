@@ -422,6 +422,46 @@ async fn favorite_round_trip(app: &App, id: &str) {
 }
 
 #[tokio::test]
+async fn live_channel_pages_flag_and_filter_favorites() {
+    let app = legacy();
+    app.db.lock().unwrap().execute(
+        "INSERT INTO provider_live(id,provider_id,stream_id,name,category_id,category,ordinal)VALUES('opaque-sports',10,'8','Sports','sports','Sports',2)",
+        [],
+    ).unwrap();
+    let (status, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["channels"].as_array().unwrap().len(), 2);
+    assert!(page["channels"].as_array().unwrap().iter().all(|channel| channel["favorite"] == false), "{page}");
+    assert_eq!(
+        request(&app, "member-token-1", "PUT", "/api/profiles/1/live/opaque-sports/favorite", json!({})).await.0,
+        StatusCode::OK
+    );
+    let (_, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
+    let flags: Vec<(&str, bool)> = page["channels"].as_array().unwrap().iter()
+        .map(|channel| (channel["id"].as_str().unwrap(), channel["favorite"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(flags, [("opaque-live", false), ("opaque-sports", true)]);
+    let (status, filtered) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels?favorites=true", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let ids: Vec<&str> = filtered["channels"].as_array().unwrap().iter().map(|channel| channel["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["opaque-sports"]);
+    assert_eq!(filtered["channels"][0]["favorite"], true);
+    assert_ne!(filtered["snapshot_id"], page["snapshot_id"]);
+
+    set_mode(&app, "combined", None);
+    let id = first_visible(&app).await;
+    assert_eq!(
+        request(&app, "member-token-1", "PUT", &format!("/api/profiles/1/live/{id}/favorite"), json!({})).await.0,
+        StatusCode::OK
+    );
+    let (status, filtered) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels?favorites=true", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    let ids: Vec<&str> = filtered["channels"].as_array().unwrap().iter().map(|channel| channel["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [id.as_str()]);
+    assert_eq!(filtered["channels"][0]["favorite"], true);
+}
+
+#[tokio::test]
 async fn combined_channels_can_be_favorited_and_unknown_ones_are_not_found() {
     let app = legacy();
     set_mode(&app, "combined", None);

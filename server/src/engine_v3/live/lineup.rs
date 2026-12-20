@@ -1307,6 +1307,9 @@ pub(crate) async fn serve_lineup_page(
     connections: Vec<IntegrationConnection>,
     query: &LiveQuery,
     settings: &LiveViewSettings,
+    favorites_only: bool,
+    favorite_ids: &HashSet<String>,
+    catalog_suffix: &str,
 ) -> Result<Option<ApiResult>, ApiError> {
     let allowed_sources: HashSet<&str> = connections.iter().map(|c| c.id.as_str()).collect();
     let db = app
@@ -1499,6 +1502,7 @@ pub(crate) async fn serve_lineup_page(
                 && search_lower
                     .as_deref()
                     .is_none_or(|s| ch.card.title.to_lowercase().contains(s))
+                && (!favorites_only || favorite_ids.contains(&ch.id))
         })
         .collect();
 
@@ -1509,7 +1513,7 @@ pub(crate) async fn serve_lineup_page(
     let page_channels = filtered.into_iter().skip(start).take(limit).collect();
 
     let rules_rev = categories::rules_revision_token(&db, account_id)?;
-    let catalog_rev = format!("lineup:{active_lineup}:{total}:{rules_rev}");
+    let catalog_rev = format!("lineup:{active_lineup}:{total}:{rules_rev}{catalog_suffix}");
 
     let result = snapshot::project(
         app,
@@ -1532,10 +1536,13 @@ pub(crate) async fn serve_lineup_page(
             adult_filtered: None,
         },
     );
-    Ok(Some(attach_page_enrichment(
-        result,
-        &enrichment,
-        page_meta(settings, hidden_group_count, adult_filtered),
+    Ok(Some(favorites::mark_page(
+        attach_page_enrichment(
+            result,
+            &enrichment,
+            page_meta(settings, hidden_group_count, adult_filtered),
+        ),
+        favorite_ids,
     )))
 }
 
@@ -1547,6 +1554,9 @@ pub(crate) async fn serve_combined_page(
     connections: Vec<IntegrationConnection>,
     query: &LiveQuery,
     settings: &LiveViewSettings,
+    favorites_only: bool,
+    favorite_ids: &HashSet<String>,
+    catalog_suffix: &str,
 ) -> ApiResult {
     let live_cache = app.live_cache.lock().await.clone();
     let db = app
@@ -1598,6 +1608,7 @@ pub(crate) async fn serve_combined_page(
                 && search_lower
                     .as_deref()
                     .is_none_or(|s| e.display_title.to_lowercase().contains(s))
+                && (!favorites_only || favorite_ids.contains(&e.id))
         })
         .map(|e| {
             let group_id = e.group_id.clone();
@@ -1622,7 +1633,7 @@ pub(crate) async fn serve_combined_page(
     let page_channels = filtered.into_iter().skip(start).take(limit).collect();
 
     let rules_rev = categories::rules_revision_token(&db, account_id)?;
-    let catalog_rev = format!("combined:{total}:{rules_rev}");
+    let catalog_rev = format!("combined:{total}:{rules_rev}{catalog_suffix}");
 
     let result = snapshot::project(
         app,
@@ -1645,10 +1656,13 @@ pub(crate) async fn serve_combined_page(
             adult_filtered: None,
         },
     );
-    attach_page_enrichment(
-        result,
-        &enrichment,
-        page_meta(settings, hidden_group_count, false),
+    favorites::mark_page(
+        attach_page_enrichment(
+            result,
+            &enrichment,
+            page_meta(settings, hidden_group_count, false),
+        ),
+        favorite_ids,
     )
 }
 
@@ -1660,6 +1674,9 @@ pub(crate) async fn serve_raw_multi_source_page(
     mut connections: Vec<IntegrationConnection>,
     query: &LiveQuery,
     settings: &LiveViewSettings,
+    favorites_only: bool,
+    favorite_ids: &HashSet<String>,
+    catalog_suffix: &str,
 ) -> ApiResult {
     let live_cache = app.live_cache.lock().await.clone();
     let db = app
@@ -1834,6 +1851,7 @@ pub(crate) async fn serve_raw_multi_source_page(
                 && search_lower
                     .as_deref()
                     .is_none_or(|s| ch.card.title.to_lowercase().contains(s))
+                && (!favorites_only || favorite_ids.contains(&ch.id))
         })
         .collect();
 
@@ -1873,7 +1891,7 @@ pub(crate) async fn serve_raw_multi_source_page(
         .count() as u32;
 
     let rules_rev = categories::rules_revision_token(&db, account_id)?;
-    let catalog_rev = format!("raw-multi:{}:{rules_rev}", rev_parts.join(","));
+    let catalog_rev = format!("raw-multi:{}:{rules_rev}{catalog_suffix}", rev_parts.join(","));
 
     let result = snapshot::project(
         app,
@@ -1896,10 +1914,13 @@ pub(crate) async fn serve_raw_multi_source_page(
             adult_filtered: None,
         },
     );
-    attach_page_enrichment(
-        result,
-        &enrichment,
-        page_meta(settings, hidden_group_count, false),
+    favorites::mark_page(
+        attach_page_enrichment(
+            result,
+            &enrichment,
+            page_meta(settings, hidden_group_count, false),
+        ),
+        favorite_ids,
     )
 }
 

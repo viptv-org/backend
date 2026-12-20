@@ -86,17 +86,47 @@ fn scope(
         .collect();
     Ok((config, allowed))
 }
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveChannelsQuery {
+    connection_id: Option<String>,
+    group_id: Option<String>,
+    search: Option<String>,
+    #[serde(default)]
+    offset: u32,
+    limit: Option<u32>,
+    page_size: Option<u32>,
+    #[serde(default)]
+    favorites: bool,
+}
+impl LiveChannelsQuery {
+    fn into_parts(self) -> (LiveQuery, bool) {
+        (
+            LiveQuery {
+                connection_id: self.connection_id,
+                group_id: self.group_id,
+                search: self.search,
+                offset: self.offset,
+                limit: self.limit,
+                page_size: self.page_size,
+            },
+            self.favorites,
+        )
+    }
+}
 pub(crate) async fn channels(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
     Path(profile): Path<i64>,
-    Query(query): Query<LiveQuery>,
+    Query(request): Query<LiveChannelsQuery>,
 ) -> ApiResult {
+    let (query, favorites_only) = request.into_parts();
     query
         .validate()
         .map_err(|_| ApiError::from("Invalid live query"))?;
     let app = app.with_lease(lease.clone());
     let (config, connections) = scope(&app, &lease, profile)?;
+    let favorite_ids = favorites::ids_for_profile(&app, profile)?;
+    let favorite_suffix = favorites::catalog_token(favorites_only, &favorite_ids);
     if connections.is_empty() {
         return snapshot::project(
             &app,
@@ -144,6 +174,9 @@ pub(crate) async fn channels(
                 connections.clone(),
                 &query,
                 &settings,
+                favorites_only,
+                &favorite_ids,
+                &favorite_suffix,
             )
             .await?
             {
@@ -158,6 +191,9 @@ pub(crate) async fn channels(
                 connections,
                 &query,
                 &settings,
+                favorites_only,
+                &favorite_ids,
+                &favorite_suffix,
             )
             .await;
         } else if settings.combine_sources && connections.len() > 1 {
@@ -169,6 +205,9 @@ pub(crate) async fn channels(
                 connections,
                 &query,
                 &settings,
+                favorites_only,
+                &favorite_ids,
+                &favorite_suffix,
             )
             .await;
         }
@@ -219,6 +258,9 @@ pub(crate) async fn channels(
             connection.clone(),
             connections,
             query,
+            favorites_only,
+            &favorite_ids,
+            &favorite_suffix,
         ))
         .await;
         #[cfg(not(feature = "live-runtime"))]
@@ -266,26 +308,54 @@ pub(crate) async fn channels(
     {
         (0u64, Vec::new())
     } else if hidden_ids.is_empty() {
-        let total:u64=db.query_row("SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0)",params![id,query.group_id,query.search,filter_adult],|r|r.get(0)).map_err(db_error)?;
-        let mut channel_query=db.prepare("SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) ORDER BY ordinal,id LIMIT ?5 OFFSET ?6").map_err(db_error)?;
-        let channels = channel_query
-            .query_map(
-                params![id, query.group_id, query.search, filter_adult, limit, query.offset],
-                |r| {
-                    let channel_id: String = r.get(0)?;
-                    let name: String = r.get(1)?;
-                    Ok(lineup::channel_entry(
-                        channel_id,
-                        connection.id.clone(),
-                        name,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get::<_, Option<String>>(3)?.into_iter().collect(),
-                        r.get(5)?,
-                    ))
-                },
+        let favorite_where = if favorites_only {
+            " AND id IN (SELECT channel_id FROM engine_live_favorites WHERE profile_id=?5)"
+        } else {
+            ""
+        };
+        let count_sql = format!("SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0){favorite_where}");
+        let list_sql = format!("SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0){favorite_where} ORDER BY ordinal,id LIMIT {} OFFSET {}", if favorites_only { "?6" } else { "?5" }, if favorites_only { "?7" } else { "?6" });
+        let mut count_params: Vec<rusqlite::types::Value> = vec![
+            id.into(),
+            query.group_id.clone().into(),
+            query.search.clone().into(),
+            (if filter_adult { 1i64 } else { 0i64 }).into(),
+        ];
+        let mut list_params: Vec<rusqlite::types::Value> = vec![
+            id.into(),
+            query.group_id.clone().into(),
+            query.search.clone().into(),
+            (if filter_adult { 1i64 } else { 0i64 }).into(),
+        ];
+        if favorites_only {
+            count_params.push(profile.into());
+            list_params.push(profile.into());
+        }
+        list_params.push((limit as i64).into());
+        list_params.push((query.offset as i64).into());
+        let total: u64 = db
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(count_params.iter()),
+                |r| r.get(0),
             )
+            .map_err(db_error)?;
+        let mut channel_query = db.prepare(&list_sql).map_err(db_error)?;
+        let channels = channel_query
+            .query_map(rusqlite::params_from_iter(list_params.iter()), |r| {
+                let channel_id: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                Ok(lineup::channel_entry(
+                    channel_id,
+                    connection.id.clone(),
+                    name,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<String>>(3)?.into_iter().collect(),
+                    r.get(5)?,
+                ))
+            })
             .map_err(db_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error)?;
@@ -301,11 +371,21 @@ pub(crate) async fn channels(
             .map(|i| format!("?{}", i + 7))
             .collect::<Vec<_>>()
             .join(",");
+        let favorite_count = if favorites_only {
+            format!(" AND id IN (SELECT channel_id FROM engine_live_favorites WHERE profile_id=?{})", hidden_vec.len() + 5)
+        } else {
+            String::new()
+        };
+        let favorite_list = if favorites_only {
+            format!(" AND id IN (SELECT channel_id FROM engine_live_favorites WHERE profile_id=?{})", hidden_vec.len() + 7)
+        } else {
+            String::new()
+        };
         let count_sql = format!(
-            "SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) AND (category_id IS NULL OR category_id NOT IN ({count_placeholders}))"
+            "SELECT count(*) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) AND (category_id IS NULL OR category_id NOT IN ({count_placeholders})){favorite_count}"
         );
         let list_sql = format!(
-            "SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) AND (category_id IS NULL OR category_id NOT IN ({list_placeholders})) ORDER BY ordinal,id LIMIT ?5 OFFSET ?6"
+            "SELECT id,name,logo,category_id,category,COALESCE(number,ordinal+1) FROM provider_live WHERE provider_id=?1 AND (?2 IS NULL OR category_id=?2) AND (?3 IS NULL OR instr(lower(name),lower(?3))>0) AND (?4=0 OR is_adult=0) AND (category_id IS NULL OR category_id NOT IN ({list_placeholders})){favorite_list} ORDER BY ordinal,id LIMIT ?5 OFFSET ?6"
         );
         let mut count_params: Vec<rusqlite::types::Value> = vec![
             id.into(),
@@ -324,6 +404,10 @@ pub(crate) async fn channels(
         for h in &hidden_vec {
             count_params.push(h.clone().into());
             list_params.push(h.clone().into());
+        }
+        if favorites_only {
+            count_params.push(profile.into());
+            list_params.push(profile.into());
         }
         let total: u64 = db
             .query_row(
@@ -366,10 +450,10 @@ pub(crate) async fn channels(
     let next = u64::from(query.offset) + u64::from(limit);
     let base_revision = snapshot::catalog_revision(&db, id)?;
     let catalog_revision = if rules.is_empty() {
-        base_revision
+        format!("{base_revision}{favorite_suffix}")
     } else {
         let rules_rev = categories::rules_revision_token(&db, account_id)?;
-        format!("{base_revision}:rules:{rules_rev}")
+        format!("{base_revision}:rules:{rules_rev}{favorite_suffix}")
     };
     let health_keys: Vec<(String, String)> = channels
         .iter()
@@ -409,10 +493,13 @@ pub(crate) async fn channels(
         hidden_group_count: None,
         adult_filtered: None,
     });
-    lineup::attach_page_enrichment(
-        result,
-        &enrichment,
-        lineup::page_meta(&settings, hidden_group_count, filter_adult),
+    favorites::mark_page(
+        lineup::attach_page_enrichment(
+            result,
+            &enrichment,
+            lineup::page_meta(&settings, hidden_group_count, filter_adult),
+        ),
+        &favorite_ids,
     )
 }
 async fn connection_for(

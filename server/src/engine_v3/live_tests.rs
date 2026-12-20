@@ -193,7 +193,17 @@ async fn m3u_configuration_and_live_grants_keep_credentials_private_and_missing_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["channels"][0]["favorite"], false, "{page}");
     assert!(!page.to_string().contains("token=private"));
+    let (status, saved) = request(&app, "member-token-1", "PUT", &format!("/api/profiles/1/live/{id}/favorite"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, marked) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
+    assert_eq!(marked["channels"][0]["favorite"], true, "{marked}");
+    let (_, favorites) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels?favorites=true", Value::Null).await;
+    assert_eq!(favorites["channels"].as_array().unwrap().len(), 1, "{favorites}");
+    assert_eq!(favorites["channels"][0]["id"], json!(id), "{favorites}");
+    assert_eq!(favorites["channels"][0]["favorite"], true, "{favorites}");
+    assert_ne!(favorites["snapshot_id"], page["snapshot_id"]);
     let (status, guide) = request(
         &app,
         "member-token-1",
