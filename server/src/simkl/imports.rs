@@ -112,8 +112,23 @@ pub(crate) fn schedule(app: &App, lease: &ResourceLease, profile: i64) -> Option
         if let Ok(mut jobs) = app.simkl.imports.lock() {
             jobs.insert(key, status);
         }
+        #[cfg(test)]
+        app.simkl.import_finished.notify_waiters();
     });
     Some(status)
+}
+#[cfg(test)]
+pub(crate) async fn settled(app: &App) {
+    let finished = app.simkl.import_finished.notified();
+    tokio::pin!(finished);
+    loop {
+        finished.as_mut().enable();
+        if !app.simkl.imports.lock().unwrap().values().any(|s| s.running) {
+            return;
+        }
+        finished.as_mut().await;
+        finished.set(app.simkl.import_finished.notified());
+    }
 }
 pub(crate) async fn read(
     State(app): State<App>,
