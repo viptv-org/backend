@@ -124,6 +124,18 @@ async fn native_xtream_uses_stored_schedule_public_matches_and_event_names() {
     assert_eq!(status, StatusCode::OK, "{batch}");
     let titles: Vec<Value> = batch["guides"].as_array().unwrap().iter().map(|g| g["programs"][0]["title"].clone()).collect();
     assert_eq!(titles, [json!("Provider News"), json!("Public Show"), json!("NHL: A vs. B"), Value::Null]);
+    for guide in batch["guides"].as_array().unwrap() {
+        let view = &guide["view"];
+        assert!(view["now_millis"].as_u64().is_some(), "{batch}");
+        assert_eq!(view["window_start_millis"].as_u64().unwrap() % 1_800_000, 0);
+        assert_eq!(
+            view["window_end_millis"].as_u64().unwrap(),
+            view["window_start_millis"].as_u64().unwrap() + 7_200_000
+        );
+        assert!(view.get("current_program_id").is_some(), "{batch}");
+    }
+    let first = &batch["guides"][0];
+    assert!(first["view"]["current_program_id"].is_string(), "{batch}");
 
     age(&app, &connection);
     guide(&app, &ids[0]).await;
