@@ -210,7 +210,11 @@ pub(crate) async fn page(
                 .iter()
                 .skip(start)
                 .take(limit)
-                .map(|c| c.channel.clone())
+                .map(|c| {
+                    let mut channel = c.channel.clone();
+                    channel.source_count = Some(c.sources.len() as u32);
+                    channel
+                })
                 .collect(),
             groups: cache.groups,
             connections,
