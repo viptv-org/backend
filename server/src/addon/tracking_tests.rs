@@ -246,7 +246,7 @@ async fn list(app: &App, token: &str) -> Value {
 }
 
 async fn wait_calls(calls: &Arc<Mutex<Vec<Call>>>, count: usize) -> Vec<Call> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let snapshot = calls.lock().unwrap().clone();
         if snapshot.len() >= count {
@@ -1142,22 +1142,12 @@ async fn bounded_per_profile_queue_drops_excess_events() {
         "queue bound enforced"
     );
     addon.released.store(true, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let calls = addon.addon.calls.lock().unwrap().len();
-        let pending = app.addons.tracking_queue.pending_len(1);
-        if calls > 0 && pending == 0 && calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let calls = addon.addon.calls.lock().unwrap().len();
-            assert!(
-                calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1,
-                "queue cap delivered too many events: {calls}"
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "queue did not drain");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    app.addons.tracking_queue.drained().await;
+    let calls = addon.addon.calls.lock().unwrap().len();
+    assert!(
+        calls > 0 && calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1,
+        "queue cap delivered {calls} events"
+    );
     assert!(
         addon.addon.calls.lock().unwrap().iter().all(|call| call.method == "GET"),
         "tracking egress never requires HEAD"

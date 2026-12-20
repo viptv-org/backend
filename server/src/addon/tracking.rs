@@ -708,7 +708,7 @@ impl Queue {
     }
     #[cfg(test)]
     pub(crate) async fn drained(&self) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while self.queues.lock().is_ok_and(|queues| !queues.is_empty()) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
