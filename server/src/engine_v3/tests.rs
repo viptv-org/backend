@@ -236,6 +236,7 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     app.home_enrichment_deadline = Duration::from_secs(600);
+    app.addons.page_deadline = Duration::from_secs(600);
     {
         let db = app.db.lock().unwrap();
         let manifest = json!({"id":"cinemeta","name":"Cinemeta","version":"1","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"top","name":"Popular","type":"movie"}]});
