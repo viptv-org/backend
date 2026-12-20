@@ -171,7 +171,7 @@ async fn m3u_configuration_and_live_grants_keep_credentials_private_and_missing_
         .unwrap()["id"]
         .as_str()
         .unwrap();
-    let channels=viptv_engine::live::parse_m3u("#EXTM3U\n#EXTINF:-1 tvg-id=\"news\" tvg-logo=\"https://images.example/news.png\",News TV\n#EXTVLCOPT:http-referrer=https://headers.example/source-context\nhttps://media.example/live.m3u8?token=private\n",&url::Url::parse("https://provider.example/list.m3u").unwrap(),connection).unwrap();
+    let channels=viptv_engine::live::parse_m3u("#EXTM3U\n#EXTINF:-1 tvg-id=\"news\" tvg-logo=\"https://images.example/news.png\",News TV\n#EXTVLCOPT:http-referrer=https://headers.example/source-context\nhttps://media.example/live.m3u8?token=private\n#EXTINF:-1 tvg-id=\"news\" tvg-logo=\"https://images.example/news.png\",News TV\n#EXTVLCOPT:http-referrer=https://headers.example/source-context\nhttps://backup.example/live.m3u8?token=private\n",&url::Url::parse("https://provider.example/list.m3u").unwrap(),connection).unwrap();
     let id = channels[0].channel.id.clone();
     app.live_cache.lock().await.insert(
         connection.into(),
@@ -193,6 +193,7 @@ async fn m3u_configuration_and_live_grants_keep_credentials_private_and_missing_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["channels"][0]["source_count"], 2, "{page}");
     assert!(!page.to_string().contains("token=private"));
     let (status, guide) = request(
         &app,
