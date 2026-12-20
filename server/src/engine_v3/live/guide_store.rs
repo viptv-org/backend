@@ -24,6 +24,11 @@ fn refreshing(source: &str) -> String {
 }
 
 #[cfg(test)]
+pub(super) fn refresh_running(source: &str) -> bool {
+    REFRESHING.lock().unwrap().contains(&refreshing(source))
+}
+
+#[cfg(test)]
 thread_local! {
     pub(super) static TEST_RESPONSES: std::cell::RefCell<HashMap<String, (u16, Option<String>, Vec<u8>)>> = Default::default();
     pub(super) static TEST_REQUESTS: std::cell::RefCell<Vec<(String, Option<String>)>> = Default::default();

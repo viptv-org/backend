@@ -147,18 +147,12 @@ async fn private_origin_approval_detail_next_caption_source_and_revocation_are_i
     let (status, job) = request(&app, "member-token-1", "POST", "/api/streams", source).await;
     assert_eq!(status, StatusCode::OK, "{job}");
     let poll = format!("/api/streams/{}", job["id"].as_str().unwrap());
-    let found = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let (status, found) = request(&app, "member-token-1", "GET", &poll, Value::Null).await;
-            assert_eq!(status, StatusCode::OK, "{found}");
-            if found["done"] == true {
-                break found;
-            }
-            tokio::task::yield_now().await;
-        }
+    let found = crate::test_support::eventually("the source search finishes", async || {
+        let (status, found) = request(&app, "member-token-1", "GET", &poll, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        (found["done"] == true).then_some(found)
     })
-    .await
-    .unwrap();
+    .await;
     let events = found["events"].as_array().unwrap();
     assert!(events.iter().all(|event| event["source"] != "addon:102"));
     let source = events
@@ -171,19 +165,13 @@ async fn private_origin_approval_detail_next_caption_source_and_revocation_are_i
     let(status,playback)=request(&app,"member-token-1","POST","/api/playback",json!({"request_id":"origin-child","stream_id":source,"client":{"platform":"android","can_play_direct":true,"max_width":1920,"max_height":1080,"video_codecs":["h264"],"audio_codecs":["aac"]},"position":0})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{playback}");
     let playback_path = format!("/api/playback/{}", playback["id"].as_str().unwrap());
-    let ready = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let (status, value) =
-                request(&app, "member-token-1", "GET", &playback_path, Value::Null).await;
-            assert_eq!(status, StatusCode::OK, "{value}");
-            if value["status"] != "starting" {
-                break value;
-            }
-            tokio::task::yield_now().await;
-        }
+    let ready = crate::test_support::eventually("the playback leaves starting", async || {
+        let (status, value) =
+            request(&app, "member-token-1", "GET", &playback_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        (value["status"] != "starting").then_some(value)
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(
         request(

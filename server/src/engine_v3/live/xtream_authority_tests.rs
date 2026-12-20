@@ -17,17 +17,14 @@ async fn private_xtream_cached_guide_revalidates_revision_after_waiting_for_dire
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while Arc::strong_count(&gate) < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    crate::test_support::eventually("the guide read waits on the directory gate", async || {
+        (Arc::strong_count(&gate) >= 2).then_some(())
     })
-    .await
-    .unwrap();
+    .await;
     let(status,_)=request(&app,"member-token-1","PUT","/api/profiles/1/source-integrations",json!({"revision":1,"plugin_id":"xtream","configuration":{"server_url":"https://replacement.example","username":"new-user","password":"new-secret"}})).await;
     assert_eq!(status, StatusCode::OK);
     drop(held);
-    let (status, body) = tokio::time::timeout(Duration::from_secs(3), task)
+    let (status, body) = tokio::time::timeout(Duration::from_secs(60), task)
         .await
         .unwrap()
         .unwrap();

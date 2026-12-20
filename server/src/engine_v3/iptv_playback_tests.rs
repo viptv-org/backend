@@ -848,15 +848,11 @@ async fn authorization_adult_disabled_kids_and_connection_limit_boundaries_fail_
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{playback}");
     let pid = playback["id"].as_str().unwrap().to_owned();
-    let mut final_state = Value::Null;
-    for _ in 0..40 {
+    let final_state = crate::test_support::eventually("the playback leaves starting", async || {
         let (_, state) = request(&app, TOKEN, "GET", &format!("/api/playback/{pid}"), Value::Null).await;
-        if state["status"] != "starting" {
-            final_state = state;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+        (state["status"] != "starting").then_some(state)
+    })
+    .await;
     drop(permit);
     assert_eq!(final_state["status"], "failed", "{final_state}");
     assert_eq!(final_state["error_code"], "provider_connection_limit");

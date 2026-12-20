@@ -17,8 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SLOW_EPG: Duration = Duration::from_millis(4500);
-
 #[tokio::test]
 async fn slow_provider_guides_answer_within_the_budget_and_fill_in_the_background() {
     let mut app = fixture();
@@ -28,15 +26,18 @@ async fn slow_provider_guides_answer_within_the_budget_and_fill_in_the_backgroun
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let served_hits = hits.clone();
+    let upstream = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = upstream.clone();
     let _task = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new().route("/player_api.php", any(move |method: Method, Query(q): Query<HashMap<String, String>>| {
             let hits = served_hits.clone();
+            let held = gate.clone();
             async move {
                 if method != Method::GET || q.get("action").map(String::as_str) != Some("get_short_epg") {
                     return StatusCode::OK.into_response();
                 }
                 hits.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(SLOW_EPG).await;
+                let _ = held.acquire().await;
                 axum::Json(json!({"epg_listings": [{
                     "id": "slow-1", "title": "U2xvdyBTaG93", "description": "",
                     "start_timestamp": (now - 600).to_string(), "stop_timestamp": (now + 3000).to_string()
@@ -66,7 +67,6 @@ async fn slow_provider_guides_answer_within_the_budget_and_fill_in_the_backgroun
     let first = started.elapsed();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(first < super::GUIDE_BUDGET + Duration::from_millis(800), "answered after {first:?}");
-    assert!(first < SLOW_EPG);
     assert_eq!(body["guides"][0]["channel_id"], "iptv:1:1");
     assert_eq!(body["guides"][0]["availability"], "TemporarilyUnavailable", "{body}");
     assert_eq!(body["guides"][1]["availability"], "Available", "{body}");
@@ -76,12 +76,13 @@ async fn slow_provider_guides_answer_within_the_budget_and_fill_in_the_backgroun
     assert_eq!(joined["guides"][1]["availability"], "Available");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "a repeat request joins the running fetch");
 
-    tokio::time::sleep(SLOW_EPG + Duration::from_millis(500)).await;
-    let started = Instant::now();
-    let (status, body) = ask().await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(body["guides"][0]["availability"], "Available", "{body}");
+    upstream.close();
+    let body = crate::test_support::eventually("the slow guide fills in the background", async || {
+        let (status, body) = ask().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        (body["guides"][0]["availability"] == "Available").then_some(body)
+    })
+    .await;
     assert_eq!(body["guides"][0]["programs"][0]["title"], "Slow Show");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

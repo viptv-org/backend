@@ -374,7 +374,7 @@ async fn enrich(app: &App, profile: i64, snapshot: &mut HomeSnapshot) {
         }
     }))
     .buffer_unordered(3);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + app.home_enrichment_deadline;
     let mut presented = Vec::new();
     while let Ok(Some((original, result))) = tokio::time::timeout_at(deadline, tasks.next()).await {
         let Some(metadata) = result else {
