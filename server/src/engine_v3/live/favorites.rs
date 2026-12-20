@@ -1,6 +1,56 @@
 use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use viptv_engine::{profile::ProfileConfiguration, registry::Registry};
 const MAX_FAVORITES: usize = 10_000;
+
+pub(crate) fn ids_for_profile(
+    app: &App,
+    profile: i64,
+) -> Result<HashSet<String>, ApiError> {
+    let db = app
+        .db
+        .lock()
+        .map_err(|_| ApiError::from("Database unavailable"))?;
+    let mut query = db
+        .prepare("SELECT channel_id FROM engine_live_favorites WHERE profile_id=?1 LIMIT 10001")
+        .map_err(db_error)?;
+    let rows = query
+        .query_map([profile], |row| row.get::<_, String>(0))
+        .map_err(db_error)?
+        .collect::<Result<HashSet<_>, _>>()
+        .map_err(db_error)?;
+    if rows.len() > MAX_FAVORITES {
+        return Err("Live favorites exceed their limit".into());
+    }
+    Ok(rows)
+}
+
+pub(crate) fn catalog_token(favorites_only: bool, favorites: &HashSet<String>) -> String {
+    if !favorites_only {
+        return String::new();
+    }
+    let mut ids: Vec<&str> = favorites.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let digest = Sha256::digest(ids.join("\u{1f}").as_bytes());
+    format!(":favorites:{digest:x}")
+}
+
+pub(crate) fn mark_page(page: ApiResult, favorites: &HashSet<String>) -> ApiResult {
+    match page {
+        Ok(axum::Json(mut value)) => {
+            if let Some(rows) = value.get_mut("channels").and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(id) = row.get("id").and_then(Value::as_str) {
+                        row["favorite"] = json!(favorites.contains(id));
+                    }
+                }
+            }
+            Ok(axum::Json(value))
+        }
+        Err(error) => Err(error),
+    }
+}
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS engine_live_favorites(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,channel_id TEXT NOT NULL,connection_id TEXT NOT NULL,connection_revision INTEGER NOT NULL,PRIMARY KEY(profile_id,channel_id));")

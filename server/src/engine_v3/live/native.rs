@@ -176,6 +176,9 @@ pub(crate) async fn page(
     connection: IntegrationConnection,
     connections: Vec<IntegrationConnection>,
     query: LiveQuery,
+    favorites_only: bool,
+    favorite_ids: &std::collections::HashSet<String>,
+    catalog_suffix: &str,
 ) -> ApiResult {
     let cache = directory(&app, &lease, profile, revision, &connection).await?;
     let filtered = cache
@@ -193,35 +196,39 @@ pub(crate) async fn page(
                         .to_lowercase()
                         .contains(&s.to_lowercase())
                 })
+                && (!favorites_only || favorite_ids.contains(&c.channel.id))
         })
         .collect::<Vec<_>>();
     let limit = query.limit.unwrap_or(100) as usize;
     let start = (query.offset as usize).min(filtered.len());
     let end = start.saturating_add(limit).min(filtered.len());
     super::super::configuration::validate_revision(&app, profile, revision)?;
-    let catalog_generation = format!("{}:{:?}", connection.id, cache.expires);
-    snapshot::project(&app, profile, revision, &query, &catalog_generation, filtered.len() as u64, LivePage {
-        channels: filtered
-            .iter()
-            .skip(start)
-            .take(limit)
-            .map(|c| {
-                let mut channel = c.channel.clone();
-                channel.source_count = Some(c.sources.len() as u32);
-                channel
-            })
-            .collect(),
-        groups: cache.groups,
-        connections,
-        next_cursor: (end < filtered.len()).then(|| end.to_string()),
-        complete: end >= filtered.len(),
-        availability: Availability::Available,
-        reason: None,
-        mode: None,
-        lineup_id: None,
-        hidden_group_count: None,
-        adult_filtered: None,
-    })
+    let catalog_generation = format!("{}:{:?}{catalog_suffix}", connection.id, cache.expires);
+    super::favorites::mark_page(
+        snapshot::project(&app, profile, revision, &query, &catalog_generation, filtered.len() as u64, LivePage {
+            channels: filtered
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|c| {
+                    let mut channel = c.channel.clone();
+                    channel.source_count = Some(c.sources.len() as u32);
+                    channel
+                })
+                .collect(),
+            groups: cache.groups,
+            connections,
+            next_cursor: (end < filtered.len()).then(|| end.to_string()),
+            complete: end >= filtered.len(),
+            availability: Availability::Available,
+            reason: None,
+            mode: None,
+            lineup_id: None,
+            hidden_group_count: None,
+            adult_filtered: None,
+        }),
+        favorite_ids,
+    )
 }
 pub(crate) async fn guide(
     app: App,
