@@ -554,6 +554,10 @@ impl Addons {
             .await
             .clone()
     }
+    #[cfg(test)]
+    pub(crate) fn fetches_in_flight(&self) -> usize {
+        self.flights.lock().unwrap().values().filter(|flight| flight.strong_count() > 0).count()
+    }
     fn get_flight(&self, key: &str) -> Arc<FetchFlight> {
         let mut flights = self.flights.lock().unwrap();
         flights.retain(|_, flight| flight.strong_count() > 0);

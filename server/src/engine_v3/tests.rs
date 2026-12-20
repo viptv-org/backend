@@ -268,6 +268,10 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
             0,
             "bootstrap waited for a metadata upstream that has not answered"
         );
+        crate::test_support::eventually("the background enrichment holds the only metadata fetch", async || {
+            (app.addons.fetches_in_flight() == 1).then_some(())
+        })
+        .await;
         body = response;
     }
     let row = body["home"]["rows"]
