@@ -28,6 +28,15 @@ and `main` and on pushes to `edge`.
 Fake servers in tests must ignore `HEAD` and other safe-method requests to `/`:
 the host's port probe sends them, and counting them makes assertions flaky.
 
+CI runners are loaded, so tests must not depend on wall-clock time:
+- Wait on a signal, gate or bounded poll; never sleep and then assert.
+- Compare work counters or thread CPU time, not wall-clock ratios.
+- Fakes finish their side effects before they answer.
+- No process-wide state shared between tests (statics, global semaphores).
+- Background loops race test assertions: hold `gateway_playbacks.pause_sweeps()`
+  across a policy change and the request that should refuse it, and wait for
+  `tracking_queue.drained()` before counting tracker calls.
+
 ## Engine snapshot
 
 `server/shared/engine/` is a copy of `core`'s engine. Never edit it by hand:

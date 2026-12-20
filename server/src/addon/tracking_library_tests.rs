@@ -233,7 +233,7 @@ fn card(kind: &str, id: &str, title: &str) -> Value {
 }
 
 async fn wait_calls(calls: &Arc<Mutex<Vec<Call>>>, count: usize) -> Vec<Call> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let snapshot = calls.lock().unwrap().clone();
         if snapshot.len() >= count {
@@ -323,7 +323,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 1);
 
     let (status, _) = request(
@@ -350,7 +350,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 2);
 
     let (status, _) = request(
@@ -406,7 +406,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 5);
 
     let (status, _) = request(
@@ -432,7 +432,7 @@ async fn library_add_and_remove_dispatch_expected_paths_change_only_and_only_get
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     let calls = tracker.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 6);
     assert!(calls.iter().all(|c| c.method == "GET"), "{calls:?}");
@@ -488,7 +488,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 1);
 
     let (status, _) = request(
@@ -524,7 +524,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 3);
 
     let (status, _) = request(
@@ -578,7 +578,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 6);
 
     let (status, _) = request(
@@ -622,7 +622,7 @@ async fn watched_and_unwatched_whole_title_single_episode_and_change_only_diffin
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 7);
 
     let (status, _) = request(
@@ -683,7 +683,7 @@ async fn episode_batching_splits_at_100_and_sends_only_changed_episodes() {
     assert_eq!(body["changed"], 250);
 
     let calls = wait_calls(&tracker.calls, 3).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 3);
     let batch_sizes: Vec<usize> = calls.iter().map(|c| decode_video_ids(&c.uri).len()).collect();
     assert_eq!(batch_sizes, vec![100, 100, 50]);
@@ -713,7 +713,7 @@ async fn episode_batching_splits_at_100_and_sends_only_changed_episodes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["changed"], 0);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 3);
 
     let subset: Vec<Value> = episodes[..50].to_vec();
@@ -1490,7 +1490,7 @@ async fn scoped_library_save_and_remove_dispatch_change_only_library_events() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 1);
 
     let origin_q = url::form_urlencoded::byte_serialize(
@@ -1512,7 +1512,7 @@ async fn scoped_library_save_and_remove_dispatch_change_only_library_events() {
 
     let (status, body) = request(&app, "member-token-1", "DELETE", &remove_path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(tracker.calls.lock().unwrap().len(), 2);
 }
 
@@ -1535,6 +1535,7 @@ async fn library_events_respect_bounded_queue_and_never_require_head() {
     .await;
     assert_eq!(status, StatusCode::OK, "{installed}");
 
+    let held = app.addons.tracking_queue.hold_dispatch().await;
     for index in 0..64u64 {
         let id = format!("tt{:07}", 2_000_000 + index);
         let (status, _) = request(
@@ -1547,27 +1548,15 @@ async fn library_events_respect_bounded_queue_and_never_require_head() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
-    assert!(
-        app.addons.tracking_queue.pending_len(1) <= super::tracking::PROFILE_QUEUE_LIMIT,
-        "queue bound enforced"
-    );
+    assert_eq!(app.addons.tracking_queue.pending_len(1), super::tracking::PROFILE_QUEUE_LIMIT);
+    drop(held);
     addon.released.store(true, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let calls = addon.addon.calls.lock().unwrap().len();
-        let pending = app.addons.tracking_queue.pending_len(1);
-        if calls > 0 && pending == 0 && calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let calls = addon.addon.calls.lock().unwrap().len();
-            assert!(
-                calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1,
-                "queue cap delivered too many events: {calls}"
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "queue did not drain");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    app.addons.tracking_queue.drained().await;
+    let calls = addon.addon.calls.lock().unwrap().len();
+    assert!(
+        calls > 0 && calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1,
+        "queue cap delivered {calls} events"
+    );
     assert!(
         addon
             .addon

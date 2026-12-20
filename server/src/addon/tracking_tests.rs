@@ -246,7 +246,7 @@ async fn list(app: &App, token: &str) -> Value {
 }
 
 async fn wait_calls(calls: &Arc<Mutex<Vec<Call>>>, count: usize) -> Vec<Call> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let snapshot = calls.lock().unwrap().clone();
         if snapshot.len() >= count {
@@ -416,7 +416,7 @@ async fn resource_type_and_prefix_filtering_and_addon_episode_id_survive() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let (status, _) = playback(
@@ -533,7 +533,7 @@ async fn simkl_identities_map_only_through_verified_imdb_mappings() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 1);
 
     let (status, _) = playback(
@@ -594,7 +594,7 @@ async fn per_profile_consent_revoke_and_scope_upgrade_manage_reconsent() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let consent_path = format!("/api/profiles/2/addons/{addon_id}/tracking-consent");
@@ -653,7 +653,7 @@ async fn per_profile_consent_revoke_and_scope_upgrade_manage_reconsent() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 1);
     let (status, _) = playback(
         &app,
@@ -706,7 +706,7 @@ async fn per_profile_consent_revoke_and_scope_upgrade_manage_reconsent() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 2);
 
     let listed = list(&app, "member-token-1").await;
@@ -856,7 +856,7 @@ async fn kids_profiles_never_consent_install_or_dispatch() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let second = fake_addon(player_manifest(
@@ -913,7 +913,7 @@ async fn simkl_overlap_defaults_off_when_opted_in_dispatches_and_non_simkl_addon
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let consent_path = format!("/api/profiles/1/addons/{addon_id}/tracking-consent");
@@ -971,7 +971,7 @@ async fn simkl_overlap_defaults_off_when_opted_in_dispatches_and_non_simkl_addon
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert_eq!(addon.calls.lock().unwrap().len(), 1);
 
     app.db
@@ -1071,6 +1071,7 @@ async fn rapid_seeks_on_one_attempt_coalesce_to_the_latest_position() {
     .await;
     assert_eq!(status, StatusCode::OK);
     wait_calls(&addon.calls, 1).await;
+    let held = app.addons.tracking_queue.hold_dispatch().await;
     for sequence in 2..=13 {
         let (status, _) = playback(
             &app,
@@ -1089,8 +1090,10 @@ async fn rapid_seeks_on_one_attempt_coalesce_to_the_latest_position() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
+    assert_eq!(app.addons.tracking_queue.pending_len(1), 1);
+    drop(held);
     wait_calls(&addon.calls, 2).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(app.addons.tracking_queue.pending_len(1), 0);
     let calls = addon.calls.lock().unwrap().clone();
     let pauses: Vec<_> = calls
         .iter()
@@ -1115,6 +1118,7 @@ async fn bounded_per_profile_queue_drops_excess_events() {
     let app = app();
     let (status, installed) = install(&app, "member-token-1", &addon.addon.url, json!({"allow_tracking":true})).await;
     assert_eq!(status, StatusCode::OK, "{installed}");
+    let held = app.addons.tracking_queue.hold_dispatch().await;
     for index in 0..80u64 {
         let id = format!("tt{:07}", 1_000_000 + index);
         let (status, _) = playback(
@@ -1134,27 +1138,15 @@ async fn bounded_per_profile_queue_drops_excess_events() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
-    assert!(
-        app.addons.tracking_queue.pending_len(1) <= super::tracking::PROFILE_QUEUE_LIMIT,
-        "queue bound enforced"
-    );
+    assert_eq!(app.addons.tracking_queue.pending_len(1), super::tracking::PROFILE_QUEUE_LIMIT);
+    drop(held);
     addon.released.store(true, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let calls = addon.addon.calls.lock().unwrap().len();
-        let pending = app.addons.tracking_queue.pending_len(1);
-        if calls > 0 && pending == 0 && calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let calls = addon.addon.calls.lock().unwrap().len();
-            assert!(
-                calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1,
-                "queue cap delivered too many events: {calls}"
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "queue did not drain");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    app.addons.tracking_queue.drained().await;
+    let calls = addon.addon.calls.lock().unwrap().len();
+    assert!(
+        calls > 0 && calls <= super::tracking::PROFILE_QUEUE_LIMIT + 1,
+        "queue cap delivered {calls} events"
+    );
     assert!(
         addon.addon.calls.lock().unwrap().iter().all(|call| call.method == "GET"),
         "tracking egress never requires HEAD"
@@ -1233,7 +1225,7 @@ async fn preview_engine_projection_profile_disable_and_uninstall_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    app.addons.tracking_queue.drained().await;
     assert!(addon.calls.lock().unwrap().is_empty());
 
     let (status, enabled) = request(

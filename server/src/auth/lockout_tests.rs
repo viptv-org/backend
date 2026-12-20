@@ -99,13 +99,13 @@ async fn burst(router: &Router, path: &str, creds: Option<&Creds>, body: Value) 
 }
 
 async fn burst_as(router: &Router, method: &str, path: &str, creds: Option<&Creds>, body: Value) -> Vec<(StatusCode, HeaderMap, Value)> {
-    AUTH_CPU.add_permits(BURST);
-    let responses = futures::future::join_all(
-        (0..BURST).map(|_| send_as(router, method, path, creds, body.clone())),
-    )
-    .await;
-    AUTH_CPU.forget_permits(BURST);
-    responses
+    futures::future::join_all((0..BURST).map(|_| send_as(router, method, path, creds, body.clone()))).await
+}
+
+fn app() -> App {
+    let mut app = crate::test_support::app();
+    app.auth_cpu_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(BURST));
+    app
 }
 
 fn assert_at_most_five_judged(responses: &[(StatusCode, HeaderMap, Value)], wrong: StatusCode) {
@@ -137,7 +137,7 @@ fn retry_message_reads_the_wait_in_minutes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sign_in_burst_of_wrong_passwords_gets_at_most_five_judged() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "burst_login", "burst-login-password").await;
     let responses = burst(
@@ -163,7 +163,7 @@ async fn sign_in_burst_of_wrong_passwords_gets_at_most_five_judged() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn step_up_burst_of_wrong_passwords_gets_at_most_five_judged() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "burst_stepup", "burst-stepup-password").await;
     let responses = burst(
@@ -189,7 +189,7 @@ async fn step_up_burst_of_wrong_passwords_gets_at_most_five_judged() {
 
 #[tokio::test]
 async fn step_up_attempts_that_passed_the_precheck_are_rejudged_under_the_lock() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "stale_stepup", "stale-stepup-password").await;
     let principal = {
@@ -251,7 +251,7 @@ async fn step_up_attempts_that_passed_the_precheck_are_rejudged_under_the_lock()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locked_sign_in_looks_the_same_for_unknown_usernames() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     register(&router, "real_person", "real-person-password").await;
     let real = burst(
@@ -283,7 +283,7 @@ async fn locked_sign_in_looks_the_same_for_unknown_usernames() {
 
 #[tokio::test]
 async fn sign_in_and_step_up_share_one_failure_bucket() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "shared_bucket", "shared-bucket-password").await;
     for _ in 0..MAX_FAILURES {
@@ -308,7 +308,7 @@ async fn sign_in_and_step_up_share_one_failure_bucket() {
 
 #[tokio::test]
 async fn a_correct_sign_in_clears_earlier_failures() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "clears_bucket", "clears-bucket-password").await;
     for _ in 0..MAX_FAILURES - 1 {
@@ -376,7 +376,7 @@ fn assert_locked_wait(response: &(StatusCode, HeaderMap, Value), max_retry: i64)
 
 #[tokio::test]
 async fn locked_bucket_wait_is_the_same_on_every_entry_point() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "locked_wait", "locked-wait-password").await;
     let bucket = account_bucket(creds.account_id);
@@ -488,7 +488,7 @@ async fn locked_bucket_wait_is_the_same_on_every_entry_point() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn password_change_burst_of_wrong_current_passwords_gets_at_most_five_judged() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "burst_change", "burst-change-password").await;
     let responses = burst(
@@ -521,7 +521,7 @@ async fn password_change_burst_of_wrong_current_passwords_gets_at_most_five_judg
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_burst_of_wrong_codes_gets_at_most_five_judged() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "burst_recover", "burst-recover-password").await;
     let responses = burst(
@@ -547,7 +547,7 @@ async fn recovery_burst_of_wrong_codes_gets_at_most_five_judged() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_delete_burst_of_wrong_passwords_gets_at_most_five_judged() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "burst_delete", "burst-delete-password").await;
     let responses = burst_as(
@@ -581,7 +581,7 @@ async fn account_delete_burst_of_wrong_passwords_gets_at_most_five_judged() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locked_recovery_looks_the_same_for_unknown_usernames() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     register(&router, "recover_real", "recover-real-password").await;
     let attempt = |name: &str| {
@@ -604,7 +604,7 @@ async fn locked_recovery_looks_the_same_for_unknown_usernames() {
 
 #[tokio::test]
 async fn a_correct_secret_clears_earlier_failures_on_every_entry_point() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "clears_all", "clears-all-password").await;
     let bucket = account_bucket(creds.account_id);
@@ -646,7 +646,7 @@ async fn a_correct_secret_clears_earlier_failures_on_every_entry_point() {
 
 #[tokio::test]
 async fn short_lockout_uses_the_singular_minute_message() {
-    let app = crate::test_support::app();
+    let app = app();
     let router = crate::router(app.clone());
     let creds = register(&router, "short_wait", "short-wait-password").await;
     seed_lock(&app, &account_bucket(creds.account_id), 45);
@@ -665,7 +665,7 @@ async fn short_lockout_uses_the_singular_minute_message() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrong_totp_codes_share_the_bucket_and_a_locked_account_gets_429_at_the_code_step() {
-    let mut app = crate::test_support::app();
+    let mut app = app();
     crate::test_support::configure_vault(&mut app);
     let router = crate::router(app.clone());
     let creds = register(&router, "totp_burst", "totp-burst-password").await;

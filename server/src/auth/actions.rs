@@ -130,7 +130,7 @@ pub(crate) async fn action(
             | "/auth/password"
     );
     let permit =
-        match acquire_auth_cpu(expensive, &AUTH_CPU, std::time::Duration::from_secs(2)).await {
+        match acquire_auth_cpu(expensive, &app.auth_cpu_gate, std::time::Duration::from_secs(2)).await {
             Ok(permit) => permit,
             Err(error) => return auth_error(error),
         };
