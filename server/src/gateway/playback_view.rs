@@ -52,6 +52,18 @@ pub(super) fn same_target(a: &Proof, b: &Proof) -> bool {
         (None, None) => {}
         _ => return false,
     }
+    if a.kind == "live" {
+        if let (Some(a), Some(b)) = (
+            a.media_id.as_deref().filter(|id| !id.is_empty()),
+            b.media_id.as_deref().filter(|id| !id.is_empty()),
+        ) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (&a.live_channel_id, &b.live_channel_id) {
+            return a == b;
+        }
+        return false;
+    }
     if let (Some(a), Some(b)) = (&a.live_channel_id, &b.live_channel_id) {
         return a == b;
     }
@@ -156,6 +168,48 @@ pub(super) async fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_proof(producer: &str, media_id: Option<&str>, raw: Option<&str>) -> Proof {
+        Proof {
+            metadata_proof: None,
+            profile_revision: None,
+            media_id: media_id.map(str::to_owned),
+            live_channel_id: raw.map(str::to_owned),
+            lease: ResourceLease {
+                policy_revision: 0,
+                principal: crate::auth::Principal::Account {
+                    account_id: 1,
+                    role: "member".into(),
+                    profile_id: Some(1),
+                    session_id: Some("fixture-session".into()),
+                },
+                session_id: Some("fixture-session".into()),
+            },
+            producer: producer.into(),
+            configuration: [0; 32],
+            kind: "live".into(),
+            exact_vod: None,
+        }
+    }
+
+    #[test]
+    fn live_replacement_identity_prefers_the_canonical_live_channel() {
+        let iptv_a = live_proof("iptv:1", Some("lineup:5"), Some("iptv:1:7"));
+        let iptv_b = live_proof("iptv:2", Some("lineup:5"), Some("iptv:2:9"));
+        let native = live_proof("m3u:1", Some("lineup:5"), None);
+        let other = live_proof("iptv:2", Some("lineup:6"), Some("iptv:2:10"));
+        assert!(same_target(&iptv_a, &iptv_b));
+        assert!(same_target(&iptv_a, &native));
+        assert!(same_target(&native, &iptv_b));
+        assert!(!same_target(&iptv_a, &other));
+        let single_a = live_proof("iptv:1", None, Some("iptv:1:7"));
+        let single_b = live_proof("iptv:1", None, Some("iptv:1:7"));
+        let single_other = live_proof("iptv:1", None, Some("iptv:1:8"));
+        assert!(same_target(&single_a, &single_b));
+        assert!(!same_target(&single_a, &single_other));
+        assert!(!same_target(&single_a, &native));
+    }
+
     #[test]
     fn replacement_shape_is_bounded_and_old_serialization_is_unchanged() {
         let base = json!({"request_id":"fixture","stream_id":"source","client":{"platform":"web","max_width":1920,"max_height":1080,"video_codecs":["h264"],"audio_codecs":["aac"]}});
