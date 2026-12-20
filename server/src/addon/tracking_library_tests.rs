@@ -1535,6 +1535,7 @@ async fn library_events_respect_bounded_queue_and_never_require_head() {
     .await;
     assert_eq!(status, StatusCode::OK, "{installed}");
 
+    let held = app.addons.tracking_queue.hold_dispatch().await;
     for index in 0..64u64 {
         let id = format!("tt{:07}", 2_000_000 + index);
         let (status, _) = request(
@@ -1547,10 +1548,8 @@ async fn library_events_respect_bounded_queue_and_never_require_head() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
-    assert!(
-        app.addons.tracking_queue.pending_len(1) <= super::tracking::PROFILE_QUEUE_LIMIT,
-        "queue bound enforced"
-    );
+    assert_eq!(app.addons.tracking_queue.pending_len(1), super::tracking::PROFILE_QUEUE_LIMIT);
+    drop(held);
     addon.released.store(true, Ordering::SeqCst);
     app.addons.tracking_queue.drained().await;
     let calls = addon.addon.calls.lock().unwrap().len();

@@ -1118,6 +1118,7 @@ async fn bounded_per_profile_queue_drops_excess_events() {
     let app = app();
     let (status, installed) = install(&app, "member-token-1", &addon.addon.url, json!({"allow_tracking":true})).await;
     assert_eq!(status, StatusCode::OK, "{installed}");
+    let held = app.addons.tracking_queue.hold_dispatch().await;
     for index in 0..80u64 {
         let id = format!("tt{:07}", 1_000_000 + index);
         let (status, _) = playback(
@@ -1137,10 +1138,8 @@ async fn bounded_per_profile_queue_drops_excess_events() {
         .await;
         assert_eq!(status, StatusCode::OK);
     }
-    assert!(
-        app.addons.tracking_queue.pending_len(1) <= super::tracking::PROFILE_QUEUE_LIMIT,
-        "queue bound enforced"
-    );
+    assert_eq!(app.addons.tracking_queue.pending_len(1), super::tracking::PROFILE_QUEUE_LIMIT);
+    drop(held);
     addon.released.store(true, Ordering::SeqCst);
     app.addons.tracking_queue.drained().await;
     let calls = addon.addon.calls.lock().unwrap().len();
