@@ -205,8 +205,10 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let answered = Arc::new(AtomicUsize::new(0));
+    let upstream = Arc::new(tokio::sync::Semaphore::new(0));
     let counted = calls.clone();
     let responded = answered.clone();
+    let held = upstream.clone();
     let mock = axum::Router::new()
         .route(
             "/1/catalog/movie/top.json",
@@ -219,9 +221,10 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
             get(move || {
                 let calls = counted.clone();
                 let answered = responded.clone();
+                let held = held.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let _ = held.acquire().await;
                     answered.fetch_add(1, Ordering::SeqCst);
                     axum::Json(json!({"meta":{"id":"tt1","type":"movie","name":"Popular one"}}))
                 }
@@ -232,6 +235,8 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
     let server = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
+    app.home_enrichment_deadline = Duration::from_secs(600);
+    app.addons.page_deadline = Duration::from_secs(600);
     {
         let db = app.db.lock().unwrap();
         let manifest = json!({"id":"cinemeta","name":"Cinemeta","version":"1","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"top","name":"Popular","type":"movie"}]});
@@ -261,8 +266,12 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
         assert_eq!(
             answered.load(Ordering::SeqCst),
             0,
-            "bootstrap waited for a 5 s metadata upstream that already answered"
+            "bootstrap waited for a metadata upstream that has not answered"
         );
+        crate::test_support::eventually("the background enrichment holds the only metadata fetch", async || {
+            (app.addons.fetches_in_flight() == 1).then_some(())
+        })
+        .await;
         body = response;
     }
     let row = body["home"]["rows"]
@@ -277,17 +286,25 @@ async fn bootstrap_returns_without_waiting_for_a_slow_metadata_upstream() {
         1,
         "exactly one background enrichment is in flight across three bootstraps"
     );
-    server.abort();
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    upstream.close();
+    crate::test_support::eventually("the in-flight guard is released once the background enrichment ends", async || {
+        app.home_enrichment.lock().unwrap().is_empty().then_some(())
+    })
+    .await;
+    let fetched = calls.load(Ordering::SeqCst);
     assert!(
-        app.home_enrichment.lock().unwrap().is_empty(),
-        "the in-flight guard is released once the background enrichment ends"
+        (1..=2).contains(&fetched),
+        "at most the cancelled inline fetch plus one background fetch reach the upstream, got {fetched}"
     );
+    let (status, response) = request(&app, "member-token-1", "GET", "/api/bootstrap", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "one inline fetch plus one background fetch reach the upstream"
+        fetched,
+        "the background enrichment cached the metadata for the next bootstrap"
     );
+    assert!(app.home_enrichment.lock().unwrap().is_empty());
+    server.abort();
 }
 
 #[tokio::test]

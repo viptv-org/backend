@@ -26,6 +26,17 @@ pub(crate) async fn stamped<T>(
     (output, before..=crate::util::now())
 }
 
+pub(crate) async fn eventually<T>(what: &str, mut poll: impl AsyncFnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Some(value) = poll().await {
+            return value;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what} within 60 s");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 pub(crate) fn vault() ->std::sync::Arc<crate::secret_store::Vault> {
     use base64::Engine;
     std::sync::Arc::new(crate::secret_store::Vault::from_json(

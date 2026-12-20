@@ -1,5 +1,5 @@
 use super::guide_store::{TEST_REQUESTS, TEST_RESPONSES};
-use crate::{auth_integration_tests::fixture, test_support::request, *};
+use crate::{auth_integration_tests::fixture, test_support::{eventually, request}, *};
 use std::io::Write;
 
 fn stamp(seconds: i64) -> String {
@@ -55,17 +55,14 @@ async fn guide(app: &App, channel: &str) -> Value {
 }
 
 async fn fetched(app: &App, connection: &str, checks: usize) {
-    for _ in 0..300 {
+    eventually("the guide refresh finishes", async || {
         let done: i64 = app.db.lock().unwrap()
             .query_row("SELECT COUNT(*) FROM live_source_fetch_v1 WHERE source=?1", [connection], |r| r.get(0))
             .unwrap();
-        if done > 0 && TEST_REQUESTS.with(|r| r.borrow().len()) >= checks {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("guide refresh did not finish");
+        let requested = TEST_REQUESTS.with(|r| r.borrow().len()) >= checks;
+        (done > 0 && requested && !super::guide_store::refresh_running(connection)).then_some(())
+    })
+    .await;
 }
 
 fn age(app: &App, connection: &str) {
@@ -145,16 +142,7 @@ async fn native_xtream_uses_stored_schedule_public_matches_and_event_names() {
     TEST_RESPONSES.with(|r| r.borrow_mut().insert(connection.clone(), (500, None, b"fixture-password".to_vec())));
     guide(&app, &ids[0]).await;
     fetched(&app, &connection, 3).await;
-    for _ in 0..100 {
-        if app.db.lock().unwrap().query_row("SELECT failure IS NOT NULL FROM live_source_fetch_v1 WHERE source=?1", [&connection], |r| r.get::<_, bool>(0)).unwrap() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let failure: String = app.db.lock().unwrap()
-        .query_row("SELECT failure FROM live_source_fetch_v1 WHERE source=?1", [&connection], |r| r.get(0))
-        .unwrap();
-    assert_eq!(failure, "guide_unavailable");
+    assert_eq!(failed(&app, &connection).await, "guide_unavailable");
     assert_eq!(guide(&app, &ids[0]).await["programs"][0]["title"], "Provider News", "last good schedule kept");
 }
 
@@ -175,16 +163,12 @@ async fn native_m3u_stores_its_epg_url_once_instead_of_downloading_per_guide() {
 }
 
 async fn failed(app: &App, connection: &str) -> String {
-    for _ in 0..300 {
-        let failure: Option<String> = app.db.lock().unwrap()
+    eventually("the guide refresh records a failure", async || {
+        app.db.lock().unwrap()
             .query_row("SELECT failure FROM live_source_fetch_v1 WHERE source=?1", [connection], |r| r.get(0))
-            .unwrap_or(None);
-        if let Some(failure) = failure {
-            return failure;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("guide refresh did not record a failure");
+            .unwrap_or(None)
+    })
+    .await
 }
 
 async fn m3u(app: &App) -> (String, Vec<String>) {

@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) use viptv_provider::discover::{enrich_episode_art, episode_art_url};
 
-const PAGE_DEADLINE: Duration = Duration::from_secs(6);
+pub(super) const PAGE_DEADLINE: Duration = Duration::from_secs(6);
 
 pub(crate) struct AddonFailure {
     addon_id: i64,
@@ -164,7 +164,7 @@ impl Addons {
             }
         }
         let total = plan.endpoints.len();
-        let deadline = tokio::time::Instant::now() + PAGE_DEADLINE;
+        let deadline = tokio::time::Instant::now() + self.page_deadline;
         let mut requests = stream::iter(plan.endpoints.iter().cloned().enumerate().map(
             |(index, u)| {
                 let this_owner = endpoint_owners.get(&u).cloned();
@@ -513,7 +513,7 @@ impl Addons {
             },
         ))
         .buffer_unordered(8);
-        let deadline = tokio::time::Instant::now() + PAGE_DEADLINE;
+        let deadline = tokio::time::Instant::now() + self.page_deadline;
         let mut resolved = vec![false; total];
         let mut valid: Vec<(usize, i64, Value)> = Vec::new();
         let mut failures: Vec<AddonFailure> = Vec::new();

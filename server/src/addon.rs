@@ -90,6 +90,7 @@ pub struct Addons {
     fetch_failures: CachedFailures,
     search_health: Arc<Mutex<HashMap<i64, SearchHealth>>>,
     pub(crate) tracking_queue: Arc<tracking::Queue>,
+    pub(crate) page_deadline: Duration,
     #[cfg(test)]
     pub(crate) allow_test_loopback: bool,
 }
@@ -149,6 +150,7 @@ impl Addons {
             fetch_failures: Default::default(),
             search_health: Default::default(),
             tracking_queue,
+            page_deadline: discover::PAGE_DEADLINE,
             #[cfg(test)]
             allow_test_loopback: false,
         })
@@ -551,6 +553,10 @@ impl Addons {
             .get_or_init(|| self.fetch_uncached(url, fresh_ttl, stale_ttl, &key))
             .await
             .clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn fetches_in_flight(&self) -> usize {
+        self.flights.lock().unwrap().values().filter(|flight| flight.strong_count() > 0).count()
     }
     fn get_flight(&self, key: &str) -> Arc<FetchFlight> {
         let mut flights = self.flights.lock().unwrap();
