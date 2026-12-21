@@ -290,12 +290,6 @@ fn ids_do_not_read_anidb_through_malformed_videos() {
     }
 }
 
-fn thread_cpu_time() -> std::time::Duration {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) }, 0);
-    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
-}
-
 #[test]
 fn ids_skip_the_episode_projection_of_a_large_series() {
     let meta = json!({
@@ -314,39 +308,10 @@ fn ids_skip_the_episode_projection_of_a_large_series() {
             }))
             .collect::<Vec<_>>()
     });
-    let raw = json!({"meta": &meta}).to_string();
-    let ids_cpu = (0..3)
-        .map(|_| {
-            let started = thread_cpu_time();
-            assert_eq!(anidb(&meta).as_deref(), Some("2392"));
-            thread_cpu_time() - started
-        })
-        .min()
-        .unwrap();
-    let detail_cpu = (0..3)
-        .map(|_| {
-            let started = thread_cpu_time();
-            let detail = viptv_engine::stremio::detail_page(
-                &raw,
-                "metadata",
-                "series",
-                "large",
-                0,
-                1,
-            )
-            .unwrap();
-            assert!(detail
-                .item
-                .identity
-                .ids
-                .iter()
-                .any(|id| id.namespace == "anidb"));
-            thread_cpu_time() - started
-        })
-        .min()
-        .unwrap();
-    assert!(
-        ids_cpu * 2 < detail_cpu,
-        "ids took {ids_cpu:?} against a detail projection of {detail_cpu:?}"
-    );
+    super::provider_identity::DETAIL_VIDEO_COUNTS.with(|counts| counts.borrow_mut().clear());
+    let ids = super::provider_identity::ids(&meta);
+    assert!(ids.iter().any(|id| id.namespace == "anidb" && id.value == "2392"));
+    let counts =
+        super::provider_identity::DETAIL_VIDEO_COUNTS.with(|counts| counts.borrow().clone());
+    assert_eq!(counts, vec![0], "ids handed videos to detail_page: {counts:?}");
 }

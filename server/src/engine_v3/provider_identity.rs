@@ -1,6 +1,11 @@
 use super::*;
 use viptv_engine::identity::{ExternalId, MediaIdentity};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DETAIL_VIDEO_COUNTS: std::cell::RefCell<Vec<usize>> = Default::default();
+}
+
 const FIELDS: [(&str, &[&str]); 6] = [
     ("imdb", &["imdb_id", "imdbId", "imdbID", "_imdbId"]),
     ("tmdb", &["tmdb_id", "tmdbId", "moviedb_id", "_tmdbId"]),
@@ -62,6 +67,15 @@ pub(crate) fn ids(meta: &Value) -> Vec<ExternalId> {
             if let Some(object) = stripped.as_object_mut() {
                 object.remove("videos");
             }
+            #[cfg(test)]
+            DETAIL_VIDEO_COUNTS.with(|counts| {
+                counts.borrow_mut().push(
+                    stripped
+                        .get("videos")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len),
+                );
+            });
             if let Ok(detail) = viptv_engine::stremio::detail_page(
                 &json!({"meta": stripped}).to_string(),
                 "metadata",

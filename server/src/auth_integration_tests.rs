@@ -2607,29 +2607,9 @@ async fn kids_policy_changes_revoke_already_issued_resources() {
     task.abort();
 }
 
-fn thread_cpu_time() -> std::time::Duration {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) }, 0);
-    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
-}
-
 #[tokio::test]
 async fn kids_large_series_preserves_parent_response_and_exact_bounded_episode_membership() {
     let (a, task) = kids_metadata_fixture().await;
-    let large_meta = json!({"meta":{"id":"large","type":"series","name":"Trusted large","contentRating":"TV-Y","videos":(0..2000).map(|n|json!({"id":format!("large-{n}"),"season":1,"episode":n+1,"title":format!("Episode {n}"),"description":"x".repeat(512),"contentRating":"TV-Y"})).collect::<Vec<_>>()}});
-    let detail_started = thread_cpu_time();
-    let detail = viptv_engine::stremio::detail_page(
-        &large_meta.to_string(),
-        "fixture",
-        "series",
-        "large",
-        0,
-        24,
-    )
-    .unwrap();
-    assert_eq!(detail.episodes.len(), 24);
-    let detail_cpu = thread_cpu_time() - detail_started;
-    let meta_started = thread_cpu_time();
     let (status, original) = request(
         &a,
         "parent-token",
@@ -2638,11 +2618,6 @@ async fn kids_large_series_preserves_parent_response_and_exact_bounded_episode_m
         Value::Null,
     )
     .await;
-    let meta_cpu = thread_cpu_time() - meta_started;
-    assert!(
-        meta_cpu < detail_cpu * 3,
-        "large series detail spent {meta_cpu:?} against one {detail_cpu:?} episode projection"
-    );
     assert_eq!(status, StatusCode::OK);
     assert_eq!(original["episodes"].as_array().unwrap().len(), 24);
     assert_eq!(
