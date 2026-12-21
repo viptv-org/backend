@@ -149,3 +149,16 @@ async fn without_playback_an_old_grant_still_expires() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
     assert_eq!(response["error_code"], "source_not_found");
 }
+
+#[tokio::test]
+async fn restart_dropping_the_grant_store_answers_the_expired_grant_code() {
+    let (app, _peer) = setup().await;
+    gateway(&app, "first", 1);
+    let stream = source(&app);
+    app.streams.lock().unwrap().clear();
+    app.resource_owners.lock().unwrap().clear();
+    let (status, response) = admit(&app, &stream, "after-restart", "android").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert_eq!(response["error_code"], "source_not_found");
+    assert_eq!(response["error"], crate::account_api::description("source_not_found"));
+}
