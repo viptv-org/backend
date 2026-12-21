@@ -53,29 +53,51 @@ pub(crate) fn ids(meta: &Value) -> Vec<ExternalId> {
             }
         }
     }
+    if found.len() == 32 {
+        return found;
+    }
     if let (Some(kind), Some(id)) = (meta["type"].as_str(), meta["id"].as_str()) {
-        if let Ok(detail) = viptv_engine::stremio::detail_page(
-            &json!({"meta": meta}).to_string(),
-            "metadata",
-            kind,
-            id,
-            0,
-            1,
-        ) {
-            if let Some(id) = detail
-                .item
-                .identity
-                .ids
-                .into_iter()
-                .find(|id| id.namespace == "anidb")
-            {
-                if found.len() < 32 && !found.contains(&id) {
-                    found.push(id);
+        if detail_document_fits(meta) {
+            let mut stripped = meta.clone();
+            if let Some(object) = stripped.as_object_mut() {
+                object.remove("videos");
+            }
+            if let Ok(detail) = viptv_engine::stremio::detail_page(
+                &json!({"meta": stripped}).to_string(),
+                "metadata",
+                kind,
+                id,
+                0,
+                1,
+            ) {
+                if let Some(id) = detail
+                    .item
+                    .identity
+                    .ids
+                    .into_iter()
+                    .find(|id| id.namespace == "anidb")
+                {
+                    if found.len() < 32 && !found.contains(&id) {
+                        found.push(id);
+                    }
                 }
             }
         }
     }
     found
+}
+
+fn detail_document_fits(meta: &Value) -> bool {
+    if meta.to_string().len().saturating_add(9) > 2 * 1024 * 1024 {
+        return false;
+    }
+    match meta.get("videos") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(videos)) => {
+            videos.len() <= 10000 && videos.iter().all(Value::is_object)
+        }
+        Some(_) => false,
+    }
 }
 
 fn key(id: &ExternalId) -> String {

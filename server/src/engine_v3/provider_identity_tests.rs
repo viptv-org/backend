@@ -185,3 +185,168 @@ async fn an_explicit_addon_that_cannot_answer_reports_it_instead_of_using_anothe
     );
     assert_eq!(served(&asked), vec![15]);
 }
+
+fn detail_anidb(meta: &Value) -> Option<String> {
+    let (Some(kind), Some(id)) = (meta["type"].as_str(), meta["id"].as_str()) else {
+        return None;
+    };
+    viptv_engine::stremio::detail_page(
+        &json!({"meta": meta}).to_string(),
+        "metadata",
+        kind,
+        id,
+        0,
+        1,
+    )
+    .ok()
+    .and_then(|detail| {
+        detail
+            .item
+            .identity
+            .ids
+            .into_iter()
+            .find(|id| id.namespace == "anidb")
+            .map(|id| id.value)
+    })
+}
+
+fn anidb(meta: &Value) -> Option<String> {
+    super::provider_identity::ids(meta)
+        .into_iter()
+        .find(|id| id.namespace == "anidb")
+        .map(|id| id.value)
+}
+
+#[test]
+fn ids_keep_the_detail_identity_on_small_oversized_and_malformed_documents() {
+    let base = json!({
+        "id": "mal:20",
+        "type": "series",
+        "name": "Naruto",
+        "imdb_id": "tt0409591",
+        "_malId": "20",
+        "_anidbId": "2392"
+    });
+    let mut small = base.clone();
+    small["videos"] = json!([
+        {"id": "mal:20:1:1", "season": 1, "episode": 1},
+        {"id": "mal:20:1:2", "season": 1, "episode": 2}
+    ]);
+    let mut oversized = base.clone();
+    oversized["videos"] = json!([
+        {"id": "mal:20:1:1", "season": 1, "episode": 1, "description": "x".repeat(2 * 1024 * 1024)}
+    ]);
+    let mut many = base.clone();
+    many["videos"] = json!(
+        (0..10001)
+            .map(|n| json!({"id": format!("mal:20:1:{}", n + 1), "season": 1, "episode": n + 1}))
+            .collect::<Vec<_>>()
+    );
+    let mut malformed = base.clone();
+    malformed["id"] = json!("x".repeat(513));
+
+    assert_eq!(detail_anidb(&small).as_deref(), Some("2392"));
+    assert_eq!(detail_anidb(&oversized), None);
+    assert_eq!(detail_anidb(&many), None);
+    assert_eq!(detail_anidb(&malformed), None);
+    for meta in [&small, &oversized, &many, &malformed] {
+        assert_eq!(anidb(meta), detail_anidb(meta));
+    }
+    let ids = super::provider_identity::ids(&small);
+    let pairs: Vec<_> = ids
+        .iter()
+        .map(|id| (id.namespace.as_str(), id.value.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("imdb", "tt0409591"),
+            ("mal", "20"),
+            ("anidb", "2392"),
+        ]
+    );
+}
+
+#[test]
+fn ids_do_not_read_anidb_through_malformed_videos() {
+    for videos in [
+        json!("not-a-list"),
+        json!({"id": "mal:20:1:1"}),
+        json!([{"id": "mal:20:1:1", "season": 1, "episode": 1}, "bad"]),
+        json!([null]),
+    ] {
+        let meta = json!({
+            "id": "mal:20",
+            "type": "series",
+            "name": "Naruto",
+            "imdb_id": "tt0409591",
+            "_malId": "20",
+            "_anidbId": "2392",
+            "videos": videos
+        });
+        let ids = super::provider_identity::ids(&meta);
+        assert!(!ids.iter().any(|id| id.namespace == "anidb"), "{meta}");
+        assert!(ids.iter().any(|id| id.namespace == "mal" && id.value == "20"));
+    }
+}
+
+fn thread_cpu_time() -> std::time::Duration {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) }, 0);
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
+#[test]
+fn ids_skip_the_episode_projection_of_a_large_series() {
+    let meta = json!({
+        "id": "large",
+        "type": "series",
+        "name": "Large",
+        "_anidbId": "2392",
+        "videos": (0..2000)
+            .map(|n| json!({
+                "id": format!("large-{n}"),
+                "season": 1,
+                "episode": n + 1,
+                "title": format!("Episode {n}"),
+                "description": "x".repeat(512),
+                "contentRating": "TV-Y"
+            }))
+            .collect::<Vec<_>>()
+    });
+    let raw = json!({"meta": &meta}).to_string();
+    let ids_cpu = (0..3)
+        .map(|_| {
+            let started = thread_cpu_time();
+            assert_eq!(anidb(&meta).as_deref(), Some("2392"));
+            thread_cpu_time() - started
+        })
+        .min()
+        .unwrap();
+    let detail_cpu = (0..3)
+        .map(|_| {
+            let started = thread_cpu_time();
+            let detail = viptv_engine::stremio::detail_page(
+                &raw,
+                "metadata",
+                "series",
+                "large",
+                0,
+                1,
+            )
+            .unwrap();
+            assert!(detail
+                .item
+                .identity
+                .ids
+                .iter()
+                .any(|id| id.namespace == "anidb"));
+            thread_cpu_time() - started
+        })
+        .min()
+        .unwrap();
+    assert!(
+        ids_cpu * 2 < detail_cpu,
+        "ids took {ids_cpu:?} against a detail projection of {detail_cpu:?}"
+    );
+}
