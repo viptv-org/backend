@@ -796,6 +796,14 @@ impl App {
             )
         }) {
             owner.lease.validate(&self.db.lock().unwrap())
+        } else if kind == "stream" {
+            Err(ApiError::structured(
+                StatusCode::NOT_FOUND,
+                json!({
+                    "error": crate::account_api::description("source_not_found"),
+                    "error_code": "source_not_found",
+                }),
+            ))
         } else {
             Err(ApiError(StatusCode::NOT_FOUND, "Resource not found".into()))
         }
