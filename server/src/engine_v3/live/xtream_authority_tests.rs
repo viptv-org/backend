@@ -44,7 +44,7 @@ async fn private_xtream_server_egress_rejects_loopback_before_sending_credential
     let router = Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
         let count = count.clone();
         async move {
-            if !(uri.path() == "/" && method.is_safe()) {
+            if !crate::test_support::is_port_probe(&method, uri.path()) {
                 count.fetch_add(1, Ordering::SeqCst);
             }
             StatusCode::OK

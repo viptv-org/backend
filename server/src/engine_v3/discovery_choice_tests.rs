@@ -15,7 +15,7 @@ async fn discovery_multi_choices_preserve_controls_owner_and_validate_before_pro
     let mock=Router::new().fallback(move |method:axum::http::Method,url:axum::http::Uri| {
         let (count,paths)=(count.clone(),paths.clone());
         async move {
-            if !(url.path()=="/" && method.is_safe()) {count.fetch_add(1,Ordering::SeqCst);paths.lock().unwrap().push(url.path().to_owned());}
+            if !crate::test_support::is_port_probe(&method,url.path()) {count.fetch_add(1,Ordering::SeqCst);paths.lock().unwrap().push(url.path().to_owned());}
             axum::Json(json!({"metas":[{"id":"tt1234567","type":"movie","name":"Film"}]}))
         }
     });

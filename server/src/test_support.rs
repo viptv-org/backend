@@ -1,7 +1,7 @@
 use crate::{router, App};
 use axum::{
     body::{to_bytes, Body},
-    http::{Request, StatusCode},
+    http::{Method, Request, StatusCode},
 };
 use rusqlite::Connection;
 use serde_json::Value;
@@ -169,6 +169,11 @@ pub(crate) fn request<'a>(
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
     })
+}
+
+pub(crate) fn is_port_probe(method: &Method, path: &str) -> bool {
+    // The host probes every new loopback listener with safe requests to /.
+    path == "/" && method.is_safe()
 }
 
 pub(crate) async fn send_port_probe(address: std::net::SocketAddr) {

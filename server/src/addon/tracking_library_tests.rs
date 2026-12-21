@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     auth_integration_tests::fixture,
-    test_support::{request, spawn},
+    test_support::{is_port_probe, request, spawn},
     App,
 };
 use axum::{
@@ -63,8 +63,7 @@ async fn fake_addon(manifest: Value) -> FakeAddon {
             let calls = call_log.clone();
             async move {
                 let path = req.uri().path().to_owned();
-                if path == "/" && req.method().is_safe() {
-                    // The host probes new loopback listeners with safe requests to /.
+                if is_port_probe(req.method(), &path) {
                     return StatusCode::OK.into_response();
                 }
                 if !tracking_path(&path) {
@@ -121,8 +120,7 @@ async fn blocking_addon(manifest: Value) -> BlockingAddon {
             let released = gate.clone();
             async move {
                 let path = req.uri().path().to_owned();
-                if path == "/" && req.method().is_safe() {
-                    // The host probes new loopback listeners with safe requests to /.
+                if is_port_probe(req.method(), &path) {
                     return StatusCode::OK.into_response();
                 }
                 if !tracking_path(&path) {
