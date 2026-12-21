@@ -696,7 +696,7 @@ impl Store {
             .chain(old.as_ref().map(|saved| saved.value.updated_at_millis))
             .max();
         let at = super::playback::monotonic_timestamp(stored, at);
-        let completed = duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(95);
+        let completed = crate::playback::reached_completion(position, duration);
         let mut presentation = card.clone();
         if !verified {
             if let Some(saved) = old.as_ref() {
@@ -712,11 +712,7 @@ impl Store {
         let count = match &previous {
             None => Some(u64::from(completed)),
             Some(old) => old.times_watched.map(|count| {
-                if completed
-                    && !(old.duration_millis > 0
-                        && old.position_millis.saturating_mul(100)
-                            >= old.duration_millis.saturating_mul(95))
-                {
+                if completed && !crate::playback::reached_completion(old.position_millis, old.duration_millis) {
                     count.saturating_add(1)
                 } else {
                     count

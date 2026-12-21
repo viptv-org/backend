@@ -138,6 +138,50 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+const COMPLETION_RULE_MIGRATION: i64 = 6;
+
+pub(crate) fn migrate_completion_rule(db: &Connection) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let done: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+        [COMPLETION_RULE_MIGRATION],
+        |row| row.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    let records = tx
+        .prepare("SELECT rowid,value FROM engine_scoped_records WHERE record_kind='playback' AND json_extract(value,'$._current_completed') IS NOT 1")?
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (rowid, raw) in records {
+        let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_value::<PlaybackRecord>(value.clone()) else {
+            continue;
+        };
+        if !viptv_engine::playback::reached_completion(record.position_millis, record.duration_millis) {
+            continue;
+        }
+        if record.completed_at_millis.is_none() {
+            value["completed_at_millis"] = json!(record.updated_at_millis);
+            if let Some(count) = record.times_watched {
+                value["times_watched"] = json!(count.saturating_add(1));
+            }
+        }
+        value["_current_completed"] = Value::Bool(true);
+        tx.execute(
+            "UPDATE engine_scoped_records SET value=?2 WHERE rowid=?1",
+            params![rowid, value.to_string()],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations(version,applied_at) VALUES(?1,?2)",
+        params![COMPLETION_RULE_MIGRATION, util::now()],
+    )?;
+    tx.commit()
+}
 fn rows<T: serde::de::DeserializeOwned>(
     db: &Connection,
     profile: i64,
@@ -630,8 +674,7 @@ pub(crate) fn record_db(
         }
         return Ok(());
     }
-    let completed =
-        ended || (duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(95));
+    let completed = ended || viptv_engine::playback::reached_completion(position, duration);
     let mut c = clean(card.clone());
     if !verified {
         if let Some(old) = &old {
@@ -644,11 +687,10 @@ pub(crate) fn record_db(
         None => Some(u64::from(completed)),
         Some(old) => old.value.times_watched.map(|n| {
             if completed
-                && !prior_completed.unwrap_or(
-                    old.value.duration_millis > 0
-                        && old.value.position_millis.saturating_mul(100)
-                            >= old.value.duration_millis.saturating_mul(95),
-                )
+                && !prior_completed.unwrap_or(viptv_engine::playback::reached_completion(
+                    old.value.position_millis,
+                    old.value.duration_millis,
+                ))
             {
                 n.saturating_add(1)
             } else {
@@ -732,8 +774,7 @@ pub(crate) fn correct_db(
         if duration > 0 {
             position = position.min(duration);
         }
-        let completed =
-            watched || (duration > 0 && position.saturating_mul(100) >= duration.saturating_mul(95));
+        let completed = watched || viptv_engine::playback::reached_completion(position, duration);
         record.times_watched = record.times_watched.map(|n| match (was_completed, completed) {
             (false, true) => n.saturating_add(1),
             (true, false) => n.saturating_sub(1),

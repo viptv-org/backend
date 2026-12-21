@@ -322,21 +322,21 @@ async fn credits_count_as_finished_and_the_newest_finished_episode_is_drawn_watc
 }
 
 #[tokio::test]
-async fn a_short_episode_finishes_only_by_the_shared_95_percent_rule() {
+async fn a_short_episode_finishes_only_by_the_shared_completion_rule() {
     let start = now();
     let show = show(vec![(1, start - 30 * DAY), (2, start - 20 * DAY)]).await;
     let app = &show.app;
     let progress = |position_millis: u64| {
         json!({"ended":false,"record":{"identity":episode(1),"parent_identity":series(),"provider_id":"stremio","title":"Fixture Show","poster":null,"landscape":null,"position_millis":position_millis,"duration_millis":180_000,"updated_at_millis":1,"completed_at_millis":null}})
     };
-    let (status, value) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress", progress(170_000)).await;
+    let (status, value) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress", progress(161_000)).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     let entry = show_entry(&queue(app).await);
     assert_eq!(entry["status"], "Resume", "{entry}");
     assert_eq!(entry["card"]["identity"]["id"], "tt100:1:1", "{entry}");
     assert!(entry["card"]["badges"].as_array().unwrap().is_empty(), "{entry}");
 
-    let (status, value) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress", progress(172_000)).await;
+    let (status, value) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress", progress(162_000)).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     resolve(app, 1).await;
     let entry = show_entry(&queue(app).await);
@@ -347,7 +347,7 @@ async fn a_short_episode_finishes_only_by_the_shared_95_percent_rule() {
     assert_eq!(status, StatusCode::OK, "{history}");
     let finished = history.as_array().unwrap().iter().find(|e| e["card"]["identity"]["id"] == "tt100:1:1").cloned().unwrap();
     assert_eq!(finished["watched"], json!(true), "{finished}");
-    assert_eq!(finished["position"], json!(172.0), "{finished}");
+    assert_eq!(finished["position"], json!(162.0), "{finished}");
 }
 
 #[tokio::test]

@@ -3,6 +3,22 @@ use crate::presentation::Card;
 use facet::Facet;
 use serde::{Deserialize, Serialize};
 
+pub const COMPLETION_PERCENT: u64 = 90;
+
+pub fn reached_completion(position_millis: u64, duration_millis: u64) -> bool {
+    duration_millis > 0
+        && position_millis > 0
+        && position_millis.saturating_mul(100) >= duration_millis.saturating_mul(COMPLETION_PERCENT)
+}
+
+pub fn reached_completion_seconds(position: f64, duration: f64) -> bool {
+    position.is_finite()
+        && duration.is_finite()
+        && duration > 0.0
+        && position > 0.0
+        && position * 100.0 >= duration * COMPLETION_PERCENT as f64
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Facet)]
 pub struct PlaybackRecord {
     #[serde(default)]
@@ -84,7 +100,7 @@ impl PlaybackRecord {
     pub fn can_resume(&self) -> bool {
         self.position_millis > 0
             && self.duration_millis > 0
-            && self.position_millis.saturating_mul(100) < self.duration_millis.saturating_mul(95)
+            && !reached_completion(self.position_millis, self.duration_millis)
     }
     pub fn progress(&self) -> Option<f64> {
         (self.duration_millis > 0)
