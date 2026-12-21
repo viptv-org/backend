@@ -178,12 +178,12 @@ fn anime_watched(field: &str, title: &str, resolution: &Resolution) -> Option<Ve
 }
 
 fn encode(watched: &HashSet<String>, title: &str, meta: &Value) -> Option<String> {
-    let ordered: Vec<&str> = meta["videos"].as_array()?.iter().filter_map(|v| v["id"].as_str()).collect();
-    let anchor = ordered.iter().rposition(|id| watched.contains(*id))?;
+    let ordered: Vec<String> = mapper::stremio_order(meta)?.into_iter().map(|v| v.id).collect();
+    let anchor = ordered.iter().rposition(|id| watched.contains(id))?;
     let count = anchor + 1;
     let mut bytes = vec![0u8; count.div_ceil(8)];
     for (index, id) in ordered[..count].iter().enumerate() {
-        if watched.contains(*id) {
+        if watched.contains(id) {
             bytes[index / 8] |= 1 << (index % 8);
         }
     }
@@ -274,6 +274,11 @@ fn merge(
     state["timesWatched"] = json!(members
         .iter()
         .filter_map(|(i, _)| i["state"]["timesWatched"].as_u64())
+        .max()
+        .unwrap_or(0));
+    state["flaggedWatched"] = json!(members
+        .iter()
+        .filter_map(|(i, _)| i["state"]["flaggedWatched"].as_u64())
         .max()
         .unwrap_or(0));
     if kind == "series" {
