@@ -2795,6 +2795,58 @@ async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
     );
     assert!(peer.outputs.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_restarted_registry_answers_playback_not_found_and_admits_a_fresh_request_at_the_current_position() {
+    let (mut app, peer) = setup().await;
+    let first = gateway(&app, "first", 0);
+    let stream = source(&app);
+    let (status, admission) = request(&app, "member-token-1", "POST", "/api/playback", body(&stream, "before-restart", "roku")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{admission}");
+    let id = admission["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled(&app, &id).await["status"], "ready");
+
+    let previous = std::mem::replace(&mut app.gateway_playbacks, playback::Registry::new(app.db.clone()));
+    let _previous_sweeps = previous.pause_sweeps().await;
+
+    let probes = [
+        ("POST", format!("/api/playback/{id}/heartbeat"), Value::Null),
+        ("POST", format!("/api/playback/{id}/heartbeat"), json!({"gateway_id":first,"viewer_id":"viewer_1","namespace":"first"})),
+        ("GET", format!("/api/playback/{id}"), Value::Null),
+        ("GET", format!("/api/playback/{id}/progress"), Value::Null),
+        ("POST", format!("/api/playback/{id}/first-frame"), json!({})),
+        ("POST", format!("/api/playback/{id}/promote"), Value::Null),
+        ("GET", format!("/api/playback/{id}/segments"), Value::Null),
+        ("GET", format!("/api/playback/{id}/subtitle-sync"), Value::Null),
+    ];
+    for (method, path, payload) in probes {
+        let (status, value) = request(&app, "member-token-1", method, &path, payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {value}");
+        assert_eq!(value["error_code"], "playback_not_found", "{method} {path}: {value}");
+    }
+    let (status, _) = request(&app, "member-token-1", "DELETE", &format!("/api/playback/{id}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(peer.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.starts.lock().unwrap().len(), 1);
+
+    let (status, replayed) = request(&app, "member-token-1", "POST", "/api/playback", body(&stream, "before-restart", "roku")).await;
+    assert_eq!(replayed["error_code"], "playback_expired", "{status} {replayed}");
+    assert_eq!(peer.starts.lock().unwrap().len(), 1);
+
+    let mut readmission = body(&stream, "after-restart", "roku");
+    readmission["position"] = json!(412.5);
+    let (status, readmitted) = request(&app, "member-token-1", "POST", "/api/playback", readmission).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{readmitted}");
+    let readmitted = readmitted["id"].as_str().unwrap();
+    assert_ne!(readmitted, id);
+    let ready = settled(&app, readmitted).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["delivery"]["timeline_offset_seconds"], 412.5, "{ready}");
+    assert_eq!(peer.starts.lock().unwrap().len(), 2);
+    let (status, _) = request(&app, "member-token-1", "POST", &format!("/api/playback/{readmitted}/heartbeat"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 async fn gateway_playback_ended_by(change: fn(&App, &str), sweeper: bool) -> Vec<(StatusCode, Value)> {
     let (app, _peer) = setup().await;
     let gateway_id = gateway(&app, "first", 0);
