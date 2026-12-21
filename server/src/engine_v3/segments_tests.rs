@@ -78,8 +78,8 @@ async fn source(rows: Value) -> Source {
 async fn fribb(body: Value) -> Source {
     let routes = Router::new()
         .route("/", get(move || async move { (StatusCode::OK, axum::Json(body.clone())) }))
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND
@@ -98,8 +98,8 @@ async fn fribb(body: Value) -> Source {
 async fn segments_fake(path: &str, body: Value) -> Source {
     let routes = Router::new()
         .route(path, get(move || async move { (StatusCode::OK, axum::Json(body.clone())) }))
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND
@@ -704,8 +704,8 @@ async fn animeskip_source(episodes: Value) -> Source {
                 },
             ),
         )
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND

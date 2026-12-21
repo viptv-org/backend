@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     auth_integration_tests::fixture,
-    test_support::{request, spawn},
+    test_support::{is_port_probe, request, spawn},
     App,
 };
 use axum::{
@@ -26,6 +26,10 @@ struct Call {
     uri: String,
 }
 
+fn tracking_path(path: &str) -> bool {
+    path.starts_with("/player/") || path.starts_with("/library/")
+}
+
 struct FakeAddon {
     base: String,
     url: String,
@@ -42,7 +46,8 @@ impl Drop for FakeAddon {
 
 async fn fake_addon(manifest: Value) -> FakeAddon {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
     let url = format!("{base}/manifest.json");
     let calls = Arc::new(Mutex::new(Vec::<Call>::new()));
     let manifest = Arc::new(Mutex::new(manifest));
@@ -59,6 +64,13 @@ async fn fake_addon(manifest: Value) -> FakeAddon {
         .fallback(move |req: axum::extract::Request| {
             let calls = call_log.clone();
             async move {
+                let path = req.uri().path().to_owned();
+                if is_port_probe(req.method(), &path) {
+                    return StatusCode::OK.into_response();
+                }
+                if !tracking_path(&path) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
                 let method = req.method().as_str().to_owned();
                 calls.lock().unwrap().push(Call {
                     method: method.clone(),
@@ -73,6 +85,7 @@ async fn fake_addon(manifest: Value) -> FakeAddon {
     let task = spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
+    crate::test_support::send_port_probe(address).await;
     FakeAddon { base, url, calls, manifest, task }
 }
 
@@ -83,7 +96,8 @@ struct BlockingAddon {
 
 async fn blocking_addon(manifest: Value) -> BlockingAddon {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
     let url = format!("{base}/manifest.json");
     let calls = Arc::new(Mutex::new(Vec::<Call>::new()));
     let released = Arc::new(AtomicBool::new(false));
@@ -103,6 +117,13 @@ async fn blocking_addon(manifest: Value) -> BlockingAddon {
             let calls = call_log.clone();
             let released = gate.clone();
             async move {
+                let path = req.uri().path().to_owned();
+                if is_port_probe(req.method(), &path) {
+                    return StatusCode::OK.into_response();
+                }
+                if !tracking_path(&path) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
                 let method = req.method().as_str().to_owned();
                 calls.lock().unwrap().push(Call {
                     method: method.clone(),
@@ -120,6 +141,7 @@ async fn blocking_addon(manifest: Value) -> BlockingAddon {
     let task = spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
+    crate::test_support::send_port_probe(address).await;
     BlockingAddon {
         addon: FakeAddon { base, url, calls, manifest, task },
         released,
@@ -367,7 +389,10 @@ async fn player_events_dispatch_expected_paths_ids_and_only_get() {
         calls[3].uri,
         "/player/series/tt7654321:1:2/action=start&currentTime=0&duration=50000.json"
     );
-    assert!(calls.iter().all(|call| call.method == "GET"), "{calls:?}");
+    assert!(calls
+        .iter()
+        .filter(|call| tracking_path(&call.uri))
+        .all(|call| call.method == "GET"), "{calls:?}");
     assert!(calls.iter().all(|call| !call.uri.contains("action=") || !call.uri.ends_with(".json/")));
 }
 
@@ -1148,7 +1173,14 @@ async fn bounded_per_profile_queue_drops_excess_events() {
         "queue cap delivered {calls} events"
     );
     assert!(
-        addon.addon.calls.lock().unwrap().iter().all(|call| call.method == "GET"),
+        addon
+            .addon
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| tracking_path(&call.uri))
+            .all(|call| call.method == "GET"),
         "tracking egress never requires HEAD"
     );
 }
