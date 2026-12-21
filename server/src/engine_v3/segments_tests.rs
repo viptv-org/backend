@@ -78,8 +78,8 @@ async fn source(rows: Value) -> Source {
 async fn fribb(body: Value) -> Source {
     let routes = Router::new()
         .route("/", get(move || async move { (StatusCode::OK, axum::Json(body.clone())) }))
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND
@@ -98,8 +98,8 @@ async fn fribb(body: Value) -> Source {
 async fn segments_fake(path: &str, body: Value) -> Source {
     let routes = Router::new()
         .route(path, get(move || async move { (StatusCode::OK, axum::Json(body.clone())) }))
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND
@@ -704,8 +704,8 @@ async fn animeskip_source(episodes: Value) -> Source {
                 },
             ),
         )
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND
@@ -719,6 +719,133 @@ async fn animeskip_source(episodes: Value) -> Source {
         reads,
         task,
     }
+}
+
+async fn attack_on_titan_fribb() -> Source {
+    fribb(json!([
+        {"type":"TV","mal_id":16498,"anilist_id":16498,"tvdb_id":267440,"themoviedb_id":{"tv":1429},"imdb_id":["tt2560140"],"season":{"tvdb":1}},
+        {"type":"TV","mal_id":35760,"anilist_id":99147,"tvdb_id":267440,"themoviedb_id":{"tv":1429},"imdb_id":["tt2560140"],"season":{"tvdb":3}},
+        {"type":"TV","mal_id":38524,"anilist_id":104578,"tvdb_id":267440,"themoviedb_id":{"tv":1429},"imdb_id":["tt2560140"],"season":{"tvdb":3},"episode_offset":{"tvdb":12}}
+    ]))
+    .await
+}
+
+async fn recording_animeskip_source(
+    episodes: Value,
+) -> (Source, Arc<std::sync::Mutex<Vec<String>>>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = asked.clone();
+    let routes = Router::new()
+        .route(
+            "/graphql",
+            post(move |body: String| {
+                let count = count.clone();
+                let recorded = recorded.clone();
+                let episodes = episodes.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let body: Value = serde_json::from_str(&body).unwrap();
+                    let query = body["query"].as_str().unwrap();
+                    let data = if query.contains("findShowsByExternalId") {
+                        recorded.lock().unwrap().push(
+                            body["variables"]["serviceId"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                        json!({"findShowsByExternalId":[{"id":"show-1","deletedAt":null}]})
+                    } else {
+                        assert!(query.contains("findEpisodesByShowId"), "{query}");
+                        json!({"findEpisodesByShowId": episodes})
+                    };
+                    (StatusCode::OK, axum::Json(json!({"data": data})))
+                }
+            }),
+        )
+        .fallback(|method: axum::http::Method| async move {
+            if method.is_safe() {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    (
+        Source {
+            base: format!("http://{address}/graphql"),
+            reads,
+            task,
+        },
+        asked,
+    )
+}
+
+#[tokio::test]
+async fn a_show_mapped_to_several_fribb_entries_asks_animeskip_for_no_mismatched_anime() {
+    let (mut app, stack_task) = stack().await;
+    let (source, asked) = recording_animeskip_source(animeskip_episodes()).await;
+    let fribb = attack_on_titan_fribb().await;
+    app.segments = Arc::new(Service::fixture(None, Some(&source.base), None, None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    let card = show_episode_card(
+        "tt2560140",
+        json!([
+            {"namespace":"imdb","value":"tt2560140"},
+            {"namespace":"tvdb","value":"267440"},
+            {"namespace":"tmdb","value":"1429"}
+        ]),
+        2,
+        1,
+    );
+    let resolved = target(&app, &lease(), &card).await.unwrap();
+    assert_eq!(resolved.mal, None);
+    assert_eq!(resolved.anilist, None);
+    assert_eq!(answer(&app, &lease(), Some(&card)).await, json!({"segments":[]}));
+    assert!(asked.lock().unwrap().is_empty());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn a_show_mapped_to_one_fribb_entry_still_asks_animeskip_for_its_anime() {
+    let (mut app, stack_task) = stack().await;
+    let source = animeskip_source(json!([
+        {"season":"3","number":"23","absoluteNumber":"23","deletedAt":null,"timestamps":[
+            {"at":90.0,"type":{"name":"Intro"}},
+            {"at":180.0,"type":{"name":"Canon"}}
+        ]}
+    ]))
+    .await;
+    let fribb = fribb(json!([
+        {"type":"TV","mal_id":38524,"anilist_id":104578,"tvdb_id":267440,"themoviedb_id":{"tv":1429},"imdb_id":["tt2560140"],"season":{"tvdb":3},"episode_offset":{"tvdb":12}}
+    ]))
+    .await;
+    app.segments = Arc::new(Service::fixture(None, Some(&source.base), None, None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    let card = show_episode_card(
+        "tt2560140",
+        json!([
+            {"namespace":"imdb","value":"tt2560140"},
+            {"namespace":"tvdb","value":"267440"},
+            {"namespace":"tmdb","value":"1429"}
+        ]),
+        3,
+        23,
+    );
+    let resolved = target(&app, &lease(), &card).await.unwrap();
+    assert_eq!(resolved.mal, Some(38524));
+    assert_eq!(resolved.anilist, Some(104578));
+    assert_eq!(resolved.release_episode, None);
+    assert_eq!(
+        answer(&app, &lease(), Some(&card)).await,
+        json!({"segments":[{"kind":"intro","start_ms":90000,"end_ms":180000}]})
+    );
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    stack_task.abort();
 }
 
 fn animeskip_episodes() -> Value {

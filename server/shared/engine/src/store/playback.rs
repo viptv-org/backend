@@ -76,8 +76,7 @@ impl Store {
         let old = self.playback(scope, &card.identity.kind, &card.identity.id)?;
         let updated_at_millis =
             monotonic_timestamp(old.as_ref().map(|old| old.updated_at_millis), now_millis);
-        let completed = duration_millis > 0
-            && position_millis.saturating_mul(100) >= duration_millis.saturating_mul(95);
+        let completed = crate::playback::reached_completion(position_millis, duration_millis);
         let mut presentation = card.clone();
         presentation.poster = public_art(card.poster.as_deref());
         presentation.landscape = public_art(card.landscape.as_deref());
@@ -87,11 +86,7 @@ impl Store {
         let times_watched = match &old {
             None => Some(u64::from(completed)),
             Some(old) => old.times_watched.map(|count| {
-                if completed
-                    && !(old.duration_millis > 0
-                        && old.position_millis.saturating_mul(100)
-                            >= old.duration_millis.saturating_mul(95))
-                {
+                if completed && !crate::playback::reached_completion(old.position_millis, old.duration_millis) {
                     count.saturating_add(1)
                 } else {
                     count

@@ -153,9 +153,7 @@ pub(crate) async fn playback(
             ))
         }
     };
-    let complete = q.ended
-        || (q.duration_millis > 0
-            && q.position_millis.saturating_mul(100) >= q.duration_millis.saturating_mul(95));
+    let complete = q.ended || viptv_engine::playback::reached_completion(q.position_millis, q.duration_millis);
     let action = if q.event == "stop" && !complete {
         "pause"
     } else {

@@ -36,7 +36,7 @@ fn outcome(
         || position <= 0.0
         || position > 1e9
         || completed
-        || (duration.is_finite() && duration > 0.0 && position / duration >= 0.95)
+        || viptv_engine::playback::reached_completion_seconds(position, duration)
     {
         return Ok((0.0, "not_resumable"));
     }

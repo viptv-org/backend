@@ -2,7 +2,7 @@ use super::tracking_fixture::*;
 use super::*;
 
 #[tokio::test]
-async fn lifecycle_stop_retains_95_percent_policy_and_rejects_replayed_attempts() {
+async fn lifecycle_stop_follows_the_completion_rule_and_rejects_replayed_attempts() {
     let (app, task, writes) = tracking_server().await;
     let mut event = json!({"attempt_id":"first","sequence":1,"identity":media_identity("simkl:tv:20:1:2","series",Some(json!({"order":"aired","season":1,"episode":2}))),"parent_identity":media_identity("simkl:tv:20","series",None),"event":"start","position_millis":0,"duration_millis":100_000,"ended":false});
     let endpoint = "/api/profiles/1/playback-events";
@@ -14,12 +14,12 @@ async fn lifecycle_stop_retains_95_percent_policy_and_rejects_replayed_attempts(
     );
     event["sequence"] = json!(2);
     event["event"] = json!("stop");
-    event["position_millis"] = json!(94_999);
+    event["position_millis"] = json!(89_999);
     let (_, response) = request(&app, "member-token-1", "POST", endpoint, event.clone()).await;
     assert_eq!(response["action"], "pause");
     assert_eq!(response["completed"], false);
     event["sequence"] = json!(3);
-    event["position_millis"] = json!(95_000);
+    event["position_millis"] = json!(90_000);
     let (_, response) = request(&app, "member-token-1", "POST", endpoint, event.clone()).await;
     assert_eq!(response["action"], "stop");
     assert_eq!(response["completed"], true);
@@ -203,7 +203,7 @@ async fn anime_scrobble_uses_verified_sequential_mapping_and_rejects_missing_map
     assert_eq!(result["state"], "recorded");
     event["sequence"] = json!(2);
     event["event"] = json!("stop");
-    event["position_millis"] = json!(94_000);
+    event["position_millis"] = json!(89_000);
     let (status, result) = request(&app, "member-token-1", "POST", endpoint, event.clone()).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["action"], "pause");

@@ -277,8 +277,8 @@ pub(super) async fn stack() -> (App, tokio::task::JoinHandle<()>) {
         .route("/anime/:id", get(simkl_title))
         .route("/anime/episodes/:id", get(simkl_episodes))
         .route("/", get(|| async { axum::Json(fribb_body()) }))
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND

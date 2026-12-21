@@ -4,75 +4,111 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::read::ZlibDecoder;
 use std::{collections::HashSet, io::Read};
 
-pub(super) fn verified_episodes(field: &str, title: &str, meta: &Value) -> Option<Vec<(String, i64, i64)>> {
-    let (prefix, encoded) = field.rsplit_once(':')?;
-    let (anchor, count) = prefix.rsplit_once(':')?;
-    let count = count.parse::<usize>().ok()?;
+const MAX_BITFIELD_BYTES: usize = 8192;
+
+pub(super) struct OrderedVideo {
+    pub id: String,
+    pub coordinate: Option<(i64, i64)>,
+}
+
+pub(super) fn stremio_order(meta: &Value) -> Option<Vec<OrderedVideo>> {
     let videos = meta["videos"]
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 2000)?;
     let mut ids = HashSet::new();
-    let mut coordinates = HashSet::new();
     let mut ordered = Vec::with_capacity(videos.len());
-    let mut previous = None;
     for video in videos {
         let id = video["id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 512)?;
-        let season = video["season"]
-            .as_i64()
-            .filter(|n| (0..=100000).contains(n))?;
-        let episode_number = video["episode"]
-            .as_i64()
-            .filter(|n| (0..=100000).contains(n))?;
-        if !ids.insert(id)
-            || !coordinates.insert((season, episode_number))
-            || (imdb(title) && episode(id, title) != Some((season, episode_number)))
-        {
-            return None;
-        }
-        if previous.is_some_and(|coordinate| coordinate >= (season, episode_number)) {
-            return None;
-        }
-        if season != 0 {
-            match previous {
-                Some((prior_season, prior_episode)) if prior_season == season => {
-                    if episode_number != prior_episode + 1 {
-                        return None;
-                    }
-                }
-                _ if episode_number != 1 => return None,
-                _ => {}
+        let number = |v: &Value| -> Option<Option<i64>> {
+            match v {
+                Value::Null => Some(None),
+                v => v.as_i64().filter(|n| (0..=100000).contains(n)).map(Some),
             }
+        };
+        let coordinate = match (number(&video["season"])?, number(&video["episode"])?) {
+            (Some(season), Some(episode)) => Some((season, episode)),
+            _ => None,
+        };
+        let released = video["released"]
+            .as_str()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .map(|d| d.timestamp_millis());
+        if !ids.insert(id) {
+            return None;
         }
-        previous = Some((season, episode_number));
-        ordered.push((id.to_owned(), season, episode_number));
+        ordered.push((
+            coordinate.map_or((i64::MIN, i64::MIN), |c| c),
+            released.unwrap_or(i64::MIN),
+            OrderedVideo { id: id.to_owned(), coordinate },
+        ));
     }
-    let anchor_index = ordered.iter().position(|(id, _, _)| id == anchor)?;
-    if count == 0 || count > 2000 || count > anchor_index + 1 {
-        return None;
+    ordered.sort_by_key(|(coordinate, released, _)| (*coordinate, *released));
+    Some(ordered.into_iter().map(|(_, _, video)| video).collect())
+}
+
+pub(super) enum Bitfield {
+    Episodes(Vec<(String, i64, i64)>),
+    MetadataMissing,
+    AnchorMissing,
+}
+
+impl Bitfield {
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Episodes(_) => None,
+            Self::MetadataMissing => Some("episode_metadata_missing"),
+            Self::AnchorMissing => Some("watched_anchor_missing"),
+        }
     }
-    let compressed = STANDARD.decode(encoded).ok().filter(|v| v.len() <= 4096)?;
-    let decoder = ZlibDecoder::new(compressed.as_slice());
+}
+
+pub(super) fn decode_bitfield(field: &str, title: &str, meta: Option<&Value>) -> Bitfield {
+    let Some(ordered) = meta.and_then(stremio_order) else {
+        return Bitfield::MetadataMissing;
+    };
+    decode_ordered(field, title, &ordered).map_or(Bitfield::AnchorMissing, Bitfield::Episodes)
+}
+
+pub(super) fn verified_episodes(field: &str, title: &str, meta: &Value) -> Option<Vec<(String, i64, i64)>> {
+    decode_ordered(field, title, &stremio_order(meta)?)
+}
+
+fn decode_ordered(field: &str, title: &str, ordered: &[OrderedVideo]) -> Option<Vec<(String, i64, i64)>> {
+    let (prefix, encoded) = field.rsplit_once(':')?;
+    let (anchor, length) = prefix.rsplit_once(':')?;
+    let length = length.parse::<i64>().ok().filter(|n| (1..=65536).contains(n))?;
+    let anchor_index = ordered.iter().position(|video| video.id == anchor)? as i64;
+    let compressed = STANDARD.decode(encoded).ok().filter(|v| v.len() <= MAX_BITFIELD_BYTES)?;
     let mut bytes = Vec::new();
-    decoder.take(251).read_to_end(&mut bytes).ok()?;
-    if bytes.is_empty() || bytes.len() > 250 || bytes.len() * 8 < count {
+    ZlibDecoder::new(compressed.as_slice())
+        .take(MAX_BITFIELD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_BITFIELD_BYTES {
         return None;
     }
-    let offset = anchor_index + 1 - count;
+    let offset = length - anchor_index - 1;
     let mut result = Vec::new();
-    for (index, byte) in bytes.iter().enumerate() {
-        for bit in 0..8 {
-            if byte & (1 << bit) != 0 {
-                let at = index * 8 + bit;
-                if offset + at >= ordered.len() {
-                    return None;
-                }
-                result.push(ordered[offset + at].clone());
-            }
+    for (index, video) in ordered.iter().enumerate() {
+        let previous = index as i64 + offset;
+        if previous < 0 || previous >= ordered.len() as i64 {
+            continue;
         }
+        let previous = previous as usize;
+        let set = bytes
+            .get(previous / 8)
+            .is_some_and(|byte| byte & (1 << (previous % 8)) != 0);
+        let Some((season, episode_number)) = video.coordinate.filter(|_| set) else {
+            continue;
+        };
+        if imdb(title) && episode(&video.id, title) != Some((season, episode_number)) {
+            return None;
+        }
+        result.push((video.id.clone(), season, episode_number));
     }
-    (result.iter().any(|(id, _, _)| id == anchor)).then_some(result)
+    Some(result)
 }
 #[derive(Clone)]
 pub(super) struct Candidate {
@@ -123,11 +159,16 @@ fn timestamp(v: &Value, now: i64) -> Option<i64> {
     (seconds > 0 && date.timestamp_millis() <= now.checked_mul(1000)?).then_some(seconds)
 }
 
+fn watched_flag(state: &Value) -> bool {
+    let positive = |v: &Value| v.as_u64().is_some_and(|n| n > 0) || v.as_bool() == Some(true);
+    positive(&state["timesWatched"]) || positive(&state["flaggedWatched"])
+}
+
 pub(super) fn removed_without_history(item: &Value) -> bool {
     let state = &item["state"];
     item["removed"].as_bool().unwrap_or(false)
         && milliseconds(&state["timeOffset"]).unwrap_or(0.0) == 0.0
-        && state["timesWatched"].as_u64().unwrap_or(0) == 0
+        && !watched_flag(state)
         && !state["watched"].as_str().is_some_and(|s| !s.is_empty())
 }
 
@@ -177,7 +218,7 @@ pub(super) fn map_verified(
         let temp = item["temp"].as_bool().unwrap_or(false);
         let offset = milliseconds(&state["timeOffset"]);
         let duration = milliseconds(&state["duration"]);
-        let watched = state["timesWatched"].as_u64().unwrap_or(0) > 0;
+        let watched = watched_flag(state);
         let bitfield = state["watched"].as_str().is_some_and(|s| !s.is_empty());
         if removed_without_history(item) {
             summary.skipped_items += 1;
@@ -209,16 +250,14 @@ pub(super) fn map_verified(
             progress: None,
         };
         if history {
-            let completed = if kind == "series" && bitfield {
-                metadata
-                    .get(&(kind.to_owned(), id.to_owned()))
-                    .and_then(|meta| {
-                        state["watched"]
-                            .as_str()
-                            .and_then(|field| verified_episodes(field, id, meta))
-                    })
-            } else {
-                None
+            let completed = match state["watched"].as_str() {
+                Some(field) if kind == "series" && bitfield => {
+                    match decode_bitfield(field, id, metadata.get(&(kind.to_owned(), id.to_owned()))) {
+                        Bitfield::Episodes(episodes) => Some(episodes),
+                        _ => None,
+                    }
+                }
+                _ => None,
             };
             if kind == "series" && bitfield && completed.is_none() {
                 summary.needs_review += 1;

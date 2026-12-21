@@ -507,3 +507,15 @@ async fn source_container_debrid_cache_original_language_and_display_tier_enrich
     assert_eq!(streams[2]["view"]["warnings"], json!(["uncached"]));
     assert!(!ranked["best_match_ids"].as_array().unwrap().contains(&cards[2]["id"]));
 }
+
+#[tokio::test]
+async fn ranking_after_a_restart_answers_the_expired_grant_code(){
+ let(app,cards)=rank_fixture(vec![json!({"url":"https://media.example/stream.mp4","name":"Source","audio_languages":["en"]})]);
+ let ids=cards.iter().map(|card|card["id"].clone()).collect::<Vec<_>>();
+ app.streams.lock().unwrap().clear();
+ app.resource_owners.lock().unwrap().clear();
+ let(status,body)=request(&app,"member-token-1","POST","/api/profiles/1/source-ranking",json!({"ids":ids})).await;
+ assert_eq!(status,StatusCode::NOT_FOUND,"{body}");
+ assert_eq!(body["error_code"],"source_not_found");
+ assert_eq!(body["error"],crate::account_api::description("source_not_found"));
+}

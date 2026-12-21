@@ -687,6 +687,14 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
             mal = Some(crosswalk.mal);
             anilist = crosswalk.anilist;
             release_episode = Some(crosswalk.episode);
+        } else {
+            let entries = app.cross_ids.anime_entries(show).await;
+            let single = match entries.as_slice() {
+                [entry] => Some(entry),
+                _ => None,
+            };
+            mal = id_u64(&ids, "mal").or_else(|| single.map(|entry| entry.mal));
+            anilist = id_u64(&ids, "anilist").or_else(|| single.and_then(|entry| entry.anilist));
         }
     }
     Some(Target {

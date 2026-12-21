@@ -79,8 +79,8 @@ async fn fake(failing: bool, delay: Duration) -> Fake {
                 }
             }),
         )
-        .fallback(|method: axum::http::Method| async move {
-            if method.is_safe() {
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            if crate::test_support::is_port_probe(&method, uri.path()) {
                 StatusCode::OK
             } else {
                 StatusCode::NOT_FOUND

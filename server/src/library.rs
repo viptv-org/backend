@@ -1,6 +1,7 @@
 //! Bounded personal libraries and deliberate viewing-history corrections.
 use super::*;
 use serde::Deserialize;
+use viptv_engine::playback::reached_completion_seconds;
 
 #[derive(Default, Deserialize)]
 pub struct Page {
@@ -563,7 +564,7 @@ pub fn add_watch_fields(item: &mut Value, context: &Value) {
     let completion_only = context["stremio_completion_only"] == true;
     item["watched"] = json!(watched(item, context));
     item["resume_active"] =
-        json!(!completion_only && position > 0.0 && duration > 0.0 && position / duration < 0.95);
+        json!(!completion_only && position > 0.0 && duration > 0.0 && !reached_completion_seconds(position, duration));
     item["watch_date_known"] = json!(context["stremio_watch_date_unknown"] != true);
     item["completion_only"] = json!(completion_only);
 }
@@ -573,8 +574,7 @@ pub fn watched(item: &Value, context: &Value) -> bool {
         return true;
     }
     context["watched_override"].as_bool().unwrap_or_else(|| {
-        let duration = item["duration"].as_f64().unwrap_or(0.0);
-        duration > 0.0 && item["position"].as_f64().unwrap_or(0.0) / duration >= 0.95
+        reached_completion_seconds(item["position"].as_f64().unwrap_or(0.0), item["duration"].as_f64().unwrap_or(0.0))
     })
 }
 

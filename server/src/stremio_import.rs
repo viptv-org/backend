@@ -12,6 +12,8 @@ mod backup;
 mod mapper;
 mod remap;
 #[cfg(test)]
+mod bitfield_tests;
+#[cfg(test)]
 mod tests;
 
 const TTL: i64 = 600;
@@ -79,6 +81,7 @@ struct ReviewOnly {
     id: String,
     reason: &'static str,
     item_id: String,
+    watched: Option<String>,
 }
 struct Preview {
     addons: Option<Vec<addon_review::SourceAddon>>,
@@ -604,11 +607,10 @@ pub(crate) async fn preview(
                         && !s.contains("://")
                         && !s.contains('@')
                 })?;
-                let reason = if kind == "series"
-                    && item["state"]["watched"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
-                {
+                let watched = item["state"]["watched"]
+                    .as_str()
+                    .filter(|s| kind == "series" && !s.is_empty());
+                let reason = if watched.is_some() {
                     "unverified_episode_bitfield"
                 } else if !id.starts_with("tt") {
                     "unmatched_identity"
@@ -621,6 +623,7 @@ pub(crate) async fn preview(
                     id: id.to_owned(),
                     reason,
                     item_id: Uuid::new_v4().simple().to_string(),
+                    watched: watched.map(str::to_owned),
                 })
             })
             .take(MAX_ITEMS)
@@ -648,7 +651,7 @@ pub(crate) async fn preview(
         let row_handles = candidates.iter().zip(&row_ids).map(|(c, id)| ((c.kind.clone(), c.id.clone()), id.clone())).collect();
         let mut response = json!({"preview_id":id,"profile_id":profile,"expires_at":expires,"review_revision":0,"summary":summary,"warnings":[
             "Only saved IMDb movies and series, timestamped movie progress and exact IMDb episode resumes are supported.",
-            "Bulk episode watched history, unsupported identities and likes/loves are not imported. Viewing events and episode dates are not reconstructed.",
+            "Episode watched marks are imported when they match the series' episode list. Unsupported identities and likes/loves are not imported. Viewing events and episode dates are not reconstructed.",
             "Existing manual corrections, newer or equal progress, source context and hidden queue titles are preserved."
         ]});
         if let Some(rows) = addon_rows { response["stage"] = json!("addons"); response["addons"] = json!(rows); }
@@ -834,12 +837,24 @@ pub(crate) async fn review(
         for item in &preview.review_only {
             if rows.len() >= MAX_REVIEW_ROWS { break; }
             let renamed = remapped.renamed.get(&item.id);
-            if item.reason == "unmatched_identity" && renamed.is_some() { continue; }
-            let names = |c: &mapper::Candidate| c.id == item.id || c.title == item.id || renamed.is_some_and(|t| &c.title == t);
-            if candidates.iter().any(|c| c.kind == item.kind && c.progress.is_some() && names(c)) { continue; }
-            if item.reason == "unmatched_identity" && candidates.iter().any(|c| c.kind == item.kind && names(c)) { continue; }
+            let reason = match (&item.watched, renamed) {
+                (Some(field), None) => {
+                    let meta = metadata.get(&(item.kind.clone(), item.id.clone()));
+                    match mapper::decode_bitfield(field, &item.id, meta).reason() {
+                        Some(reason) => reason,
+                        None => continue,
+                    }
+                }
+                _ => {
+                    if item.reason == "unmatched_identity" && renamed.is_some() { continue; }
+                    let names = |c: &mapper::Candidate| c.id == item.id || c.title == item.id || renamed.is_some_and(|t| &c.title == t);
+                    if candidates.iter().any(|c| c.kind == item.kind && c.progress.is_some() && names(c)) { continue; }
+                    if item.reason == "unmatched_identity" && candidates.iter().any(|c| c.kind == item.kind && names(c)) { continue; }
+                    item.reason
+                }
+            };
             rows.push(json!({"item_id":item.item_id,"name":item.name,"type":item.kind,
-                "favorite_action":"none","progress_action":"none","status":"needs_review","reason":item.reason,
+                "favorite_action":"none","progress_action":"none","status":"needs_review","reason":reason,
                 "counts":{"favorites_to_add":0,"progress_to_add":0,"progress_to_update":0,
                     "existing_preserved":0,"already_imported":0},"selectable":false}));
         }

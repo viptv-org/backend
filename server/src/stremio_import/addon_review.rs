@@ -217,7 +217,7 @@ pub(super) fn trimmed_meta(meta: &Value) -> Value {
     if let Some(videos) = meta["videos"].as_array() {
         out["videos"] = videos
             .iter()
-            .map(|v| json!({"id":v["id"],"season":v["season"],"episode":v["episode"]}))
+            .map(|v| json!({"id":v["id"],"season":v["season"],"episode":v["episode"],"released":v["released"]}))
             .collect();
     }
     out
