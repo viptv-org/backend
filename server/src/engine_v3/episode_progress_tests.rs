@@ -144,3 +144,74 @@ async fn details_episodes_reflect_origin_scoped_playback_records() {
     assert!(watched(finished) && finished["progress"].is_null(), "{finished}");
     task.abort();
 }
+
+const CREDITS_MILLIS: u64 = 1_329_000;
+const EPISODE_MILLIS: u64 = 1_421_000;
+
+async fn report(app: &App, card: &Value, position: u64, ended: bool) {
+    let record = json!({"identity":card["identity"],"metadata_origin":card["metadata_origin"],"parent_identity":card["parent_identity"],"provider_id":card["provider_id"],"title":card["title"],"poster":null,"landscape":null,"position_millis":position,"duration_millis":EPISODE_MILLIS,"updated_at_millis":0,"presentation":card});
+    let (status, body) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress",
+        json!({"record":record,"parent_identity":card["parent_identity"],"ended":ended})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn every_exit_in_the_end_credits_completes_on_every_surface() {
+    let (app, task) = stack().await;
+    let path = format!("/api/meta/series/{SERIES}?provider_id=stremio&addon_id=101");
+    let list = episodes(&app, &path).await;
+    let exits = [
+        (1, "end of stream", EPISODE_MILLIS, true),
+        (2, "Back or autoplay in the credits", CREDITS_MILLIS, true),
+        (3, "app backgrounded or TV Home in the credits", CREDITS_MILLIS, false),
+        (4, "last periodic save in the credits", 1_280_000, false),
+    ];
+    for (number, _, position, ended) in exits {
+        report(&app, episode(&list, number), position, ended).await;
+    }
+    report(&app, episode(&list, 5), 1_270_000, false).await;
+    let list = episodes(&app, &path).await;
+    for (number, exit, _, _) in exits {
+        let card = episode(&list, number);
+        assert!(watched(card) && card["progress"].is_null(), "{exit}: E{number} shows watched: {card}");
+    }
+    let stopped = episode(&list, 5);
+    assert!(!watched(stopped) && stopped["progress"].as_f64().is_some(), "E5 stopped before the credits: {stopped}");
+    let (_, history) = request(&app, "member-token-1", "GET", "/api/profiles/1/history", Value::Null).await;
+    for entry in history.as_array().unwrap() {
+        let number = entry["card"]["identity"]["episode"]["episode"].as_u64().unwrap();
+        assert_eq!(entry["completed_at_millis"].is_u64(), number != 5, "history E{number}: {entry}");
+        assert_eq!(entry["card"]["subtitle"] == "Watched", number != 5, "history E{number}: {entry}");
+    }
+    let counted: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM engine_scoped_records WHERE profile_id=1 AND record_kind='playback' AND json_extract(value,'$.times_watched')=1 AND json_extract(value,'$._current_completed')=1", [], |r| r.get(0)).unwrap();
+    assert_eq!(counted, 4);
+    let (_, home) = request(&app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
+    let resuming: Vec<&Value> = home["rows"].as_array().unwrap().iter()
+        .flat_map(|row| row["cards"].as_array().unwrap().iter())
+        .filter(|card| card["view"]["preview"]["action"] == "play" && card["view"]["preview"]["resume_position_millis"].is_u64())
+        .collect();
+    assert!(resuming.iter().all(|card| card["identity"]["episode"]["episode"] == 5 || card["identity"]["episode"]["episode"].is_null()), "only E5 resumes: {resuming:?}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn credits_stops_saved_before_the_rule_complete_once_on_startup() {
+    let (app, task) = stack().await;
+    let path = format!("/api/meta/series/{SERIES}?provider_id=stremio&addon_id=101");
+    let list = episodes(&app, &path).await;
+    report(&app, episode(&list, 1), CREDITS_MILLIS, false).await;
+    report(&app, episode(&list, 2), 1_200_000, false).await;
+    let db = app.db.lock().unwrap();
+    db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',json('null'),'$.times_watched',0,'$._current_completed',json('false')) WHERE record_kind='playback'", []).unwrap();
+    db.execute("DELETE FROM schema_migrations WHERE version=6", []).unwrap();
+    super::scoped_library::migrate_completion_rule(&db).unwrap();
+    super::scoped_library::migrate_completion_rule(&db).unwrap();
+    let state = |episode: u64| -> (Option<u64>, u64, bool) {
+        db.query_row("SELECT json_extract(value,'$.completed_at_millis'),json_extract(value,'$.times_watched'),json_extract(value,'$._current_completed') FROM engine_scoped_records WHERE record_kind='playback' AND json_extract(value,'$.identity.episode.episode')=?1", [episode], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    };
+    let (completed, times, current) = state(1);
+    assert!(completed.is_some() && times == 1 && current);
+    assert_eq!(state(2), (None, 0, false));
+    drop(db);
+    task.abort();
+}

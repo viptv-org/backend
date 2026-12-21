@@ -594,6 +594,8 @@ impl App {
         }
         engine_v3::history::init(&db).map_err(|_| "Library revision initialization failed")?;
         engine_v3::scoped_library::init(&db).map_err(|_| "Scoped library initialization failed")?;
+        engine_v3::scoped_library::migrate_completion_rule(&db)
+            .map_err(|_| "Completion rule migration failed")?;
         engine_v3::library_stats::init(&db)
             .map_err(|_| "Library statistics schema initialization failed")?;
         simkl::init(&db).map_err(|_| "Simkl schema initialization failed")?;
