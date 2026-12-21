@@ -2795,3 +2795,35 @@ async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
     );
     assert!(peer.outputs.lock().unwrap().is_empty());
 }
+async fn gateway_playback_ended_by(change: fn(&App, &str), sweeper: bool) -> Vec<(StatusCode, Value)> {
+    let (app, _peer) = setup().await;
+    let gateway_id = gateway(&app, "first", 0);
+    let source = source(&app);
+    let (_, start) = request(&app, "member-token-1", "POST", "/api/playback", body(&source, "ended", "roku")).await;
+    let id = start["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled(&app, &id).await["status"], "ready");
+    let sweeps = if sweeper { None } else { Some(app.gateway_playbacks.pause_sweeps().await) };
+    change(&app, &gateway_id);
+    if sweeper {
+        app.gateway_playbacks.swept(&id).await;
+    }
+    let path = format!("/api/playback/{id}");
+    let heartbeat = request(&app, "member-token-1", "POST", &format!("{path}/heartbeat"), Value::Null).await;
+    let poll = request(&app, "member-token-1", "GET", &path, Value::Null).await;
+    drop(sweeps);
+    [heartbeat, poll].into_iter().map(|(status, value)| (status, value["error_code"].clone())).collect()
+}
+#[tokio::test]
+async fn gateway_playback_ended_by_the_sweeper_reports_the_request_path_reason() {
+    let remove_gateway: fn(&App, &str) = |app, gateway| {
+        registry::update(&app.db.lock().unwrap(), 1, gateway, serde_json::from_value(json!({"enabled":false})).unwrap()).unwrap();
+    };
+    let revoke_source: fn(&App, &str) = |app, _| {
+        app.db.lock().unwrap().execute("UPDATE addons SET enabled=0 WHERE id=1", []).unwrap();
+    };
+    for (change, code) in [(remove_gateway, "gateway_not_found"), (revoke_source, "source_not_found")] {
+        let requested = gateway_playback_ended_by(change, false).await;
+        assert_eq!(requested[0].1, code, "{requested:?}");
+        assert_eq!(gateway_playback_ended_by(change, true).await, requested);
+    }
+}

@@ -20,7 +20,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
         )
     })?
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError(pub StatusCode, pub String);
 pub(crate) const MSG_PROFILE_REQUIRED: &str = "Profile selection required";
 pub(crate) const MSG_RESUME_RATE_LIMITED: &str =
