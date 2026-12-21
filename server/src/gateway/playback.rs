@@ -357,6 +357,7 @@ struct StateData {
     delivery: Option<Value>,
     prepared: Option<Prepared>,
     error: Option<&'static str>,
+    failure: Option<Error>,
     touched: Instant,
     local_expires_at: u64,
     viewer_lease: ViewerLease,
@@ -420,6 +421,16 @@ impl Registry {
             Instant::now().checked_sub(LEASE + Duration::from_secs(1)).unwrap();
     }
     #[cfg(test)]
+    pub(super) async fn swept(&self, id: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.prepared_state(id).map(|(status, _)| status) != Some("expired") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the sweeper ends the playback");
+    }
+    #[cfg(test)]
     pub(super) fn prepared_state(&self, id: &str) -> Option<(&'static str, bool)> {
         let entries = self.entries.lock().unwrap();
         let entry = entries.get(id)?;
@@ -471,7 +482,7 @@ impl Registry {
                 let failed_checks = facts
                     .iter()
                     .filter(|(_, _, _, _, status, _)| holds_lease(status))
-                    .map(|(id, ..)| (id.clone(), "authorization_expired"))
+                    .map(|(id, ..)| (id.clone(), Error::Code("authorization_expired")))
                     .collect::<Vec<_>>();
                 let stale = tokio::task::spawn_blocking(move || {
                     let database = database.lock();
@@ -482,24 +493,21 @@ impl Registry {
                                 return None;
                             }
                             if expired {
-                                return Some((id, "playback_expired"));
+                                return Some((id, Error::Code("playback_expired")));
                             }
                             let Ok(db) = database.as_ref() else {
-                                return Some((id, "gateway_storage_unavailable"));
+                                return Some((id, Error::Code("gateway_storage_unavailable")));
                             };
                             if let Err(error) = lease.validate(db) {
-                                return Some((
-                                    id,
-                                    error.api_error_code().unwrap_or("authorization_expired"),
-                                ));
+                                return Some((id, Error::from(error)));
                             }
                             if let Err(error) = validate_source(db, &proof) {
-                                return Some((id, failure_code(error)));
+                                return Some((id, error));
                             }
                             if remote.is_some_and(|(gateway, revision)| {
                                 !gateway_current(db, &lease, &gateway, revision)
                             }) {
-                                return Some((id, "gateway_not_found"));
+                                return Some((id, Error::Code("gateway_not_found")));
                             }
                             None
                         })
@@ -511,7 +519,7 @@ impl Registry {
                 let mut preparations = Vec::new();
                 for (id, reason) in stale {
                     if let Some(entry) = registry.entries.lock().unwrap().get(&id).cloned() {
-                        if let Some(remote) = terminate(&entry, "expired", Some(reason)) {
+                        if let Some(remote) = end(&entry, "expired", Some(reason)) {
                             releases.push(remote);
                         }
                         preparations.push(entry);
@@ -845,6 +853,10 @@ fn expired(state: &StateData) -> bool {
             .is_some_and(|remote| remote.expires_at <= util::now() as u64)
 }
 fn terminate(entry: &Entry, status: &'static str, error: Option<&'static str>) -> Option<Remote> {
+    end(entry, status, error.map(Error::Code))
+}
+fn end(entry: &Entry, status: &'static str, failure: Option<Error>) -> Option<Remote> {
+    let error = failure.as_ref().map(failure_code_ref);
     entry.cancelled.store(true, Ordering::Release);
     entry.cancel_signal.notify_one();
     entry.permit.lock().unwrap().take();
@@ -855,6 +867,7 @@ fn terminate(entry: &Entry, status: &'static str, error: Option<&'static str>) -
     tracing::warn!(session_tag = %super::diagnostics::tag(&entry.id), previous_status = state.status, terminal_status = status, error_code = error.unwrap_or("none"), "Playback session terminated");
     state.status = status;
     state.error = error;
+    state.failure = failure;
     state.delivery = None;
     state.prepared = None;
     state.retained_subtitles.clear();
@@ -1920,6 +1933,7 @@ async fn start_mode(
                     native_candidate,
                 }),
                 error: None,
+                failure: None,
                 touched: Instant::now(),
                 local_expires_at: util::now() as u64 + LEASE.as_secs(),
                 viewer_lease: ViewerLease::DEFAULT,
@@ -1996,9 +2010,14 @@ fn schedule_preparation(
         }
     }));
 }
+fn recorded_expiry(entry: &Entry) -> Option<Error> {
+    let state = entry.state.lock().unwrap();
+    (state.status == "expired").then(|| state.failure.clone()).flatten()
+}
 async fn validate_entry(app: &App, entry: &Entry) -> Result<(), Error> {
     let terminated =
         entry.cancelled.load(Ordering::Acquire) || expired(&entry.state.lock().unwrap());
+    let ended = recorded_expiry(entry).unwrap_or(Error::Code("playback_expired"));
     let database = app.db.clone();
     let lease = entry.lease.clone();
     let proof = entry.proof.clone();
@@ -2016,7 +2035,7 @@ async fn validate_entry(app: &App, entry: &Entry) -> Result<(), Error> {
             return Err(Error::Code("gateway_not_found"));
         }
         if terminated {
-            return Err(Error::Code("playback_expired"));
+            return Err(ended);
         }
         Ok(())
     })
@@ -2030,10 +2049,10 @@ async fn inspect_entry(app: &App, entry: &Entry) -> Result<(), Error> {
     }
     let database = app.db.clone();
     let lease = entry.lease.clone();
+    let ended = recorded_expiry(entry);
     tokio::task::spawn_blocking(move || {
-        lease
-            .validate(&database.lock().unwrap())
-            .map_err(Error::from)
+        lease.validate(&database.lock().unwrap())?;
+        ended.map_or(Ok(()), Err)
     })
     .await
     .map_err(|_| Error::Code("gateway_storage_unavailable"))?
@@ -2361,11 +2380,7 @@ pub(crate) async fn get(
     let entry = app.gateway_playbacks.snapshot(&id, &lease)?;
     if let Err(error) = inspect_entry(&app, &entry).await {
         let native = entry.state.lock().unwrap().native.is_some();
-        let code = match &error {
-            Error::Code(code) => *code,
-            Error::Auth(error) => error.api_error_code().unwrap_or("authorization_expired"),
-        };
-        if let Some(remote) = terminate(&entry, "expired", Some(code)) {
+        if let Some(remote) = end(&entry, "expired", Some(error.clone())) {
             release_remote(&remote).await;
         }
         cancel_gateway_preparation(&entry).await;
@@ -2631,11 +2646,7 @@ pub(crate) async fn renew(
         _ => return Err(Error::Code("invalid_playback_request")),
     };
     if let Err(error) = validate_entry(&app, &entry).await {
-        let code = match &error {
-            Error::Code(code) => *code,
-            Error::Auth(error) => error.api_error_code().unwrap_or("authorization_expired"),
-        };
-        if let Some(remote) = terminate(&entry, "expired", Some(code)) {
+        if let Some(remote) = end(&entry, "expired", Some(error.clone())) {
             release_remote(&remote).await;
         }
         cancel_gateway_preparation(&entry).await;
@@ -2669,7 +2680,7 @@ pub(crate) async fn renew(
             Ok(())
         })();
         if let Err(error) = renewed {
-            terminate(&entry, "expired", Some(failure_code_ref(&error)));
+            end(&entry, "expired", Some(error.clone()));
             return Err(error);
         }
         refresh_grant(&app, &entry);

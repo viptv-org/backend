@@ -989,3 +989,43 @@ async fn never_subtitle_mode_keeps_native_torrent_admission() {
     let native = ready(&app, body(&source, "never_native")).await;
     assert!(native["delivery"]["grant"]["id"].is_string(), "{native}");
 }
+async fn native_playback_ended_by(change: fn(&App), sweeper: bool) -> Vec<(StatusCode, Value, Value)> {
+    let app = setup().await;
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("INSERT INTO kids_profiles(profile_id,enabled,max_age) VALUES(1,1,12)", []).unwrap();
+        db.execute("INSERT INTO kids_media(account_id,kind,id,parent_id,metadata,age,updated_at) VALUES(1,'series','series_fixture','series_fixture',?1,7,0)",
+            [json!({"id":"series_fixture","videos":[{"id":"episode_fixture","season":1,"episode":2}]}).to_string()]).unwrap();
+        db.execute("INSERT INTO kids_media(account_id,kind,id,parent_id,metadata,age,updated_at) VALUES(1,'series','episode_fixture','series_fixture',?1,7,0)",
+            [json!({"id":"episode_fixture","season":1,"episode":2}).to_string()]).unwrap();
+    }
+    let source = torrent(&app, Some(0));
+    let id = ready(&app, body(&source, "ended")).await["id"].as_str().unwrap().to_owned();
+    let sweeps = if sweeper { None } else { Some(app.gateway_playbacks.pause_sweeps().await) };
+    change(&app);
+    if sweeper {
+        app.gateway_playbacks.swept(&id).await;
+    }
+    let path = format!("/api/playback/{id}");
+    let heartbeat = request(&app, "member-token-1", "POST", &format!("{path}/heartbeat"), Value::Null).await;
+    let poll = request(&app, "member-token-1", "GET", &path, Value::Null).await;
+    drop(sweeps);
+    [heartbeat, poll]
+        .into_iter()
+        .map(|(status, value)| (status, value["status"].clone(), value["error_code"].clone()))
+        .collect()
+}
+#[tokio::test]
+async fn native_playback_ended_by_the_sweeper_reports_the_request_path_reason() {
+    let block_for_kids: fn(&App) = |app| {
+        app.db.lock().unwrap().execute("UPDATE kids_media SET age=18 WHERE id='episode_fixture'", []).unwrap();
+    };
+    let revoke_source: fn(&App) = |app| {
+        app.db.lock().unwrap().execute("UPDATE addons SET enabled=0 WHERE id=1", []).unwrap();
+    };
+    for (change, status) in [(block_for_kids, StatusCode::FORBIDDEN), (revoke_source, StatusCode::NOT_FOUND)] {
+        let requested = native_playback_ended_by(change, false).await;
+        assert_eq!(requested[0].0, status, "{requested:?}");
+        assert_eq!(native_playback_ended_by(change, true).await, requested);
+    }
+}

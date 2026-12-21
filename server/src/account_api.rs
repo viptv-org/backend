@@ -9,6 +9,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+#[derive(Clone)]
 pub(crate) enum Error {
     Auth(ApiError),
     Code(&'static str),
