@@ -173,7 +173,7 @@ async fn legacy_progress_get_exports_authoritative_completion_fields() {
     }
 }
 #[test]
-fn bitfield_rejects_ambiguous_partial_and_out_of_range_metadata() {
+fn bitfield_rejects_missing_anchor_duplicate_ids_and_mismatched_coordinates() {
     let item = json!({"_id":"tt2934286","type":"series","name":"Synthetic title",
         "state":{"watched":"tt2934286:1:2:2:eJxjAgAAAwAD"}});
     let videos = json!([{"id":"tt2934286:1:1","season":1,"episode":1},
@@ -183,10 +183,9 @@ fn bitfield_rejects_ambiguous_partial_and_out_of_range_metadata() {
         json!({"videos":videos}),
     )]);
     for invalid in [
-        json!([{"id":"tt2934286:1:2","season":1,"episode":2}]),
         json!([{"id":"tt2934286:1:1","season":1,"episode":1},{"id":"tt2934286:1:3","season":1,"episode":3}]),
-        json!([{"id":"tt2934286:1:2","season":1,"episode":2},{"id":"tt2934286:1:1","season":1,"episode":1}]),
         json!([{"id":"tt2934286:1:1","season":1,"episode":1},{"id":"tt2934286:1:1","season":1,"episode":1}]),
+        json!([{"id":"tt2934286:1:1","season":1,"episode":1},{"id":"tt2934286:1:2","season":2,"episode":2}]),
     ] {
         meta.get_mut(&("series".into(), "tt2934286".into()))
             .unwrap()["videos"] = invalid;
@@ -199,7 +198,7 @@ fn bitfield_rejects_ambiguous_partial_and_out_of_range_metadata() {
     for bitfield in [
         "tt2934286:1:2:2:garbage",
         "missing:2:eJxjAgAAAwAD",
-        "tt2934286:1:2:3:eJxjAgAAAwAD",
+        "tt2934286:1:2:0:eJxjAgAAAwAD",
         "tt2934286:1:2:2:eJxjBgAABwAH",
     ] {
         let mut wrong = item.clone();
@@ -772,8 +771,8 @@ fn artifact_directory() -> tempfile::TempDir {
     std::fs::create_dir_all(&path).unwrap();
     tempfile::tempdir_in(path).unwrap()
 }
-struct Fixture {
-    app: App,
+pub(super) struct Fixture {
+    pub(super) app: App,
     _directory: tempfile::TempDir,
     task: tokio::task::JoinHandle<()>,
     calls: Arc<AtomicUsize>,
@@ -784,7 +783,7 @@ impl Drop for Fixture {
         self.task.abort();
     }
 }
-async fn fixture(items: Vec<Value>, login: Value) -> Fixture {
+pub(super) async fn fixture(items: Vec<Value>, login: Value) -> Fixture {
     fixture_with(items, login, None).await
 }
 async fn fixture_with(
@@ -858,7 +857,7 @@ async fn fixture_with(
         addon_response,
     }
 }
-fn login() -> Value {
+pub(super) fn login() -> Value {
     json!({"result":{"authKey":"synthetic-token","user":{"_id":"synthetic-source-account"}}})
 }
 async fn get_preview(app: &App) -> Value {
@@ -879,7 +878,7 @@ async fn apply_preview(app: &App, preview: &Value) -> (StatusCode, Value) {
     )
     .await
 }
-fn counts(app: &App) -> (i64, i64, i64) {
+pub(super) fn counts(app: &App) -> (i64, i64, i64) {
     let db = app.db.lock().unwrap();
     let count = |table| {
         db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
@@ -892,7 +891,7 @@ fn counts(app: &App) -> (i64, i64, i64) {
     )
 }
 
-async fn staged_preview(app: &App) -> Value {
+pub(super) async fn staged_preview(app: &App) -> Value {
     let mut body = credentials();
     body["inspect_addons"] = json!(true);
     let (status, response) = request(app, "member-token-1", "POST", PATH, body).await;
@@ -900,7 +899,7 @@ async fn staged_preview(app: &App) -> Value {
     response
 }
 
-async fn review_selection(app: &App, preview: &Value, ids: Value) -> (StatusCode, Value) {
+pub(super) async fn review_selection(app: &App, preview: &Value, ids: Value) -> (StatusCode, Value) {
     request(
         app,
         "member-token-1",
@@ -1820,7 +1819,7 @@ fn metadata_matches_only_original_identity_and_exact_episode_without_guessing_da
 }
 
 #[tokio::test]
-async fn undated_series_watch_flags_are_review_only() {
+async fn series_watch_flags_without_metadata_are_review_only() {
     let mut item = movie("tt0000001");
     item["type"] = json!("series");
     item["state"]["watched"] = json!("synthetic-bitfield");
@@ -1833,7 +1832,7 @@ async fn undated_series_watch_flags_are_review_only() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["reason"] == "unverified_episode_bitfield")
+        .find(|row| row["reason"] == "episode_metadata_missing")
         .unwrap();
     assert_eq!(row["selectable"], false);
     assert_eq!(row["status"], "needs_review");
@@ -3563,7 +3562,7 @@ fn specials_may_skip_numbers() {
         decoded("1:2|3|00000110", &[(0, 3), (1, 1), (1, 2)]),
         Some(vec![(1, 1), (1, 2)])
     );
-    assert_eq!(decoded("1:2|3|00000110", &[(0, 3), (1, 2), (1, 3)]), None, "regular seasons stay contiguous");
+    assert_eq!(decoded("1:2|3|00000110", &[(0, 3), (1, 2), (1, 3)]), Some(vec![(0, 3), (1, 2)]), "gaps shift like Stremio");
 }
 
 #[test]
@@ -3580,7 +3579,7 @@ fn bits_after_a_stale_anchor_are_read() {
         decoded("1:2|2|00000111", &[(1, 1), (1, 2), (1, 3)]),
         Some(vec![(1, 1), (1, 2), (1, 3)])
     );
-    assert_eq!(decoded("1:2|2|00001111", &[(1, 1), (1, 2), (1, 3)]), None, "never past the list");
+    assert_eq!(decoded("1:2|2|00001111", &[(1, 1), (1, 2), (1, 3)]), Some(vec![(1, 1), (1, 2), (1, 3)]), "bits past the list are ignored");
 }
 
 #[tokio::test]
