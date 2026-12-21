@@ -41,10 +41,10 @@ async fn private_xtream_server_egress_rejects_loopback_before_sending_credential
     let count = requests.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = Router::new().fallback(move |method: axum::http::Method| {
+    let router = Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
         let count = count.clone();
         async move {
-            if method != axum::http::Method::HEAD {
+            if !(uri.path() == "/" && method.is_safe()) {
                 count.fetch_add(1, Ordering::SeqCst);
             }
             StatusCode::OK

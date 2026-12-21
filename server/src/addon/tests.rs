@@ -522,7 +522,7 @@ async fn ordered_catalogs_raw_pagination_search_constraints_and_meta() {
             let captured = captured.clone();
             async move {
                 let path = uri.path().to_owned();
-                if method != axum::http::Method::HEAD {
+                if !(path == "/" && method.is_safe()) {
                     captured.lock().unwrap().push(path.clone());
                 }
                 if path == "/slow/manifest.json" {
