@@ -71,6 +71,12 @@ pub(crate) fn resume(reason: &'static str, position_seconds: f64, record_tag: &s
     tracing::info!(operation="playback_start",%trace,resume_reason=reason,resume_position_seconds=position_seconds,record_tag,lookup_tag,"Playback resume resolved");
 }
 
+pub(crate) fn stand_in(operation: &'static str, duration_ms: u64, clip: &crate::engine_v3::stand_in::StandIn) {
+    let trace = TRACE.try_with(Clone::clone).unwrap_or_default();
+    let record_tag = RECORD.try_with(|record| record.borrow().clone()).unwrap_or_default();
+    tracing::info!(operation,%trace,%record_tag,ignored="stand_in_clip",evidence=clip.evidence,duration_ms,expected_ms=clip.expected_millis,"Stand-in clip ignored");
+}
+
 pub(crate) async fn timed<T>(stage: &'static str, future: impl Future<Output = T>) -> T {
     let started = Instant::now();
     let output = future.await;

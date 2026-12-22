@@ -623,6 +623,11 @@ pub(crate) fn remove_db(
     }
     Ok(Some(tracking_identity))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    Title,
+    StandIn,
+}
 pub(crate) fn record_db(
     db: &Connection,
     app: &App,
@@ -630,7 +635,7 @@ pub(crate) fn record_db(
     record: &PlaybackRecord,
     e: &origins::MetadataEvidence,
     ended: bool,
-) -> Result<(), ApiError> {
+) -> Result<Recorded, ApiError> {
     let (card, verified) = evidence(db, app, profile, e)?;
     let duration = record.duration_millis;
     let position = if ended && duration > 0 {
@@ -646,7 +651,7 @@ pub(crate) fn record_db(
         return Err(invalid());
     }
     if position == 0 && !ended {
-        return Ok(());
+        return Ok(Recorded::Title);
     }
     let old = lookup_for_write::<PlaybackRecord>(db, profile, "playback", card, verified)?.filter(
         |old| !verified || old.verified || metadata_assertions_match(&old.value.card(), card),
@@ -662,6 +667,18 @@ pub(crate) fn record_db(
     let prior = by_key::<PlaybackRecord>(db, profile, "playback", &key)?
         .or(legacy_playback_key(db, profile, &key)?)
         .or_else(|| old.clone());
+    let title = super::stand_in::Title::new(
+        &card.identity,
+        card.parent_identity.as_ref(),
+        card.metadata.as_ref().and_then(|metadata| metadata.runtime_minutes),
+    );
+    let saved_length = prior
+        .as_ref()
+        .map(|prior| prior.value.duration_millis.max(prior.value.position_millis));
+    if let Some(clip) = super::stand_in::detect(db, profile, &title, saved_length, duration)? {
+        crate::gateway::diagnostics::stand_in("progress_write", duration, &clip);
+        return Ok(Recorded::StandIn);
+    }
     let prior_completed: Option<bool> = if let Some(prior) = &prior {
         db.query_row("SELECT json_extract(value,'$._current_completed') FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope=?2 AND kind=?3 AND identity_id=?4",params![profile,prior.key.0,prior.key.1,prior.key.2],|r|r.get(0)).optional().map_err(db_error)?.flatten()
     } else {
@@ -672,7 +689,7 @@ pub(crate) fn record_db(
         if ended && prior.value.completed_at_millis.is_none() {
             db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1,'$.times_watched',CASE WHEN json_type(value,'$.times_watched')='integer' THEN json_extract(value,'$.times_watched')+1 ELSE json_extract(value,'$.times_watched') END) WHERE profile_id=?2 AND record_kind='playback' AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![at,profile,prior.key.0,prior.key.1,prior.key.2]).map_err(db_error)?;
         }
-        return Ok(());
+        return Ok(Recorded::Title);
     }
     let completed = ended || viptv_engine::playback::reached_completion(position, duration);
     let mut c = clean(card.clone());
@@ -738,7 +755,8 @@ pub(crate) fn record_db(
         None,
         at,
         verified || old.is_some_and(|o| o.verified),
-    )
+    )?;
+    Ok(Recorded::Title)
 }
 /// A correction rewrites the title's engine record; the returned seconds are what the correction settled on.
 pub(crate) fn correct_db(

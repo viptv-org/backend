@@ -94,18 +94,19 @@ pub(crate) async fn progress(
         let expected = q.record.card();
         let evidence = crate::engine_v3::origins::persistence_card(&app, &expected).await?;
         let tracking = matches!(&evidence,crate::engine_v3::origins::MetadataEvidence::Verified(card,_) if card.metadata_origin.as_ref().is_some_and(|origin|origin.provider_id=="simkl"));
-        {
+        let recorded = {
             let mut db = app
                 .db
                 .lock()
                 .map_err(|_| ApiError::from("Database unavailable"))?;
             let tx = db.transaction().map_err(db_error)?;
-            crate::engine_v3::scoped_library::record_db(
+            let recorded = crate::engine_v3::scoped_library::record_db(
                 &tx, &app, profile, &q.record, &evidence, q.ended,
             )?;
             tx.commit().map_err(db_error)?;
-        }
-        if tracking {
+            recorded
+        };
+        if tracking && recorded == crate::engine_v3::scoped_library::Recorded::Title {
             schedule_progress(app.clone(), profile, value, false).await;
         }
         return Ok(axum::Json(json!({"ok":true})));

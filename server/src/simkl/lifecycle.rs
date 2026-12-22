@@ -85,6 +85,29 @@ fn admit_and_enqueue_player(
     Ok(())
 }
 
+fn stand_in(app: &App, lease: &ResourceLease, profile: i64, q: &Playback) -> Result<bool, ApiError> {
+    use crate::engine_v3::stand_in::{cached_runtime, detect, possible, saved_length, Title};
+    if !possible(q.duration_millis) {
+        return Ok(false);
+    }
+    let runtime = cached_runtime(app, &q.identity.kind, &q.identity.id);
+    let title = Title::new(&q.identity, q.parent_identity.as_ref(), runtime);
+    let db = app
+        .db
+        .lock()
+        .map_err(|_| ApiError::from("Database unavailable"))?;
+    let saved = saved_length(&db, profile, title.kind, title.id)?;
+    let Some(clip) = detect(&db, profile, &title, saved, q.duration_millis)? else {
+        return Ok(false);
+    };
+    crate::gateway::diagnostics::stand_in("playback_event", q.duration_millis, &clip);
+    // Later events of this attempt are refused unless its first one was admitted.
+    let _ = app.simkl.tracking.events.admit(
+        &db, lease, profile, &q.attempt_id, &q.identity.id, q.sequence, &q.event,
+    );
+    Ok(true)
+}
+
 pub(crate) async fn playback(
     State(app): State<App>,
     Extension(lease): Extension<ResourceLease>,
@@ -105,6 +128,11 @@ pub(crate) async fn playback(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         app.require_profile(&db, profile)?;
+    }
+    if stand_in(&app, &lease, profile, &q)? {
+        return Ok(axum::Json(
+            json!({"state":"ignored","provider_id":"simkl","reason":"stand_in_clip"}),
+        ));
     }
     let credential = match store::credential(&app, profile, Capability::Tracking) {
         Ok(credential) => credential,

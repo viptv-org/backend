@@ -83,8 +83,12 @@ async fn show(releases: Vec<(u32, u64)>) -> Show {
 }
 
 async fn watch(app: &App, identity: Value, parent: Option<Value>, ended: bool, at: u64) {
-    let finished = if ended { 100000 } else { 30000 };
-    let (status, value) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress", json!({"ended":ended,"record":{"identity":identity,"parent_identity":parent,"provider_id":"stremio","title":if parent.is_some(){"Fixture Show"}else{"Fixture Film"},"poster":null,"landscape":null,"position_millis":finished,"duration_millis":100000,"updated_at_millis":1,"completed_at_millis":null}})).await;
+    watch_file(app, identity, parent, ended, at, 100_000).await;
+}
+
+async fn watch_file(app: &App, identity: Value, parent: Option<Value>, ended: bool, at: u64, length: u64) {
+    let finished = if ended { length } else { length * 3 / 10 };
+    let (status, value) = request(app, "member-token-1", "PUT", "/api/profiles/1/progress", json!({"ended":ended,"record":{"identity":identity,"parent_identity":parent,"provider_id":"stremio","title":if parent.is_some(){"Fixture Show"}else{"Fixture Film"},"poster":null,"landscape":null,"position_millis":finished,"duration_millis":length,"updated_at_millis":1,"completed_at_millis":null}})).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     app.db
         .lock()
@@ -315,7 +319,7 @@ async fn credits_count_as_finished_and_the_newest_finished_episode_is_drawn_watc
     assert_eq!(row["cards"][0]["identity"]["id"], "tt100:1:2");
     assert_eq!(row["cards"][0]["badges"], json!(["Watched"]));
 
-    watch(app, episode(1), Some(series()), false, now() + 4000).await;
+    watch_file(app, episode(1), Some(series()), false, now() + 4000, 1_440_000).await;
     let resumed = show_entry(&queue(app).await);
     assert_eq!(resumed["status"], "Resume", "{resumed}");
     assert!(resumed["card"]["badges"].as_array().unwrap().is_empty(), "{resumed}");
