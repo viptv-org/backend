@@ -99,12 +99,17 @@ if args[:1]==['info'] or args in (['compose','version'],['version']):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('Preflight passed', result.stdout)
+        self.assertIn('PASS A web bundle is mounted at /app/tv.', result.stdout)
+        self.assertNotIn('WARN compose.yaml mounts nothing at /app/tv', result.stdout)
         self.assertEqual(len(self.calls()), 4)
 
-    def test_missing_web_bundle_mount_is_actionable(self):
+    def test_missing_web_bundle_mount_warns_and_passes(self):
         result = self.run_check()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('No web bundle is mounted at /app/tv', result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Preflight passed', result.stdout)
+        self.assertIn('WARN compose.yaml mounts nothing at /app/tv', result.stdout)
+        self.assertIn('private overlay is not read', result.stdout)
+        self.assertIn('startup stops without a bundle', result.stdout)
         self.assertIn('DEPLOYMENT.md', result.stdout)
 
     def test_missing_or_non_https_origin_stops_before_docker(self):

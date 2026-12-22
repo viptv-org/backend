@@ -32,15 +32,16 @@ profiles and histories must not be reseeded or replaced.
 The runtime image contains the server binary only and sets
 VIPTV_TV_DIST=/app/tv. The shipped compose.yaml mounts nothing at that path, so
 a plain `docker compose up` stops at startup. Add a read-only bind mount for the
-reviewed KMP web bundle to the deployment service:
+reviewed KMP web bundle in the private overlay or the deployment service; do not
+edit the tracked compose.yaml for it:
 
 ```yaml
     volumes:
       - /srv/viptv-web:/app/tv:ro
 ```
 
-Keep the existing viptv_data:/data volume. host-check reports when no bundle
-mount is present.
+Keep the existing viptv_data:/data volume. host-check warns when compose.yaml
+itself mounts no bundle; it does not read private overlays.
 
 ## Separately approved upgrade checklist
 

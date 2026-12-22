@@ -81,7 +81,7 @@ if (( ${#compose_command[@]} )); then
     if "${compose_command[@]}" --project-directory "$ROOT" --env-file "$ENV_FILE" -f "$ROOT/compose.yaml" config 2>/dev/null | grep -Eq '^[[:space:]]*target:[[:space:]]*/app/tv/?[[:space:]]*$'; then
       pass "A web bundle is mounted at /app/tv."
     else
-      fail "No web bundle is mounted at /app/tv; VIPTV_TV_DIST=/app/tv stops startup without one. Add a read-only mount for the reviewed KMP web bundle (see DEPLOYMENT.md)."
+      warn "compose.yaml mounts nothing at /app/tv; a private overlay is not read and startup stops without a bundle (see DEPLOYMENT.md)."
     fi
   else
     fail "Compose configuration is invalid or required environment values are missing; inspect config --quiet privately."
