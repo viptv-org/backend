@@ -183,7 +183,10 @@ pub(crate) async fn configure(
         match app.tmdb_keys.check(&credentials.tmdb_api_key).await {
             Verdict::Accepted => {}
             Verdict::Rejected => return Err(coded("tmdb_key_rejected")),
-            Verdict::Unreachable => return Err(coded("tmdb_unavailable")),
+            Verdict::Unreachable => {
+                tracing::warn!("TMDB key check failed");
+                return Err(coded("tmdb_unavailable"));
+            }
         }
     }
     let (mut config, _) = configuration::read(&app, &lease, profile)?;
@@ -376,9 +379,7 @@ pub(crate) fn available(app: &App, id: i64) -> bool {
         .connections_for(&configuration, &connections, Capability::Sources)
         .is_ok_and(|connections| connections.iter().any(|c| c.id == format!("vsources:{id}")))
 }
-mod tmdb_key;
-pub(crate) use tmdb_key::TmdbKeys;
-use tmdb_key::Verdict;
+pub(crate) use viptv_engine::tmdb_key::{Checker as TmdbKeys, Verdict};
 #[cfg(feature = "vsources-runtime")]
 mod runtime;
 #[cfg(feature = "vsources-runtime")]

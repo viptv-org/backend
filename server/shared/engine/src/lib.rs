@@ -44,6 +44,9 @@ pub mod preferences;
 #[cfg(feature="source-runtime")]
 pub mod egress;
 
+#[cfg(feature="source-runtime")]
+pub mod tmdb_key;
+
 pub mod live;
 
 pub mod search;
