@@ -262,6 +262,35 @@ async fn a_remembered_provider_and_binge_group_ranks_first_within_its_language_t
 }
 
 #[tokio::test]
+async fn a_remembered_release_with_only_chinese_subtitles_is_not_the_best_match() {
+    let (app, cards) = rank_fixture(vec![
+        json!({"url":"https://media.example/a.mp4","name":"Chinese","title":"[Group][Show][11][1080p][简日双语]","behaviorHints":{"bingeGroup":"group-a"}}),
+        json!({"url":"https://media.example/b.mkv","name":"French","title":"Show S01E11 SUBFRENCH 1080p WEB-DL x264"}),
+        json!({"url":"https://media.example/c.mkv","name":"Plain","title":"[Group] Show - 11 (720p).mkv"}),
+        json!({"url":"https://media.example/d.mkv","name":"Several","title":"[Group] Show - 11 [1080p][MultiSub]"}),
+    ]);
+    assert_eq!(cards[0]["subtitle_languages"], json!(["zh", "ja"]));
+    assert!(cards[3].get("subtitle_languages").is_none());
+    let ids = cards.iter().map(|card| card["id"].clone()).collect::<Vec<_>>();
+    let body = json!({"ids":ids,"series_memory":{"provider_id":cards[0]["source_addon_id"],"binge_group":"group-a"}});
+    let (_, defaults) = request(&app, "member-token-1", "GET", "/api/profiles/1/preferences", Value::Null).await;
+    for (revision, mode) in [(0, "foreign"), (1, "always")] {
+        let mut preferences = defaults["preferences"].clone();
+        preferences["preferred_audio_language"] = json!("en");
+        preferences["preferred_subtitle_language"] = json!("en");
+        preferences["subtitle_mode"] = json!(mode);
+        preferences["subtitles_enabled"] = json!(true);
+        let saved = request(&app, "member-token-1", "PUT", "/api/profiles/1/preferences", json!({"revision":revision,"preferences":preferences})).await;
+        assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
+        let (status, ranked) = request(&app, "member-token-1", "POST", "/api/profiles/1/source-ranking", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{ranked}");
+        let names: Vec<_> = ranked["streams"].as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Several", "Plain", "Chinese", "French"], "{mode}");
+        assert_eq!(ranked["best_match_id"], cards[3]["id"]);
+    }
+}
+
+#[tokio::test]
 async fn invalid_capabilities_are_rejected() {
     let (app,cards)=rank_fixture(vec![json!({"url":"https://media.example/a.mkv","name":"a","quality_height":1080})]);
     let ids=cards.iter().map(|card|card["id"].clone()).collect::<Vec<_>>();

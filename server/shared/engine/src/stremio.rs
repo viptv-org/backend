@@ -9,6 +9,7 @@ mod media;
 mod streams;
 mod source_metadata;
 mod release_facts;
+mod release_subtitles;
 pub use release_facts::{
     AUDIO_CODECS, AUDIO_FLAGS, BINGE_GROUP_MAX, CONTAINERS, DELIVERIES, DV_BASE_LAYERS,
     DYNAMIC_RANGES, RELEASE_TYPES, VIDEO_CODECS, ReleaseFacts, source_release_facts,

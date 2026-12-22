@@ -575,7 +575,7 @@ fn source_card(
         card["subtitle_languages"] = json!(subtitles);
     }
     let mut evidence = card.clone();
-    for key in ["release_type", "three_d", "dynamic_range", "audio_flags", "seeders"] {
+    for key in ["release_type", "three_d", "dynamic_range", "audio_flags", "seeders", "subtitles"] {
         if let Some(value) = raw.get(key) {
             evidence[key] = value.clone();
         }
@@ -667,5 +667,20 @@ mod metadata_tests {
                 && !public.contains("key-secret")
                 && !public.contains("private.example")
         );
+    }
+
+    #[test]
+    fn addon_cards_carry_the_subtitle_languages_their_release_names() {
+        let card = |raw: Value| {
+            source_card(&raw, "addon:fixture", "grant", "https://media.example/opaque", &HashMap::new(), &[])
+        };
+        let chinese = card(json!({"name":"Addon", "title":"[Group][Show][11][1080p][简日双语]"}));
+        assert_eq!(chinese["subtitle_languages"], json!(["zh", "ja"]));
+        let attached = card(json!({"name":"Addon", "title":"Show S01E11 VOSTFR 1080p",
+            "subtitles":[{"lang":"eng", "url":"https://private.example/en.srt"}]}));
+        assert_eq!(attached["subtitle_languages"], json!(["fr", "en"]));
+        assert!(!attached.to_string().contains("private.example"));
+        let plain = card(json!({"name":"Addon", "title":"[Group] Show - 11 (1080p).mkv"}));
+        assert!(plain.get("subtitle_languages").is_none());
     }
 }
