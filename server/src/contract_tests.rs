@@ -1042,3 +1042,23 @@ async fn source_cookies_are_kept_for_playback_and_never_published_on_cards() {
         Some("provider-cookie-secret")
     );
 }
+
+#[test]
+fn vendored_policy_watched_completes_at_ninety_percent() {
+    let initial = |position: f64| {
+        let input = json!({
+            "episodes": [
+                {"id":"e1","season":1,"episode":1,"position":position,"duration":100.0,"updatedAtMillis":1000},
+                {"id":"e2","season":1,"episode":2,"watched":false,"releasedAtMillis":10}
+            ],
+            "now": 10000
+        });
+        let value: Value = serde_json::from_str(
+            &viptv_core::normalize("initialEpisode".into(), input.to_string(), String::new()).unwrap(),
+        )
+        .unwrap();
+        value["id"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(initial(89.999), "e1");
+    assert_eq!(initial(90.0), "e2");
+}
