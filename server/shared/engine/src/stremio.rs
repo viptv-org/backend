@@ -6,6 +6,7 @@ pub use browse::{
     discovery_plan, discovery_urls,
 };
 mod media;
+mod original_language;
 mod streams;
 mod source_metadata;
 mod release_facts;
@@ -27,6 +28,7 @@ pub use manifest::{
     parse_manifest, search_urls,
 };
 pub use media::{cards, detail, detail_page, episode_cards};
+pub use original_language::original_language;
 pub use streams::{PlayableSource, SourceCandidate, SourcePresentation, read_streams, stream_url};
 pub use subtitle_text::subtitle_vtt;
 pub use subtitle_encoding::subtitle_bytes_vtt;

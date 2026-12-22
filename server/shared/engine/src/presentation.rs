@@ -17,6 +17,8 @@ pub struct CardMetadata {
     pub alternate_titles: Vec<String>,
     #[serde(default)]
     pub cast: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_language: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Facet)]
