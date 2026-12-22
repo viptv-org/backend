@@ -8,11 +8,10 @@ IP address or hardware identifier is returned. The calling session is listed fir
 so a client finds its own "This device" row without scrolling; the rest follow
 most recent first.
 Account session creation limits each account to 32 active families; no manual
-pagination is needed. A sign-in at that limit evicts the account's oldest family
-of the same kind first (a browser sign-in prunes a browser, a new pairing prunes
-an older paired app), falling back to the oldest family of either kind only when
-the account holds none of its own kind, so a sign-in is never refused for the
-account's own cap. Expired families never count.
+pagination is needed. A sign-in at that limit evicts browser families before
+paired families, then the least recently used family, counting a family with no
+recorded use from its creation, so a sign-in is never refused for the account's
+own cap. Expired families never count.
 
 `DELETE /api/account/devices/:id` revokes one owned family and its used-refresh
 tombstones. Foreign or missing identities return 404. Per-device removal of the

@@ -63,6 +63,14 @@ fn seed(
     .unwrap();
 }
 
+fn activity(db: &Connection, id: &str, last_request: i64, last_progress: Option<i64>) {
+    db.execute(
+        "INSERT INTO auth_session_activity(session_id,client,last_request,last_progress) VALUES(?1,'fixture',?2,?3)",
+        params![id, last_request, last_progress],
+    )
+    .unwrap();
+}
+
 fn account_sessions(db: &Connection) -> i64 {
     db.query_row(
         "SELECT count(*) FROM auth_sessions WHERE account_id=1",
@@ -129,7 +137,7 @@ fn expired_sessions_never_count_against_the_account_cap() {
 }
 
 #[test]
-fn a_sign_in_at_the_cap_evicts_the_oldest_session_of_its_own_kind_first() {
+fn a_browser_sign_in_at_the_cap_evicts_a_browser_before_an_older_device() {
     let db = db();
     claim(&db);
     db.execute("DELETE FROM auth_sessions", []).unwrap();
@@ -155,7 +163,7 @@ fn a_sign_in_at_the_cap_evicts_the_oldest_session_of_its_own_kind_first() {
 }
 
 #[test]
-fn a_device_sign_in_at_the_cap_falls_back_to_the_oldest_browser_session() {
+fn a_device_sign_in_at_the_cap_evicts_the_oldest_browser_session() {
     let db = db();
     claim(&db);
     db.execute("DELETE FROM auth_sessions", []).unwrap();
@@ -173,4 +181,140 @@ fn a_device_sign_in_at_the_cap_falls_back_to_the_oldest_browser_session() {
     assert!(exists(&db, grant["session_id"].as_str().unwrap()));
     assert!(!exists(&db, "browser-00"));
     assert!(exists(&db, "browser-01"));
+}
+#[test]
+fn a_daily_used_device_survives_while_an_unused_newer_device_is_evicted() {
+    let db = db();
+    claim(&db);
+    db.execute("DELETE FROM auth_sessions", []).unwrap();
+    seed(&db, "daily-tv", "device", 1, DEVICE_EXPIRY);
+    activity(&db, "daily-tv", now() - 60, None);
+    seed(&db, "unused-tv", "device", 100, DEVICE_EXPIRY);
+    for index in 0..MAX_SESSIONS_PER_ACCOUNT - 2 {
+        seed(
+            &db,
+            &format!("filler-{index:02}"),
+            "device",
+            200 + index,
+            DEVICE_EXPIRY,
+        );
+    }
+    session(&db, 1, None, "device", "New TV").unwrap();
+    assert_eq!(account_sessions(&db), MAX_SESSIONS_PER_ACCOUNT);
+    assert!(exists(&db, "daily-tv"));
+    assert!(!exists(&db, "unused-tv"));
+    assert!(exists(&db, "filler-00"));
+}
+
+#[test]
+fn a_device_sign_in_evicts_an_idle_browser_before_a_used_device() {
+    let db = db();
+    claim(&db);
+    db.execute("DELETE FROM auth_sessions", []).unwrap();
+    seed(&db, "daily-tv", "device", 1, DEVICE_EXPIRY);
+    activity(&db, "daily-tv", now() - 60, None);
+    for index in 0..4 {
+        seed(
+            &db,
+            &format!("device-{index:02}"),
+            "device",
+            100 + index,
+            DEVICE_EXPIRY,
+        );
+    }
+    for index in 0..27 {
+        seed(
+            &db,
+            &format!("browser-{index:02}"),
+            "browser",
+            200 + index,
+            now() + REFRESH,
+        );
+    }
+    let grant = session(&db, 1, None, "device", "New TV").unwrap().0;
+    assert_eq!(account_sessions(&db), MAX_SESSIONS_PER_ACCOUNT);
+    assert!(exists(&db, grant["session_id"].as_str().unwrap()));
+    assert!(exists(&db, "daily-tv"));
+    assert!(!exists(&db, "browser-00"));
+    assert!(exists(&db, "browser-01"));
+}
+
+#[test]
+fn a_browser_sign_in_evicts_the_least_used_browser_not_the_oldest_created() {
+    let db = db();
+    claim(&db);
+    db.execute("DELETE FROM auth_sessions", []).unwrap();
+    seed(&db, "old-but-used", "browser", 1, now() + REFRESH);
+    activity(&db, "old-but-used", now(), None);
+    seed(&db, "newer-unused", "browser", 100, now() + REFRESH);
+    for index in 0..MAX_SESSIONS_PER_ACCOUNT - 2 {
+        seed(
+            &db,
+            &format!("device-{index:02}"),
+            "device",
+            200 + index,
+            DEVICE_EXPIRY,
+        );
+    }
+    session(&db, 1, None, "browser", "").unwrap();
+    assert_eq!(account_sessions(&db), MAX_SESSIONS_PER_ACCOUNT);
+    assert!(exists(&db, "old-but-used"));
+    assert!(!exists(&db, "newer-unused"));
+    assert!(exists(&db, "device-00"));
+}
+
+#[test]
+fn last_progress_counts_as_recent_use_when_evicting() {
+    let db = db();
+    claim(&db);
+    db.execute("DELETE FROM auth_sessions", []).unwrap();
+    seed(&db, "playing-tv", "device", 1, DEVICE_EXPIRY);
+    activity(&db, "playing-tv", 10, Some(now()));
+    seed(&db, "idle-tv", "device", 100, DEVICE_EXPIRY);
+    for index in 0..MAX_SESSIONS_PER_ACCOUNT - 2 {
+        seed(
+            &db,
+            &format!("filler-{index:02}"),
+            "device",
+            200 + index,
+            DEVICE_EXPIRY,
+        );
+    }
+    session(&db, 1, None, "device", "New TV").unwrap();
+    assert!(exists(&db, "playing-tv"));
+    assert!(!exists(&db, "idle-tv"));
+}
+
+#[test]
+fn evicted_device_gets_plain_unauthorized_not_refresh_token_reuse() {
+    let db = db();
+    claim(&db);
+    db.execute("DELETE FROM auth_sessions", []).unwrap();
+    let grant = session(&db, 1, None, "device", "Evicted TV").unwrap().0;
+    let sid = grant["session_id"].as_str().unwrap();
+    db.execute("UPDATE auth_sessions SET created_at=1 WHERE id=?1", [sid]).unwrap();
+    activity(&db, sid, now() - 3600, None);
+    for index in 0..MAX_SESSIONS_PER_ACCOUNT - 1 {
+        seed(
+            &db,
+            &format!("device-{index:02}"),
+            "device",
+            now() - 1800 + index,
+            DEVICE_EXPIRY,
+        );
+    }
+    session(&db, 1, None, "browser", "").unwrap();
+    assert!(!exists(&db, sid));
+    let error = dispatch(
+        &db,
+        "/auth/device/refresh",
+        None,
+        &HeaderMap::new(),
+        &json!({"refresh_token": grant["refresh_token"]}),
+        SESSION_TOKEN,
+    )
+    .unwrap_err();
+    assert_eq!(error.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(error.1, "Unauthorized");
+    assert_ne!(error.1, "Refresh token reuse detected");
 }

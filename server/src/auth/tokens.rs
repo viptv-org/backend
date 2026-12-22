@@ -201,6 +201,8 @@ pub(crate) fn refresh_expiry(kind: &str, origin: Option<&str>, issued: i64) -> i
         issued + REFRESH
     }
 }
+const EVICTION_ORDER: &str = "CASE WHEN s.kind='browser' THEN 0 ELSE 1 END, COALESCE(NULLIF(MAX(COALESCE(v.last_request,0),COALESCE(v.last_progress,0)),0), s.created_at), s.created_at, s.rowid";
+
 pub(crate) fn session_from(
     db: &Connection,
     id: i64,
@@ -238,8 +240,10 @@ pub(crate) fn session_from(
     if account_count >= MAX_SESSIONS_PER_ACCOUNT {
         let evicted = db
             .execute(
-                "DELETE FROM auth_sessions WHERE id IN(SELECT id FROM auth_sessions WHERE account_id=?1 ORDER BY CASE WHEN kind=?2 THEN 0 ELSE 1 END,created_at,rowid LIMIT ?3)",
-                params![id, kind, account_count - MAX_SESSIONS_PER_ACCOUNT + 1],
+                &format!(
+                    "DELETE FROM auth_sessions WHERE id IN(SELECT s.id FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id LEFT JOIN auth_session_activity v ON v.session_id=s.id WHERE s.account_id=?1 ORDER BY {EVICTION_ORDER} LIMIT ?2)"
+                ),
+                params![id, account_count - MAX_SESSIONS_PER_ACCOUNT + 1],
             )
             .map_err(crate::db_error)?;
         if evicted > 0 {
@@ -256,7 +260,9 @@ pub(crate) fn session_from(
             .map_err(crate::db_error)?;
         if member_count >= MAX_MEMBER_SESSIONS {
             db.execute(
-                "DELETE FROM auth_sessions WHERE id IN(SELECT s.id FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE a.role='member' AND s.kind='browser' ORDER BY s.created_at,s.id LIMIT ?1)",
+                &format!(
+                    "DELETE FROM auth_sessions WHERE id IN(SELECT s.id FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id LEFT JOIN auth_session_activity v ON v.session_id=s.id WHERE a.role='member' ORDER BY {EVICTION_ORDER} LIMIT ?1)"
+                ),
                 [member_count - MAX_MEMBER_SESSIONS + 1],
             )
             .map_err(crate::db_error)?;
@@ -267,7 +273,9 @@ pub(crate) fn session_from(
         .map_err(crate::db_error)?;
     if total >= MAX_SESSIONS {
         db.execute(
-            "DELETE FROM auth_sessions WHERE id IN(SELECT s.id FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE a.role='member' ORDER BY s.created_at,s.id LIMIT ?1)",
+            &format!(
+                "DELETE FROM auth_sessions WHERE id IN(SELECT s.id FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id LEFT JOIN auth_session_activity v ON v.session_id=s.id WHERE a.role='member' ORDER BY {EVICTION_ORDER} LIMIT ?1)"
+            ),
             [total - MAX_SESSIONS + 1],
         )
         .map_err(crate::db_error)?;

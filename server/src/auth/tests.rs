@@ -1330,7 +1330,7 @@ fn session_eviction_bounds_members_and_preserves_owner_admission() {
     claim(&db);
     db.execute("DELETE FROM auth_sessions", []).unwrap();
     let tx = db.unchecked_transaction().unwrap();
-    for account_id in 2..=251 {
+    for account_id in 2..=252 {
         tx.execute(
                 "INSERT INTO auth_accounts(id,username,name,password_hash,role,recovery_hash,created_at) VALUES(?1,?2,?2,'x','member',?2,0)",
                 params![account_id, format!("member-{account_id}")],
@@ -1340,13 +1340,19 @@ fn session_eviction_bounds_members_and_preserves_owner_admission() {
     for index in 0..MAX_MEMBER_SESSIONS {
         let account_id = 2 + index / MAX_SESSIONS_PER_ACCOUNT;
         let session_id = format!("member-session-{index:05}");
+        let kind = if index == 0 { "device" } else { "browser" };
         tx.execute(
-                "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,device_name,access_expires,refresh_expires,created_at) VALUES(?1,?2,?3,?4,?5,NULL,'browser','test',?6,?7,?8)",
-                params![session_id, account_id, format!("access-{index}"), format!("refresh-{index}"), format!("csrf-{index}"), now()+ACCESS, now()+REFRESH, index],
+                "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,device_name,access_expires,refresh_expires,created_at) VALUES(?1,?2,?3,?4,?5,NULL,?6,'test',?7,?8,?9)",
+                params![session_id, account_id, format!("access-{index}"), format!("refresh-{index}"), format!("csrf-{index}"), kind, now()+ACCESS, now()+REFRESH, index],
             )
             .unwrap();
     }
     tx.commit().unwrap();
+    db.execute(
+        "INSERT INTO auth_session_activity(session_id,client,last_request,last_progress) VALUES('member-session-00001','fixture',?1,NULL)",
+        [now()],
+    )
+    .unwrap();
 
     let owner_session = session(&db, 1, None, "browser", "Owner browser").unwrap().0;
     assert!(db
@@ -1356,7 +1362,28 @@ fn session_eviction_bounds_members_and_preserves_owner_admission() {
             |row| row.get::<_, bool>(0)
         )
         .unwrap());
-    session(&db, 2, None, "browser", "Member browser").unwrap();
+    session(&db, 252, None, "browser", "Member browser").unwrap();
+    assert!(db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE id='member-session-00000')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE id='member-session-00001')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM auth_sessions WHERE id='member-session-00002')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
     assert!(db
             .query_row(
                 "SELECT count(*)<=?1 FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE a.role='member'",
@@ -1375,6 +1402,74 @@ fn session_eviction_bounds_members_and_preserves_owner_admission() {
         .query_row(
             "SELECT count(*)<=?1 FROM auth_sessions",
             [MAX_SESSIONS],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
+fn server_wide_eviction_uses_the_same_browser_then_least_recently_used_order() {
+    let db = db();
+    claim(&db);
+    db.execute("DELETE FROM auth_sessions", []).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    for account_id in 2..=252 {
+        tx.execute(
+            "INSERT INTO auth_accounts(id,username,name,password_hash,role,recovery_hash,created_at) VALUES(?1,?2,?2,'x','member',?2,0)",
+            params![account_id, format!("member-{account_id}")],
+        )
+        .unwrap();
+    }
+    let owner_sessions = MAX_SESSIONS - (MAX_MEMBER_SESSIONS - 1);
+    for index in 0..owner_sessions {
+        tx.execute(
+            "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,device_name,access_expires,refresh_expires,created_at) VALUES(?1,1,?2,?3,?4,NULL,'browser','owner',?5,?6,0)",
+            params![format!("owner-session-{index:05}"), format!("owner-access-{index}"), format!("owner-refresh-{index}"), format!("owner-csrf-{index}"), now()+ACCESS, now()+REFRESH],
+        )
+        .unwrap();
+    }
+    for index in 0..MAX_MEMBER_SESSIONS - 1 {
+        let (id, kind, created_at) = match index {
+            0 => ("server-device".to_owned(), "device", 1),
+            1 => ("server-browser-recent".to_owned(), "browser", 2),
+            2 => ("server-browser-unused".to_owned(), "browser", 3),
+            _ => (format!("member-session-{index:05}"), "browser", 100 + index as i64),
+        };
+        tx.execute(
+            "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,device_name,access_expires,refresh_expires,created_at) VALUES(?1,?2,?3,?4,?5,NULL,?6,'test',?7,?8,?9)",
+            params![id, 2 + index as i64 / MAX_SESSIONS_PER_ACCOUNT, format!("access-{index}"), format!("refresh-{index}"), format!("csrf-{index}"), kind, now()+ACCESS, now()+REFRESH, created_at],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    db.execute(
+        "INSERT INTO auth_session_activity(session_id,client,last_request,last_progress) VALUES('server-browser-recent','fixture',?1,NULL)",
+        [now()],
+    )
+    .unwrap();
+    let total: i64 = db
+        .query_row("SELECT count(*) FROM auth_sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(total, MAX_SESSIONS);
+    session(&db, 252, None, "browser", "Member browser").unwrap();
+    assert!(db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE id='server-device')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE id='server-browser-recent')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap());
+    assert!(db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM auth_sessions WHERE id='server-browser-unused')",
+            [],
             |row| row.get::<_, bool>(0)
         )
         .unwrap());
