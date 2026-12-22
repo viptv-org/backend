@@ -2,6 +2,35 @@ use super::*;
 
 const REQUEST_WRITE_INTERVAL: i64 = 60;
 
+pub(crate) fn record_request(db: &Connection, session_id: &str, client: Option<String>) {
+    let prev: Option<(Option<String>, Option<i64>)> = db
+        .prepare_cached("SELECT client,last_request FROM auth_session_activity WHERE session_id=?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+        })
+        .ok()
+        .flatten();
+    let (prev_client, prev_last) = prev.unwrap_or((None, None));
+    request_seen(db, session_id, client, prev_client.as_deref(), prev_last);
+}
+
+pub(crate) async fn record_session_request(app: App, session_id: String, client: Option<String>) {
+    if app.read_pool.is_pooled() {
+        app.session_activity
+            .note_request(&session_id, client.as_deref().unwrap_or(""));
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(db) = app.db.lock() else {
+            return;
+        };
+        record_request(&db, &session_id, client);
+    })
+    .await;
+}
+
 pub(crate) fn request_seen(
     db: &Connection,
     session_id: &str,
@@ -176,6 +205,70 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(devices_report_read_only(&empty).is_err());
         assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn activity_is_recorded_for_cookie_and_bearer_requests() {
+        let app = crate::auth_integration_tests::fixture();
+        let router = crate::router(app.clone());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/profiles")
+                    .header("cookie", "viptv_session=member-token-1")
+                    .header("x-viptv-client", "web/1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let row: (Option<String>, i64) = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT client,last_request FROM auth_session_activity WHERE session_id='s1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0.as_deref(), Some("web/1.0"));
+        assert!(row.1 > 0);
+        let token = "device-token-1";
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,device_name,access_expires,refresh_expires,created_at) VALUES('device-1',1,?1,'refresh-device','csrf-device',1,'device','TV',?2,?3,0)",
+                params![hash(token), now() + 3600, DEVICE_EXPIRY],
+            )
+            .unwrap();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/profiles")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("x-viptv-client", "android-tv/1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let recorded: (Option<String>, i64) = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT client,last_request FROM auth_session_activity WHERE session_id='device-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(recorded.0.as_deref(), Some("android-tv/1.0"));
+        assert!(recorded.1 > 0);
     }
 
     #[tokio::test]
