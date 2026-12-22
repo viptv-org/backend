@@ -219,7 +219,11 @@ Stremio subtitle connections. Optional `videoHash`, `videoSize` and `filename`
 query parameters carry actual file evidence; omit them when unknown. The
 bounded two-second discovery returns the shared `SubtitleSnapshot`: scope,
 opaque candidates (id/provider_id/language/label), provider Ready/Empty/Failed
-states and complete=true. No upstream subtitle URL is returned or persisted.
+states and complete=true. `complete` says the discovery is over, not that every
+addon answered: a Failed addon has not. Its request runs on for up to ten
+seconds and a failed one is repeated after three, so a client can ask again;
+addons that answered are not contacted again for a minute. No upstream subtitle
+URL is returned or persisted.
 
 `GET /api/subtitle-content/{candidateId}` uses the same authenticated session
 to fetch a selected file through DNS-pinned, bounded, redirect-validated egress.

@@ -60,6 +60,7 @@ type FetchFlight = tokio::sync::OnceCell<Result<Value, String>>;
 pub use viptv_provider::discover::{DiscoveryPlan, DiscoveryRequest as DiscoverOptions};
 
 const NEGATIVE_TTL: i64 = 60;
+const SUBTITLE_NEGATIVE_TTL: i64 = 3;
 const META_NOT_FOUND_TTL: i64 = 60;
 const SEARCH_AUTH_LIMIT: u32 = 3;
 const SEARCH_AUTH_WINDOW: i64 = 10 * 60;
@@ -80,6 +81,8 @@ pub struct Addons {
     flights: Arc<Mutex<HashMap<String, Weak<FetchFlight>>>>,
     gate: Arc<Semaphore>,
     manifest_gate: Arc<Semaphore>,
+    subtitle_gate: Arc<Semaphore>,
+    negative_ttl: i64,
     account_id: i64,
     engine_ids: Option<Arc<std::collections::HashSet<i64>>>,
     pub(crate) vault: Option<Arc<crate::secret_store::Vault>>,
@@ -141,6 +144,8 @@ impl Addons {
             flights: Default::default(),
             gate: Arc::new(Semaphore::new(12)),
             manifest_gate: Arc::new(Semaphore::new(2)),
+            subtitle_gate: Arc::new(Semaphore::new(12)),
+            negative_ttl: NEGATIVE_TTL,
             account_id: 0,
             engine_ids: None,
             vault: None,
@@ -558,6 +563,17 @@ impl Addons {
     pub(crate) fn fetches_in_flight(&self) -> usize {
         self.flights.lock().unwrap().values().filter(|flight| flight.strong_count() > 0).count()
     }
+    fn for_subtitles(&self) -> Self {
+        Self {
+            gate: self.subtitle_gate.clone(),
+            negative_ttl: SUBTITLE_NEGATIVE_TTL,
+            ..self.clone()
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn free_requests(&self) -> usize {
+        self.gate.available_permits()
+    }
     fn get_flight(&self, key: &str) -> Arc<FetchFlight> {
         let mut flights = self.flights.lock().unwrap();
         flights.retain(|_, flight| flight.strong_count() > 0);
@@ -597,7 +613,7 @@ impl Addons {
             Err(error) => {
                 let mut failures = self.fetch_failures.lock().unwrap();
                 failures.retain(|_, (retry, _)| *retry > now());
-                failures.insert(key.to_owned(), (now() + NEGATIVE_TTL, error.clone()));
+                failures.insert(key.to_owned(), (now() + self.negative_ttl, error.clone()));
                 return Err(error);
             }
             Ok(v) => v,
