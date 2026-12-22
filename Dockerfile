@@ -16,7 +16,7 @@ RUN apt-get update \
 COPY --from=server-build /src/server/target/release/viptv-server /usr/local/bin/viptv-server
 COPY --from=server-build /src/server/target/release/provider-owners /usr/local/bin/provider-owners
 # The KMP viewing app is the only UI bundle; it is built separately (Gradle/wasm)
-# and supplied via VIPTV_TV_DIST. There is no legacy dashboard or TV-web dist.
+# and supplied via VIPTV_TV_DIST.
 WORKDIR /app
 ENV VIPTV_BIND=0.0.0.0:8080 \
     VIPTV_DATABASE=/data/viptv.sqlite \

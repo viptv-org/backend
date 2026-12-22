@@ -2,15 +2,5 @@
 !Dockerfile
 !server/
 !server/**
-!dashboard/
-!dashboard/**
-!tv/
-!tv/**
 server/target/
 server/**/target/
-dashboard/node_modules/
-dashboard/dist/
-tv/node_modules/
-tv/dist/
-tv/test-results/
-tv/artifacts/

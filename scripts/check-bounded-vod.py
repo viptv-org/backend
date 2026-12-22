@@ -46,7 +46,7 @@ def main():
     (evidence / 'fixture.json').write_text(json.dumps(cfg))
     database = evidence / 'populated.sqlite'
     env = dict(os.environ, VIPTV_DATABASE=str(database), VIPTV_AUTH_ORIGIN=cfg['origin'], VIPTV_SECRETS_KEYRING=json.dumps(cfg['keyring']),
-               VIPTV_BIND=f'127.0.0.1:{backend_port}', VIPTV_DASHBOARD_DIST=str(args.dist.resolve()), VIPTV_TV_DIST='')
+               VIPTV_BIND=f'127.0.0.1:{backend_port}', VIPTV_TV_DIST=str(args.dist.resolve()))
     def command(argv, data=None, timeout=300):
         result = subprocess.run(argv, input=data, capture_output=True, timeout=timeout, env=env, cwd=evidence)
         if result.returncode:
