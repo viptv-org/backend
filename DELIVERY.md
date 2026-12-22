@@ -1,13 +1,14 @@
 # Delivery and migration
 
-Backend has no automatic image publication, release or deployment workflow. Retain local Rust, frontend, static configuration and isolated gateway checks. The KMP app provides the client build artifacts.
+Backend has no automatic image publication, release or deployment workflow. Retain local Rust, static configuration and isolated gateway checks. The KMP app provides the client build artifacts.
 
-## Frontend source pins
+## Web app bundle
 
-The dashboard at / and viewing bundle at /tv build from reviewed dashboard/tv
-gitlinks. Initialize those submodules, verify their owning source tests and build
-the candidate image. FRONTENDS=0 produces a backend-only image for local checks;
-it does not qualify a production frontend package or imply that assets are live.
+The KMP web app serves / and every UI route, including /tv, from one bundle that
+is built separately in the app repository. This repository builds only the
+server binary; the runtime image sets VIPTV_TV_DIST=/app/tv and ships no UI
+bundle, so the operator supplies the dist at that path. The release artifact
+workflow builds and uploads the server binary only.
 
 ## Runtime and production boundary
 
