@@ -4,6 +4,8 @@ use viptv_engine::{
     presentation::Card,
 };
 
+const RECOMMENDATION_DEADLINE: Duration = Duration::from_millis(2500);
+
 /// The Simkl category a Stremio title belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaKind {
@@ -150,16 +152,29 @@ impl Service {
         if limit == 0 || !self.public_configured() {
             return Vec::new();
         }
-        let Some(parent) = self.resolve_ids_by_imdb(db, imdb).await else {
-            return Vec::new();
+        let deadline = tokio::time::Instant::now() + RECOMMENDATION_DEADLINE;
+        let parent = match tokio::time::timeout_at(
+            deadline,
+            self.resolve_ids_by_imdb(db, imdb),
+        )
+        .await
+        {
+            Ok(Some(parent)) => parent,
+            _ => return Vec::new(),
         };
         let category = if parent.category.is_empty() {
             kind.category()
         } else {
             parent.category.as_str()
         };
-        let Some(document) = self.detail_document(category, parent.simkl_id).await else {
-            return Vec::new();
+        let document = match tokio::time::timeout_at(
+            deadline,
+            self.detail_document(category, parent.simkl_id),
+        )
+        .await
+        {
+            Ok(Some(document)) => document,
+            _ => return Vec::new(),
         };
         let values = ["users_recommendations", "similar", "relations"]
             .into_iter()
@@ -170,18 +185,40 @@ impl Service {
         if values.is_empty() {
             return Vec::new();
         }
+        use futures::StreamExt;
         let cap = limit.min(24);
-        let mut seen = std::collections::HashSet::new();
-        let mut cards = Vec::new();
-        for value in values {
-            if cards.len() >= cap {
+        let mut pending = Box::pin(
+            futures::stream::iter(values.into_iter().enumerate().map(|(index, value)| async move {
+                let card = recommendation_card(self, &value, category, imdb).await;
+                (index, card)
+            }))
+            .buffer_unordered(4),
+        );
+        let mut resolved = std::collections::BTreeMap::new();
+        let mut unique_ids = std::collections::HashSet::new();
+        loop {
+            if unique_ids.len() >= cap {
                 break;
             }
-            let Some(card) = recommendation_card(self, &value, category, imdb).await else {
-                continue;
-            };
+            match tokio::time::timeout_at(deadline, pending.next()).await {
+                Ok(Some((index, Some(card)))) => {
+                    unique_ids.insert(card.identity.id.clone());
+                    resolved.insert(index, card);
+                }
+                Ok(Some((_, None))) => {}
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        drop(pending);
+        let mut seen = std::collections::HashSet::new();
+        let mut cards = Vec::new();
+        for card in resolved.into_values() {
             if seen.insert(card.identity.id.clone()) {
                 cards.push(card);
+                if cards.len() >= cap {
+                    break;
+                }
             }
         }
         cards
@@ -755,6 +792,13 @@ mod tests {
         });
         let service = Service::fixture_public(&format!("http://{address}"));
         let db = test_db();
+        let first = service
+            .recommendations_for_imdb(&db, MediaKind::Movie, "tt1234567", 24)
+            .await;
+        assert!(!first.is_empty(), "{first:?}");
+        for (index, card) in first.iter().enumerate() {
+            assert_eq!(card.identity.id, format!("tt{:07}", 100 + index));
+        }
         let cards = service
             .recommendations_for_imdb(&db, MediaKind::Movie, "tt1234567", 24)
             .await;
@@ -806,6 +850,72 @@ mod tests {
         };
         assert_eq!(imdb.as_deref(), Some("tt1234567"));
         assert_eq!(redirects.load(Ordering::SeqCst), 0);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_recommendation_details_fill_progressively_within_the_deadline() {
+        use axum::extract::{Path, Query};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let redirect_count = redirects.clone();
+        let mock = Router::new()
+            .route(
+                "/redirect",
+                get(move |Query(_query): Query<HashMap<String, String>>| {
+                    let count = redirect_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::MOVED_PERMANENTLY,
+                            [(axum::http::header::LOCATION, "https://simkl.com/movies/42/parent")],
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/movies/:id",
+                get(move |Path(id): Path<String>| async move {
+                    if id == "42" {
+                        let recommendations: Vec<Value> = (0..24)
+                            .map(|index| {
+                                json!({"title":format!("Rec {index}"),"type":"movie","ids":{"simkl":100+index}})
+                            })
+                            .collect();
+                        return axum::Json(json!({"title":"Parent","ids":{"simkl":42,"imdb":"tt1234567"},"users_recommendations":recommendations}));
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let simkl: u64 = id.parse().unwrap_or(0);
+                    axum::Json(json!({"title":format!("Rec {simkl}"),"ids":{"simkl":simkl,"imdb":format!("tt{simkl:07}")}}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = crate::test_support::spawn(async move {
+            axum::serve(listener, mock).await.unwrap()
+        });
+        let service = Service::fixture_public(&format!("http://{address}"));
+        let db = test_db();
+        let first = service
+            .recommendations_for_imdb(&db, MediaKind::Movie, "tt1234567", 24)
+            .await;
+        assert!(!first.is_empty(), "some details finish before the deadline");
+        assert!(first.len() < 24, "{}", first.len());
+        for (index, card) in first.iter().enumerate() {
+            assert_eq!(card.identity.id, format!("tt{:07}", 100 + index));
+        }
+        let second = service
+            .recommendations_for_imdb(&db, MediaKind::Movie, "tt1234567", 24)
+            .await;
+        assert_eq!(second.len(), 24, "{second:?}");
+        for (index, card) in second.iter().enumerate() {
+            assert_eq!(card.identity.id, format!("tt{:07}", 100 + index));
+        }
+        assert_eq!(redirects.load(Ordering::SeqCst), 1, "only the parent redirects");
         task.abort();
     }
 
