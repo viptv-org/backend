@@ -353,8 +353,10 @@ fn debrid_cached(source: &Value) -> Option<bool> {
     .collect();
     if raw_texts.iter().any(|text| {
         text.contains('⏳')
-            || pattern!(r"(?i)\[(?:RD|TB|AD|PM|DL|ED|OC)[ .-]+download\]|\[uncached\]")
-                .is_match(text)
+            || pattern!(
+                r"(?i)\[(?:RD|TB|AD|PM|DL|ED|OC)[ .-]+download\]|\[uncached\]|\[[a-z]{2,12}\s*⬇\u{FE0F}?\]|\bnot cached\b"
+            )
+            .is_match(text)
     }) {
         return Some(false);
     }
