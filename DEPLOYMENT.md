@@ -57,7 +57,7 @@ mount is present.
    routed sources refuse retirement; disabling/archive and later re-enablement
    require operator routing review. No owner is inferred.
 5. Build/test an isolated candidate and copied-data fixture before any rollout.
-   Initialize reviewed dashboard/tv gitlinks for a full frontend image. Keep
+   Supply the reviewed KMP web bundle at VIPTV_TV_DIST. Keep
    origin/keyring/provider/gateway policy and viptv_viptv_data intact.
 6. Run local Rust/configuration checks and the network-none gateway fixture.
    Verify public TLS/redirect behavior, actual gateway/source integration and

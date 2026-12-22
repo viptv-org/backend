@@ -17,13 +17,11 @@ Public Compose and the runtime image do not advertise embedded-media quotas,
 cache, binary selection, GPU or WARP. The exact browser origin, restricted
 nonroot/read-only container, named `viptv_viptv_data` volume and optional private
 keyring remain. An unset keyring is not converted to empty JSON. Frontend build
-flags belong to pinned client/video behavior and are not backend media
+flags belong to the client repositories and are not backend media
 settings. The compatibility `container-check.sh` delegates to the existing
 disposable network-none gateway fixture; it does not launch a deployment stack.
 
 Local checks: Compose/static deployment assertions, host helper tests, shell
-syntax and a locked offline backend build. `docker build
---build-arg FRONTENDS=0` produces a backend-only image; it does not qualify
-frontend packaging, physical devices, real subscriptions, production migration
-or production ingress.
-
+syntax and a locked offline backend build. `docker build` produces a backend-only
+image; it does not qualify frontend packaging, physical devices, real
+subscriptions, production migration or production ingress.
