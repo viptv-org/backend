@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn local_browse_negotiates_manifest_options_scopes_connections_and_keeps_home_cache_separate() {
         let dir = std::env::temp_dir().join(format!("viptv-local-browse-{}", uuid::Uuid::new_v4()));
-        let engine = LocalEngine::new(
+        let engine = LocalEngine::without_default_addons(
             dir.join("local.sqlite").to_string_lossy().into(),
             Arc::new(Secrets::default()),
         )
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn aiometadata_manifest_exposes_dynamic_types_filters_unbrowsable_and_plans_anime() {
         let dir = std::env::temp_dir().join(format!("viptv-aiom-browse-{}", uuid::Uuid::new_v4()));
-        let engine = LocalEngine::new(
+        let engine = LocalEngine::without_default_addons(
             dir.join("local.sqlite").to_string_lossy().into(),
             Arc::new(Secrets::default()),
         )
@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn anime_only_addon_advertises_anime_even_when_probed_for_movie() {
         let dir = std::env::temp_dir().join(format!("viptv-anime-only-{}", uuid::Uuid::new_v4()));
-        let engine = LocalEngine::new(
+        let engine = LocalEngine::without_default_addons(
             dir.join("local.sqlite").to_string_lossy().into(),
             Arc::new(Secrets::default()),
         )
@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn invalid_catalog_type_returns_invalid_input_and_type_labels_format_cleanly() {
         let dir = std::env::temp_dir().join(format!("viptv-invalid-type-{}", uuid::Uuid::new_v4()));
-        let engine = LocalEngine::new(
+        let engine = LocalEngine::without_default_addons(
             dir.join("local.sqlite").to_string_lossy().into(),
             Arc::new(Secrets::default()),
         )

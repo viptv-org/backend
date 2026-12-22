@@ -152,6 +152,17 @@ impl LocalEngine {
             .map_err(|_| CoreError::Bridge)
     }
 
+    pub fn reorder_addons(&self, addon_ids: Vec<String>) -> Result<(), CoreError> {
+        self.store
+            .lock()
+            .map_err(|_| CoreError::Bridge)?
+            .reorder_connections("local", &addon_ids)
+            .map_err(|error| match error {
+                viptv_engine::Error::InvalidQuery => CoreError::InvalidInput,
+                _ => CoreError::Bridge,
+            })
+    }
+
     pub fn remove_addon(&self, id: String) -> Result<(), CoreError> {
         self.store
             .lock()

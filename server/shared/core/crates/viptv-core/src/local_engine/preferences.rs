@@ -222,7 +222,7 @@ mod tests {
         )
         .unwrap();
         engine
-            .create_profile("other".into(), "Other".into())
+            .create_profile("other".into(), "Other".into(), None, None)
             .unwrap();
         engine.install_addon("default".into(),"https://example.com/manifest.json".into(),r#"{"id":"sources","name":"Sources","version":"1","resources":["stream"],"types":["movie"]}"#.into()).unwrap();
         let plan: Value = serde_json::from_str(

@@ -556,7 +556,7 @@ mod local_engine_avatars {
                 .clone()
         };
         let created: Value =
-            serde_json::from_str(&engine.create_profile("kid".into(), "Kid".into()).unwrap())
+            serde_json::from_str(&engine.create_profile("kid".into(), "Kid".into(), None, None).unwrap())
                 .unwrap();
         assert_eq!(created["avatar_style"], "critters");
         assert_eq!(created["avatar_choice"], Value::Null);

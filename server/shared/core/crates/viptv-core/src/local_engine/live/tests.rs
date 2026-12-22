@@ -17,13 +17,13 @@ impl SecretStore for Secrets {
 #[test]
 fn live_directory_and_grants_preserve_scope_and_never_export_private_uris() {
     let dir = std::env::temp_dir().join(format!("viptv-native-live-{}", uuid::Uuid::new_v4()));
-    let engine = LocalEngine::new(
+    let engine = LocalEngine::without_default_addons(
         dir.join("live.sqlite").to_string_lossy().into(),
         Arc::new(Secrets(Mutex::new(Default::default()))),
     )
     .unwrap();
     engine
-        .create_profile("other".into(), "Other".into())
+        .create_profile("other".into(), "Other".into(), None, None)
         .unwrap();
     let public=engine.configure_source_integration("default".into(),0,"m3u".into(),serde_json::json!({"playlist_url":"https://subscription.example/list.m3u?token=private"}).to_string()).unwrap();
     assert!(!public.contains("token=private"));
@@ -87,7 +87,7 @@ fn live_xmltv_is_coalesced_across_selected_channels_and_config_changes_discard_r
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = std::env::temp_dir().join(format!("viptv-live-guide-{}", uuid::Uuid::new_v4()));
     let engine = Arc::new(
-        LocalEngine::new(
+        LocalEngine::without_default_addons(
             dir.join("live.sqlite").to_string_lossy().into(),
             Arc::new(Secrets(Mutex::new(Default::default()))),
         )
@@ -173,7 +173,7 @@ fn live_operation_wait_is_bounded_and_different_connections_do_not_share_a_fetch
 fn inflight_live_directory_cannot_publish_after_profile_revision_changes() {
     let dir = std::env::temp_dir().join(format!("viptv-live-revoke-{}", uuid::Uuid::new_v4()));
     let engine = Arc::new(
-        LocalEngine::new(
+        LocalEngine::without_default_addons(
             dir.join("live.sqlite").to_string_lossy().into(),
             Arc::new(Secrets(Mutex::new(Default::default()))),
         )
@@ -210,7 +210,7 @@ fn inflight_live_directory_cannot_publish_after_profile_revision_changes() {
 fn xtream_directory_categories_and_guide_are_host_owned_and_credentials_stay_private() {
     use base64::Engine;
     let dir = std::env::temp_dir().join(format!("viptv-live-xtream-{}", uuid::Uuid::new_v4()));
-    let engine = LocalEngine::new(
+    let engine = LocalEngine::without_default_addons(
         dir.join("live.sqlite").to_string_lossy().into(),
         Arc::new(Secrets(Mutex::new(Default::default()))),
     )
@@ -277,7 +277,7 @@ fn xtream_directory_categories_and_guide_are_host_owned_and_credentials_stay_pri
 #[test]
 fn m3u_multi_categories_are_independent_memberships_and_legacy_json_defaults() {
     let dir = std::env::temp_dir().join(format!("viptv-live-groups-{}", uuid::Uuid::new_v4()));
-    let engine = LocalEngine::new(
+    let engine = LocalEngine::without_default_addons(
         dir.join("live.sqlite").to_string_lossy().into(),
         Arc::new(Secrets(Mutex::new(Default::default()))),
     )

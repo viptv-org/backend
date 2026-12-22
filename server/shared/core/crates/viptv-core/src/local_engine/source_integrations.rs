@@ -607,13 +607,13 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("viptv-source-config-{}", uuid::Uuid::new_v4()));
         let secrets = Arc::new(Secrets::default());
-        let engine = LocalEngine::new(
+        let engine = LocalEngine::without_default_addons(
             dir.join("local.sqlite").to_string_lossy().into(),
             secrets.clone(),
         )
         .unwrap();
         engine
-            .create_profile("other".into(), "Other".into())
+            .create_profile("other".into(), "Other".into(), None, None)
             .unwrap();
         let schemas = engine.source_integration_schemas("default".into()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&schemas).unwrap();
@@ -792,7 +792,7 @@ mod real_native_qualification {
     #[ignore = "requires explicitly injected owned TMDB credential and real public provider access"]
     fn native_sdk_job_publishes_opaque_grants_and_early_cancel_preserves_selection() {
         let dir = std::env::temp_dir().join(format!("viptv-native-sdk-{}", uuid::Uuid::new_v4()));
-        let engine = LocalEngine::new(
+        let engine = LocalEngine::without_default_addons(
             dir.join("native.sqlite").to_string_lossy().into(),
             Arc::new(Memory(Mutex::new(Default::default()))),
         )

@@ -28,7 +28,7 @@ impl Drop for Fixture {
 }
 fn fixture() -> Fixture {
     let dir = std::env::temp_dir().join(format!("viptv-native-origin-{}", uuid::Uuid::new_v4()));
-    let engine = LocalEngine::new(
+    let engine = LocalEngine::without_default_addons(
         dir.join("local.sqlite").to_string_lossy().into(),
         Arc::new(Secrets::default()),
     )

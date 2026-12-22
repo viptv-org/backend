@@ -42,9 +42,9 @@ fn favorite_uses_owned_directory_persists_and_reads_never_fetch_upstream() {
     let dir = std::env::temp_dir().join(format!("viptv-live-favorite-{}", uuid::Uuid::new_v4()));
     let path = dir.join("local.sqlite").to_string_lossy().into_owned();
     let secrets = Arc::new(Secrets::default());
-    let engine = LocalEngine::new(path.clone(), secrets.clone()).unwrap();
+    let engine = LocalEngine::without_default_addons(path.clone(), secrets.clone()).unwrap();
     engine
-        .create_profile("other".into(), "Other".into())
+        .create_profile("other".into(), "Other".into(), None, None)
         .unwrap();
     let connection:IntegrationConnection=serde_json::from_str(&engine.configure_source_integration("default".into(),0,"m3u".into(),serde_json::json!({"playlist_url":"https://fixture.example/list.m3u?credential=fixture-private-value"}).to_string()).unwrap()).unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
@@ -86,7 +86,7 @@ fn favorite_uses_owned_directory_persists_and_reads_never_fetch_upstream() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     assert!(!public.contains("private") && !public.contains("https://"));
     drop(engine);
-    let reopened = LocalEngine::new(path.clone(), secrets).unwrap();
+    let reopened = LocalEngine::without_default_addons(path.clone(), secrets).unwrap();
     hook(&reopened, reads.clone());
     assert!(ids(reopened.live_favorites("default".into()).unwrap()).is_empty());
     channel(&reopened);
@@ -126,7 +126,7 @@ fn connection_disable_replace_and_remove_prune_results_without_changing_vod_libr
         "viptv-live-favorite-revision-{}",
         uuid::Uuid::new_v4()
     ));
-    let engine = LocalEngine::new(
+    let engine = LocalEngine::without_default_addons(
         dir.join("local.sqlite").to_string_lossy().into(),
         Arc::new(Secrets::default()),
     )

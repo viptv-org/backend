@@ -42,7 +42,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     engine
-        .create_profile("other".into(), "Other".into())
+        .create_profile("other".into(), "Other".into(), None, None)
         .unwrap();
     let manifest = r#"{"id":"shared","name":"Shared","version":"1","resources":["catalog","meta","stream","subtitles"],"types":["movie","series"],"catalogs":[{"id":"top","type":"movie"}]}"#;
     let shared: Value = serde_json::from_str(
@@ -215,7 +215,7 @@ fn deleting_profile_clears_its_private_resources_and_preserves_shared_and_other_
         "ja"
     );
     f.engine
-        .create_profile("default".into(), "Fresh profile".into())
+        .create_profile("default".into(), "Fresh profile".into(), None, None)
         .unwrap();
     let fresh: Value =
         serde_json::from_str(&f.engine.profile_preferences("default".into()).unwrap()).unwrap();
@@ -328,7 +328,7 @@ fn recreated_profile_id_cannot_authorize_results_or_grants_from_deleted_incarnat
         .unwrap();
     let recreated: ProfileConfiguration = serde_json::from_str(
         &f.engine
-            .create_profile("default".into(), "Fresh".into())
+            .create_profile("default".into(), "Fresh".into(), None, None)
             .unwrap(),
     )
     .unwrap();

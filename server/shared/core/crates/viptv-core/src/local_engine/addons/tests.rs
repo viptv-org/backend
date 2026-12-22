@@ -20,7 +20,7 @@ impl SecretStore for MemorySecrets {
 #[test]
 fn warm_home_retries_only_failed_rows_and_search_never_populates_home_cache() {
     let dir = std::env::temp_dir().join(format!("viptv-cache-{}", uuid::Uuid::new_v4()));
-    let engine = LocalEngine::new(
+    let engine = LocalEngine::without_default_addons(
         dir.join("local.sqlite").to_string_lossy().into(),
         Arc::new(MemorySecrets::default()),
     )
@@ -78,7 +78,7 @@ fn subtitle_capabilities_are_profile_scoped_and_selections_expire_on_configurati
     )
     .unwrap();
     engine
-        .create_profile("second".into(), "Second".into())
+        .create_profile("second".into(), "Second".into(), None, None)
         .unwrap();
     let installed: Value = serde_json::from_str(&engine.install_addon("default".into(), "https://addon.example/secret/manifest.json".into(),
         r#"{"id":"subs","name":"Subtitles","version":"1","resources":["subtitles"],"types":["movie"]}"#.into()).unwrap()).unwrap();
@@ -128,9 +128,9 @@ fn addon_secret_stays_out_of_sqlite_and_home_uses_its_catalog() {
     let dir = std::env::temp_dir().join(format!("viptv-local-{}", uuid::Uuid::new_v4()));
     let path = dir.join("local.sqlite");
     let vault = Arc::new(MemorySecrets::default());
-    let engine = LocalEngine::new(path.to_string_lossy().into(), vault.clone()).unwrap();
+    let engine = LocalEngine::without_default_addons(path.to_string_lossy().into(), vault.clone()).unwrap();
     engine
-        .create_profile("second".into(), "Second".into())
+        .create_profile("second".into(), "Second".into(), None, None)
         .unwrap();
     let url = "https://example.com/secret-token/manifest.json";
     let manifest = r#"{"id":"test","name":"My movies","version":"1","resources":["catalog","meta","stream"],"catalogs":[{"id":"top","type":"movie","name":"Popular","extra":[{"name":"search"}]}]}"#;
@@ -297,7 +297,7 @@ fn addon_secret_stays_out_of_sqlite_and_home_uses_its_catalog() {
         )
         .unwrap();
     drop(engine);
-    let reopened = LocalEngine::new(path.to_string_lossy().into(), vault).unwrap();
+    let reopened = LocalEngine::without_default_addons(path.to_string_lossy().into(), vault).unwrap();
     let restored: Value =
         serde_json::from_str(&reopened.plan_home("default".into()).unwrap()).unwrap();
     assert!(restored["requests"].as_array().unwrap().is_empty());
@@ -324,7 +324,7 @@ fn addon_secret_stays_out_of_sqlite_and_home_uses_its_catalog() {
 #[test]
 fn bounded_home_enrichment_deduplicates_and_caches_authoritative_details_without_losing_resume(){
  let dir=std::env::temp_dir().join(format!("viptv-enrich-{}",uuid::Uuid::new_v4()));
- let engine=LocalEngine::new(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();
+ let engine=LocalEngine::without_default_addons(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();
  engine.install_addon("default".into(),"https://addon.example/manifest.json".into(),r#"{"id":"test","name":"Trending","version":"1","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"top","type":"movie"}]}"#.into()).unwrap();
  let profile:ProfileConfiguration=serde_json::from_str(&engine.profile("default".into()).unwrap()).unwrap();
  let card=viptv_engine::stremio::cards(r#"{"metas":[{"id":"tt123","type":"movie","name":"Film","background":"https://image.example/bg.jpg"}]}"#,"stremio").unwrap().remove(0);
@@ -345,7 +345,7 @@ fn bounded_home_enrichment_deduplicates_and_caches_authoritative_details_without
 }
 #[test]
 fn featured_batch_enriches_five_and_deduplicates_continue_parent_in_same_request_set(){
- let dir=std::env::temp_dir().join(format!("viptv-featured-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::new(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();engine.install_addon("default".into(),"https://addon.example/manifest.json".into(),r#"{"id":"test","name":"Trending","version":"1","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"top","type":"movie"}]}"#.into()).unwrap();
+ let dir=std::env::temp_dir().join(format!("viptv-featured-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::without_default_addons(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();engine.install_addon("default".into(),"https://addon.example/manifest.json".into(),r#"{"id":"test","name":"Trending","version":"1","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"top","type":"movie"}]}"#.into()).unwrap();
  let profile:ProfileConfiguration=serde_json::from_str(&engine.profile("default".into()).unwrap()).unwrap();let metas=(1..=5).map(|i|json!({"id":format!("tt{i}"),"type":"movie","name":format!("Film {i}"),"background":"https://images.example/bg.jpg"})).collect::<Vec<_>>();let cards=viptv_engine::stremio::cards(&json!({"metas":metas}).to_string(),"stremio").unwrap();engine.record_progress("default".into(),profile.scope.revision,serde_json::to_string(&cards[0]).unwrap(),10000,100000).unwrap();let plan:Value=serde_json::from_str(&engine.plan_home("default".into()).unwrap()).unwrap();let home=engine.project_home(plan["id"].as_str().unwrap().into(),json!([{"id":plan["requests"][0]["id"],"body":json!({"metas":metas}).to_string()}]).to_string()).unwrap();let home:Value=serde_json::from_str(&home).unwrap();assert_eq!(home["featured"].as_array().unwrap().len(),5);assert_eq!(home["hero"],home["featured"][0]);
  let batch:Value=serde_json::from_str(&engine.plan_home_enrichment("default".into(),home.to_string()).unwrap()).unwrap();assert_eq!(batch["requests"].as_array().unwrap().len(),5);let bodies=batch["requests"].as_array().unwrap().iter().enumerate().map(|(i,r)|json!({"operation":r["operation"],"body":json!({"meta":{"id":format!("tt{}",i+1),"name":format!("Film {}",i+1),"description":"Full description","logo":"https://images.example/logo.png"}}).to_string()})).collect::<Vec<_>>();let projected:Value=serde_json::from_str(&engine.project_home_enrichment(batch["operation"].as_str().unwrap().into(),serde_json::to_string(&bodies).unwrap()).unwrap()).unwrap();assert_eq!(projected["hero"],projected["featured"][0]);for card in projected["featured"].as_array().unwrap(){assert_eq!(card["description"],"Full description");assert_eq!(card["logo"],"https://images.example/logo.png");}assert_eq!(projected["rows"][0]["cards"][0]["progress"],0.1);drop(engine);std::fs::remove_dir_all(dir).unwrap();
 }
@@ -363,7 +363,7 @@ fn native_cached_detail_pages_new_seasons_from_one_scoped_body_and_validates_aut
 
 #[test]
 fn native_detail_page_limit_is_part_of_cache_identity_and_old_calls_keep_24(){
- let dir=std::env::temp_dir().join(format!("viptv-limit-cache-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::new(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();engine.create_profile("other".into(),"Other".into()).unwrap();
+ let dir=std::env::temp_dir().join(format!("viptv-limit-cache-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::new(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();engine.create_profile("other".into(), "Other".into(), None, None).unwrap();
  engine.install_addon("default".into(),"https://addon.example/manifest.json".into(),r#"{"id":"test","name":"Provider","version":"1","resources":["meta"],"types":["series"]}"#.into()).unwrap();let provider=serde_json::from_str::<Value>(&engine.addons().unwrap()).unwrap()[0]["id"].as_str().unwrap().to_owned();let plan:Value=serde_json::from_str(&engine.plan_detail("default".into(),"series".into(),"tt9999999".into(),provider.clone()).unwrap()).unwrap();let videos=(1..=1500).map(|episode|json!({"id":format!("opaque-{episode}"),"season":1,"episode":episode,"title":"Episode"})).collect::<Vec<_>>();let body=json!({"meta":{"id":"tt9999999","name":"Series","type":"series","videos":videos}}).to_string();
  let operation=plan["operation"].as_str().unwrap().to_string();assert!(engine.project_detail_page(operation.clone(),body.clone(),0,129).is_err());let wide:Value=serde_json::from_str(&engine.project_detail_page(operation,body,0,96).unwrap()).unwrap();assert_eq!(wide["episodes"].as_array().unwrap().len(),96);
  let old:Value=serde_json::from_str(&engine.cached_detail("default".into(),"series".into(),"tt9999999".into(),0).unwrap().unwrap()).unwrap();assert_eq!(old["episodes"].as_array().unwrap().len(),24);assert_eq!(old["next_cursor"],"24");let page:Value=serde_json::from_str(&engine.detail_page("default".into(),"series".into(),"tt9999999".into(),96,128).unwrap().unwrap()).unwrap();assert_eq!(page["episodes"].as_array().unwrap().len(),128);assert_eq!(page["next_cursor"],"224");assert!(engine.verified_cards.lock().unwrap().contains_key(&("default".into(),provider.clone(),"series".into(),"opaque-224".into())));
@@ -373,13 +373,13 @@ fn native_detail_page_limit_is_part_of_cache_identity_and_old_calls_keep_24(){
 #[ignore="reads a private local capture of public One Piece metadata, not user state"]
 fn real_one_piece_native_paging_reuses_one_document(){
  let path=std::env::var("VIPTV_QA_METADATA_DOCUMENT").unwrap();let body=std::fs::read_to_string(path).unwrap();let data:Value=serde_json::from_str(&body).unwrap();let meta=&data["meta"];assert_eq!(meta["name"],"One Piece");let id=meta["id"].as_str().unwrap();
- let dir=std::env::temp_dir().join(format!("viptv-one-piece-cache-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::new(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();engine.install_addon("default".into(),"https://fixture.example/manifest.json".into(),r#"{"id":"fixture","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}"#.into()).unwrap();let plan:Value=serde_json::from_str(&engine.plan_detail("default".into(),"series".into(),id.into(),"".into()).unwrap()).unwrap();let first:Value=serde_json::from_str(&engine.project_detail(plan["operation"].as_str().unwrap().into(),body,0).unwrap()).unwrap();assert_eq!(first["episodes"].as_array().unwrap().len(),24);
+ let dir=std::env::temp_dir().join(format!("viptv-one-piece-cache-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::without_default_addons(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();engine.install_addon("default".into(),"https://fixture.example/manifest.json".into(),r#"{"id":"fixture","name":"Metadata","version":"1","resources":["meta"],"types":["series"]}"#.into()).unwrap();let plan:Value=serde_json::from_str(&engine.plan_detail("default".into(),"series".into(),id.into(),"".into()).unwrap()).unwrap();let first:Value=serde_json::from_str(&engine.project_detail(plan["operation"].as_str().unwrap().into(),body,0).unwrap()).unwrap();assert_eq!(first["episodes"].as_array().unwrap().len(),24);
  let total=first["seasons"].as_array().unwrap().iter().map(|s|s["episode_count"].as_u64().unwrap() as usize).sum::<usize>();assert!(total>1000);let mut loaded=24;let mut offset=24;let mut pages=0;let mut ids=first["episodes"].as_array().unwrap().iter().map(|e|e["identity"]["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();loop{let page:Value=serde_json::from_str(&engine.detail_page("default".into(),"series".into(),id.into(),offset,96).unwrap().unwrap()).unwrap();let episodes=page["episodes"].as_array().unwrap();assert!(episodes.len()<=96);assert_eq!(page["seasons"],first["seasons"]);for episode in episodes{assert!(ids.insert(episode["identity"]["id"].as_str().unwrap().to_owned()));}loaded+=episodes.len();pages+=1;let Some(next)=page["next_cursor"].as_str()else{break;};offset=next.parse().unwrap();}assert_eq!(loaded,total);assert_eq!(engine.detail_documents.lock().unwrap().len(),1);println!("Public One Piece native paging: verified_episodes={total},cached_pages={pages},metadata_documents=1");drop(engine);std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn home_row_browse_actions_preserve_opaque_catalog_ids_across_prepared_and_projected_home(){
- let dir=std::env::temp_dir().join(format!("viptv-home-action-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::new(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();
+ let dir=std::env::temp_dir().join(format!("viptv-home-action-{}",uuid::Uuid::new_v4()));let engine=LocalEngine::without_default_addons(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();
  let connection:Value=serde_json::from_str(&engine.install_addon("default".into(),"https://catalog.example/manifest.json".into(),json!({"id":"metadata","name":"Metadata","version":"1","resources":["catalog"],"catalogs":[{"id":"staff:curated","type":"movie","name":"Staff"}]}).to_string()).unwrap()).unwrap();
  let plan:Value=serde_json::from_str(&engine.plan_home("default".into()).unwrap()).unwrap();let action=plan["requests"][0]["browse"].clone();assert_eq!(action["target"],"Discover");let values=action["query"].as_array().unwrap();assert!(values.iter().any(|v|v["id"]=="catalog"&&v["values"][0]=="staff:curated"));assert!(values.iter().any(|v|v["id"]=="connection_id"&&v["values"][0]==connection["id"]));
  let prepared:Value=serde_json::from_str(&engine.prepared_home(plan["id"].as_str().unwrap().into()).unwrap()).unwrap();assert_eq!(prepared["rows"][0]["browse"],action);
@@ -390,7 +390,7 @@ fn home_row_browse_actions_preserve_opaque_catalog_ids_across_prepared_and_proje
 #[test]
 fn native_search_retains_each_addon_group_and_profile_enablement() {
     let dir = std::env::temp_dir().join(format!("viptv-search-groups-{}",uuid::Uuid::new_v4()));
-    let engine = LocalEngine::new(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();
+    let engine = LocalEngine::without_default_addons(dir.join("local.sqlite").to_string_lossy().into(),Arc::new(MemorySecrets::default())).unwrap();
     let manifest = r#"{"id":"search-fixture","name":"Same provider name","version":"1","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"search","type":"movie","extra":[{"name":"search","isRequired":true}]}]}"#;
     let mut providers=Vec::new();
     for host in ["first.example","second.example"] {
@@ -412,8 +412,142 @@ fn native_search_retains_each_addon_group_and_profile_enablement() {
     let plan:Value=serde_json::from_str(&engine.plan_search("default".into(),"Shared title".into()).unwrap()).unwrap();
     assert_eq!(plan["requests"].as_array().unwrap().len(),1);
     assert_eq!(plan["requests"][0]["provider_id"],providers[0]);
-    engine.create_profile("other".into(),"Other".into()).unwrap();
+    engine.create_profile("other".into(), "Other".into(), None, None).unwrap();
     let other:Value=serde_json::from_str(&engine.plan_search("other".into(),"Shared title".into()).unwrap()).unwrap();
     assert!(other["requests"].as_array().unwrap().is_empty());
     drop(engine);std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reorder_addons_drives_home_and_search_order_and_survives_restart() {
+    let dir = std::env::temp_dir().join(format!("viptv-addon-order-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("local.sqlite").to_string_lossy().to_string();
+    let vault = Arc::new(MemorySecrets::default());
+    let engine = LocalEngine::without_default_addons(path.clone(), vault.clone()).unwrap();
+    let mut installed = Vec::new();
+    for name in ["First", "Second", "Third"] {
+        let manifest = json!({"id":name,"name":name,"version":"1","resources":["catalog","meta"],"types":["movie"],"catalogs":[{"id":"top","type":"movie","name":"Top","extra":[{"name":"search"}]}]});
+        let added: Value = serde_json::from_str(&engine.install_addon("default".into(), format!("https://{name}.example/manifest.json"), manifest.to_string()).unwrap()).unwrap();
+        installed.push(added["id"].as_str().unwrap().to_owned());
+    }
+    let listed = |engine: &LocalEngine| -> Vec<String> {
+        serde_json::from_str::<Vec<Value>>(&engine.addons().unwrap()).unwrap().iter().map(|a| a["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let providers = |plan: String| -> Vec<String> {
+        serde_json::from_str::<Value>(&plan).unwrap()["requests"].as_array().unwrap().iter().map(|r| r["provider_id"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(listed(&engine), ["First", "Second", "Third"]);
+    assert_eq!(providers(engine.plan_home("default".into()).unwrap()), installed);
+    let reordered = vec![installed[2].clone(), installed[0].clone(), installed[1].clone()];
+    assert!(matches!(engine.reorder_addons(vec![installed[0].clone(), installed[0].clone(), installed[1].clone()]), Err(CoreError::InvalidInput)));
+    assert!(matches!(engine.reorder_addons(vec!["addon:unknown".into()]), Err(CoreError::InvalidInput)));
+    engine.reorder_addons(reordered.clone()).unwrap();
+    assert_eq!(listed(&engine), ["Third", "First", "Second"]);
+    assert_eq!(providers(engine.plan_home("default".into()).unwrap()), reordered);
+    assert_eq!(providers(engine.plan_search("default".into(), "film".into()).unwrap()), reordered);
+    drop(engine);
+    let engine = LocalEngine::new(path, vault).unwrap();
+    assert_eq!(listed(&engine), ["Third", "First", "Second"]);
+    drop(engine);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn reopen(path: &std::path::Path, vault: &Arc<MemorySecrets>) -> LocalEngine {
+    LocalEngine::new(path.to_string_lossy().into(), vault.clone()).unwrap()
+}
+
+fn plan_urls(plan: &str) -> Vec<String> {
+    let plan: Value = serde_json::from_str(plan).unwrap();
+    plan["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request["url"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn fresh_store_seeds_cinemeta_for_home_discover_and_search_without_network() {
+    let dir = std::env::temp_dir().join(format!("viptv-seed-{}", uuid::Uuid::new_v4()));
+    let vault = Arc::new(MemorySecrets::default());
+    let engine = reopen(&dir.join("local.sqlite"), &vault);
+    let addons: Value = serde_json::from_str(&engine.addons().unwrap()).unwrap();
+    assert_eq!(addons.as_array().unwrap().len(), 1);
+    let cinemeta = &addons[0];
+    assert_eq!(cinemeta["name"], "Cinemeta");
+    assert_eq!(cinemeta["plugin_id"], "stremio");
+    assert_eq!(cinemeta["enabled"], true);
+    assert_eq!(cinemeta["capabilities"], json!(["Metadata", "Discovery", "Search"]));
+    assert_eq!(
+        engine.addon(cinemeta["id"].as_str().unwrap()).unwrap().manifest_url,
+        "https://v3-cinemeta.strem.io/manifest.json"
+    );
+    let home = plan_urls(&engine.plan_home("default".into()).unwrap());
+    assert_eq!(home.len(), 2);
+    assert!(home.iter().all(|url| url.starts_with("https://v3-cinemeta.strem.io/catalog/")));
+    let discover = plan_urls(
+        &engine
+            .plan_discover(
+                "default".into(),
+                json!({"type":"movie","catalog":"top","connection_id":cinemeta["id"]}).to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(discover, ["https://v3-cinemeta.strem.io/catalog/movie/top/skip=0.json"]);
+    let search = plan_urls(&engine.plan_search("default".into(), "Alien".into()).unwrap());
+    assert_eq!(search.len(), 2);
+    assert!(search.iter().all(|url| url.starts_with("https://v3-cinemeta.strem.io/catalog/") && url.contains("search=Alien")));
+    drop(engine);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reopening_keeps_the_single_seed_and_never_restores_a_removed_or_disabled_cinemeta() {
+    let dir = std::env::temp_dir().join(format!("viptv-seed-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("local.sqlite");
+    let vault = Arc::new(MemorySecrets::default());
+    let id = {
+        let engine = reopen(&path, &vault);
+        let addons: Value = serde_json::from_str(&engine.addons().unwrap()).unwrap();
+        addons[0]["id"].as_str().unwrap().to_owned()
+    };
+    let engine = reopen(&path, &vault);
+    let addons: Value = serde_json::from_str(&engine.addons().unwrap()).unwrap();
+    assert_eq!(addons.as_array().unwrap().len(), 1);
+    assert_eq!(addons[0]["id"], id.as_str());
+    engine
+        .set_addon_enabled("default".into(), id.clone(), false)
+        .unwrap();
+    drop(engine);
+    let engine = reopen(&path, &vault);
+    assert!(plan_urls(&engine.plan_home("default".into()).unwrap()).is_empty());
+    engine.remove_addon(id).unwrap();
+    drop(engine);
+    let engine = reopen(&path, &vault);
+    assert_eq!(engine.addons().unwrap(), "[]");
+    assert!(plan_urls(&engine.plan_home("default".into()).unwrap()).is_empty());
+    drop(engine);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn existing_store_without_the_seed_marker_is_not_seeded() {
+    let dir = std::env::temp_dir().join(format!("viptv-seed-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("local.sqlite");
+    let vault = Arc::new(MemorySecrets::default());
+    let mut store = {
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&path).unwrap()
+    };
+    store
+        .save_profile(
+            &ProfileConfiguration::local("local".into(), "default".into(), "Default".into()),
+            None,
+        )
+        .unwrap();
+    drop(store);
+    let engine = reopen(&path, &vault);
+    assert_eq!(engine.addons().unwrap(), "[]");
+    drop(engine);
+    std::fs::remove_dir_all(dir).unwrap();
 }

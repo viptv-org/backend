@@ -17,7 +17,7 @@ impl SecretStore for Secrets {
 #[test]
 fn native_multichoice_json_preserves_owner_selection_and_one_page_request() {
     let dir = std::env::temp_dir().join(format!("viptv-browse-{}", uuid::Uuid::new_v4()));
-    let engine = LocalEngine::new(
+    let engine = LocalEngine::without_default_addons(
         dir.join("engine.sqlite").to_string_lossy().into(),
         Arc::new(Secrets::default()),
     )

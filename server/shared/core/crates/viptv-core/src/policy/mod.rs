@@ -61,7 +61,7 @@ pub(super) fn poster_image(v: &Value) -> Value {
 pub(super) fn watched(v: &Value) -> bool {
     v["watched"]
         .as_bool()
-        .unwrap_or(num(v, "duration") > 0.0 && num(v, "position") / num(v, "duration") >= 0.95)
+        .unwrap_or(viptv_engine::playback::reached_completion_seconds(num(v, "position"), num(v, "duration")))
 }
 pub(super) fn item_request(v: &Value) -> Value {
     let mut o = json!({});
