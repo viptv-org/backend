@@ -78,17 +78,26 @@ if (( ${#compose_command[@]} )); then
   # --quiet validates interpolation without printing rendered deployment settings.
   if "${compose_command[@]}" --project-directory "$ROOT" --env-file "$ENV_FILE" -f "$ROOT/compose.yaml" config --quiet >/dev/null 2>&1; then
     pass "Compose configuration and required environment values validate."
+    if "${compose_command[@]}" --project-directory "$ROOT" --env-file "$ENV_FILE" -f "$ROOT/compose.yaml" config 2>/dev/null | grep -Eq '^[[:space:]]*target:[[:space:]]*/app/tv/?[[:space:]]*$'; then
+      pass "A web bundle is mounted at /app/tv."
+    else
+      fail "No web bundle is mounted at /app/tv; VIPTV_TV_DIST=/app/tv stops startup without one. Add a read-only mount for the reviewed KMP web bundle (see DEPLOYMENT.md)."
+    fi
   else
     fail "Compose configuration is invalid or required environment values are missing; inspect config --quiet privately."
   fi
 fi
 
-for directory in server dashboard; do
-  if [[ -d "$ROOT/$directory" ]]; then pass "$directory build context exists."; else fail "$directory build context is missing."; fi
-done
-for lockfile in server/Cargo.lock dashboard/package-lock.json; do
-  if [[ -f "$ROOT/$lockfile" ]]; then pass "$lockfile exists."; else fail "$lockfile is missing."; fi
-done
+if [[ -d "$ROOT/server" ]]; then
+  pass "server build context exists."
+else
+  fail "server build context is missing."
+fi
+if [[ -f "$ROOT/server/Cargo.lock" ]]; then
+  pass "server/Cargo.lock exists."
+else
+  fail "server/Cargo.lock is missing."
+fi
 if (( failed )); then
   printf '\nPreflight failed. No containers or configuration files were changed.\n'
   exit 1
