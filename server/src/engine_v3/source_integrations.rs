@@ -476,6 +476,25 @@ pub(crate) fn cache_card_at(
     );
 }
 
+pub(crate) fn cached_metadata<T>(
+    app: &App,
+    kind: &str,
+    id: &str,
+    read: impl Fn(&viptv_engine::presentation::CardMetadata) -> Option<T>,
+) -> Vec<T> {
+    let principal = app.identity().key();
+    let Ok(cards) = app.verified_cards.lock() else {
+        return vec![];
+    };
+    cards
+        .iter()
+        .filter(|((owner, _, _, card_kind, card_id, _), _)| {
+            *owner == principal && card_kind == kind && card_id == id
+        })
+        .filter_map(|(_, card)| read(card.metadata.as_ref()?))
+        .collect()
+}
+
 pub(crate) fn merge_cached(
     app: &App,
     lease: &ResourceLease,

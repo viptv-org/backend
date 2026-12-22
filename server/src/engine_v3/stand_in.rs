@@ -120,14 +120,8 @@ pub(crate) fn saved_length(db: &Connection, profile: i64, kind: &str, id: &str) 
 }
 
 pub(crate) fn cached_runtime(app: &App, kind: &str, id: &str) -> Option<u32> {
-    let principal = app.identity().key();
-    let cards = app.verified_cards.lock().ok()?;
-    cards
-        .iter()
-        .filter(|((owner, _, _, card_kind, card_id, _), _)| {
-            *owner == principal && card_kind == kind && card_id == id
-        })
-        .filter_map(|(_, card)| card.metadata.as_ref()?.runtime_minutes)
+    super::source_integrations::cached_metadata(app, kind, id, |metadata| metadata.runtime_minutes)
+        .into_iter()
         .min()
 }
 

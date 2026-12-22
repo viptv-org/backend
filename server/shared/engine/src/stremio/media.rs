@@ -123,6 +123,12 @@ pub fn episode_cards(meta: &Value, provider: &str, item: &Card) -> Result<Vec<Ca
                 });
             }
             card.parent_identity = Some(item.identity.clone());
+            if let Some(metadata) = &mut card.metadata {
+                metadata.original_language = item
+                    .metadata
+                    .as_ref()
+                    .and_then(|title| title.original_language.clone());
+            }
             card.released_at_millis = crate::media_time::release_millis(&video["date"])
                 .or_else(|| crate::media_time::release_millis(&video["released"]));
             card.released_at_date = crate::media_time::release_date(&video["date"])
@@ -227,6 +233,7 @@ pub fn cards(raw: &str, provider: &str) -> Result<Vec<Card>, Error> {
                         .take(3)
                         .map(|s| s.chars().take(256).collect())
                         .collect(),
+                    original_language: super::original_language(v),
                     ..Default::default()
                 }),
             })

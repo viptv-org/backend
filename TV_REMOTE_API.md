@@ -51,7 +51,11 @@ The viewing client consumes the unversioned `/api/*` surface and bootstrap
 ## Sources and playback
 
 `POST /api/profiles/:id/source-ranking` retains `ids` and optional
-`device_max_height`, and adds optional `quality_height`. Its response contains:
+`device_max_height`, and adds optional `quality_height` and `original_language`
+(any code or English name of the title's original language). Without
+`original_language` the server uses the title metadata it has already loaded;
+when that names no language, "Original language" audio ranks nothing. Its
+response contains:
 
 - `streams`: server-ranked rows, filtered by the requested height when supplied;
 - `best_match_id`: the first id of `best_match_ids`, and null when no submitted row passes the hard filters;

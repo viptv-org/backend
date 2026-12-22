@@ -203,6 +203,7 @@ fn metadata(value: &Value) -> CardMetadata {
         certification: text(&value["certification"], 128),
         alternate_titles,
         cast: cast(value),
+        original_language: viptv_engine::stremio::original_language(value),
     }
 }
 

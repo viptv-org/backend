@@ -49,7 +49,11 @@ pub(crate) fn validate(value: &Value) -> Result<(), ApiError> {
     }
     Ok(())
 }
-pub(crate) async fn context(app: &App, value: &Value) -> Result<Option<Context>, ApiError> {
+pub(crate) async fn context(
+    app: &App,
+    job: &Job,
+    value: &Value,
+) -> Result<Option<Context>, ApiError> {
     let read = |key| {
         value
             .get(key)
@@ -87,9 +91,17 @@ pub(crate) async fn context(app: &App, value: &Value) -> Result<Option<Context>,
     Ok(memory.map(|memory| Context {
         memory,
         preferences: snapshot.preferences,
-        ranking: RankingContext::for_device_height(
-            value["device_max_height"].as_u64().map(|h| h as u32),
-        ),
+        ranking: RankingContext {
+            original_language: super::title_language::known(
+                app,
+                &job.kind,
+                job.media_id.as_deref(),
+                job.metadata_proof.as_ref(),
+            ),
+            ..RankingContext::for_device_height(
+                value["device_max_height"].as_u64().map(|h| h as u32),
+            )
+        },
     }))
 }
 pub(crate) fn authorized(app: &App, job: &Job) -> bool {
@@ -499,6 +511,26 @@ mod tests {
             preferences: ProfilePreferences::default(),
             ranking: RankingContext::for_device_height(Some(1080)),
         }
+    }
+    #[tokio::test]
+    async fn preferred_sources_rank_with_the_original_language_of_the_loaded_title() {
+        let (app, job, _, _, server) = setup(false).await;
+        let remembered = json!({"remembered_source":{"provider_id":"addon:201"},"device_max_height":1080});
+        let ranking = super::context(&app, &job, &remembered).await.unwrap().unwrap().ranking;
+        assert_eq!(ranking, RankingContext::for_device_height(Some(1080)));
+        let mut card: viptv_engine::presentation::Card = serde_json::from_value(json!({
+            "identity":{"id":"tt123","kind":"movie","ids":[]},
+            "provider_id":"addon:201","title":"Loaded title","badges":[]
+        }))
+        .unwrap();
+        card.metadata = Some(viptv_engine::presentation::CardMetadata {
+            original_language: Some("ja".into()),
+            ..Default::default()
+        });
+        super::super::source_integrations::cache_card(&app, &app.request_lease(), 0, card);
+        let ranking = super::context(&app, &job, &remembered).await.unwrap().unwrap().ranking;
+        assert_eq!(ranking.original_language.as_deref(), Some("ja"));
+        server.abort();
     }
     #[tokio::test]
     async fn preferred_provider_starts_without_requesting_the_other_twenty_nine() {

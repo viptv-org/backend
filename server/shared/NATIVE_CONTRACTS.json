@@ -1,10 +1,10 @@
 {
   "core": {
-    "revision": "de2357404a60bd37e41c2a110162eb8835ed542b",
+    "revision": "b580b434cef0c8d7b0abc9ff974b4e13a29737f1",
     "license": [
       "GPL-2.0-only"
     ],
-    "archive_sha256": "397cec8582e0be2689c6a79f0cd57f980f1986f3dd4e70bd205a564aa398e969",
+    "archive_sha256": "98aafd6f0e5cd57eb6036cf1390dca1ae9065da17211581442c9eca4fec2b63c",
     "files": {
       "Cargo.toml": "752470e3584433e330d8088841f0e2064a262f4d9285d2d86df31e5a7a34af03",
       "LICENSE": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6",
