@@ -25,15 +25,15 @@ do not invoke every ignored fixture against a normal host.
 node tests/validate_deployment.cjs
 python3 tests/test_host_check.py
 bash -n scripts/host-check.sh scripts/container-check.sh scripts/check-gateway-container.sh
-docker build --build-arg FRONTENDS=0 -t LOCAL_CANDIDATE .
+docker build -t LOCAL_CANDIDATE .
 ```
 
 The Node check uses Compose's loader with /dev/null instead of a real .env and
 synthetic values; it validates optional keyring handling, exact origin, nonroot/
 read-only security, named volume and engine-free runtime settings. It does not
 talk to the daemon. Host-check unit tests use a fake Docker executable and
-owner-only fixture env files. A production frontend build additionally requires
-the reviewed dashboard/tv submodules initialized.
+owner-only fixture env files. The image contains only the server binary; a
+reviewed KMP web bundle is supplied separately through VIPTV_TV_DIST.
 
 ## Real gateway media
 
