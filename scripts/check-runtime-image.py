@@ -121,7 +121,7 @@ def main():
                 elif asset.endswith(".css"):
                     assert "text/css" in headers.lower()
                 static_assets.append(asset)
-        record("dashboard/TV HTML and linked JS/CSS assets served with correct module MIME")
+        record("KMP web app HTML and linked JS/CSS assets served with correct module MIME")
         sessions = []
         credentials = []
         for index in range(2):

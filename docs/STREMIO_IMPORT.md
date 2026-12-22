@@ -1,8 +1,8 @@
 # Stremio account import — guided development implementation
 
-The importer is in `server/src/stremio_import.rs` and the account dashboard's `src/StremioImport.tsx`. The uncommitted dev-only IMP-001 proposal is in `../design/specs/behavior/stremio-import.md`; existing design pins remain unchanged. Keep credentials, tokens, raw exports, title names/IDs, viewing dates and personal statistics out of Git. Personal repair requires the authorization and preservation checks described below.
+The backend importer is in `server/src/stremio_import.rs`; the KMP web app provides the account UI. The uncommitted dev-only IMP-001 proposal is in `../design/specs/behavior/stremio-import.md`; existing design pins remain unchanged. Keep credentials, tokens, raw exports, title names/IDs, viewing dates and personal statistics out of Git. Personal repair requires the authorization and preservation checks described below.
 
-## Account dashboard flow
+## KMP web app flow
 
 Select your own unrestricted destination profile, then open **Account → Import from Stremio**. The guided flow has four stages: connect Stremio, choose optional add-ons, review named items, and confirm the chosen import. Compatible add-ons and eligible library/history rows start selected. Uncheck individual add-ons, continue without add-ons, or search/filter and exclude specific titles or episode resumes. The review shows each item's planned changes and explains entries that cannot be safely imported.
 
@@ -12,7 +12,7 @@ Viewing data and add-on configuration are not written until you check the destin
 
 Supported scope: saved IMDb/metadata-verified titles, movie history/resume, exact episode resume, and metadata-verified episode watched bitfields. Milliseconds become seconds and trustworthy activity timestamps are retained. Unknown individual episode watch dates are not invented. Unverified identities/bitfields, ambiguous episode state and likes/loves remain for review. This is not an event-by-event history export.
 
-Guided review verifies metadata without requiring add-on installation: account-owned sources take precedence, followed by selected verified add-ons, then fixed public Cinemeta for IMDb movie/series IDs only. Flagged series are checked first. Verification is limited to eight concurrent identity lookups, a 30-second batch deadline and 16 MiB of retained metadata; successful results survive a timeout, while unresolved identities remain for review. The batch deadline leaves room for add-on verification and publication within the dashboard's 45-second request timeout.
+Guided review verifies metadata without requiring add-on installation: account-owned sources take precedence, followed by selected verified add-ons, then fixed public Cinemeta for IMDb movie/series IDs only. Flagged series are checked first. Verification is limited to eight concurrent identity lookups, a 30-second batch deadline and 16 MiB of retained metadata; successful results survive a timeout, while unresolved identities remain for review. The batch deadline leaves room for add-on verification and publication within the KMP web app's 45-second request timeout.
 
 Anime ids (`kitsu:`, `mal:`, `anilist:`, `anidb:`) are remapped to IMDb through Simkl when `SIMKL_CLIENT_ID` is configured (on-demand lookups paced under Simkl's 10 GET/s rule). Review resolves each title to its IMDb show, translates its watched and resume episodes through Simkl's per-episode TVDB numbering, and keeps only episodes Cinemeta lists. Entries of one show (seasons, split cours, the IMDb entry itself) merge into one item; untranslatable state counts as needing review. Unset, anime ids remain review-only unless a selected add-on verifies them. Retained metadata keeps only video ids and numbering, so long series are not rejected for size.
 
@@ -61,7 +61,7 @@ Routes, under `/api`:
 - `DELETE /profiles/{profile}/imports/stremio/{preview}` to discard.
 - After apply, `GET /profiles/{profile}/library/details` returns `{running,done,filled,total}` for the background run that gives imported titles their Details card (see [Library contract](LIBRARY_V3.md)).
 
-Run `cargo test --locked --manifest-path server/Cargo.toml --lib stremio_import`, and dashboard `npm test -- --run` / `npm run build`. Synthetic tests and browser rendering do not establish real credential validity or prove a personal import. Test a separate synthetic profile first; never impersonate a personal account or apply a personal merge without the owner's explicit destination/preview authorization.
+Run `cargo test --locked --manifest-path server/Cargo.toml --lib stremio_import`; KMP web app tests belong to the app repository. Synthetic tests and browser rendering do not establish real credential validity or prove a personal import. Test a separate synthetic profile first; never impersonate a personal account or apply a personal merge without the owner's explicit destination/preview authorization.
 
 ## Existing read-only command-line preview
 
@@ -72,7 +72,7 @@ For a target-aware read-only preview, supply `--db /path/to/local-viptv.sqlite -
 
 ## Where the data belongs in VIPTV
 
-VIPTV accounts own profiles; personal viewing data is profile-scoped. The backend (`server/src/app_state.rs`, `auth/schema.rs`, `handlers_profiles.rs`, `library.rs`, `continuation.rs`) has SQLite `favorites(profile_id,type,id,name,poster)` and `progress(profile_id,type,id,name,poster,position,duration,updated_at,context,title_id)` records. `progress` stores **one current row per item**, not one event per play. The profile APIs expose favorites, paged viewing history, watched/unwatched corrections, episode history, and Continue Watching. `dashboard` (the `web` repository) already has My List and Viewing history screens. There is no distinct likes/loves model or Stremio account connection.
+VIPTV accounts own profiles; personal viewing data is profile-scoped. The backend (`server/src/app_state.rs`, `auth/schema.rs`, `handlers_profiles.rs`, `library.rs`, `continuation.rs`) has SQLite `favorites(profile_id,type,id,name,poster)` and `progress(profile_id,type,id,name,poster,position,duration,updated_at,context,title_id)` records. `progress` stores **one current row per item**, not one event per play. The profile APIs expose favorites, paged viewing history, watched/unwatched corrections, episode history, and Continue Watching. The KMP web app has My List and Viewing history screens. There is no distinct likes/loves model or Stremio account connection.
 
 A migration should target one explicitly chosen, authorized VIPTV profile. A separate backend import path may be appropriate for preserving timestamps and transactional merge: ordinary progress/correction writes use VIPTV activity time, not the imported `lastWatched` value. Compare proposed changes against the target profile before any write, and preserve newer existing VIPTV state by default. Respect profile ownership and restricted-profile policies. Do not write directly to production SQLite from an external tool.
 
@@ -102,6 +102,6 @@ Limitations: Stremio's API is undocumented as a stable third-party contract; tit
 
 The anime remap ships as backend logic only; these design and UI items are open:
 
-1. **Attribution.** Simkl's API rules require visible credit where Simkl data is used. The dashboard's review step needs a short "Anime matching by Simkl" credit linking to simkl.com. Record it in `design/specs/behavior/stremio-import.md` first, then implement it in `web`. Required before production uses `SIMKL_CLIENT_ID`.
+1. **Attribution.** Simkl's API rules require visible credit where Simkl data is used. The KMP web app's review step needs a short "Anime matching by Simkl" credit linking to simkl.com. Record it in `design/specs/behavior/stremio-import.md` first, then implement it in the app's KMP web client. Required before production uses `SIMKL_CLIENT_ID`.
 2. **Spec text.** `stremio-import.md` still says unsupported identities are left for review. It should describe anime ids matched through Simkl, merged per IMDb show, and verified against Cinemeta (or Simkl's episode list when Cinemeta has no entry).
 3. **Licensing.** Simkl is free below $150/month of revenue; above that a commercial license is required.

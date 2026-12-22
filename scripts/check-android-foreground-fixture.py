@@ -92,7 +92,7 @@ with sqlite3.connect('file:'+str(A.previous_fixture/'populated.sqlite')+'?mode=r
     clone.execute('UPDATE addons SET enabled=0'); clone.execute('UPDATE providers SET enabled=0,enable_live=0,enable_movies=0,enable_series=0'); clone.execute('DELETE FROM auth_sessions'); clone.execute('DELETE FROM auth_pairings'); clone.commit()
 namespace_pid=subprocess.check_output(['sudo','docker','inspect',private['container_id'],'--format','{{.State.Pid}}'],text=True).strip()
 assert namespace_pid.isdigit() and int(namespace_pid)>1
-env=dict(os.environ,VIPTV_DATABASE=str(database),VIPTV_AUTH_ORIGIN=origin,VIPTV_SECRETS_KEYRING=json.dumps(old['keyring']),VIPTV_BIND=f'127.0.0.1:{A.backend_port}',VIPTV_DASHBOARD_DIST='',VIPTV_TV_DIST='')
+env=dict(os.environ,VIPTV_DATABASE=str(database),VIPTV_AUTH_ORIGIN=origin,VIPTV_SECRETS_KEYRING=json.dumps(old['keyring']),VIPTV_BIND=f'127.0.0.1:{A.backend_port}',VIPTV_TV_DIST='')
 processes=[]; stopping=threading.Event(); servers=[]
 signal.signal(signal.SIGTERM,lambda *_:stopping.set()); signal.signal(signal.SIGINT,lambda *_:stopping.set())
 controls={'identityCalls':0,'pairingStarts':0,'refreshCalls':0,'successfulRefreshes':0,'delayIdentity':0,'delayRefreshResponse':0,'offlineIdentity':False,'failIdentityOnce401':False,'rejectRefresh401':False}; lock=threading.Lock(); approval=None; latest_code=None
@@ -168,7 +168,7 @@ class Media(http.server.SimpleHTTPRequestHandler):
 def tls_server(port,handler):
     server=http.server.ThreadingHTTPServer(('127.0.0.1',port),handler); ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(A.certificate,A.key); server.socket=ctx.wrap_socket(server.socket,server_side=True); threading.Thread(target=server.serve_forever,daemon=True).start(); servers.append(server)
 try:
-    for argv,name in [(['sudo','--preserve-env=VIPTV_DATABASE,VIPTV_AUTH_ORIGIN,VIPTV_SECRETS_KEYRING,VIPTV_BIND,VIPTV_DASHBOARD_DIST,VIPTV_TV_DIST','nsenter','--target',namespace_pid,'--net','setpriv',f'--reuid={os.getuid()}',f'--regid={os.getgid()}','--clear-groups',str(A.server.resolve())],'backend.log'),(['sudo','nsenter','--target',namespace_pid,'--net','python3',str(pathlib.Path(__file__).resolve()),*sys.argv[1:],'--inner'],'addon-relay.log')]:
+    for argv,name in [(['sudo','--preserve-env=VIPTV_DATABASE,VIPTV_AUTH_ORIGIN,VIPTV_SECRETS_KEYRING,VIPTV_BIND,VIPTV_TV_DIST','nsenter','--target',namespace_pid,'--net','setpriv',f'--reuid={os.getuid()}',f'--regid={os.getgid()}','--clear-groups',str(A.server.resolve())],'backend.log'),(['sudo','nsenter','--target',namespace_pid,'--net','python3',str(pathlib.Path(__file__).resolve()),*sys.argv[1:],'--inner'],'addon-relay.log')]:
         processes.append(subprocess.Popen(argv,env=env,stdin=subprocess.DEVNULL,stdout=(R/name).open('wb'),stderr=subprocess.STDOUT,start_new_session=True))
     save('owned.json',{'owner_pid':os.getpid(),'process_pids':[p.pid for p in processes],'process_groups':[p.pid for p in processes],'gateway_container_id':private['container_id']})
     for _ in range(100):

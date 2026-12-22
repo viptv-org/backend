@@ -22,7 +22,6 @@ settings. The compatibility `container-check.sh` delegates to the existing
 disposable network-none gateway fixture; it does not launch a deployment stack.
 
 Local checks: Compose/static deployment assertions, host helper tests, shell
-syntax, extraction inventory and a locked offline backend build. `docker build`
-produces a backend-only image; it does not qualify frontend packaging, physical
-devices, real subscriptions, production migration or production ingress.
-
+syntax and a locked offline backend build. `docker build` produces a backend-only
+image; it does not qualify frontend packaging, physical devices, real
+subscriptions, production migration or production ingress.

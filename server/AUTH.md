@@ -1,6 +1,6 @@
 # Account and device authentication
 
-All routes are relative to `/api`. VIPTV has no shared administrator bearer, bootstrap HTTP claim, or anonymous application API. Browser requests use revocable account cookies; the TV client uses a revocable paired-device bearer. Public health, registration/login/recovery, pairing initiation/polling, dashboard assets, and capability-scoped media URLs are the only unauthenticated entry points.
+All routes are relative to `/api`. VIPTV has no shared administrator bearer, bootstrap HTTP claim, or anonymous application API. Browser requests use revocable account cookies; the TV client uses a revocable paired-device bearer. Public health, registration/login/recovery, pairing initiation/polling, web app assets, and capability-scoped media URLs are the only unauthenticated entry points.
 
 ## First owner and public registration
 
@@ -48,7 +48,7 @@ code without that hostname being configured, while the `verification_uri`,
 or approval from the viewing hostname is still forbidden.
 
 1. `POST /device/code {device_name, device_code?}` returns `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `qr_uri`, `expires_in`, and `interval`. A TV asking for a fresh code may send the `device_code` it currently holds; the server then expires that device's earlier pending code so it can no longer be approved or redeemed (its token poll reads `expired_token`).
-2. The QR contains only the complete dashboard activation URL. The server-generated PNG is bound to an unexpired user code and sent with `Cache-Control: no-store`.
+2. The QR contains only the complete web app activation URL. The server-generated PNG is bound to an unexpired user code and sent with `Cache-Control: no-store`.
 3. A signed-in browser uses `POST /device/lookup {user_code}`, then confirms `POST /device/approve {user_code}` or denies with `POST /device/deny {user_code}`. Approval always binds to the current account; no target account or profile subset is accepted.
 4. The TV polls `POST /device/token {device_code}`. Pending returns `authorization_pending`; approved one-time exchange returns a device access token and rotating refresh token. Exchange succeeds when the account has zero profiles.
 5. The device can list, select, create, edit and delete profiles owned by its account, and change playback preferences for its selected profile. The primary profile cannot be deleted. Deleting a selected secondary profile clears that selection while retaining the device pairing; other viewers remain unaffected. A restricted kids session needs a current parent PIN grant before every profile mutation, including creation. PIN setup and other household configuration need the owner; kids policy management stays with the household's account sessions. Leaving a selected kids profile requires parent PIN authority; signing out and revoking the device's own grant do not, because they end only the caller's session. It cannot manage accounts, providers, addons, matches, or other server settings—even when paired by the owner.

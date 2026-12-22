@@ -50,6 +50,7 @@ for(const name of ['compose.warp.yaml','compose.qsv.yaml','compose.validation.ya
 assert(!read('compose.yaml').includes('/var/run/docker.sock'));
 const ignored=read('.dockerignore').split(/\r?\n/);
 for(const pattern of ['**','server/target/','server/**/target/'])assert(ignored.includes(pattern));
+assert(!ignored.some(pattern=>/^(?:!)?(?:dashboard|tv)(?:\/|$)/.test(pattern)),'legacy frontend build contexts removed from .dockerignore');
 assert(fs.statSync(path.join(root,'server/Cargo.lock')).isFile());
 console.log('PASS Compose syntax, origin, optional keyring, nonroot/read-only security and named-volume preservation');
 console.log('PASS engine-free image/environment, runtime readers and restricted build context');

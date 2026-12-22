@@ -27,6 +27,22 @@ fetch `/media/` playlists and segments.
 Fresh owner creation is an explicit offline operation. Existing accounts,
 profiles and histories must not be reseeded or replaced.
 
+## Web app bundle
+
+The runtime image contains the server binary only and sets
+VIPTV_TV_DIST=/app/tv. The shipped compose.yaml mounts nothing at that path, so
+a plain `docker compose up` stops at startup. Add a read-only bind mount for the
+reviewed KMP web bundle in the private overlay or the deployment service; do not
+edit the tracked compose.yaml for it:
+
+```yaml
+    volumes:
+      - /srv/viptv-web:/app/tv:ro
+```
+
+Keep the existing viptv_data:/data volume. host-check warns when compose.yaml
+itself mounts no bundle; it does not read private overlays.
+
 ## Separately approved upgrade checklist
 
 1. Review exact backend/gateway/frontend/client revisions and confirm every
