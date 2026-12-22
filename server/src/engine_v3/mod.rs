@@ -103,6 +103,9 @@ pub(crate) mod scoped_library;
 pub(crate) mod watched;
 #[cfg(test)]
 mod watched_tests;
+pub(crate) mod title_language;
+#[cfg(test)]
+mod title_language_tests;
 pub(crate) mod source_ranking;
 pub(crate) mod subtitles;
 pub(crate) mod segments;

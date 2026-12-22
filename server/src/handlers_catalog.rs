@@ -312,7 +312,7 @@ pub(crate) async fn start_streams(
     let job = work_job;
     enrich_matching(&mut v, &Value::Null);
     #[cfg(feature = "vsources-runtime")]
-    let preferred_context = crate::engine_v3::preferred_discovery::context(&a,&v).await.ok().flatten();
+    let preferred_context = crate::engine_v3::preferred_discovery::context(&a,&job,&v).await.ok().flatten();
     // A remembered IPTV source must see the corrected premiere year and episode
     // context before its attempt starts; fallback IPTV resolves it in parallel.
     #[cfg(feature = "vsources-runtime")]

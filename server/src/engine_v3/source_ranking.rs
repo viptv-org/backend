@@ -37,8 +37,15 @@ pub(crate) async fn rank(
         max_height: input.device_max_height,
         ..Default::default()
     });
+    let requested_language = input.original_language.as_deref();
+    let original_language = requested_language.and_then(super::title_language::normalised);
+    if original_language.is_none()
+        && requested_language.is_some_and(|value| !viptv_engine::preferences::language_tag(value))
+    {
+        return Err("Invalid source selection".into());
+    }
     let mut ranking_context = RankingContext {
-        original_language: input.original_language.clone(),
+        original_language,
         device,
         series_memory: input.series_memory,
         provider_affinity: input.provider_affinity,
@@ -101,6 +108,7 @@ pub(crate) async fn rank(
     let grants = app.streams.lock().unwrap();
     let mut candidates = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut titles = std::collections::HashSet::new();
     for id in input.ids {
         if !seen.insert(id.clone()) {
             continue;
@@ -137,16 +145,21 @@ pub(crate) async fn rank(
                 ranking_context.runtime_seconds = Some(minutes * 60);
             }
         }
-        let card = cards.get(&id).ok_or_else(auth::forbidden)?;
-        if ranking_context.original_language.is_none() {
-            if let Some(lang) = card
-                .get("original_language")
-                .and_then(Value::as_str)
-                .filter(|lang| viptv_engine::preferences::language_tag(lang))
-            {
-                ranking_context.original_language = Some(lang.to_owned());
-            }
+        if ranking_context.original_language.is_none()
+            && titles.insert((
+                grant.kind.clone(),
+                grant.media_id.clone(),
+                grant.metadata_proof.is_some(),
+            ))
+        {
+            ranking_context.original_language = super::title_language::known(
+                &app,
+                &grant.kind,
+                grant.media_id.as_deref(),
+                grant.metadata_proof.as_ref(),
+            );
         }
+        let card = cards.get(&id).ok_or_else(auth::forbidden)?;
         let mut candidate = candidate_from_card(id, &grant.producer, card);
         candidate.clean_https = Some(
             grant.url.starts_with("https://")
