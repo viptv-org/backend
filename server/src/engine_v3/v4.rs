@@ -694,6 +694,12 @@ pub(crate) async fn boot(
     let Some(session) = session else {
         return Err(auth::unauthorized());
     };
+    auth::record_session_request(
+        app.clone(),
+        session.session_id.clone(),
+        crate::gateway::diagnostics::client(&headers),
+    )
+    .await;
     if !session.profile_presentation_complete {
         return Err(ApiError(StatusCode::FORBIDDEN, "Forbidden".into()));
     }
@@ -2199,6 +2205,7 @@ mod tests {
         body::{to_bytes, Body},
         http::{header, Request, StatusCode},
     };
+    use rusqlite::OptionalExtension;
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
@@ -2290,6 +2297,118 @@ mod tests {
         assert_eq!(summary["search_available"], json!(false));
         assert_eq!(summary["home_genres"], json!(["Action", "Drama"]));
         assert_eq!(summary["movie_controls_etag"], json!("etag-1"));
+    }
+
+    #[tokio::test]
+    async fn v4_boot_records_session_activity() {
+        let app = fixture();
+        let before = crate::util::now();
+        let (status, _, body) = req_with_headers(
+            &app,
+            "POST",
+            "/api/v4/boot",
+            &[
+                ("authorization", "Bearer member-token-1"),
+                ("x-viptv-client", "android-tv/1.0.0"),
+            ],
+            json!({ "client": "tv" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let recorded: Option<(String, i64)> = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT client,last_request FROM auth_session_activity WHERE session_id='s1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        let (client, last_request) = recorded.expect("boot must record session activity");
+        assert_eq!(client, "android-tv/1.0.0");
+        assert!(last_request >= before && last_request <= crate::util::now());
+    }
+
+    #[tokio::test]
+    async fn pooled_v4_boot_records_activity_even_on_a_cached_snapshot_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("viptv.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut app = crate::App::new(db, reqwest::Client::new()).unwrap();
+        crate::test_support::configure_vault(&mut app);
+        assert!(app.read_pool.is_pooled());
+        {
+            let db = app.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO auth_accounts(id,username,name,password_hash,role,recovery_hash,created_at) VALUES(1,'owner','Owner','unused','owner','unused',0)",
+                [],
+            )
+            .unwrap();
+            let hash = crate::auth::hash("pooled-boot-token");
+            db.execute(
+                "INSERT INTO profiles(id,name,avatar_seed,presentation_complete) VALUES(1,'Owned','pooled-one',1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO profile_owners(profile_id,account_id,created_at) VALUES(1,1,0)",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO auth_profiles VALUES(1,1)", [])
+                .unwrap();
+            db.execute(
+                "INSERT INTO auth_sessions(id,account_id,access_hash,refresh_hash,csrf_hash,profile_id,kind,device_name,access_expires,refresh_expires,created_at) VALUES('s1',1,?1,'refresh','csrf',1,'browser','test',?2,?2,0)",
+                rusqlite::params![hash, crate::util::now() + 3600],
+            )
+            .unwrap();
+        }
+        let first = req_with_headers(
+            &app,
+            "POST",
+            "/api/v4/boot",
+            &[
+                ("authorization", "Bearer pooled-boot-token"),
+                ("x-viptv-client", "web/1.0"),
+            ],
+            json!({ "client": "tv" }),
+        )
+        .await;
+        assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+        {
+            let mut db = app.db.lock().unwrap();
+            app.session_activity.flush_to(&mut db);
+            db.execute(
+                "UPDATE auth_session_activity SET last_request=1 WHERE session_id='s1'",
+                [],
+            )
+            .unwrap();
+        }
+        let second = req_with_headers(
+            &app,
+            "POST",
+            "/api/v4/boot",
+            &[
+                ("authorization", "Bearer pooled-boot-token"),
+                ("x-viptv-client", "android-tv/1.0"),
+            ],
+            json!({ "client": "tv" }),
+        )
+        .await;
+        assert_eq!(second.0, StatusCode::OK, "{}", second.2);
+        let mut db = app.db.lock().unwrap();
+        app.session_activity.flush_to(&mut db);
+        let (client, last_request): (String, i64) = db
+            .query_row(
+                "SELECT client,last_request FROM auth_session_activity WHERE session_id='s1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(client, "android-tv/1.0");
+        assert!(last_request > 1);
     }
 
     #[tokio::test]

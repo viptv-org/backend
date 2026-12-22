@@ -38,6 +38,7 @@ pub use middleware::{authenticate, router, router_with_auth};
 pub use principal::Principal;
 pub use schema::init;
 pub use session_activity::{devices_report, devices_report_read_only};
+pub(crate) use session_activity::record_session_request;
 pub use tokens::create_owner_offline;
 
 pub(crate) use account_actions::delete_account;

@@ -408,18 +408,10 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
                 app.session_activity
                     .note_request(&session.session_id, client_label.as_deref().unwrap_or(""));
             } else if let Ok(db) = app.db.lock() {
-                let prev: Option<(Option<String>, Option<i64>)> = db
-                    .prepare_cached("SELECT client,last_request FROM auth_session_activity WHERE session_id=?1")
-                    .and_then(|mut s| s.query_row([&session.session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
-                    .ok()
-                    .flatten();
-                let (prev_client, prev_last) = prev.unwrap_or((None, None));
-                super::session_activity::request_seen(
+                super::session_activity::record_request(
                     &db,
                     &session.session_id,
                     client_label,
-                    prev_client.as_deref(),
-                    prev_last,
                 );
             }
             let device = (session.session_id.clone(), session.device_name.clone());
