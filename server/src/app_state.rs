@@ -666,7 +666,14 @@ impl App {
             segments: Arc::new(engine_v3::segments::Service::from_env()?),
             cross_ids: Arc::new(engine_v3::cross_ids::Service::from_env()?),
             anime_filler: Arc::new(engine_v3::anime_filler::Service::from_env()?),
-            tmdb_keys: Arc::new(engine_v3::source_integrations::TmdbKeys::from_env()?),
+            tmdb_keys: Arc::new(
+                (if cfg!(test) {
+                    engine_v3::source_integrations::TmdbKeys::new(None)
+                } else {
+                    engine_v3::source_integrations::TmdbKeys::from_env()
+                })
+                .map_err(|_| "TMDB HTTP client unavailable".to_string())?,
+            ),
             simkl,
             images: Arc::new(images::Service::new()),
             stremio_import,

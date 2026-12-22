@@ -1,21 +1,22 @@
+use crate::Error;
 use std::time::Duration;
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Verdict {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
     Accepted,
     Rejected,
     Unreachable,
 }
 
-pub(crate) struct TmdbKeys {
+pub struct Checker {
     client: reqwest::Client,
     base: Option<String>,
 }
 
-impl TmdbKeys {
-    pub(crate) fn from_env() -> Result<Self, String> {
+impl Checker {
+    pub fn from_env() -> Result<Self, Error> {
         let base = if cfg!(test) {
             None
         } else {
@@ -24,18 +25,18 @@ impl TmdbKeys {
         Self::new(base)
     }
 
-    pub(crate) fn new(base: Option<String>) -> Result<Self, String> {
+    pub fn new(base: Option<String>) -> Result<Self, Error> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(8))
             .user_agent(concat!("VIPTV/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(|_| "TMDB HTTP client unavailable")?;
+            .map_err(|_| Error::Unavailable)?;
         Ok(Self { client, base })
     }
 
-    pub(crate) async fn check(&self, key: &str) -> Verdict {
+    pub async fn check(&self, key: &str) -> Verdict {
         let Some(base) = &self.base else {
             return Verdict::Accepted;
         };
@@ -45,21 +46,10 @@ impl TmdbKeys {
             .query(&[("api_key", key.trim())])
             .send()
             .await;
-        match response.map(|r| r.status().as_u16()) {
+        match response.map(|response| response.status().as_u16()) {
             Ok(200..=299) => Verdict::Accepted,
             Ok(401) => Verdict::Rejected,
-            Ok(status) => {
-                tracing::warn!(status, "TMDB key check returned an unexpected status");
-                Verdict::Unreachable
-            }
-            Err(error) => {
-                tracing::warn!(
-                    timeout = error.is_timeout(),
-                    connect = error.is_connect(),
-                    "TMDB key check failed"
-                );
-                Verdict::Unreachable
-            }
+            Ok(_) | Err(_) => Verdict::Unreachable,
         }
     }
 }
