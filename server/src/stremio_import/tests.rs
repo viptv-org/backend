@@ -3197,20 +3197,21 @@ fn anime_item(id: &str, watched: &str, resume: Option<u64>) -> Value {
     item
 }
 async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_second: bool) -> Value {
-    use axum::extract::{Path, RawQuery};
+    use axum::extract::{Path, Query};
     let mut f = fixture(items, login()).await;
     f.app.addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
-            .route("/search/id", get(|RawQuery(q): RawQuery| async move {
-                Json(match q.as_deref() {
-                    Some("kitsu=41982") => json!([{"type":"anime","ids":{"simkl":931899}}]),
-                    Some("kitsu=7442") => json!([{"type":"anime","ids":{"simkl":39687}}]),
-                    Some("kitsu=999") => json!([{"type":"anime","ids":{"simkl":1999}}]),
-                    _ => json!([]),
-                })
+            .route("/redirect", get(|Query(q): Query<HashMap<String, String>>| async move {
+                let location = match q.get("kitsu").map(String::as_str) {
+                    Some("41982") => "https://simkl.com/anime/931899/show",
+                    Some("7442") => "https://simkl.com/anime/39687/show",
+                    Some("999") => "https://simkl.com/anime/1999/show",
+                    _ => "https://simkl.com/",
+                };
+                (StatusCode::MOVED_PERMANENTLY, [(axum::http::header::LOCATION, location)]).into_response()
             }))
             .route("/anime/:id", get(|Path(id): Path<String>| async move {
                 match id.as_str() {
@@ -3234,9 +3235,9 @@ async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_
             })))
             .await.unwrap();
     });
+    f.app.simkl = Arc::new(crate::simkl::Service::fixture_public(&base));
     let service = Arc::get_mut(&mut f.app.stremio_import).unwrap();
     service.public_metadata_endpoint = Some(base.clone());
-    service.metadata_service = remap::MetadataService::new(&base, "fixture-key");
     let preview = staged_preview(&f.app).await;
     let (status, reviewed) = review_selection(&f.app, &preview, json!([])).await;
     assert_eq!(status, StatusCode::OK, "{reviewed}");
@@ -3309,13 +3310,13 @@ async fn counted_remap_fixture(delay: Duration) -> (Fixture, Arc<AtomicUsize>, A
     let base = format!("http://{}", listener.local_addr().unwrap());
     let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
-            .route("/search/id", get(move || {
+            .route("/redirect", get(move || {
                 simkl.fetch_add(1, Ordering::SeqCst);
                 let down = down.load(Ordering::SeqCst);
                 async move {
                     tokio::time::sleep(delay).await;
                     if down { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-                    Json(json!([{"type":"anime","ids":{"simkl":931899}}])).into_response()
+                    (StatusCode::MOVED_PERMANENTLY, [(axum::http::header::LOCATION, "https://simkl.com/anime/931899/show")]).into_response()
                 }
             }))
             .route("/anime/:id", get(|| async { Json(json!({"anime_type":"tv","ids":{"simkl":931899,"kitsu":"41982","imdb":AOT}})) }))
@@ -3336,9 +3337,9 @@ async fn counted_remap_fixture(delay: Duration) -> (Fixture, Arc<AtomicUsize>, A
             .route("/renamed/manifest.json", get(|| async { Json(json!({"id":"changed","name":"Streams","resources":["stream"]})) })))
             .await.unwrap();
     });
+    f.app.simkl = Arc::new(crate::simkl::Service::fixture_public(&base));
     let service = Arc::get_mut(&mut f.app.stremio_import).unwrap();
     service.public_metadata_endpoint = Some(base.clone());
-    service.metadata_service = remap::MetadataService::new(&base, "fixture-key");
     *f.addon_response.lock().unwrap() = json!({"addons":[
         {"transportUrl":format!("{base}/addon/manifest.json"),"manifest":{"id":"synthetic.stream","name":"Streams","resources":["stream"]}},
         {"transportUrl":format!("{base}/renamed/manifest.json"),"manifest":{"id":"synthetic.renamed","name":"Renamed","resources":["stream"]}}]});
@@ -3411,13 +3412,13 @@ async fn a_new_preview_does_not_reuse_another_previews_remap() {
     let cinemeta_after_first = cinemeta.load(Ordering::SeqCst);
     let second = staged_preview(&f.app).await;
     background_finished(&f.app).await;
-    assert_eq!(simkl.load(Ordering::SeqCst), 2, "the second preview looks the title up itself");
+    assert_eq!(simkl.load(Ordering::SeqCst), 1, "the second preview reuses the stored Simkl id");
     assert!(cinemeta.load(Ordering::SeqCst) > cinemeta_after_first, "and so does its metadata");
     let (status, other) = review_selection(&f.app, &second, json!([])).await;
     assert_eq!(status, StatusCode::OK, "{other}");
     assert_eq!(other["summary"], reviewed["summary"]);
     assert_eq!(episode_rows(&other), episode_rows(&reviewed));
-    assert_eq!(simkl.load(Ordering::SeqCst), 2, "reviewing reuses the preview's own result");
+    assert_eq!(simkl.load(Ordering::SeqCst), 1, "reviewing reuses the preview's own result");
     upstream.abort();
 }
 
@@ -3496,8 +3497,10 @@ async fn real_library_remap_preview() {
         let mut app = crate::auth_integration_tests::fixture();
         let service = Arc::get_mut(&mut app.stremio_import).unwrap();
         service.backup_directory = Some(directory.path().join("backups"));
-        service.metadata_service = if simkl { remap::MetadataService::from_env() } else { None };
-        assert_eq!(service.metadata_service.is_some(), simkl, "SIMKL_CLIENT_ID not set");
+        if !simkl {
+            app.simkl = Arc::new(crate::simkl::Service::unconfigured());
+        }
+        assert_eq!(app.simkl.public_configured(), simkl, "SIMKL_CLIENT_ID not set");
         let body = json!({"email":email,"password":password,"import_library":true,"import_progress":true,"inspect_addons":true});
         let (status, preview) = request(&app, "member-token-1", "POST", PATH, body).await;
         assert_eq!(status, StatusCode::OK, "preview failed: {}", preview["error"]);
@@ -3611,8 +3614,7 @@ async fn real_library_review_timings() {
     let mut app = crate::auth_integration_tests::fixture();
     let service = Arc::get_mut(&mut app.stremio_import).unwrap();
     service.backup_directory = Some(directory.path().join("backups"));
-    service.metadata_service = remap::MetadataService::from_env();
-    assert!(service.metadata_service.is_some(), "SIMKL_CLIENT_ID not set");
+    assert!(app.simkl.public_configured(), "SIMKL_CLIENT_ID not set");
     let body = json!({"email":email,"password":password,"import_library":true,"import_progress":true,"inspect_addons":true});
     let started = std::time::Instant::now();
     let (status, preview) = request(&app, "member-token-1", "POST", PATH, body).await;

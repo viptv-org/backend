@@ -177,18 +177,19 @@ fn catalog_search_metas(kind: &str, query: &str) -> Value {
     json!({"metas": metas})
 }
 
-async fn simkl_search(Query(query): Query<HashMap<String, String>>) -> axum::response::Response {
+async fn simkl_search() -> axum::response::Response {
     use axum::response::IntoResponse;
-    if [("mal", "44511"), ("anilist", "20954"), ("anidb", "12345")]
-        .into_iter()
-        .any(|(namespace, value)| query.get(namespace).map(String::as_str) == Some(value))
-    {
-        return (
-            StatusCode::BAD_GATEWAY,
-            axum::Json(json!({"error":"user_token_required","code":401})),
-        )
-            .into_response();
-    }
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(json!({"error":"user_token_required","code":401})),
+    )
+        .into_response()
+}
+
+async fn simkl_redirect(
+    Query(query): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let id = match (
         query.get("mal").map(String::as_str),
         query.get("kitsu").map(String::as_str),
@@ -203,11 +204,15 @@ async fn simkl_search(Query(query): Query<HashMap<String, String>>) -> axum::res
         (Some("20"), _) | (_, Some("11")) => Some(401),
         _ => None,
     };
-    axum::Json(match id {
-        Some(id) => json!([{"ids":{"simkl":id}}]),
-        None => json!([]),
-    })
-    .into_response()
+    let location = match id {
+        Some(id) => format!("https://simkl.com/anime/{id}/show"),
+        None => "https://simkl.com/".to_owned(),
+    };
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(axum::http::header::LOCATION, location)],
+    )
+        .into_response()
 }
 
 async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
@@ -274,6 +279,7 @@ pub(super) async fn stack() -> (App, tokio::task::JoinHandle<()>) {
         .route("/a/:addon/meta/:kind/:id", get(addons_meta))
         .route("/a/:addon/catalog/:kind/:catalog_id/:extras", get(addon_catalog_search))
         .route("/search/id", get(simkl_search))
+        .route("/redirect", get(simkl_redirect))
         .route("/anime/:id", get(simkl_title))
         .route("/anime/episodes/:id", get(simkl_episodes))
         .route("/", get(|| async { axum::Json(fribb_body()) }))
@@ -586,6 +592,44 @@ async fn a_show_level_release_document_maps_its_episodes_without_simkl() {
         );
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn a_show_resolves_through_redirect_with_a_refused_search_endpoint() {
+    use tracing::instrument::WithSubscriber;
+    let (app, task) = stack().await;
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
+    let show = async { resolve(&app, &release("mal:38524", &[("mal", "38524")])).await }
+        .with_subscriber(subscriber)
+        .await;
+    task.abort();
+    let show = show.unwrap();
+    assert_eq!(show.identity().id, "tt2560140");
+    assert_eq!(id_of(show.identity(), "tvdb"), Some("267440".into()));
+    assert_eq!(
+        show.tvdb_episode(&episode(1, 1)),
+        Some(TvdbEpisode {
+            season: 3,
+            episode: 13
+        })
+    );
+    let logs = captured.text();
+    assert!(!logs.contains("Simkl refused the application key"), "{logs}");
+}
+
+#[tokio::test]
+async fn series_detail_episode_numbering_uses_redirect_with_a_refused_search_endpoint() {
+    let (app, task) = stack().await;
+    let body = detail(
+        &app,
+        "/api/meta/series/mal:38524?provider_id=stremio&addon_id=15",
+    )
+    .await;
+    task.abort();
+    assert_eq!(body["item"]["identity"]["id"], "mal:38524");
+    assert_eq!(seasons(&body), vec![0, 1, 2, 3, 4]);
+    assert_eq!(episode_at(&body, 3, 13), "kitsu:38524:1");
+    assert_eq!(body["episodes"][0]["identity"]["episode"]["season"], 0);
 }
 
 #[tokio::test]

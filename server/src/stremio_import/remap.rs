@@ -9,64 +9,7 @@ use std::{
 
 const PREFIXES: [&str; 4] = ["kitsu", "mal", "anilist", "anidb"];
 const MAX_TITLES: usize = 500;
-const MAX_RESPONSE: usize = 4_000_000;
 const MAX_EPISODES: i64 = 2000;
-
-pub(crate) struct MetadataService {
-    base: String,
-    key: String,
-    next: tokio::sync::Mutex<tokio::time::Instant>,
-}
-
-impl MetadataService {
-    pub(crate) fn from_env() -> Option<Self> {
-        let key = std::env::var("SIMKL_CLIENT_ID").ok()?;
-        Self::new("https://api.simkl.com", &key)
-    }
-
-    pub(crate) fn new(base: &str, key: &str) -> Option<Self> {
-        let base = base.trim().trim_end_matches('/').to_owned();
-        let key = key.trim().to_owned();
-        (!base.is_empty() && !key.is_empty()).then(|| Self {
-            base,
-            key,
-            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
-        })
-    }
-
-    async fn get(&self, client: &reqwest::Client, path: &str, transient: &AtomicBool) -> Option<Value> {
-        {
-            let mut next = self.next.lock().await;
-            tokio::time::sleep_until(*next).await;
-            *next = tokio::time::Instant::now() + Duration::from_millis(125);
-        }
-        let flag = |_| transient.store(true, Ordering::Relaxed);
-        let mut response = client
-            .get(format!("{}{path}", self.base))
-            .header("simkl-api-key", &self.key)
-            .header("app-name", "viptv")
-            .header("app-version", env!("CARGO_PKG_VERSION"))
-            .send()
-            .await
-            .map_err(flag)
-            .ok()?;
-        let status = response.status();
-        if !status.is_success() {
-            if status.as_u16() == 429 || status.is_server_error() {
-                transient.store(true, Ordering::Relaxed);
-            }
-            return None;
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(flag).ok()? {
-            if body.len() + chunk.len() > MAX_RESPONSE {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).ok()
-    }
-}
 
 pub(super) struct Remapped {
     pub items: Vec<Value>,
@@ -105,28 +48,60 @@ struct Resolution {
 }
 
 async fn resolve(
-    service: &MetadataService,
-    client: &reqwest::Client,
+    app: &App,
     kind: &str,
     source: &str,
     number: &str,
     transient: &AtomicBool,
 ) -> Option<Resolution> {
-    let found = service.get(client, &format!("/search/id?{source}={number}"), transient).await?;
-    let [hit] = found.as_array()?.as_slice() else { return None };
-    if hit["type"] != "anime" {
+    let record = match app
+        .simkl
+        .verified_redirect_record(
+            &app.db,
+            source,
+            number,
+            crate::simkl::redirect::RedirectPurpose::Import,
+        )
+        .await
+    {
+        Ok(record) => record,
+        Err(
+            crate::simkl::redirect::VerifiedMiss::Unavailable
+            | crate::simkl::redirect::VerifiedMiss::Limit,
+        ) => {
+            transient.store(true, Ordering::Relaxed);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if record.kind != "anime" {
         return None;
     }
-    let simkl = hit["ids"]["simkl"].as_i64()?;
-    let detail = service.get(client, &format!("/anime/{simkl}?extended=full"), transient).await?;
-    if detail["ids"][source].as_str() != Some(number) {
+    let simkl = record.id;
+    let detail = &record.document;
+    if !crate::simkl::redirect::record_carries(detail, source, number) {
         return None;
     }
     let imdb = detail["ids"]["imdb"].as_str().filter(|i| imdb(i))?.to_owned();
     if kind == "movie" {
         return (detail["anime_type"] == "movie").then(|| Resolution { imdb, episodes: HashMap::new() });
     }
-    let list = service.get(client, &format!("/anime/episodes/{simkl}?extended=full"), transient).await?;
+    let list = match crate::simkl::public_document(
+        app,
+        &format!("/anime/episodes/{simkl}?extended=full"),
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(error) => {
+            if !crate::simkl::public_gate::is_public_refusal(&error)
+                && (error.0 == StatusCode::TOO_MANY_REQUESTS || error.0.is_server_error())
+            {
+                transient.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+    };
     let mut episodes = HashMap::new();
     let mut conflicting = HashSet::new();
     for e in list.as_array()?.iter().filter(|e| e["type"] == "episode") {
@@ -310,10 +285,9 @@ pub(super) async fn remap(app: &App, items: &[Value]) -> Remapped {
     use futures::{stream, StreamExt};
     let mut out = Remapped::unchanged(items);
     out.complete = true;
-    let Some(service) = app.stremio_import.metadata_service.as_ref() else {
+    if !app.simkl.public_configured() {
         return out;
-    };
-    let client = &app.stremio_import.client;
+    }
     let mut seen = HashSet::new();
     let wanted: Vec<(String, String)> = items
         .iter()
@@ -334,7 +308,7 @@ pub(super) async fn remap(app: &App, items: &[Value]) -> Remapped {
     let mut pending = stream::iter(wanted)
         .map(|(kind, id)| async move {
             let (source, number) = anime_id(&id)?;
-            let r = resolve(service, client, &kind, source, number, transient).await?;
+            let r = resolve(app, &kind, source, number, transient).await?;
             Some(((kind, id), r))
         })
         .buffer_unordered(8);

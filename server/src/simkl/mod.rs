@@ -14,6 +14,8 @@ mod lifecycle;
 mod metadata;
 mod oauth;
 pub(crate) mod projection;
+pub(crate) mod public_gate;
+pub(crate) mod redirect;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -88,21 +90,26 @@ pub(crate) async fn verified_imdb_id(
     if !service.public_configured() || id == 0 {
         return VerifiedImdb::Unavailable;
     }
-    let paths: Vec<String> = match category {
-        "movie" => vec![
-            format!("/movies/{id}?extended=full"),
-            format!("/anime/{id}?extended=full"),
-        ],
-        "tv" => vec![format!("/tv/{id}?extended=full")],
-        "anime" => vec![format!("/anime/{id}?extended=full")],
+    let mut kinds: Vec<&str> = match category {
+        "movie" => vec!["movie", "anime"],
+        "tv" => vec!["tv"],
+        "anime" => vec!["anime"],
         _ => return VerifiedImdb::Unavailable,
     };
+    for kind in ["movie", "tv", "anime"] {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
     let mut saw_valid_document = false;
     let mut saw_invalid_document = false;
-    for path in paths {
+    for kind in kinds {
+        let Some(path) = redirect::detail_path(kind, id) else {
+            continue;
+        };
         let Ok(result) = tokio::time::timeout(
             Duration::from_secs(3),
-            service.metadata_document(&path, || Ok(())),
+            service.public_document(&path),
         )
         .await
         else {
@@ -118,22 +125,6 @@ pub(crate) async fn verified_imdb_id(
         saw_valid_document = true;
         if let Some(imdb) = document_imdb(&document) {
             return VerifiedImdb::Mapped(imdb);
-        }
-    }
-    let search = format!("/search/id?simkl={id}");
-    if let Ok(Ok(document)) = tokio::time::timeout(
-        Duration::from_secs(3),
-        service.metadata_document(&search, || Ok(())),
-    )
-    .await
-    {
-        if document_simkl_id(&document) == Some(id) {
-            saw_valid_document = true;
-            if let Some(imdb) = document_imdb(&document) {
-                return VerifiedImdb::Mapped(imdb);
-            }
-        } else if document_simkl_id(&document).is_some() {
-            saw_invalid_document = true;
         }
     }
     if saw_invalid_document {
@@ -152,13 +143,14 @@ fn unavailable() -> ApiError {
     )
 }
 
+pub(crate) fn authorization_required(error: &ApiError) -> bool {
+    error.1 == "Simkl authorization is required" || public_gate::refusal_reason(error).is_some()
+}
+
 pub(crate) async fn public_document(app: &App, path: &str) -> Result<Arc<Value>, ApiError> {
-    tokio::time::timeout(
-        Duration::from_secs(4),
-        app.simkl.metadata_document(path, || Ok(())),
-    )
-    .await
-    .map_err(|_| ApiError(StatusCode::GATEWAY_TIMEOUT, "Simkl timed out".into()))?
+    tokio::time::timeout(Duration::from_secs(4), app.simkl.public_document(path))
+        .await
+        .map_err(|_| ApiError(StatusCode::GATEWAY_TIMEOUT, "Simkl timed out".into()))?
 }
 
 fn require_edit(app: &App, lease: &ResourceLease, profile: i64) -> Result<(), ApiError> {

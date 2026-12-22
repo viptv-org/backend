@@ -207,7 +207,6 @@ pub(crate) struct Service {
     fetches: tokio::sync::Semaphore,
     background: tokio::sync::Semaphore,
     client: reqwest::Client,
-    metadata_service: Option<remap::MetadataService>,
     #[cfg(test)]
     pub(crate) endpoint: Option<String>,
     #[cfg(test)]
@@ -230,7 +229,6 @@ impl Service {
                 .user_agent("VIPTV-Stremio-import/1")
                 .build()
                 .map_err(|_| UNAVAILABLE)?,
-            metadata_service: remap::MetadataService::from_env(),
             #[cfg(test)]
             endpoint: None,
             #[cfg(test)]

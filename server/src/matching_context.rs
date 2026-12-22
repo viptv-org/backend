@@ -335,6 +335,7 @@ fn tmdb_find_result(body: &Value) -> Option<String> {
         .map(|id| id.to_string())
 }
 
+#[cfg(test)]
 fn simkl_result(body: &Value) -> ResolvedIds {
     let entry = body
         .as_array()
@@ -383,30 +384,17 @@ async fn tmdb_lookup(imdb: &str) -> Option<String> {
     tmdb_find_result(&body)
 }
 
-fn simkl_base() -> String {
-    std::env::var("VIPTV_SIMKL_BASE")
-        .ok()
-        .or_else(|| std::env::var("SIMKL_API_BASE").ok())
-        .unwrap_or_else(|| "https://api.simkl.com".into())
-}
-
-async fn simkl_lookup(imdb: &str) -> Option<ResolvedIds> {
-    let client_id = std::env::var("SIMKL_CLIENT_ID")
-        .ok()
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())?;
-    let response = lookup_client()
-        .get(format!("{}/search/id", simkl_base().trim_end_matches('/')))
-        .query(&[("imdb", imdb)])
-        .header("simkl-api-key", client_id)
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let body: Value = response.json().await.ok()?;
-    Some(simkl_result(&body))
+async fn simkl_lookup(app: &App, imdb: &str) -> Option<ResolvedIds> {
+    let ids = tokio::time::timeout(
+        LOOKUP_TIMEOUT,
+        app.simkl.resolve_ids_by_imdb(&app.db, imdb),
+    )
+    .await
+    .ok()??;
+    Some(ResolvedIds {
+        tmdb: ids.tmdb_id.map(|id| id.to_string()),
+        tvdb: ids.tvdb_id.map(|id| id.to_string()),
+    })
 }
 
 /// Bounded, cached IMDb to TMDB/TVDB resolution. Discovery must never wait on a
@@ -444,7 +432,7 @@ pub(crate) async fn resolve_external_ids(app: &App, value: &mut Value) {
         }
     }
     if ids.tmdb.is_none() || ids.tvdb.is_none() {
-        if let Some(simkl) = simkl_lookup(&imdb).await {
+        if let Some(simkl) = simkl_lookup(app, &imdb).await {
             ids.tmdb = ids.tmdb.or(simkl.tmdb);
             ids.tvdb = ids.tvdb.or(simkl.tvdb);
         }

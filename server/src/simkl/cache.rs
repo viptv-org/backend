@@ -4,6 +4,26 @@ type Entry = tokio::sync::Mutex<Option<(Instant, Arc<Value>)>>;
 pub(super) type Cache = tokio::sync::Mutex<HashMap<String, Arc<Entry>>>;
 
 impl Service {
+    pub(crate) async fn public_document(&self, path: &str) -> Result<Arc<Value>, ApiError> {
+        let kind = public_gate::endpoint_kind(path);
+        if self
+            .public_gate
+            .paused(kind, tokio::time::Instant::now())
+        {
+            return Err(public_gate::paused_error());
+        }
+        match self.metadata_document(path, || Ok(())).await {
+            Ok(document) => Ok(document),
+            Err(error) => {
+                if let Some(reason) = public_gate::refusal_reason(&error) {
+                    self.public_gate
+                        .refuse(kind, tokio::time::Instant::now(), reason);
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub(super) async fn metadata_document(
         &self,
         path: &str,
@@ -47,7 +67,7 @@ pub(super) async fn metadata(
         .metadata_document(path, || store::validate(app, profile, access))
         .await;
     let value = match value {
-        Err(error) if error.1 == "Simkl authorization is required" && access.token.is_some() => {
+        Err(error) if authorization_required(&error) && access.token.is_some() => {
             Arc::new(store::request(app, profile, access, path, None).await?)
         }
         result => result?,

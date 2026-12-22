@@ -1024,26 +1024,22 @@ async fn simkl_lookup(app: &App, identity: &MediaIdentity) -> Option<(u64, Arc<V
         let Some(value) = id_of(identity, namespace) else {
             continue;
         };
-        let Some(document) =
-            public_lookup(app, &format!("/search/id?{namespace}={value}")).await
+        let Ok(record) = app
+            .simkl
+            .verified_redirect_record(
+                &app.db,
+                namespace,
+                value,
+                crate::simkl::redirect::RedirectPurpose::General,
+            )
+            .await
         else {
             continue;
         };
-        let Some([hit]) = document.as_array().map(Vec::as_slice) else {
+        if record.kind != "anime" {
             continue;
-        };
-        let Some(id) = crate::simkl::json_id(hit) else {
-            continue;
-        };
-        let Some(record) = simkl_record(app, id).await else {
-            continue;
-        };
-        if provider_identity::ids(&record)
-            .iter()
-            .any(|id| id.namespace == namespace && id.value == value)
-        {
-            return Some((id, record));
         }
+        return Some((record.id, record.document));
     }
     None
 }
@@ -1062,7 +1058,9 @@ async fn public_lookup(app: &App, path: &str) -> Option<Arc<Value>> {
     match crate::simkl::public_document(app, path).await {
         Ok(document) => Some(document),
         Err(error) => {
-            tracing::warn!(path, error = %error.1, "Simkl public lookup failed");
+            if !crate::simkl::public_gate::is_public_refusal(&error) {
+                tracing::warn!(path, error = %error.1, "Simkl public lookup failed");
+            }
             None
         }
     }

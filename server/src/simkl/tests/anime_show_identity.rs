@@ -45,11 +45,19 @@ async fn simkl_episodes(Path(id): Path<String>) -> axum::Json<Value> {
     })
 }
 
-async fn simkl_search(Query(query): Query<HashMap<String, String>>) -> axum::Json<Value> {
-    axum::Json(match query.get("mal").map(String::as_str) {
-        Some("38524") => json!([{"ids":{"simkl":5000}}]),
-        _ => json!([]),
-    })
+async fn simkl_redirect(
+    Query(query): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let location = match query.get("mal").map(String::as_str) {
+        Some("38524") => "https://simkl.com/anime/5000/attack-on-titan-s3p2",
+        _ => "https://simkl.com/",
+    };
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(axum::http::header::LOCATION, location)],
+    )
+        .into_response()
 }
 
 async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
@@ -63,7 +71,7 @@ async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
         .route("/a/:addon/meta/:kind/:id", get(addon_meta))
         .route("/anime/:id", get(simkl_title))
         .route("/anime/episodes/:id", get(simkl_episodes))
-        .route("/search/id", get(simkl_search))
+        .route("/redirect", get(simkl_redirect))
         .route(
             "/sync/history",
             post(
