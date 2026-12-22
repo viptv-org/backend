@@ -297,7 +297,7 @@ pub(crate) async fn save_progress(
     let tracking_value=v.clone();
     let v=match engine_v3::anime_show::canonical_progress(&a,&v).await{Some(value)=>value,None=>v};
     crate::gateway::diagnostics::record_key("shared",v["type"].as_str().unwrap_or_default(),v["id"].as_str().unwrap_or_default());
-    let result=blocking(move || {
+    let recorded=blocking(move || {
     let id = text(&v, "id", 512)?;
     let kind = media_type(&v)?;
     let name = text(&v, "name", 512)?;
@@ -313,12 +313,29 @@ pub(crate) async fn save_progress(
     let mut db = a.db.lock().unwrap();
     a.require_profile(&db, profile)?;
     kids::require_item(&db, &a.identity(), kind, id)?;
+    let duration = (d * 1000.0) as u64;
+    if engine_v3::stand_in::possible(duration) {
+        let item = engine_v3::stand_in::Title {
+            kind,
+            id,
+            parent: Some(title.as_str()),
+            season: v["season"].as_u64().and_then(|season| u32::try_from(season).ok()),
+            runtime_minutes: engine_v3::stand_in::cached_runtime(&a, kind, id),
+        };
+        let saved = engine_v3::stand_in::saved_length(&db, profile, kind, id)?;
+        if let Some(clip) = engine_v3::stand_in::detect(&db, profile, &item, saved, duration)? {
+            crate::gateway::diagnostics::stand_in("progress_write", duration, &clip);
+            return Ok(false);
+        }
+    }
     let tx=db.transaction().map_err(db_error)?;
     engine_v3::library_stats::observe(&tx,profile,kind,id,library::watched(&v,&context))?;
     tx.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster,position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=json_remove(json_patch(progress.context,excluded.context),'$.watched_override','$.stremio_import_watched','$.stremio_completion_only','$.stremio_watch_date_unknown'),title_id=CASE WHEN json_extract(excluded.context,'$.series_id') IS NULL AND json_extract(progress.context,'$.series_id') IS NOT NULL THEN json_extract(progress.context,'$.series_id') ELSE excluded.title_id END",params![profile,id,kind,name,poster,p,d,library::activity_time(&tx,profile)?,context.to_string(),title]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
-    Ok(axum::Json(json!({"ok":true})))
+    Ok(true)
     }).await?;
-    crate::simkl::schedule_progress(tracking_app,profile,tracking_value,false).await;
-    Ok(result)
+    if recorded {
+        crate::simkl::schedule_progress(tracking_app,profile,tracking_value,false).await;
+    }
+    Ok(axum::Json(json!({"ok":true})))
 }
