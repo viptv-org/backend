@@ -11,7 +11,6 @@ their source remains in Git history.
 cargo fmt --manifest-path server/Cargo.toml -- --check
 cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path server/Cargo.toml
-python3 scripts/verify-migration.py
 bash scripts/sync-provider.sh verify
 ```
 
