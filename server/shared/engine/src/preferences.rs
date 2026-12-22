@@ -347,6 +347,31 @@ pub fn language_tier(
     4
 }
 
+/// Unnamed subtitles are unknown, never missing.
+fn cannot_follow(
+    candidate: &crate::stremio::SourceCandidate,
+    preferences: &ProfilePreferences,
+    original: Option<&str>,
+) -> bool {
+    let audio = preferences.preferred_audio_language.as_deref();
+    let read = preferences.preferred_subtitle_language.as_deref().or(audio).unwrap_or("en");
+    let understood = |tag: &str| {
+        same_language(tag, read)
+            || (preferences.subtitle_mode != SubtitleMode::Always
+                && audio.is_some_and(|audio| same_language(tag, audio)))
+    };
+    let flag = |name: &str| candidate.audio_flags.iter().any(|flag| flag == name);
+    let spoken = &candidate.audio_languages;
+    let unnamed_dub = flag("dual") || flag("multi") || (spoken.is_empty() && flag("dubbed"));
+    let heard = spoken.iter().any(|tag| understood(tag))
+        || (spoken.is_empty() && original.is_some_and(understood));
+    preferences.subtitle_mode != SubtitleMode::Never
+        && !candidate.subtitle_languages.is_empty()
+        && !candidate.subtitle_languages.iter().any(|tag| understood(tag))
+        && !unnamed_dub
+        && !heard
+}
+
 const RELEASE_RANK: [(&str, u8); 7] = [
     ("web_dl", 0),
     ("bluray", 0),
@@ -872,7 +897,7 @@ pub fn rank_sources(
         };
         (
             excluded,
-            decode,
+            (cannot_follow(candidate, preferences, original_language), decode),
             language_tier(candidate, requested, original_language),
             quality_class,
             !remembered,
@@ -890,9 +915,17 @@ pub fn rank_sources(
             seeders,
         )
     });
-    let best_match_ids = candidates
-        .iter()
-        .filter(|candidate| !fails_hard_filter_in_context(candidate, context))
+    let eligible = || {
+        candidates
+            .iter()
+            .filter(|candidate| !fails_hard_filter_in_context(candidate, context))
+    };
+    let followed = |candidate: &&crate::stremio::SourceCandidate| {
+        !cannot_follow(candidate, preferences, original_language)
+    };
+    let any_followed = eligible().any(|candidate| followed(&candidate));
+    let best_match_ids = eligible()
+        .filter(|candidate| !any_followed || followed(candidate))
         .take(BEST_MATCHES_LIMIT)
         .map(|candidate| candidate.id.clone())
         .collect::<Vec<_>>();
@@ -941,7 +974,11 @@ fn best_match_fully_matches(
         HdrPreference::Avoid => !has_hdr,
     };
     let delivered = candidate.delivery.as_deref() != Some("torrent");
-    quality && language && hdr && delivered
+    quality
+        && language
+        && hdr
+        && delivered
+        && !cannot_follow(candidate, preferences, original_language)
 }
 
 #[cfg(test)]

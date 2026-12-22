@@ -286,6 +286,106 @@ impl SourcePresentation {
     }
 }
 
+/// Reported language tags and exact language names, normalized and validated.
+pub(super) fn declared_languages<T: AsRef<str>>(values: Vec<T>) -> Vec<String> {
+    let mut output = Vec::<String>::new();
+    for value in values.into_iter().take(16) {
+        // Human-readable reports are accepted only as exact known names.
+        // Arbitrary prose is never split into potential language tags.
+        let value = value.as_ref();
+        let value = match value.to_ascii_lowercase().as_str() {
+            "english" => "en",
+            "spanish" => "es",
+            "french" => "fr",
+            "german" => "de",
+            "italian" => "it",
+            "portuguese" => "pt",
+            "japanese" => "ja",
+            "korean" => "ko",
+            "chinese" => "zh",
+            "hindi" => "hi",
+            "russian" => "ru",
+            "arabic" => "ar",
+            "dutch" => "nl",
+            "polish" => "pl",
+            "turkish" => "tr",
+            "swedish" => "sv",
+            "danish" => "da",
+            "norwegian" => "no",
+            "finnish" => "fi",
+            "ukrainian" => "uk",
+            _ => value,
+        };
+        if !crate::preferences::language_tag(value) {
+            continue;
+        }
+        // Preserve every validated declared tag, including regions/scripts and
+        // languages outside our finite release-hint vocabulary. Normalize only
+        // known ISO-639-2 aliases; never split a reported tag into loose words.
+        let (primary, suffix) = value
+            .split_once('-')
+            .map_or((value, None), |(primary, suffix)| (primary, Some(suffix)));
+        let primary = match primary.to_ascii_lowercase().as_str() {
+            "eng" => "en",
+            "spa" => "es",
+            "fra" | "fre" => "fr",
+            "deu" | "ger" => "de",
+            "ita" => "it",
+            "por" => "pt",
+            "jpn" => "ja",
+            "kor" => "ko",
+            "zho" | "chi" => "zh",
+            "hin" => "hi",
+            "rus" => "ru",
+            "ara" => "ar",
+            "nld" | "dut" => "nl",
+            "pol" => "pl",
+            "tur" => "tr",
+            "swe" => "sv",
+            "dan" => "da",
+            "nor" => "no",
+            "fin" => "fi",
+            "ukr" => "uk",
+            _ => primary,
+        };
+        let tag = suffix.map_or_else(
+            || primary.to_owned(),
+            |suffix| format!("{primary}-{suffix}"),
+        );
+        if !output.iter().any(|known| known.eq_ignore_ascii_case(&tag)) {
+            output.push(tag);
+        }
+    }
+    output
+}
+
+/// Language words and three-letter tags in release names; two-letter words are ambiguous.
+pub(super) fn release_language(token: &str) -> Option<&'static str> {
+    Some(match token {
+        "english" | "eng" => "en",
+        "spanish" | "spa" => "es",
+        "french" | "fra" | "fre" => "fr",
+        "german" | "deu" | "ger" => "de",
+        "italian" | "ita" => "it",
+        "portuguese" | "por" => "pt",
+        "japanese" | "jpn" => "ja",
+        "korean" | "kor" => "ko",
+        "chinese" | "zho" | "chi" => "zh",
+        "hindi" | "hin" => "hi",
+        "russian" | "rus" => "ru",
+        "arabic" | "ara" => "ar",
+        "dutch" | "nld" | "dut" => "nl",
+        "polish" | "pol" => "pl",
+        "turkish" | "tur" => "tr",
+        "swedish" | "swe" => "sv",
+        "danish" | "dan" => "da",
+        "norwegian" | "nor" => "no",
+        "finnish" | "fin" => "fi",
+        "ukrainian" | "ukr" => "uk",
+        _ => return None,
+    })
+}
+
 /// Provider language reports and release hints; never a probed or selected audio track.
 pub fn source_audio_languages(source: &Value) -> Vec<String> {
     let mut explicit = Vec::new();
@@ -311,74 +411,7 @@ pub fn source_audio_languages(source: &Value) -> Vec<String> {
         }
     }
     if !explicit.is_empty() {
-        let mut output = Vec::<String>::new();
-        for value in explicit.into_iter().take(16) {
-            // Human-readable reports are accepted only as exact known names.
-            // Arbitrary prose is never split into potential language tags.
-            let value = match value.to_ascii_lowercase().as_str() {
-                "english" => "en",
-                "spanish" => "es",
-                "french" => "fr",
-                "german" => "de",
-                "italian" => "it",
-                "portuguese" => "pt",
-                "japanese" => "ja",
-                "korean" => "ko",
-                "chinese" => "zh",
-                "hindi" => "hi",
-                "russian" => "ru",
-                "arabic" => "ar",
-                "dutch" => "nl",
-                "polish" => "pl",
-                "turkish" => "tr",
-                "swedish" => "sv",
-                "danish" => "da",
-                "norwegian" => "no",
-                "finnish" => "fi",
-                "ukrainian" => "uk",
-                _ => value,
-            };
-            if !crate::preferences::language_tag(value) {
-                continue;
-            }
-            // Preserve every validated declared tag, including regions/scripts and
-            // languages outside our finite release-hint vocabulary. Normalize only
-            // known ISO-639-2 aliases; never split a reported tag into loose words.
-            let (primary, suffix) = value
-                .split_once('-')
-                .map_or((value, None), |(primary, suffix)| (primary, Some(suffix)));
-            let primary = match primary.to_ascii_lowercase().as_str() {
-                "eng" => "en",
-                "spa" => "es",
-                "fra" | "fre" => "fr",
-                "deu" | "ger" => "de",
-                "ita" => "it",
-                "por" => "pt",
-                "jpn" => "ja",
-                "kor" => "ko",
-                "zho" | "chi" => "zh",
-                "hin" => "hi",
-                "rus" => "ru",
-                "ara" => "ar",
-                "nld" | "dut" => "nl",
-                "pol" => "pl",
-                "tur" => "tr",
-                "swe" => "sv",
-                "dan" => "da",
-                "nor" => "no",
-                "fin" => "fi",
-                "ukr" => "uk",
-                _ => primary,
-            };
-            let tag = suffix.map_or_else(
-                || primary.to_owned(),
-                |suffix| format!("{primary}-{suffix}"),
-            );
-            if !output.iter().any(|known| known.eq_ignore_ascii_case(&tag)) {
-                output.push(tag);
-            }
-        }
-        return output;
+        return declared_languages(explicit);
     }
     let declared = false;
     let fallback = hints(source);
@@ -406,28 +439,8 @@ pub fn source_audio_languages(source: &Value) -> Vec<String> {
             if !declared && token.len() <= 2 {
                 continue;
             }
-            let language = match token {
-                "english" | "eng" | "en" => "en",
-                "spanish" | "spa" | "es" => "es",
-                "french" | "fra" | "fre" | "fr" => "fr",
-                "german" | "deu" | "ger" | "de" => "de",
-                "italian" | "ita" | "it" => "it",
-                "portuguese" | "por" | "pt" => "pt",
-                "japanese" | "jpn" | "ja" => "ja",
-                "korean" | "kor" | "ko" => "ko",
-                "chinese" | "zho" | "chi" | "zh" => "zh",
-                "hindi" | "hin" | "hi" => "hi",
-                "russian" | "rus" | "ru" => "ru",
-                "arabic" | "ara" | "ar" => "ar",
-                "dutch" | "nld" | "dut" | "nl" => "nl",
-                "polish" | "pol" | "pl" => "pl",
-                "turkish" | "tur" | "tr" => "tr",
-                "swedish" | "swe" | "sv" => "sv",
-                "danish" | "dan" | "da" => "da",
-                "norwegian" | "nor" | "no" => "no",
-                "finnish" | "fin" | "fi" => "fi",
-                "ukrainian" | "ukr" | "uk" => "uk",
-                _ => continue,
+            let Some(language) = release_language(token) else {
+                continue;
             };
             if !output.iter().any(|s| s == language) && output.len() < 16 {
                 output.push(language.to_owned());

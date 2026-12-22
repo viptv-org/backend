@@ -138,6 +138,9 @@ impl SourceCandidate {
         self.dv_base_layer = facts.dv_base_layer;
         self.video_codec = facts.video_codec;
         self.audio_flags = facts.audio_flags;
+        if self.subtitle_languages.is_empty() {
+            self.subtitle_languages = facts.subtitle_languages;
+        }
         self.seeders = facts.seeders;
         self.binge_group = facts.binge_group;
         self.debrid_cached = facts.debrid_cached;

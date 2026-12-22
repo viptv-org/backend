@@ -411,6 +411,7 @@ async fn pengu_fetch_context_retains_only_explicit_safe_headers_privately() {
         "three_d",
         "dynamic_range",
         "audio_flags",
+        "subtitle_languages",
         "seeders",
     ];
     assert!(public[0]

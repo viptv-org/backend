@@ -50,6 +50,9 @@ pub struct ReleaseFacts {
     pub video_codec: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_flags: Vec<String>,
+    /// The complete set the source declares or its name gives; empty is unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_languages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeders: Option<u32>,
     /// The add-on's `behaviorHints.bingeGroup`, add-on scoped at ranking time.
@@ -632,6 +635,7 @@ pub fn source_release_facts(source: &Value) -> ReleaseFacts {
         dv_base_layer,
         video_codec,
         audio_flags,
+        subtitle_languages: super::release_subtitles::subtitle_languages(source, &lines),
         seeders: seeders(source),
         binge_group: binge_group(&source),
         debrid_cached: debrid_cached(source),

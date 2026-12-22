@@ -115,9 +115,11 @@ pub fn reusable_sources(
                         .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
                 }))
     };
+    let original = context.original_language.as_deref();
     let eligible = rows
         .iter()
         .filter(|row| !row.id.is_empty() && !super::fails_hard_filter_in_context(row, context))
+        .filter(|row| !super::cannot_follow(row, preferences, original))
         .filter(|row| {
             languages.is_empty() || {
                 let audio = source_audio_languages(
