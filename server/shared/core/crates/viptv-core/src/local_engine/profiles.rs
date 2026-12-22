@@ -9,6 +9,7 @@ struct ProfileCard {
     avatar_id: Option<String>,
     avatar_style: String,
     avatar_choice: Option<u16>,
+    setup_complete: bool,
 }
 
 #[uniffi::export]
@@ -31,6 +32,7 @@ impl LocalEngine {
                     avatar_id,
                     avatar_style,
                     avatar_choice: profile.avatar_choice,
+                    setup_complete: profile.setup_complete,
                 })
             })
             .collect::<Result<Vec<_>, CoreError>>()?;
@@ -137,3 +139,7 @@ impl LocalEngine {
 #[cfg(test)]
 #[path = "profiles/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "profiles/setup_tests.rs"]
+mod setup_tests;

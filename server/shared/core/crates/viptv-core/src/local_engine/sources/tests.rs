@@ -134,7 +134,7 @@ fn profile_integration_revision_and_deleted_profiles_reject_pending_and_issued_r
     for delete in [false, true] {
         let (engine, dir, providers) = fixture();
         engine
-            .create_profile("other".into(), "Other".into())
+            .create_profile("other".into(), "Other".into(), None, None)
             .unwrap();
         let op = plan(&engine, "movie");
         let first = append(&engine, &op, responses(&providers[0], 1), false);

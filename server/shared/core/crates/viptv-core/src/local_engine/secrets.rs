@@ -11,7 +11,10 @@ pub trait SecretStore: Send + Sync {
 #[cfg(all(feature = "os-secrets", not(target_os = "android")))]
 struct SystemSecrets;
 
-#[cfg(all(feature = "os-secrets", not(any(target_os = "android", target_os = "linux"))))]
+#[cfg(all(
+    feature = "os-secrets",
+    not(any(target_os = "android", target_os = "linux", target_os = "macos"))
+))]
 impl SecretStore for SystemSecrets {
     fn get(&self, key: String) -> Result<Option<String>, CoreError> {
         let entry =
@@ -41,6 +44,9 @@ impl SecretStore for SystemSecrets {
 
 #[cfg(all(feature = "os-secrets", target_os = "linux"))]
 mod linux;
+
+#[cfg(any(test, all(feature = "os-secrets", target_os = "macos")))]
+mod macos;
 
 #[cfg(not(all(feature = "os-secrets", not(target_os = "android"))))]
 struct UnavailableSecrets;

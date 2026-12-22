@@ -238,7 +238,7 @@ fn sdk_poll_releases_jobs_map_before_waiting_for_profile_storage() {
 fn deleted_profile_cancels_sdk_job_and_never_republishes_its_issued_grant() {
     let (engine, dir, _) = fixture();
     engine
-        .create_profile("other".into(), "Other".into())
+        .create_profile("other".into(), "Other".into(), None, None)
         .unwrap();
     let scope =
         serde_json::from_str::<ProfileConfiguration>(&engine.profile("default".into()).unwrap())
