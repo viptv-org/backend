@@ -179,13 +179,18 @@ fn catalog_search_metas(kind: &str, query: &str) -> Value {
 
 async fn simkl_search(Query(query): Query<HashMap<String, String>>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if [("mal", "44511"), ("anilist", "20954"), ("anidb", "12345")]
+    let refusal = [("mal", "44511"), ("anilist", "20954"), ("anidb", "12345")]
         .into_iter()
-        .any(|(namespace, value)| query.get(namespace).map(String::as_str) == Some(value))
-    {
+        .find(|(namespace, value)| query.get(*namespace).map(String::as_str) == Some(*value));
+    if let Some((namespace, value)) = refusal {
+        let (status, error) = match (namespace, value) {
+            ("mal", "44511") => (StatusCode::UNAUTHORIZED, "user_token_required"),
+            ("anilist", "20954") => (StatusCode::FORBIDDEN, "forbidden"),
+            _ => (StatusCode::FORBIDDEN, "insufficient_scope"),
+        };
         return (
-            StatusCode::BAD_GATEWAY,
-            axum::Json(json!({"error":"user_token_required","code":401})),
+            status,
+            axum::Json(json!({"error": error, "code": status.as_u16()})),
         )
             .into_response();
     }
@@ -586,6 +591,74 @@ async fn a_show_level_release_document_maps_its_episodes_without_simkl() {
         );
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn a_401_public_lookup_logs_one_configuration_fault_and_keeps_the_show() {
+    use tracing::instrument::WithSubscriber;
+    let (app, task) = stack().await;
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
+    let (first, second) = async {
+        let first = resolve(&app, &release("mal:44511", &[("mal", "44511")])).await;
+        let second = resolve(
+            &app,
+            &release("anilist:20954", &[("anilist", "20954")]),
+        )
+        .await;
+        (first, second)
+    }
+    .with_subscriber(subscriber)
+    .await;
+    task.abort();
+    for (show, id) in [(first, "mal:44511"), (second, "anilist:20954")] {
+        let show = show.unwrap_or_else(|| panic!("{id} did not resolve"));
+        assert_eq!(show.identity().id, "tt2560140", "{id}");
+        assert_eq!(id_of(show.identity(), "tvdb"), Some("267440".into()), "{id}");
+    }
+    let logs = captured.text();
+    assert_eq!(
+        logs.matches("Simkl refused the application key").count(),
+        1,
+        "{logs}"
+    );
+    assert!(logs.contains("user_token_required"), "{logs}");
+    assert!(logs.contains("configuration fault"), "{logs}");
+    assert!(!logs.contains("Simkl authorization is required"), "{logs}");
+    assert!(!logs.contains("Simkl public lookup failed"), "{logs}");
+}
+
+#[tokio::test]
+async fn a_403_public_lookup_logs_one_configuration_fault_and_keeps_the_show() {
+    use tracing::instrument::WithSubscriber;
+    let (app, task) = stack().await;
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
+    let (first, second) = async {
+        let first = resolve(
+            &app,
+            &release("anilist:20954", &[("anilist", "20954")]),
+        )
+        .await;
+        let second = resolve(&app, &release("anidb:12345", &[("anidb", "12345")])).await;
+        (first, second)
+    }
+    .with_subscriber(subscriber)
+    .await;
+    task.abort();
+    for (show, id) in [(first, "anilist:20954"), (second, "anidb:12345")] {
+        let show = show.unwrap_or_else(|| panic!("{id} did not resolve"));
+        assert_eq!(show.identity().id, "tt2560140", "{id}");
+        assert_eq!(id_of(show.identity(), "tvdb"), Some("267440".into()), "{id}");
+    }
+    let logs = captured.text();
+    assert_eq!(
+        logs.matches("Simkl refused the application key").count(),
+        1,
+        "{logs}"
+    );
+    assert!(logs.contains("forbidden"), "{logs}");
+    assert!(logs.contains("configuration fault"), "{logs}");
+    assert!(!logs.contains("Simkl authorization is required"), "{logs}");
+    assert!(!logs.contains("Simkl public lookup failed"), "{logs}");
 }
 
 #[tokio::test]

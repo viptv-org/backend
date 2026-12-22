@@ -1,4 +1,5 @@
 use super::*;
+use super::public_gate::PublicLookupGate;
 use zeroize::Zeroizing;
 
 pub(super) struct OAuthConfig {
@@ -20,11 +21,16 @@ pub(crate) struct Service {
     pub(super) tracking: super::automatic::Queue,
     next: tokio::sync::Mutex<tokio::time::Instant>,
     pub(super) refresh_gate: tokio::sync::Mutex<()>,
+    pub(super) public_gate: Arc<PublicLookupGate>,
 }
 
 impl Service {
     pub(crate) fn public_configured(&self) -> bool {
         self.client_id.is_some()
+    }
+
+    pub(crate) fn public_gate(&self) -> Arc<PublicLookupGate> {
+        self.public_gate.clone()
     }
 
     pub(crate) fn configured(&self) -> bool {
@@ -112,6 +118,7 @@ impl Service {
             tracking: Default::default(),
             next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             refresh_gate: tokio::sync::Mutex::new(()),
+            public_gate: Arc::new(PublicLookupGate::default()),
         })
     }
 
@@ -166,7 +173,8 @@ impl Service {
         }
         let document = serde_json::from_slice::<Value>(&bytes).ok();
         if !(200..300).contains(&status) {
-            return Err(upstream_error(status, document.as_ref()));
+            let authenticated = token.is_some() || path.starts_with("/oauth2/");
+            return Err(upstream_error(authenticated, status, document.as_ref()));
         }
         let document = document
             .ok_or_else(|| ApiError(StatusCode::BAD_GATEWAY, "Simkl response was invalid".into()))?;
@@ -229,13 +237,14 @@ fn reports_missing_id(document: &Value) -> bool {
     matches!(document["error"].as_str(), Some("id_not_found" | "not_found"))
 }
 
-fn upstream_error(status: u16, document: Option<&Value>) -> ApiError {
+fn upstream_error(authenticated: bool, status: u16, document: Option<&Value>) -> ApiError {
     match status {
         404 => title_not_found(),
-        401 | 403 => ApiError(
+        401 | 403 if authenticated => ApiError(
             StatusCode::BAD_GATEWAY,
             "Simkl authorization is required".into(),
         ),
+        401 | 403 | 412 => public_gate::refused_error(status, document),
         409 => ApiError(
             StatusCode::CONFLICT,
             "Simkl request was not accepted".into(),

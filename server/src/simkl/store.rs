@@ -209,7 +209,7 @@ pub(super) async fn request(
         .await;
     let value = match result {
         Err(error)
-            if error.1 == "Simkl authorization is required"
+            if authorization_required(&error)
                 && initial_token.is_none()
                 && token.is_some() =>
         {

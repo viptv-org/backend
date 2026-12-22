@@ -106,7 +106,7 @@ impl Service {
         let path = format!("/search/id?imdb={imdb}");
         let document = tokio::time::timeout(
             Duration::from_secs(3),
-            self.metadata_document(&path, || Ok(())),
+            self.public_document(&path),
         )
         .await
         .ok()?
@@ -121,7 +121,7 @@ impl Service {
         let path = format!("/search/id?simkl={id}");
         let document = tokio::time::timeout(
             Duration::from_secs(3),
-            self.metadata_document(&path, || Ok(())),
+            self.public_document(&path),
         )
         .await
         .ok()?
@@ -137,7 +137,7 @@ impl Service {
         };
         tokio::time::timeout(
             Duration::from_secs(4),
-            self.metadata_document(&format!("/{endpoint}/{id}?extended=full"), || Ok(())),
+            self.public_document(&format!("/{endpoint}/{id}?extended=full")),
         )
         .await
         .ok()?
@@ -394,6 +394,64 @@ mod tests {
         );
         assert_eq!(cards[1].identity.id, "tt9999999");
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_public_lookup_logs_one_configuration_fault_and_pauses() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::instrument::WithSubscriber;
+        for (status, error, imdb) in [
+            (StatusCode::UNAUTHORIZED, "user_token_required", "tt1234567"),
+            (StatusCode::FORBIDDEN, "forbidden", "tt7654321"),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let mock = Router::new()
+                .route(
+                    "/search/id",
+                    get(move || {
+                        let count = count.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            (status, axum::Json(json!({"error": error, "code": status.as_u16()})))
+                        }
+                    }),
+                )
+                .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+                    if crate::test_support::is_port_probe(&method, uri.path()) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = crate::test_support::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+            let service = Service::fixture_public(&format!("http://{address}"));
+            let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
+            let (first, second) = async {
+                let first = service.resolve_ids_by_imdb(imdb).await;
+                let second = service.resolve_ids_by_imdb("tt9999999").await;
+                (first, second)
+            }
+            .with_subscriber(subscriber)
+            .await;
+            task.abort();
+            assert!(first.is_none(), "{error}");
+            assert!(second.is_none(), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{error} was retried for another title");
+            let logs = captured.text();
+            assert_eq!(
+                logs.matches("Simkl refused the application key").count(),
+                1,
+                "{logs}"
+            );
+            assert!(logs.contains(error), "{logs}");
+            assert!(logs.contains("configuration fault"), "{logs}");
+            assert!(!logs.contains("Simkl authorization is required"), "{logs}");
+        }
     }
 
     #[test]

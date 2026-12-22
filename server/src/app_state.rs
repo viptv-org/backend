@@ -608,7 +608,7 @@ impl App {
             .map_err(|_| "Playback request schema initialization failed")?;
         gateway::registry::init(&db).map_err(|_| "Gateway schema initialization failed")?;
         stremio_import::init(&db).map_err(|_| "Import schema initialization failed")?;
-        let stremio_import = stremio_import::Service::new()?;
+        let stremio_import = stremio_import::Service::new(simkl.public_gate())?;
         let db = Arc::new(Mutex::new(db));
         let mut addons = Addons::new(db.clone())?;
         addons.vault = secret_vault.clone();

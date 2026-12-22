@@ -16,6 +16,7 @@ pub(crate) struct MetadataService {
     base: String,
     key: String,
     next: tokio::sync::Mutex<tokio::time::Instant>,
+    gate: Arc<crate::simkl::public_gate::PublicLookupGate>,
 }
 
 impl MetadataService {
@@ -24,17 +25,40 @@ impl MetadataService {
         Self::new("https://api.simkl.com", &key)
     }
 
+    pub(crate) fn from_env_with_gate(
+        gate: Arc<crate::simkl::public_gate::PublicLookupGate>,
+    ) -> Option<Self> {
+        let key = std::env::var("SIMKL_CLIENT_ID").ok()?;
+        Self::with_gate("https://api.simkl.com", &key, gate)
+    }
+
     pub(crate) fn new(base: &str, key: &str) -> Option<Self> {
+        Self::with_gate(
+            base,
+            key,
+            Arc::new(crate::simkl::public_gate::PublicLookupGate::default()),
+        )
+    }
+
+    fn with_gate(
+        base: &str,
+        key: &str,
+        gate: Arc<crate::simkl::public_gate::PublicLookupGate>,
+    ) -> Option<Self> {
         let base = base.trim().trim_end_matches('/').to_owned();
         let key = key.trim().to_owned();
         (!base.is_empty() && !key.is_empty()).then(|| Self {
             base,
             key,
             next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            gate,
         })
     }
 
     async fn get(&self, client: &reqwest::Client, path: &str, transient: &AtomicBool) -> Option<Value> {
+        if self.gate.paused(tokio::time::Instant::now()) {
+            return None;
+        }
         {
             let mut next = self.next.lock().await;
             tokio::time::sleep_until(*next).await;
@@ -50,19 +74,27 @@ impl MetadataService {
             .await
             .map_err(flag)
             .ok()?;
-        let status = response.status();
-        if !status.is_success() {
-            if status.as_u16() == 429 || status.is_server_error() {
-                transient.store(true, Ordering::Relaxed);
-            }
-            return None;
-        }
+        let status = response.status().as_u16();
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(flag).ok()? {
             if body.len() + chunk.len() > MAX_RESPONSE {
                 return None;
             }
             body.extend_from_slice(&chunk);
+        }
+        if !(200..300).contains(&status) {
+            let document = matches!(status, 401 | 403 | 412)
+                .then(|| serde_json::from_slice::<Value>(&body).ok())
+                .flatten();
+            if let Some(reason) =
+                crate::simkl::public_gate::refusal_reason_from_response(status, document.as_ref())
+            {
+                self.gate.refuse(tokio::time::Instant::now(), &reason);
+            }
+            if status == 429 || status >= 500 {
+                transient.store(true, Ordering::Relaxed);
+            }
+            return None;
         }
         serde_json::from_slice(&body).ok()
     }
@@ -304,6 +336,71 @@ fn merge(
         *unverified += 1;
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_refused_public_search_pauses_remap_lookups() {
+        use axum::routing::get;
+        use axum::Router;
+        use tracing::instrument::WithSubscriber;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = Router::new()
+            .route(
+                "/search/id",
+                get(move || {
+                    let count = count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({"error": "user_token_required", "code": 401})),
+                        )
+                    }
+                }),
+            )
+            .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+                if crate::test_support::is_port_probe(&method, uri.path()) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = crate::test_support::spawn(async move {
+            axum::serve(listener, server).await.unwrap()
+        });
+        let service = MetadataService::new(&format!("http://{address}"), "fixture-key").unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let transient = AtomicBool::new(false);
+        let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
+        let (first, second) = async {
+            let first = service.get(&client, "/search/id?kitsu=1", &transient).await;
+            let second = service.get(&client, "/search/id?kitsu=2", &transient).await;
+            (first, second)
+        }
+        .with_subscriber(subscriber)
+        .await;
+        task.abort();
+        assert!(first.is_none());
+        assert!(second.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!transient.load(Ordering::Relaxed));
+        let logs = captured.text();
+        assert_eq!(
+            logs.matches("Simkl refused the application key").count(),
+            1,
+            "{logs}"
+        );
+        assert!(logs.contains("user_token_required"), "{logs}");
+        assert!(logs.contains("configuration fault"), "{logs}");
+    }
 }
 
 pub(super) async fn remap(app: &App, items: &[Value]) -> Remapped {

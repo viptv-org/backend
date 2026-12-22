@@ -1062,7 +1062,9 @@ async fn public_lookup(app: &App, path: &str) -> Option<Arc<Value>> {
     match crate::simkl::public_document(app, path).await {
         Ok(document) => Some(document),
         Err(error) => {
-            tracing::warn!(path, error = %error.1, "Simkl public lookup failed");
+            if !crate::simkl::public_gate::is_public_refusal(&error) {
+                tracing::warn!(path, error = %error.1, "Simkl public lookup failed");
+            }
             None
         }
     }

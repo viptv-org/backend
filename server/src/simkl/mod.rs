@@ -14,6 +14,7 @@ mod lifecycle;
 mod metadata;
 mod oauth;
 pub(crate) mod projection;
+pub(crate) mod public_gate;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -102,7 +103,7 @@ pub(crate) async fn verified_imdb_id(
     for path in paths {
         let Ok(result) = tokio::time::timeout(
             Duration::from_secs(3),
-            service.metadata_document(&path, || Ok(())),
+            service.public_document(&path),
         )
         .await
         else {
@@ -123,7 +124,7 @@ pub(crate) async fn verified_imdb_id(
     let search = format!("/search/id?simkl={id}");
     if let Ok(Ok(document)) = tokio::time::timeout(
         Duration::from_secs(3),
-        service.metadata_document(&search, || Ok(())),
+        service.public_document(&search),
     )
     .await
     {
@@ -152,13 +153,14 @@ fn unavailable() -> ApiError {
     )
 }
 
+pub(crate) fn authorization_required(error: &ApiError) -> bool {
+    error.1 == "Simkl authorization is required" || public_gate::refusal_reason(error).is_some()
+}
+
 pub(crate) async fn public_document(app: &App, path: &str) -> Result<Arc<Value>, ApiError> {
-    tokio::time::timeout(
-        Duration::from_secs(4),
-        app.simkl.metadata_document(path, || Ok(())),
-    )
-    .await
-    .map_err(|_| ApiError(StatusCode::GATEWAY_TIMEOUT, "Simkl timed out".into()))?
+    tokio::time::timeout(Duration::from_secs(4), app.simkl.public_document(path))
+        .await
+        .map_err(|_| ApiError(StatusCode::GATEWAY_TIMEOUT, "Simkl timed out".into()))?
 }
 
 fn require_edit(app: &App, lease: &ResourceLease, profile: i64) -> Result<(), ApiError> {
