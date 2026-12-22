@@ -28,4 +28,6 @@ jobs:
           workspaces: server
       - run: cargo test --manifest-path server/Cargo.toml
       - run: cargo test --manifest-path server/Cargo.toml --features live-runtime
+      - run: python3 -m unittest discover -s scripts/tests -p test_sync_native_contracts.py -v
       - run: python3 scripts/sync-engine.py check
+      - run: python3 scripts/sync-native-contracts.py check

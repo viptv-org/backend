@@ -82,7 +82,9 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
           python3 -m unittest discover -s scripts/tests -p test_release_artifact.py -v
+          python3 -m unittest discover -s scripts/tests -p test_sync_native_contracts.py -v
           python3 scripts/sync-engine.py check
+          python3 scripts/sync-native-contracts.py check
       - name: Install Rust 1.98
         run: rustup toolchain install 1.98.0 --profile minimal
       - name: Build optimized backend
