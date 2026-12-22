@@ -9,99 +9,7 @@ use std::{
 
 const PREFIXES: [&str; 4] = ["kitsu", "mal", "anilist", "anidb"];
 const MAX_TITLES: usize = 500;
-const MAX_RESPONSE: usize = 4_000_000;
 const MAX_EPISODES: i64 = 2000;
-
-pub(crate) struct MetadataService {
-    base: String,
-    key: String,
-    next: tokio::sync::Mutex<tokio::time::Instant>,
-    gate: Arc<crate::simkl::public_gate::PublicLookupGate>,
-}
-
-impl MetadataService {
-    #[cfg(test)]
-    pub(crate) fn from_env() -> Option<Self> {
-        let key = std::env::var("SIMKL_CLIENT_ID").ok()?;
-        Self::new("https://api.simkl.com", &key)
-    }
-
-    pub(crate) fn from_env_with_gate(
-        gate: Arc<crate::simkl::public_gate::PublicLookupGate>,
-    ) -> Option<Self> {
-        let key = std::env::var("SIMKL_CLIENT_ID").ok()?;
-        Self::with_gate("https://api.simkl.com", &key, gate)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(base: &str, key: &str) -> Option<Self> {
-        Self::with_gate(
-            base,
-            key,
-            Arc::new(crate::simkl::public_gate::PublicLookupGate::default()),
-        )
-    }
-
-    fn with_gate(
-        base: &str,
-        key: &str,
-        gate: Arc<crate::simkl::public_gate::PublicLookupGate>,
-    ) -> Option<Self> {
-        let base = base.trim().trim_end_matches('/').to_owned();
-        let key = key.trim().to_owned();
-        (!base.is_empty() && !key.is_empty()).then(|| Self {
-            base,
-            key,
-            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
-            gate,
-        })
-    }
-
-    async fn get(&self, client: &reqwest::Client, path: &str, transient: &AtomicBool) -> Option<Value> {
-        let kind = crate::simkl::public_gate::endpoint_kind(path);
-        if self.gate.paused(kind, tokio::time::Instant::now()) {
-            return None;
-        }
-        {
-            let mut next = self.next.lock().await;
-            tokio::time::sleep_until(*next).await;
-            *next = tokio::time::Instant::now() + Duration::from_millis(125);
-        }
-        let flag = |_| transient.store(true, Ordering::Relaxed);
-        let mut response = client
-            .get(format!("{}{path}", self.base))
-            .header("simkl-api-key", &self.key)
-            .header("app-name", "viptv")
-            .header("app-version", env!("CARGO_PKG_VERSION"))
-            .send()
-            .await
-            .map_err(flag)
-            .ok()?;
-        let status = response.status().as_u16();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(flag).ok()? {
-            if body.len() + chunk.len() > MAX_RESPONSE {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        if !(200..300).contains(&status) {
-            let document = matches!(status, 401 | 403 | 412)
-                .then(|| serde_json::from_slice::<Value>(&body).ok())
-                .flatten();
-            if let Some(reason) =
-                crate::simkl::public_gate::refusal_reason_from_response(status, document.as_ref())
-            {
-                self.gate.refuse(kind, tokio::time::Instant::now(), &reason);
-            }
-            if status == 429 || status >= 500 {
-                transient.store(true, Ordering::Relaxed);
-            }
-            return None;
-        }
-        serde_json::from_slice(&body).ok()
-    }
-}
 
 pub(super) struct Remapped {
     pub items: Vec<Value>,
@@ -146,11 +54,9 @@ async fn resolve(
     number: &str,
     transient: &AtomicBool,
 ) -> Option<Resolution> {
-    let service = app.stremio_import.metadata_service.as_ref()?;
-    let client = &app.stremio_import.client;
-    let target = match app
+    let record = match app
         .simkl
-        .redirect_target(
+        .verified_redirect_record(
             &app.db,
             source,
             number,
@@ -158,33 +64,44 @@ async fn resolve(
         )
         .await
     {
-        Ok(target) => target,
+        Ok(record) => record,
         Err(
-            crate::simkl::redirect::RedirectMiss::Failed
-            | crate::simkl::redirect::RedirectMiss::Limit,
+            crate::simkl::redirect::VerifiedMiss::Unavailable
+            | crate::simkl::redirect::VerifiedMiss::Limit,
         ) => {
             transient.store(true, Ordering::Relaxed);
             return None;
         }
         Err(_) => return None,
     };
-    if target.kind != "anime" {
+    if record.kind != "anime" {
         return None;
     }
-    let simkl = target.id;
-    let detail = service.get(client, &format!("/anime/{simkl}?extended=full"), transient).await?;
-    if detail["ids"][source].as_str() != Some(number) {
-        crate::simkl::redirect::invalidate(&app.db, source, number);
-        app.simkl
-            .forget_document(&format!("/anime/{simkl}?extended=full"))
-            .await;
+    let simkl = record.id;
+    let detail = &record.document;
+    if !crate::simkl::redirect::record_carries(detail, source, number) {
         return None;
     }
     let imdb = detail["ids"]["imdb"].as_str().filter(|i| imdb(i))?.to_owned();
     if kind == "movie" {
         return (detail["anime_type"] == "movie").then(|| Resolution { imdb, episodes: HashMap::new() });
     }
-    let list = service.get(client, &format!("/anime/episodes/{simkl}?extended=full"), transient).await?;
+    let list = match crate::simkl::public_document(
+        app,
+        &format!("/anime/episodes/{simkl}?extended=full"),
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(error) => {
+            if !crate::simkl::public_gate::is_public_refusal(&error)
+                && (error.0 == StatusCode::TOO_MANY_REQUESTS || error.0.is_server_error())
+            {
+                transient.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+    };
     let mut episodes = HashMap::new();
     let mut conflicting = HashSet::new();
     for e in list.as_array()?.iter().filter(|e| e["type"] == "episode") {
@@ -364,95 +281,11 @@ fn merge(
     merged
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[tokio::test]
-    async fn a_refused_redirect_pauses_only_redirect_lookups() {
-        use axum::response::IntoResponse;
-        use axum::routing::get;
-        use axum::Router;
-        use tracing::instrument::WithSubscriber;
-        let redirects = Arc::new(AtomicUsize::new(0));
-        let catalogs = Arc::new(AtomicUsize::new(0));
-        let redirect_count = redirects.clone();
-        let catalog_count = catalogs.clone();
-        let server = Router::new()
-            .route(
-                "/redirect",
-                get(move || {
-                    let count = redirect_count.clone();
-                    async move {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        (
-                            StatusCode::UNAUTHORIZED,
-                            axum::Json(json!({"error": "user_token_required", "code": 401})),
-                        )
-                            .into_response()
-                    }
-                }),
-            )
-            .route(
-                "/anime/5000",
-                get(move || {
-                    let count = catalog_count.clone();
-                    async move {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        axum::Json(json!({"title": "Attack on Titan", "ids": {"simkl": 5000}}))
-                    }
-                }),
-            )
-            .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
-                if crate::test_support::is_port_probe(&method, uri.path()) {
-                    StatusCode::OK
-                } else {
-                    StatusCode::NOT_FOUND
-                }
-            });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = crate::test_support::spawn(async move {
-            axum::serve(listener, server).await.unwrap()
-        });
-        let service = MetadataService::new(&format!("http://{address}"), "fixture-key").unwrap();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let transient = AtomicBool::new(false);
-        let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
-        let (first, second, catalog) = async {
-            let first = service.get(&client, "/redirect?kitsu=1", &transient).await;
-            let second = service.get(&client, "/redirect?kitsu=2", &transient).await;
-            let catalog = service
-                .get(&client, "/anime/5000?extended=full", &transient)
-                .await;
-            (first, second, catalog)
-        }
-        .with_subscriber(subscriber)
-        .await;
-        task.abort();
-        assert!(first.is_none());
-        assert!(second.is_none());
-        assert!(catalog.is_some());
-        assert_eq!(redirects.load(Ordering::SeqCst), 1);
-        assert_eq!(catalogs.load(Ordering::SeqCst), 1);
-        assert!(!transient.load(Ordering::Relaxed));
-        let logs = captured.text();
-        assert_eq!(
-            logs.matches("Simkl refused the application key").count(),
-            1,
-            "{logs}"
-        );
-        assert!(logs.contains("user_token_required"), "{logs}");
-        assert!(logs.contains("configuration fault"), "{logs}");
-    }
-}
-
 pub(super) async fn remap(app: &App, items: &[Value]) -> Remapped {
     use futures::{stream, StreamExt};
     let mut out = Remapped::unchanged(items);
     out.complete = true;
-    if app.stremio_import.metadata_service.is_none() {
+    if !app.simkl.public_configured() {
         return out;
     }
     let mut seen = HashSet::new();

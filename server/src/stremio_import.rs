@@ -207,7 +207,6 @@ pub(crate) struct Service {
     fetches: tokio::sync::Semaphore,
     background: tokio::sync::Semaphore,
     client: reqwest::Client,
-    metadata_service: Option<remap::MetadataService>,
     #[cfg(test)]
     pub(crate) endpoint: Option<String>,
     #[cfg(test)]
@@ -218,9 +217,7 @@ pub(crate) struct Service {
     pub(crate) backup_directory: Option<PathBuf>,
 }
 impl Service {
-    pub(crate) fn new(
-        public_gate: Arc<crate::simkl::public_gate::PublicLookupGate>,
-    ) -> Result<Arc<Self>, &'static str> {
+    pub(crate) fn new() -> Result<Arc<Self>, &'static str> {
         Ok(Arc::new(Self {
             pending: Default::default(),
             fetches: tokio::sync::Semaphore::new(4),
@@ -232,7 +229,6 @@ impl Service {
                 .user_agent("VIPTV-Stremio-import/1")
                 .build()
                 .map_err(|_| UNAVAILABLE)?,
-            metadata_service: remap::MetadataService::from_env_with_gate(public_gate),
             #[cfg(test)]
             endpoint: None,
             #[cfg(test)]

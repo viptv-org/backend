@@ -1024,9 +1024,9 @@ async fn simkl_lookup(app: &App, identity: &MediaIdentity) -> Option<(u64, Arc<V
         let Some(value) = id_of(identity, namespace) else {
             continue;
         };
-        let Ok(target) = app
+        let Ok(record) = app
             .simkl
-            .redirect_target(
+            .verified_redirect_record(
                 &app.db,
                 namespace,
                 value,
@@ -1036,22 +1036,10 @@ async fn simkl_lookup(app: &App, identity: &MediaIdentity) -> Option<(u64, Arc<V
         else {
             continue;
         };
-        if target.kind != "anime" {
+        if record.kind != "anime" {
             continue;
         }
-        let Some(record) = simkl_record(app, target.id).await else {
-            continue;
-        };
-        if provider_identity::ids(&record)
-            .iter()
-            .any(|id| id.namespace == namespace && id.value == value)
-        {
-            return Some((target.id, record));
-        }
-        crate::simkl::redirect::invalidate(&app.db, namespace, value);
-        app.simkl
-            .forget_document(&format!("/anime/{}?extended=full", target.id))
-            .await;
+        return Some((record.id, record.document));
     }
     None
 }

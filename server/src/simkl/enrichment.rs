@@ -107,71 +107,21 @@ impl Service {
         if !self.public_configured() || imdb_id(&Value::String(imdb.into())).is_none() {
             return None;
         }
-        let target = self
-            .redirect_target(
+        let record = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.verified_redirect_record(
                 db,
                 "imdb",
                 imdb,
                 crate::simkl::redirect::RedirectPurpose::General,
-            )
-            .await
-            .ok()?;
-        let path = crate::simkl::redirect::detail_path(&target.kind, target.id)?;
-        let document = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.public_document(&path),
+            ),
         )
         .await
         .ok()?
         .ok()?;
-        let mut ids = cross_ids(&document)?;
-        ids.category = target.kind;
-        if ids.imdb_id.as_deref() != Some(imdb) {
-            crate::simkl::redirect::invalidate(db, "imdb", imdb);
-            self.forget_document(&path).await;
-            return None;
-        }
-        Some(ids)
-    }
-
-    async fn resolve_ids_by_simkl(
-        &self,
-        db: &Arc<Mutex<Connection>>,
-        id: u64,
-    ) -> Option<SimklCrossIds> {
-        if !self.public_configured() || id == 0 {
-            return None;
-        }
-        let value = id.to_string();
-        let target = self
-            .redirect_target(
-                db,
-                "simkl",
-                &value,
-                crate::simkl::redirect::RedirectPurpose::General,
-            )
-            .await
-            .ok()?;
-        if target.id != id {
-            crate::simkl::redirect::invalidate(db, "simkl", &value);
-            return None;
-        }
-        let path = crate::simkl::redirect::detail_path(&target.kind, id)?;
-        let document = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.public_document(&path),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let mut ids = cross_ids(&document)?;
-        ids.category = target.kind;
-        if ids.simkl_id != id {
-            crate::simkl::redirect::invalidate(db, "simkl", &value);
-            self.forget_document(&path).await;
-            return None;
-        }
-        Some(ids)
+        let mut ids = cross_ids(&record.document)?;
+        ids.category = record.kind;
+        (ids.imdb_id.as_deref() == Some(imdb)).then_some(ids)
     }
 
     async fn detail_document(&self, category: &str, id: u64) -> Option<Arc<Value>> {
@@ -220,24 +170,26 @@ impl Service {
         if values.is_empty() {
             return Vec::new();
         }
-        use futures::StreamExt;
-        let mut cards = futures::stream::iter(values.into_iter().map(|value| async move {
-            recommendation_card(self, db, &value, category, imdb).await
-        }))
-        .buffer_unordered(4)
-        .filter_map(|card| async move { card })
-        .collect::<Vec<_>>()
-        .await;
+        let cap = limit.min(24);
         let mut seen = std::collections::HashSet::new();
-        cards.retain(|card| seen.insert(card.identity.id.clone()));
-        cards.truncate(limit.min(24));
+        let mut cards = Vec::new();
+        for value in values {
+            if cards.len() >= cap {
+                break;
+            }
+            let Some(card) = recommendation_card(self, &value, category, imdb).await else {
+                continue;
+            };
+            if seen.insert(card.identity.id.clone()) {
+                cards.push(card);
+            }
+        }
         cards
     }
 }
 
 async fn recommendation_card(
     service: &Service,
-    db: &Arc<Mutex<Connection>>,
     value: &Value,
     parent_category: &str,
     exclude: &str,
@@ -276,14 +228,19 @@ async fn recommendation_card(
         Some(imdb) => imdb,
         None => {
             let id = json_id(value)?;
-            let resolved = tokio::time::timeout(
+            let path = crate::simkl::redirect::detail_path(category, id)?;
+            let document = tokio::time::timeout(
                 Duration::from_secs(2),
-                service.resolve_ids_by_simkl(db, id),
+                service.public_document(&path),
             )
             .await
-            .ok()??
-            .imdb_id?;
-            resolved
+            .ok()?
+            .ok()?;
+            let ids = cross_ids(&document)?;
+            if ids.simkl_id != id {
+                return None;
+            }
+            ids.imdb_id?
         }
     };
     if imdb == exclude {
@@ -666,9 +623,9 @@ mod tests {
             second_service
                 .resolve_ids_by_imdb(&db, "tt1234567")
                 .await
-                .is_none()
+                .is_some()
         );
-        assert_eq!(redirects.load(Ordering::SeqCst), 0);
+        assert_eq!(redirects.load(Ordering::SeqCst), 1);
         assert!(
             second_service
                 .resolve_ids_by_imdb(&db, "tt1234567")
@@ -678,6 +635,178 @@ mod tests {
         assert_eq!(redirects.load(Ordering::SeqCst), 1);
         first_task.abort();
         second_task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_fresh_redirect_that_never_verifies_is_asked_once_a_day() {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let details = Arc::new(AtomicUsize::new(0));
+        let redirect_count = redirects.clone();
+        let detail_count = details.clone();
+        let mock = Router::new()
+            .route(
+                "/redirect",
+                get(move || {
+                    let count = redirect_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::MOVED_PERMANENTLY,
+                            [(axum::http::header::LOCATION, "https://simkl.com/movies/42/other")],
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/movies/42",
+                get(move || {
+                    let count = detail_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"title":"Other","ids":{"simkl":42}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = crate::test_support::spawn(async move {
+            axum::serve(listener, mock).await.unwrap()
+        });
+        let service = Service::fixture_public(&format!("http://{address}"));
+        let db = test_db();
+        for _ in 0..3 {
+            assert!(
+                service
+                    .resolve_ids_by_imdb(&db, "tt1234567")
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(redirects.load(Ordering::SeqCst), 1);
+        assert_eq!(details.load(Ordering::SeqCst), 1);
+        let unknown: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM simkl_redirects WHERE namespace='imdb' AND value='tt1234567' AND unknown=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unknown, 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn recommendations_without_imdb_ids_do_not_redirect() {
+        use axum::extract::{Path, Query};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let details = Arc::new(AtomicUsize::new(0));
+        let redirect_count = redirects.clone();
+        let detail_count = details.clone();
+        let mock = Router::new()
+            .route(
+                "/redirect",
+                get(move |Query(_query): Query<HashMap<String, String>>| {
+                    let count = redirect_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::MOVED_PERMANENTLY,
+                            [(axum::http::header::LOCATION, "https://simkl.com/movies/42/parent")],
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/movies/:id",
+                get(move |Path(id): Path<String>| {
+                    let count = detail_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        if id == "42" {
+                            let recommendations: Vec<Value> = (0..30)
+                                .map(|index| {
+                                    json!({"title":format!("Rec {index}"),"type":"movie","ids":{"simkl":100+index}})
+                                })
+                                .collect();
+                            axum::Json(json!({"title":"Parent","ids":{"simkl":42,"imdb":"tt1234567"},"users_recommendations":recommendations}))
+                        } else {
+                            let simkl: u64 = id.parse().unwrap_or(0);
+                            axum::Json(json!({"title":format!("Rec {simkl}"),"ids":{"simkl":simkl,"imdb":format!("tt{simkl:07}")}}))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = crate::test_support::spawn(async move {
+            axum::serve(listener, mock).await.unwrap()
+        });
+        let service = Service::fixture_public(&format!("http://{address}"));
+        let db = test_db();
+        let cards = service
+            .recommendations_for_imdb(&db, MediaKind::Movie, "tt1234567", 24)
+            .await;
+        assert_eq!(cards.len(), 24, "{cards:?}");
+        assert_eq!(cards[0].identity.id, "tt0000100");
+        assert_eq!(cards[23].identity.id, "tt0000123");
+        assert_eq!(redirects.load(Ordering::SeqCst), 1, "only the parent redirects");
+        assert_eq!(details.load(Ordering::SeqCst), 25, "parent plus 24 cards");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn verified_imdb_id_asks_the_remaining_catalog_endpoints_without_redirect() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let redirect_count = redirects.clone();
+        let mock = Router::new()
+            .route(
+                "/tv/5000",
+                get(|| async { axum::Json(json!({"title":"Show","ids":{"simkl":5000}})) }),
+            )
+            .route(
+                "/movies/5000",
+                get(|| async {
+                    axum::Json(json!({"title":"Show","ids":{"simkl":5000,"imdb":"tt1234567"}}))
+                }),
+            )
+            .route(
+                "/redirect",
+                get(move || {
+                    let count = redirect_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = crate::test_support::spawn(async move {
+            axum::serve(listener, mock).await.unwrap()
+        });
+        let service = Service::fixture_public(&format!("http://{address}"));
+        let imdb = match crate::simkl::verified_imdb_id(&service, "tv", 5000).await {
+            crate::simkl::VerifiedImdb::Mapped(imdb) => Some(imdb),
+            _ => None,
+        };
+        assert_eq!(imdb.as_deref(), Some("tt1234567"));
+        assert_eq!(redirects.load(Ordering::SeqCst), 0);
+        task.abort();
     }
 
     #[test]

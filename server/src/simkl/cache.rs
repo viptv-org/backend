@@ -24,11 +24,6 @@ impl Service {
         }
     }
 
-    pub(crate) async fn forget_document(&self, path: &str) {
-        let mut cache = self.metadata.lock().await;
-        cache.remove(path);
-    }
-
     pub(super) async fn metadata_document(
         &self,
         path: &str,

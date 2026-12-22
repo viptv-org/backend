@@ -4,7 +4,7 @@ use rusqlite::OptionalExtension;
 pub(crate) const DAILY_REDIRECT_LIMIT: i64 = 500;
 pub(crate) const IMPORT_REDIRECT_LIMIT: i64 = 200;
 const UNKNOWN_TTL: i64 = 24 * 60 * 60;
-const LOOKUP_NAMESPACES: [&str; 6] = ["mal", "kitsu", "anilist", "anidb", "imdb", "simkl"];
+const LOOKUP_NAMESPACES: [&str; 5] = ["mal", "kitsu", "anilist", "anidb", "imdb"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RedirectPurpose {
@@ -25,6 +25,41 @@ pub(crate) enum RedirectMiss {
     Limit,
     Invalid,
     Failed,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedRecord {
+    pub(crate) kind: String,
+    pub(crate) id: u64,
+    pub(crate) document: Arc<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifiedMiss {
+    Unknown,
+    Refused,
+    Limit,
+    Invalid,
+    Unavailable,
+}
+
+impl From<RedirectMiss> for VerifiedMiss {
+    fn from(miss: RedirectMiss) -> Self {
+        match miss {
+            RedirectMiss::Unknown => Self::Unknown,
+            RedirectMiss::Refused => Self::Refused,
+            RedirectMiss::Limit => Self::Limit,
+            RedirectMiss::Invalid => Self::Invalid,
+            RedirectMiss::Failed => Self::Unavailable,
+        }
+    }
+}
+
+enum Attempt {
+    Verified(VerifiedRecord),
+    UnverifiedStored,
+    UnverifiedFresh,
+    Failed(VerifiedMiss),
 }
 
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
@@ -55,6 +90,30 @@ pub(crate) fn detail_path(kind: &str, id: u64) -> Option<String> {
         _ => return None,
     };
     Some(format!("/{endpoint}/{id}?extended=full"))
+}
+
+fn same_external_id(value: &Value, wanted: &str) -> bool {
+    value
+        .as_str()
+        .is_some_and(|value| value == wanted)
+        || value
+            .as_u64()
+            .is_some_and(|value| value.to_string() == wanted)
+}
+
+pub(crate) fn record_carries(document: &Value, namespace: &str, value: &str) -> bool {
+    let alias = format!("{namespace}_id");
+    [
+        &document["ids"],
+        &document["external_ids"],
+        &document["cross_ids"],
+        document,
+    ]
+    .iter()
+    .any(|container| {
+        same_external_id(&container[namespace], value)
+            || same_external_id(&container[alias.as_str()], value)
+    })
 }
 
 pub(crate) fn invalidate(db: &Arc<Mutex<Connection>>, namespace: &str, value: &str) {
@@ -242,6 +301,7 @@ async fn read_body(mut response: reqwest::Response, limit: usize) -> Option<Vec<
 }
 
 impl Service {
+    #[cfg(test)]
     pub(crate) async fn redirect_target(
         &self,
         db: &Arc<Mutex<Connection>>,
@@ -249,6 +309,96 @@ impl Service {
         value: &str,
         purpose: RedirectPurpose,
     ) -> Result<RedirectTarget, RedirectMiss> {
+        self.redirect_lookup(db, namespace, value, purpose)
+            .await
+            .map(|(target, _)| target)
+    }
+
+    pub(crate) async fn verified_redirect_record(
+        &self,
+        db: &Arc<Mutex<Connection>>,
+        namespace: &str,
+        value: &str,
+        purpose: RedirectPurpose,
+    ) -> Result<VerifiedRecord, VerifiedMiss> {
+        let (target, stored) = self
+            .redirect_lookup(db, namespace, value, purpose)
+            .await
+            .map_err(VerifiedMiss::from)?;
+        match self
+            .verify_redirect_record(db, namespace, value, target, stored)
+            .await
+        {
+            Attempt::Verified(record) => Ok(record),
+            Attempt::Failed(miss) => Err(miss),
+            Attempt::UnverifiedFresh => Err(VerifiedMiss::Unknown),
+            Attempt::UnverifiedStored => {
+                let (target, stored) = self
+                    .redirect_lookup(db, namespace, value, purpose)
+                    .await
+                    .map_err(VerifiedMiss::from)?;
+                match self
+                    .verify_redirect_record(db, namespace, value, target, stored)
+                    .await
+                {
+                    Attempt::Verified(record) => Ok(record),
+                    Attempt::Failed(miss) => Err(miss),
+                    Attempt::UnverifiedFresh | Attempt::UnverifiedStored => {
+                        Err(VerifiedMiss::Unknown)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn verify_redirect_record(
+        &self,
+        db: &Arc<Mutex<Connection>>,
+        namespace: &str,
+        value: &str,
+        target: RedirectTarget,
+        stored: bool,
+    ) -> Attempt {
+        let Some(path) = detail_path(&target.kind, target.id) else {
+            if stored {
+                invalidate(db, namespace, value);
+                return Attempt::UnverifiedStored;
+            }
+            store(db, namespace, value, None, util::now());
+            return Attempt::UnverifiedFresh;
+        };
+        let document = match self.public_document(&path).await {
+            Ok(document) => document,
+            Err(error) => {
+                return Attempt::Failed(if public_gate::is_public_refusal(&error) {
+                    VerifiedMiss::Refused
+                } else {
+                    VerifiedMiss::Unavailable
+                })
+            }
+        };
+        if record_carries(&document, namespace, value) {
+            Attempt::Verified(VerifiedRecord {
+                kind: target.kind,
+                id: target.id,
+                document,
+            })
+        } else if stored {
+            invalidate(db, namespace, value);
+            Attempt::UnverifiedStored
+        } else {
+            store(db, namespace, value, None, util::now());
+            Attempt::UnverifiedFresh
+        }
+    }
+
+    async fn redirect_lookup(
+        &self,
+        db: &Arc<Mutex<Connection>>,
+        namespace: &str,
+        value: &str,
+        purpose: RedirectPurpose,
+    ) -> Result<(RedirectTarget, bool), RedirectMiss> {
         if !valid_lookup(namespace, value) {
             return Err(RedirectMiss::Invalid);
         }
@@ -261,7 +411,7 @@ impl Service {
                 return Err(RedirectMiss::Failed);
             };
             match cached(&guard, namespace, value, now) {
-                Ok(Some(Cached::Found(target))) => return Ok(target),
+                Ok(Some(Cached::Found(target))) => return Ok((target, true)),
                 Ok(Some(Cached::Unknown)) => return Err(RedirectMiss::Unknown),
                 Ok(None) => {}
                 Err(_) => return Err(RedirectMiss::Failed),
@@ -343,7 +493,7 @@ impl Service {
         match parse_location(&location) {
             Some(ParsedLocation::Found(target)) => {
                 store(db, namespace, value, Some(&target), util::now());
-                Ok(target)
+                Ok((target, false))
             }
             Some(ParsedLocation::Unknown) => {
                 store(db, namespace, value, None, util::now());
@@ -599,6 +749,111 @@ mod tests {
             "{logs}"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn each_endpoint_kind_refusal_is_logged_and_paused_separately() {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::instrument::WithSubscriber;
+        let searches = Arc::new(AtomicUsize::new(0));
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let catalogs = Arc::new(AtomicUsize::new(0));
+        let search_count = searches.clone();
+        let redirect_count = redirects.clone();
+        let catalog_count = catalogs.clone();
+        let server = Router::new()
+            .route(
+                "/search/id",
+                get(move || {
+                    let count = search_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({"error":"user_token_required","code":401})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/redirect",
+                get(move || {
+                    let count = redirect_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(json!({"error":"forbidden","code":403})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/anime/5000",
+                get(move || {
+                    let count = catalog_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"title":"Attack on Titan","ids":{"simkl":5000}}))
+                    }
+                }),
+            )
+            .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+                if crate::test_support::is_port_probe(&method, uri.path()) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = crate::test_support::spawn(async move {
+            axum::serve(listener, server).await.unwrap()
+        });
+        let db = test_db();
+        let service = Service::fixture_public(&format!("http://{address}"));
+        let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
+        let (search, paused, redirect, catalog) = async {
+            let search = service
+                .public_document("/search/id?kitsu=49927")
+                .await
+                .is_err();
+            let paused = service
+                .public_document("/search/id?kitsu=43801")
+                .await
+                .is_err();
+            let redirect = service
+                .redirect_target(&db, "kitsu", "11", RedirectPurpose::General)
+                .await
+                .is_err();
+            let catalog = service
+                .public_document("/anime/5000?extended=full")
+                .await
+                .is_ok();
+            (search, paused, redirect, catalog)
+        }
+        .with_subscriber(subscriber)
+        .await;
+        task.abort();
+        assert!(search && paused && redirect && catalog);
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        assert_eq!(redirects.load(Ordering::SeqCst), 1);
+        assert_eq!(catalogs.load(Ordering::SeqCst), 1);
+        let logs = captured.text();
+        assert_eq!(
+            logs.matches("Simkl refused the application key").count(),
+            2,
+            "{logs}"
+        );
+        assert!(logs.contains("user_token_required"), "{logs}");
+        assert!(logs.contains("forbidden"), "{logs}");
+        assert!(logs.contains("endpoint=search/id"), "{logs}");
+        assert!(logs.contains("endpoint=redirect"), "{logs}");
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const PUBLIC_LOOKUP_PAUSE: Duration = Duration::from_secs(600);
 pub(crate) const PUBLIC_LOOKUP_PAUSED: &str =
@@ -31,7 +30,7 @@ pub(crate) fn endpoint_kind(path: &str) -> &'static str {
 
 pub(crate) struct PublicLookupGate {
     pause: Duration,
-    logged: AtomicBool,
+    logged: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     paused_until: std::sync::Mutex<HashMap<&'static str, tokio::time::Instant>>,
 }
 
@@ -39,7 +38,7 @@ impl PublicLookupGate {
     pub(crate) fn new(pause: Duration) -> Self {
         Self {
             pause,
-            logged: AtomicBool::new(false),
+            logged: std::sync::Mutex::new(std::collections::HashSet::new()),
             paused_until: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -56,7 +55,12 @@ impl PublicLookupGate {
         if let Ok(mut until) = self.paused_until.lock() {
             until.insert(kind, now + self.pause);
         }
-        if !self.logged.swap(true, Ordering::SeqCst) {
+        let first = self
+            .logged
+            .lock()
+            .map(|mut logged| logged.insert(kind))
+            .unwrap_or(false);
+        if first {
             tracing::warn!(
                 endpoint = %kind,
                 reason = %reason,
@@ -120,6 +124,7 @@ mod tests {
         async {
             gate.refuse("search/id", start, "user_token_required");
             gate.refuse("redirect", start, "forbidden");
+            gate.refuse("search/id", start, "user_token_required");
         }
         .with_subscriber(subscriber)
         .await;
@@ -131,10 +136,12 @@ mod tests {
         let logs = captured.text();
         assert_eq!(
             logs.matches("Simkl refused the application key").count(),
-            1,
+            2,
             "{logs}"
         );
         assert!(logs.contains("user_token_required"), "{logs}");
-        assert!(!logs.contains("forbidden"), "{logs}");
+        assert!(logs.contains("forbidden"), "{logs}");
+        assert!(logs.contains("endpoint=search/id"), "{logs}");
+        assert!(logs.contains("endpoint=redirect"), "{logs}");
     }
 }

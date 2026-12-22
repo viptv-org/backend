@@ -83,7 +83,6 @@ fn document_simkl_id(document: &Value) -> Option<u64> {
 }
 
 pub(crate) async fn verified_imdb_id(
-    db: &Arc<Mutex<Connection>>,
     service: &Service,
     category: &str,
     id: u64,
@@ -91,18 +90,23 @@ pub(crate) async fn verified_imdb_id(
     if !service.public_configured() || id == 0 {
         return VerifiedImdb::Unavailable;
     }
-    let paths: Vec<String> = match category {
-        "movie" => vec![
-            format!("/movies/{id}?extended=full"),
-            format!("/anime/{id}?extended=full"),
-        ],
-        "tv" => vec![format!("/tv/{id}?extended=full")],
-        "anime" => vec![format!("/anime/{id}?extended=full")],
+    let mut kinds: Vec<&str> = match category {
+        "movie" => vec!["movie", "anime"],
+        "tv" => vec!["tv"],
+        "anime" => vec!["anime"],
         _ => return VerifiedImdb::Unavailable,
     };
+    for kind in ["movie", "tv", "anime"] {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
     let mut saw_valid_document = false;
     let mut saw_invalid_document = false;
-    for path in paths {
+    for kind in kinds {
+        let Some(path) = redirect::detail_path(kind, id) else {
+            continue;
+        };
         let Ok(result) = tokio::time::timeout(
             Duration::from_secs(3),
             service.public_document(&path),
@@ -121,35 +125,6 @@ pub(crate) async fn verified_imdb_id(
         saw_valid_document = true;
         if let Some(imdb) = document_imdb(&document) {
             return VerifiedImdb::Mapped(imdb);
-        }
-    }
-    let value = id.to_string();
-    if let Ok(target) = service
-        .redirect_target(db, "simkl", &value, redirect::RedirectPurpose::General)
-        .await
-    {
-        if target.id == id {
-            if let Some(path) = redirect::detail_path(&target.kind, id) {
-                if let Ok(Ok(document)) = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    service.public_document(&path),
-                )
-                .await
-                {
-                    if document_simkl_id(&document) == Some(id) {
-                        saw_valid_document = true;
-                        if let Some(imdb) = document_imdb(&document) {
-                            return VerifiedImdb::Mapped(imdb);
-                        }
-                    } else if document_simkl_id(&document).is_some() {
-                        saw_invalid_document = true;
-                        redirect::invalidate(db, "simkl", &value);
-                        service.forget_document(&path).await;
-                    }
-                }
-            }
-        } else {
-            redirect::invalidate(db, "simkl", &value);
         }
     }
     if saw_invalid_document {

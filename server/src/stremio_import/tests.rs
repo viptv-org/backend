@@ -3238,7 +3238,6 @@ async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_
     f.app.simkl = Arc::new(crate::simkl::Service::fixture_public(&base));
     let service = Arc::get_mut(&mut f.app.stremio_import).unwrap();
     service.public_metadata_endpoint = Some(base.clone());
-    service.metadata_service = remap::MetadataService::new(&base, "fixture-key");
     let preview = staged_preview(&f.app).await;
     let (status, reviewed) = review_selection(&f.app, &preview, json!([])).await;
     assert_eq!(status, StatusCode::OK, "{reviewed}");
@@ -3341,7 +3340,6 @@ async fn counted_remap_fixture(delay: Duration) -> (Fixture, Arc<AtomicUsize>, A
     f.app.simkl = Arc::new(crate::simkl::Service::fixture_public(&base));
     let service = Arc::get_mut(&mut f.app.stremio_import).unwrap();
     service.public_metadata_endpoint = Some(base.clone());
-    service.metadata_service = remap::MetadataService::new(&base, "fixture-key");
     *f.addon_response.lock().unwrap() = json!({"addons":[
         {"transportUrl":format!("{base}/addon/manifest.json"),"manifest":{"id":"synthetic.stream","name":"Streams","resources":["stream"]}},
         {"transportUrl":format!("{base}/renamed/manifest.json"),"manifest":{"id":"synthetic.renamed","name":"Renamed","resources":["stream"]}}]});
@@ -3499,8 +3497,10 @@ async fn real_library_remap_preview() {
         let mut app = crate::auth_integration_tests::fixture();
         let service = Arc::get_mut(&mut app.stremio_import).unwrap();
         service.backup_directory = Some(directory.path().join("backups"));
-        service.metadata_service = if simkl { remap::MetadataService::from_env() } else { None };
-        assert_eq!(service.metadata_service.is_some(), simkl, "SIMKL_CLIENT_ID not set");
+        if !simkl {
+            app.simkl = Arc::new(crate::simkl::Service::unconfigured());
+        }
+        assert_eq!(app.simkl.public_configured(), simkl, "SIMKL_CLIENT_ID not set");
         let body = json!({"email":email,"password":password,"import_library":true,"import_progress":true,"inspect_addons":true});
         let (status, preview) = request(&app, "member-token-1", "POST", PATH, body).await;
         assert_eq!(status, StatusCode::OK, "preview failed: {}", preview["error"]);
@@ -3614,8 +3614,7 @@ async fn real_library_review_timings() {
     let mut app = crate::auth_integration_tests::fixture();
     let service = Arc::get_mut(&mut app.stremio_import).unwrap();
     service.backup_directory = Some(directory.path().join("backups"));
-    service.metadata_service = remap::MetadataService::from_env();
-    assert!(service.metadata_service.is_some(), "SIMKL_CLIENT_ID not set");
+    assert!(app.simkl.public_configured(), "SIMKL_CLIENT_ID not set");
     let body = json!({"email":email,"password":password,"import_library":true,"import_progress":true,"inspect_addons":true});
     let started = std::time::Instant::now();
     let (status, preview) = request(&app, "member-token-1", "POST", PATH, body).await;
