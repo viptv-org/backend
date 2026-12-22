@@ -20,6 +20,7 @@ pub(crate) struct MetadataService {
 }
 
 impl MetadataService {
+    #[cfg(test)]
     pub(crate) fn from_env() -> Option<Self> {
         let key = std::env::var("SIMKL_CLIENT_ID").ok()?;
         Self::new("https://api.simkl.com", &key)
@@ -32,6 +33,7 @@ impl MetadataService {
         Self::with_gate("https://api.simkl.com", &key, gate)
     }
 
+    #[cfg(test)]
     pub(crate) fn new(base: &str, key: &str) -> Option<Self> {
         Self::with_gate(
             base,
@@ -56,7 +58,8 @@ impl MetadataService {
     }
 
     async fn get(&self, client: &reqwest::Client, path: &str, transient: &AtomicBool) -> Option<Value> {
-        if self.gate.paused(tokio::time::Instant::now()) {
+        let kind = crate::simkl::public_gate::endpoint_kind(path);
+        if self.gate.paused(kind, tokio::time::Instant::now()) {
             return None;
         }
         {
@@ -89,7 +92,7 @@ impl MetadataService {
             if let Some(reason) =
                 crate::simkl::public_gate::refusal_reason_from_response(status, document.as_ref())
             {
-                self.gate.refuse(tokio::time::Instant::now(), &reason);
+                self.gate.refuse(kind, tokio::time::Instant::now(), &reason);
             }
             if status == 429 || status >= 500 {
                 transient.store(true, Ordering::Relaxed);
@@ -137,21 +140,44 @@ struct Resolution {
 }
 
 async fn resolve(
-    service: &MetadataService,
-    client: &reqwest::Client,
+    app: &App,
     kind: &str,
     source: &str,
     number: &str,
     transient: &AtomicBool,
 ) -> Option<Resolution> {
-    let found = service.get(client, &format!("/search/id?{source}={number}"), transient).await?;
-    let [hit] = found.as_array()?.as_slice() else { return None };
-    if hit["type"] != "anime" {
+    let service = app.stremio_import.metadata_service.as_ref()?;
+    let client = &app.stremio_import.client;
+    let target = match app
+        .simkl
+        .redirect_target(
+            &app.db,
+            source,
+            number,
+            crate::simkl::redirect::RedirectPurpose::Import,
+        )
+        .await
+    {
+        Ok(target) => target,
+        Err(
+            crate::simkl::redirect::RedirectMiss::Failed
+            | crate::simkl::redirect::RedirectMiss::Limit,
+        ) => {
+            transient.store(true, Ordering::Relaxed);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if target.kind != "anime" {
         return None;
     }
-    let simkl = hit["ids"]["simkl"].as_i64()?;
+    let simkl = target.id;
     let detail = service.get(client, &format!("/anime/{simkl}?extended=full"), transient).await?;
     if detail["ids"][source].as_str() != Some(number) {
+        crate::simkl::redirect::invalidate(&app.db, source, number);
+        app.simkl
+            .forget_document(&format!("/anime/{simkl}?extended=full"))
+            .await;
         return None;
     }
     let imdb = detail["ids"]["imdb"].as_str().filter(|i| imdb(i))?.to_owned();
@@ -344,23 +370,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn a_refused_public_search_pauses_remap_lookups() {
+    async fn a_refused_redirect_pauses_only_redirect_lookups() {
+        use axum::response::IntoResponse;
         use axum::routing::get;
         use axum::Router;
         use tracing::instrument::WithSubscriber;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let catalogs = Arc::new(AtomicUsize::new(0));
+        let redirect_count = redirects.clone();
+        let catalog_count = catalogs.clone();
         let server = Router::new()
             .route(
-                "/search/id",
+                "/redirect",
                 get(move || {
-                    let count = count.clone();
+                    let count = redirect_count.clone();
                     async move {
                         count.fetch_add(1, Ordering::SeqCst);
                         (
                             StatusCode::UNAUTHORIZED,
                             axum::Json(json!({"error": "user_token_required", "code": 401})),
                         )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/anime/5000",
+                get(move || {
+                    let count = catalog_count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"title": "Attack on Titan", "ids": {"simkl": 5000}}))
                     }
                 }),
             )
@@ -380,17 +420,22 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let transient = AtomicBool::new(false);
         let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
-        let (first, second) = async {
-            let first = service.get(&client, "/search/id?kitsu=1", &transient).await;
-            let second = service.get(&client, "/search/id?kitsu=2", &transient).await;
-            (first, second)
+        let (first, second, catalog) = async {
+            let first = service.get(&client, "/redirect?kitsu=1", &transient).await;
+            let second = service.get(&client, "/redirect?kitsu=2", &transient).await;
+            let catalog = service
+                .get(&client, "/anime/5000?extended=full", &transient)
+                .await;
+            (first, second, catalog)
         }
         .with_subscriber(subscriber)
         .await;
         task.abort();
         assert!(first.is_none());
         assert!(second.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(catalog.is_some());
+        assert_eq!(redirects.load(Ordering::SeqCst), 1);
+        assert_eq!(catalogs.load(Ordering::SeqCst), 1);
         assert!(!transient.load(Ordering::Relaxed));
         let logs = captured.text();
         assert_eq!(
@@ -407,10 +452,9 @@ pub(super) async fn remap(app: &App, items: &[Value]) -> Remapped {
     use futures::{stream, StreamExt};
     let mut out = Remapped::unchanged(items);
     out.complete = true;
-    let Some(service) = app.stremio_import.metadata_service.as_ref() else {
+    if app.stremio_import.metadata_service.is_none() {
         return out;
-    };
-    let client = &app.stremio_import.client;
+    }
     let mut seen = HashSet::new();
     let wanted: Vec<(String, String)> = items
         .iter()
@@ -431,7 +475,7 @@ pub(super) async fn remap(app: &App, items: &[Value]) -> Remapped {
     let mut pending = stream::iter(wanted)
         .map(|(kind, id)| async move {
             let (source, number) = anime_id(&id)?;
-            let r = resolve(service, client, &kind, source, number, transient).await?;
+            let r = resolve(app, &kind, source, number, transient).await?;
             Some(((kind, id), r))
         })
         .buffer_unordered(8);

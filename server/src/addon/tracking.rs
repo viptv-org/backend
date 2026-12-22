@@ -675,6 +675,7 @@ struct Job {
     fixture: bool,
     vault: Option<Arc<crate::secret_store::Vault>>,
     simkl: Arc<crate::simkl::Service>,
+    db: Arc<Mutex<Connection>>,
     cross_ids: Arc<crate::engine_v3::cross_ids::Service>,
     coalesce_key: Option<String>,
     ready_at: Instant,
@@ -1150,7 +1151,7 @@ async fn resolve_video_id(job: &Job, event_type: &str) -> Option<String> {
 
 async fn resolve_simkl_imdb(job: &Job, category: &str, id: u64) -> Option<String> {
     if job.simkl.public_configured() {
-        match crate::simkl::verified_imdb_id(&job.simkl, category, id).await {
+        match crate::simkl::verified_imdb_id(&job.db, &job.simkl, category, id).await {
             crate::simkl::VerifiedImdb::Mapped(imdb) => return Some(imdb),
             crate::simkl::VerifiedImdb::Unmappable => {}
             crate::simkl::VerifiedImdb::Unavailable => {}
@@ -1430,6 +1431,7 @@ pub(crate) fn enqueue_player_event(
             fixture,
             vault: vault.clone(),
             simkl: simkl.clone(),
+            db: app.db.clone(),
             cross_ids: cross_ids.clone(),
             coalesce_key,
             ready_at: Instant::now(),
@@ -1555,6 +1557,7 @@ pub(crate) fn enqueue_library_event(
                 fixture,
                 vault: vault.clone(),
                 simkl: simkl.clone(),
+                db: app.db.clone(),
                 cross_ids: cross_ids.clone(),
                 coalesce_key: None,
                 ready_at: Instant::now(),

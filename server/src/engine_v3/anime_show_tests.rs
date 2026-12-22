@@ -177,23 +177,19 @@ fn catalog_search_metas(kind: &str, query: &str) -> Value {
     json!({"metas": metas})
 }
 
-async fn simkl_search(Query(query): Query<HashMap<String, String>>) -> axum::response::Response {
+async fn simkl_search() -> axum::response::Response {
     use axum::response::IntoResponse;
-    let refusal = [("mal", "44511"), ("anilist", "20954"), ("anidb", "12345")]
-        .into_iter()
-        .find(|(namespace, value)| query.get(*namespace).map(String::as_str) == Some(*value));
-    if let Some((namespace, value)) = refusal {
-        let (status, error) = match (namespace, value) {
-            ("mal", "44511") => (StatusCode::UNAUTHORIZED, "user_token_required"),
-            ("anilist", "20954") => (StatusCode::FORBIDDEN, "forbidden"),
-            _ => (StatusCode::FORBIDDEN, "insufficient_scope"),
-        };
-        return (
-            status,
-            axum::Json(json!({"error": error, "code": status.as_u16()})),
-        )
-            .into_response();
-    }
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(json!({"error":"user_token_required","code":401})),
+    )
+        .into_response()
+}
+
+async fn simkl_redirect(
+    Query(query): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let id = match (
         query.get("mal").map(String::as_str),
         query.get("kitsu").map(String::as_str),
@@ -208,11 +204,15 @@ async fn simkl_search(Query(query): Query<HashMap<String, String>>) -> axum::res
         (Some("20"), _) | (_, Some("11")) => Some(401),
         _ => None,
     };
-    axum::Json(match id {
-        Some(id) => json!([{"ids":{"simkl":id}}]),
-        None => json!([]),
-    })
-    .into_response()
+    let location = match id {
+        Some(id) => format!("https://simkl.com/anime/{id}/show"),
+        None => "https://simkl.com/".to_owned(),
+    };
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(axum::http::header::LOCATION, location)],
+    )
+        .into_response()
 }
 
 async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
@@ -279,6 +279,7 @@ pub(super) async fn stack() -> (App, tokio::task::JoinHandle<()>) {
         .route("/a/:addon/meta/:kind/:id", get(addons_meta))
         .route("/a/:addon/catalog/:kind/:catalog_id/:extras", get(addon_catalog_search))
         .route("/search/id", get(simkl_search))
+        .route("/redirect", get(simkl_redirect))
         .route("/anime/:id", get(simkl_title))
         .route("/anime/episodes/:id", get(simkl_episodes))
         .route("/", get(|| async { axum::Json(fribb_body()) }))
@@ -594,71 +595,41 @@ async fn a_show_level_release_document_maps_its_episodes_without_simkl() {
 }
 
 #[tokio::test]
-async fn a_401_public_lookup_logs_one_configuration_fault_and_keeps_the_show() {
+async fn a_show_resolves_through_redirect_with_a_refused_search_endpoint() {
     use tracing::instrument::WithSubscriber;
     let (app, task) = stack().await;
     let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
-    let (first, second) = async {
-        let first = resolve(&app, &release("mal:44511", &[("mal", "44511")])).await;
-        let second = resolve(
-            &app,
-            &release("anilist:20954", &[("anilist", "20954")]),
-        )
+    let show = async { resolve(&app, &release("mal:38524", &[("mal", "38524")])).await }
+        .with_subscriber(subscriber)
         .await;
-        (first, second)
-    }
-    .with_subscriber(subscriber)
-    .await;
     task.abort();
-    for (show, id) in [(first, "mal:44511"), (second, "anilist:20954")] {
-        let show = show.unwrap_or_else(|| panic!("{id} did not resolve"));
-        assert_eq!(show.identity().id, "tt2560140", "{id}");
-        assert_eq!(id_of(show.identity(), "tvdb"), Some("267440".into()), "{id}");
-    }
-    let logs = captured.text();
+    let show = show.unwrap();
+    assert_eq!(show.identity().id, "tt2560140");
+    assert_eq!(id_of(show.identity(), "tvdb"), Some("267440".into()));
     assert_eq!(
-        logs.matches("Simkl refused the application key").count(),
-        1,
-        "{logs}"
+        show.tvdb_episode(&episode(1, 1)),
+        Some(TvdbEpisode {
+            season: 3,
+            episode: 13
+        })
     );
-    assert!(logs.contains("user_token_required"), "{logs}");
-    assert!(logs.contains("configuration fault"), "{logs}");
-    assert!(!logs.contains("Simkl authorization is required"), "{logs}");
-    assert!(!logs.contains("Simkl public lookup failed"), "{logs}");
+    let logs = captured.text();
+    assert!(!logs.contains("Simkl refused the application key"), "{logs}");
 }
 
 #[tokio::test]
-async fn a_403_public_lookup_logs_one_configuration_fault_and_keeps_the_show() {
-    use tracing::instrument::WithSubscriber;
+async fn series_detail_episode_numbering_uses_redirect_with_a_refused_search_endpoint() {
     let (app, task) = stack().await;
-    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
-    let (first, second) = async {
-        let first = resolve(
-            &app,
-            &release("anilist:20954", &[("anilist", "20954")]),
-        )
-        .await;
-        let second = resolve(&app, &release("anidb:12345", &[("anidb", "12345")])).await;
-        (first, second)
-    }
-    .with_subscriber(subscriber)
+    let body = detail(
+        &app,
+        "/api/meta/series/mal:38524?provider_id=stremio&addon_id=15",
+    )
     .await;
     task.abort();
-    for (show, id) in [(first, "anilist:20954"), (second, "anidb:12345")] {
-        let show = show.unwrap_or_else(|| panic!("{id} did not resolve"));
-        assert_eq!(show.identity().id, "tt2560140", "{id}");
-        assert_eq!(id_of(show.identity(), "tvdb"), Some("267440".into()), "{id}");
-    }
-    let logs = captured.text();
-    assert_eq!(
-        logs.matches("Simkl refused the application key").count(),
-        1,
-        "{logs}"
-    );
-    assert!(logs.contains("forbidden"), "{logs}");
-    assert!(logs.contains("configuration fault"), "{logs}");
-    assert!(!logs.contains("Simkl authorization is required"), "{logs}");
-    assert!(!logs.contains("Simkl public lookup failed"), "{logs}");
+    assert_eq!(body["item"]["identity"]["id"], "mal:38524");
+    assert_eq!(seasons(&body), vec![0, 1, 2, 3, 4]);
+    assert_eq!(episode_at(&body, 3, 13), "kitsu:38524:1");
+    assert_eq!(body["episodes"][0]["identity"]["episode"]["season"], 0);
 }
 
 #[tokio::test]

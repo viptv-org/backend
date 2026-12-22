@@ -681,7 +681,7 @@ async fn resolve(
             {
                 let enriched = tokio::time::timeout(
                     Duration::from_secs(3),
-                    app.simkl.recommendations_for_imdb(kind, &imdb, 24),
+                    app.simkl.recommendations_for_imdb(&app.db, kind, &imdb, 24),
                 )
                 .await
                 .unwrap_or_default();

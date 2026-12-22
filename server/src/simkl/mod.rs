@@ -15,6 +15,7 @@ mod metadata;
 mod oauth;
 pub(crate) mod projection;
 pub(crate) mod public_gate;
+pub(crate) mod redirect;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -82,6 +83,7 @@ fn document_simkl_id(document: &Value) -> Option<u64> {
 }
 
 pub(crate) async fn verified_imdb_id(
+    db: &Arc<Mutex<Connection>>,
     service: &Service,
     category: &str,
     id: u64,
@@ -121,20 +123,33 @@ pub(crate) async fn verified_imdb_id(
             return VerifiedImdb::Mapped(imdb);
         }
     }
-    let search = format!("/search/id?simkl={id}");
-    if let Ok(Ok(document)) = tokio::time::timeout(
-        Duration::from_secs(3),
-        service.public_document(&search),
-    )
-    .await
+    let value = id.to_string();
+    if let Ok(target) = service
+        .redirect_target(db, "simkl", &value, redirect::RedirectPurpose::General)
+        .await
     {
-        if document_simkl_id(&document) == Some(id) {
-            saw_valid_document = true;
-            if let Some(imdb) = document_imdb(&document) {
-                return VerifiedImdb::Mapped(imdb);
+        if target.id == id {
+            if let Some(path) = redirect::detail_path(&target.kind, id) {
+                if let Ok(Ok(document)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    service.public_document(&path),
+                )
+                .await
+                {
+                    if document_simkl_id(&document) == Some(id) {
+                        saw_valid_document = true;
+                        if let Some(imdb) = document_imdb(&document) {
+                            return VerifiedImdb::Mapped(imdb);
+                        }
+                    } else if document_simkl_id(&document).is_some() {
+                        saw_invalid_document = true;
+                        redirect::invalidate(db, "simkl", &value);
+                        service.forget_document(&path).await;
+                    }
+                }
             }
-        } else if document_simkl_id(&document).is_some() {
-            saw_invalid_document = true;
+        } else {
+            redirect::invalidate(db, "simkl", &value);
         }
     }
     if saw_invalid_document {

@@ -335,6 +335,7 @@ fn tmdb_find_result(body: &Value) -> Option<String> {
         .map(|id| id.to_string())
 }
 
+#[cfg(test)]
 fn simkl_result(body: &Value) -> ResolvedIds {
     let entry = body
         .as_array()
@@ -384,15 +385,16 @@ async fn tmdb_lookup(imdb: &str) -> Option<String> {
 }
 
 async fn simkl_lookup(app: &App, imdb: &str) -> Option<ResolvedIds> {
-    if !app.simkl.public_configured() || imdb.is_empty() {
-        return None;
-    }
-    let path = format!("/search/id?imdb={imdb}");
-    let document = tokio::time::timeout(LOOKUP_TIMEOUT, app.simkl.public_document(&path))
-        .await
-        .ok()?
-        .ok()?;
-    Some(simkl_result(&document))
+    let ids = tokio::time::timeout(
+        LOOKUP_TIMEOUT,
+        app.simkl.resolve_ids_by_imdb(&app.db, imdb),
+    )
+    .await
+    .ok()??;
+    Some(ResolvedIds {
+        tmdb: ids.tmdb_id.map(|id| id.to_string()),
+        tvdb: ids.tvdb_id.map(|id| id.to_string()),
+    })
 }
 
 /// Bounded, cached IMDb to TMDB/TVDB resolution. Discovery must never wait on a

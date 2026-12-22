@@ -5,7 +5,11 @@ pub(super) type Cache = tokio::sync::Mutex<HashMap<String, Arc<Entry>>>;
 
 impl Service {
     pub(crate) async fn public_document(&self, path: &str) -> Result<Arc<Value>, ApiError> {
-        if self.public_gate.paused(tokio::time::Instant::now()) {
+        let kind = public_gate::endpoint_kind(path);
+        if self
+            .public_gate
+            .paused(kind, tokio::time::Instant::now())
+        {
             return Err(public_gate::paused_error());
         }
         match self.metadata_document(path, || Ok(())).await {
@@ -13,11 +17,16 @@ impl Service {
             Err(error) => {
                 if let Some(reason) = public_gate::refusal_reason(&error) {
                     self.public_gate
-                        .refuse(tokio::time::Instant::now(), reason);
+                        .refuse(kind, tokio::time::Instant::now(), reason);
                 }
                 Err(error)
             }
         }
+    }
+
+    pub(crate) async fn forget_document(&self, path: &str) {
+        let mut cache = self.metadata.lock().await;
+        cache.remove(path);
     }
 
     pub(super) async fn metadata_document(

@@ -10,8 +10,8 @@ pub(super) struct OAuthConfig {
 pub(crate) struct Service {
     pub(super) client_id: Option<String>,
     pub(super) oauth: Option<OAuthConfig>,
-    client: reqwest::Client,
-    base: String,
+    pub(super) client: reqwest::Client,
+    pub(super) base: String,
     pub(super) metadata: super::cache::Cache,
     pub(super) imports: super::imports::Jobs,
     #[cfg(test)]
@@ -19,7 +19,7 @@ pub(crate) struct Service {
     pub(super) watchlists: super::watchlists::Cache,
     pub(super) watchlist_metadata_limit: tokio::sync::Semaphore,
     pub(super) tracking: super::automatic::Queue,
-    next: tokio::sync::Mutex<tokio::time::Instant>,
+    pub(super) next: tokio::sync::Mutex<tokio::time::Instant>,
     pub(super) refresh_gate: tokio::sync::Mutex<()>,
     pub(super) public_gate: Arc<PublicLookupGate>,
 }

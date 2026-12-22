@@ -534,10 +534,15 @@ async fn stremio_detail_prefers_simkl_imdb_recommendations() {
         );
     let simkl = axum::Router::new()
         .route(
-            "/search/id",
+            "/redirect",
             get(|axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                use axum::response::IntoResponse;
                 let _ = query;
-                axum::Json(json!({"simkl":42,"type":"movie","imdb":"tt123"}))
+                (
+                    StatusCode::MOVED_PERMANENTLY,
+                    [(axum::http::header::LOCATION, "https://simkl.com/movies/42/fixture-movie")],
+                )
+                    .into_response()
             }),
         )
         .route(

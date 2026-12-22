@@ -1024,26 +1024,34 @@ async fn simkl_lookup(app: &App, identity: &MediaIdentity) -> Option<(u64, Arc<V
         let Some(value) = id_of(identity, namespace) else {
             continue;
         };
-        let Some(document) =
-            public_lookup(app, &format!("/search/id?{namespace}={value}")).await
+        let Ok(target) = app
+            .simkl
+            .redirect_target(
+                &app.db,
+                namespace,
+                value,
+                crate::simkl::redirect::RedirectPurpose::General,
+            )
+            .await
         else {
             continue;
         };
-        let Some([hit]) = document.as_array().map(Vec::as_slice) else {
+        if target.kind != "anime" {
             continue;
-        };
-        let Some(id) = crate::simkl::json_id(hit) else {
-            continue;
-        };
-        let Some(record) = simkl_record(app, id).await else {
+        }
+        let Some(record) = simkl_record(app, target.id).await else {
             continue;
         };
         if provider_identity::ids(&record)
             .iter()
             .any(|id| id.namespace == namespace && id.value == value)
         {
-            return Some((id, record));
+            return Some((target.id, record));
         }
+        crate::simkl::redirect::invalidate(&app.db, namespace, value);
+        app.simkl
+            .forget_document(&format!("/anime/{}?extended=full", target.id))
+            .await;
     }
     None
 }
