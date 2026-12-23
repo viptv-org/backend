@@ -1178,7 +1178,7 @@ async fn continue_watching_reads_hidden_queue_once_across_large_rows() {
     let continuation = || {
         let titles = titles_db(&db, &owned, 1).unwrap();
         let facts = releases::Facts::read(&db, &owned, &lease, 1).unwrap();
-        continuation_db(&db, &owned, 1, &titles, &facts, now()).unwrap()
+        continuation_db(&db, &owned, 1, &titles, &HashSet::new(), &facts, now()).unwrap()
     };
     let new_keys: Vec<Key> = continuation()
         .into_iter()

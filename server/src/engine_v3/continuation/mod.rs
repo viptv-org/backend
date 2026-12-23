@@ -47,7 +47,7 @@ fn validate(identity: &MediaIdentity, parent: Option<&MediaIdentity>) -> Result<
     }
     Ok(())
 }
-fn state(value: &Value, record: &viptv_engine::playback::PlaybackRecord) -> ContinuationStatus {
+pub(super) fn state(value: &Value, record: &viptv_engine::playback::PlaybackRecord) -> ContinuationStatus {
     match value["queue_status"].as_str() {
         Some("next") => ContinuationStatus::Next,
         Some("caught_up") => ContinuationStatus::CaughtUp,

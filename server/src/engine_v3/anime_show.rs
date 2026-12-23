@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use viptv_engine::identity::{EpisodeCoordinates, ExternalId, MediaIdentity};
 use viptv_engine::presentation::{Card, DetailSnapshot};
 
@@ -19,6 +20,11 @@ enum Layout {
     Aired,
     Segments {
         release_season: Option<u32>,
+        segments: Vec<Segment>,
+    },
+    /// Numbered like the show, except where a source counts the season's own episodes from one.
+    Listed {
+        episodes: BTreeSet<(u32, u32)>,
         segments: Vec<Segment>,
     },
 }
@@ -54,17 +60,24 @@ impl AnimeShow {
                 season: release.season_number(),
                 episode: release.episode,
             }),
-            Layout::Segments { segments, .. } => {
-                let segment = segments
-                    .iter()
-                    .find(|segment| (segment.first..=segment.last).contains(&release.episode))?;
-                let episode = i64::from(release.episode) + segment.offset;
-                (0..=i64::from(MAX_EPISODES))
-                    .contains(&episode)
-                    .then(|| TvdbEpisode {
-                        season: segment.season,
-                        episode: episode as u32,
-                    })
+            Layout::Segments { segments, .. } => shown_episode(segments, release.episode),
+            Layout::Listed { episodes, segments } => {
+                let counted = shown_episode(segments, release.episode);
+                let Some(season) = release.season else {
+                    return counted;
+                };
+                let shown = TvdbEpisode {
+                    season,
+                    episode: release.episode,
+                };
+                if season != 1 {
+                    return Some(shown);
+                }
+                if !episodes.contains(&(season, release.episode)) {
+                    return counted;
+                }
+                // A number that fits two episodes names neither.
+                counted.is_none_or(|counted| counted == shown).then_some(shown)
             }
         }
     }
@@ -76,16 +89,12 @@ impl AnimeShow {
     }
 
     pub(crate) fn canonical_episode(&self, release: &EpisodeCoordinates) -> Option<TvdbEpisode> {
-        let season = release.season_number();
-        if self
-            .document
-            .as_ref()
-            .is_some_and(|document| lists_episode(document, season, release.episode))
-        {
-            return Some(TvdbEpisode {
-                season,
-                episode: release.episode,
-            });
+        let tvdb = TvdbEpisode {
+            season: release.season_number(),
+            episode: release.episode,
+        };
+        if !matches!(self.layout, Layout::Listed { .. }) && self.lists(tvdb) {
+            return Some(tvdb);
         }
         self.tvdb_episode(release)
     }
@@ -97,33 +106,28 @@ impl AnimeShow {
                 release_season,
                 segments,
             } => {
-                let episode = segments
-                    .iter()
-                    .filter(|segment| segment.season == tvdb.season)
-                    .find_map(|segment| {
-                        let episode = i64::from(tvdb.episode) - segment.offset;
-                        (i64::from(segment.first)..=i64::from(segment.last))
-                            .contains(&episode)
-                            .then_some(episode as u32)
-                    })?;
-                (*release_season, episode)
+                (*release_season, own_episode(segments, tvdb)?)
             }
+            Layout::Listed { segments, .. } => match own_episode(segments, tvdb) {
+                Some(episode) => (None, episode),
+                None => (Some(tvdb.season), tvdb.episode),
+            },
         };
         Some(ReleaseEpisode { season, episode })
     }
 
     pub(crate) fn listed_release_episode(&self, tvdb: TvdbEpisode) -> Option<ReleaseEpisode> {
         match &self.layout {
-            Layout::Aired => None,
+            Layout::Aired | Layout::Listed { .. } => None,
             Layout::Segments { .. } => self.release_episode(tvdb),
         }
     }
 
     fn details_document(&self, release: &Value) -> Value {
+        if let Layout::Listed { episodes, segments } = &self.layout {
+            return self.season_document(release, episodes, segments);
+        }
         if let Some(document) = &self.document {
-            let mut document = document.clone();
-            document["id"] = release["id"].clone();
-            document["type"] = release["type"].clone();
             let ids = release["videos"]
                 .as_array()
                 .into_iter()
@@ -134,8 +138,7 @@ impl AnimeShow {
                     Some(((tvdb.season, tvdb.episode), video["id"].as_str()?.to_owned()))
                 })
                 .collect();
-            keep_release_ids(&mut document, ids);
-            return document;
+            return titled(document, release, ids);
         }
         let mut release = release.clone();
         if let Some(videos) = release["videos"].as_array_mut() {
@@ -152,6 +155,99 @@ impl AnimeShow {
         }
         release
     }
+
+    /// An id stays where it names the same episode of the show, everywhere else the show's id takes its place.
+    fn season_document(
+        &self,
+        release: &Value,
+        episodes: &BTreeSet<(u32, u32)>,
+        segments: &[Segment],
+    ) -> Value {
+        let videos = release["videos"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let own_numbers = counts_from_one(videos, episodes, segments);
+        let mut ids = BTreeMap::new();
+        let mut taken = BTreeSet::new();
+        let mut shown = Vec::new();
+        for video in videos.iter().take(MAX_ROWS) {
+            let mut video = video.clone();
+            let Some(coordinates) = video_coordinates(&video) else {
+                shown.push(video);
+                continue;
+            };
+            let numbers = (coordinates.season_number(), coordinates.episode);
+            let place = if own_numbers && numbers.0 == 1 {
+                let place = shown_episode(segments, numbers.1).map(|tvdb| (tvdb.season, tvdb.episode));
+                match place.filter(|place| taken.insert(*place)) {
+                    Some(place) => place,
+                    None if episodes.contains(&numbers) => continue,
+                    None => numbers,
+                }
+            } else {
+                numbers
+            };
+            let named = self.tvdb_episode(&coordinates).map(|tvdb| (tvdb.season, tvdb.episode));
+            if place == numbers && named == Some(place) {
+                ids.extend(video["id"].as_str().map(|id| (place, id.to_owned())));
+            } else if episodes.contains(&place) {
+                let title = Some(self.identity.id.as_str())
+                    .filter(|id| id.starts_with("tt"))
+                    .or(release["id"].as_str())
+                    .unwrap_or_default();
+                video["id"] = json!(format!("{title}:{}:{}", place.0, place.1));
+            }
+            video["season"] = json!(place.0);
+            video["episode"] = json!(place.1);
+            shown.push(video);
+        }
+        if let Some(document) = &self.document {
+            return titled(document, release, ids);
+        }
+        let mut release = release.clone();
+        release["videos"] = json!(shown);
+        release
+    }
+}
+
+fn titled(show: &Value, release: &Value, ids: BTreeMap<(u32, u32), String>) -> Value {
+    let mut document = show.clone();
+    document["id"] = release["id"].clone();
+    document["type"] = release["type"].clone();
+    keep_release_ids(&mut document, ids);
+    document
+}
+
+fn counts_from_one(videos: &[Value], episodes: &BTreeSet<(u32, u32)>, segments: &[Segment]) -> bool {
+    let (mut counted, mut listed) = (0, 0);
+    for video in videos.iter().take(MAX_ROWS).filter_map(video_coordinates) {
+        counted += usize::from(video.season_number() == 1 && shown_episode(segments, video.episode).is_some());
+        listed += usize::from(video.season.is_some_and(|season| episodes.contains(&(season, video.episode))));
+    }
+    counted > listed
+}
+
+fn shown_episode(segments: &[Segment], number: u32) -> Option<TvdbEpisode> {
+    let segment = segments
+        .iter()
+        .find(|segment| (segment.first..=segment.last).contains(&number))?;
+    let episode = i64::from(number) + segment.offset;
+    (0..=i64::from(MAX_EPISODES))
+        .contains(&episode)
+        .then(|| TvdbEpisode {
+            season: segment.season,
+            episode: episode as u32,
+        })
+}
+
+fn own_episode(segments: &[Segment], tvdb: TvdbEpisode) -> Option<u32> {
+    segments
+        .iter()
+        .filter(|segment| segment.season == tvdb.season)
+        .find_map(|segment| {
+            let episode = i64::from(tvdb.episode) - segment.offset;
+            (i64::from(segment.first)..=i64::from(segment.last))
+                .contains(&episode)
+                .then_some(episode as u32)
+        })
 }
 
 pub(crate) async fn tvdb_document(
@@ -168,7 +264,7 @@ pub(crate) async fn tvdb_document(
         edition: None,
     };
     let addons = metadata_addons(app, lease, profile)?;
-    let show = resolve_with(&addons, &release_identity, Some(release.clone())).await?;
+    let show = resolve_with(&addons, &release_identity, Some(release.clone()), true).await?;
     Some(show.details_document(release))
 }
 
@@ -252,7 +348,7 @@ fn metadata_addons(app: &App, lease: &ResourceLease, profile: i64) -> Option<App
         .map(|(app, _, _)| app)
 }
 
-fn keep_release_ids(document: &mut Value, ids: std::collections::BTreeMap<(u32, u32), String>) {
+fn keep_release_ids(document: &mut Value, ids: BTreeMap<(u32, u32), String>) {
     if ids.is_empty() {
         return;
     }
@@ -616,7 +712,7 @@ pub(crate) async fn canonical_show(
     app: &App,
     release: &MediaIdentity,
 ) -> Option<MediaIdentity> {
-    resolve(app, release)
+    resolve_with(app, release, None, false)
         .await
         .map(|show| show.identity().clone())
 }
@@ -771,13 +867,14 @@ fn parent_identity(show: &MediaIdentity) -> Value {
 }
 
 pub(crate) async fn resolve(app: &App, release: &MediaIdentity) -> Option<AnimeShow> {
-    resolve_with(app, release, None).await
+    resolve_with(app, release, None, true).await
 }
 
 async fn resolve_with(
     app: &App,
     release: &MediaIdentity,
     mut release_document: Option<Value>,
+    with_simkl_episodes: bool,
 ) -> Option<AnimeShow> {
     let simkl_identity = simkl_anime(&release.id);
     if release.kind != "series" || release.episode.is_some() || !anime_release(&release.id) {
@@ -831,13 +928,21 @@ async fn resolve_with(
     if !mapped(&identity) {
         return None;
     }
-    let layout = if simkl_identity.is_some() {
-        Layout::Aired
+    let layout = if let Some(id) = simkl_identity {
+        let rows = if with_simkl_episodes {
+            simkl_episodes(app, id).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Layout::Listed {
+            episodes: aired_episodes(&rows).map(|(_, season, episode)| (season, episode)).collect(),
+            segments: segments_from(aired_episodes(&rows)),
+        }
     } else {
         let mut segments = match simkl {
             Some(id) if !spans_seasons(&videos) => simkl_episodes(app, id)
                 .await
-                .map(|rows| segments(&rows))
+                .map(|rows| segments_from(aired_episodes(&rows)))
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -882,15 +987,15 @@ fn spans_seasons(videos: &[Value]) -> bool {
     season_numbers(videos).len() > 1
 }
 
-fn season_numbers(videos: &[Value]) -> std::collections::BTreeSet<u64> {
+fn season_numbers(videos: &[Value]) -> BTreeSet<u64> {
     videos
         .iter()
         .filter_map(|video| video["season"].as_u64())
         .collect()
 }
 
-fn segments(rows: &[Value]) -> Vec<Segment> {
-    segments_from(rows.iter().take(MAX_ROWS).filter_map(|row| {
+fn aired_episodes(rows: &[Value]) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+    rows.iter().take(MAX_ROWS).filter_map(|row| {
         if row["type"].as_str() != Some("episode") || row["aired"] == false {
             return None;
         }
@@ -898,7 +1003,7 @@ fn segments(rows: &[Value]) -> Vec<Segment> {
         let season = u32::try_from(row["tvdb"]["season"].as_u64()?).ok()?;
         let episode = u32::try_from(row["tvdb"]["episode"].as_u64()?).ok()?;
         Some((number, season, episode))
-    }))
+    })
 }
 
 fn release_segments(release: &str, videos: &[Value]) -> Vec<Segment> {
@@ -964,7 +1069,7 @@ fn show_coordinates(video: &Value) -> Option<(u32, u32)> {
 }
 
 fn segments_from(items: impl Iterator<Item = (u32, u32, u32)>) -> Vec<Segment> {
-    let mut pairs = std::collections::BTreeMap::new();
+    let mut pairs = BTreeMap::new();
     let mut conflicting = HashSet::new();
     for (number, season, episode) in items {
         if !(0..=MAX_EPISODES).contains(&number) {

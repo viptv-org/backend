@@ -189,6 +189,7 @@ mod watchlists;
 mod paused_import_identity;
 
 mod anime_next_identity;
+mod anime_season_numbering;
 mod anime_show_identity;
 mod anime_tracking_identity;
 mod paused_title_scope;

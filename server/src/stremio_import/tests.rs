@@ -4114,3 +4114,48 @@ async fn an_imported_short_open_keeps_a_finished_title_finished() {
     }
     assert!(wrong.is_empty(), "{preview}\n{result}\n{}", wrong.join("\n"));
 }
+
+fn finished_movie(timestamp: i64) -> [mapper::Candidate; 1] {
+    [mapper::Candidate {
+        kind: "movie".into(),
+        id: "tt1234567".into(),
+        title: "tt1234567".into(),
+        name: "Movie".into(),
+        favorite: false,
+        progress: Some(mapper::Progress {
+            position: 100.0,
+            duration: 100.0,
+            timestamp,
+            context: json!({"stremio_import_watched":true,"watched_override":true}),
+        }),
+    }]
+}
+
+fn movie_played_elsewhere(db: &rusqlite::Connection, position: u64, at: i64) {
+    let origin = json!({"provider_id":"stremio","connection_id":"addon:1","incarnation":"0".repeat(32)});
+    let identity = json!({"id":"tt1234567","kind":"movie","ids":[],"episode":null,"edition":null});
+    let value = json!({"identity":identity,"metadata_origin":origin,"provider_id":"addon:1","title":"Movie","poster":null,"landscape":null,"position_millis":position,"duration_millis":100_000,"updated_at_millis":at * 1000,"completed_at_millis":null,"times_watched":0,"_current_completed":false});
+    db.execute(
+        "INSERT INTO engine_scoped_records(profile_id,record_kind,identity_scope,kind,identity_id,lookup_origin,lookup_id,lookup_identity,value,added_at_millis,updated_at_millis,verified) VALUES(1,'playback','shared','movie','tt1234567',?1,'tt1234567',?2,?3,NULL,?4,1)",
+        params![origin.to_string(), identity.to_string(), value.to_string(), at * 1000],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_imported_finish_outlasts_a_later_short_open_in_the_other_store_but_no_rewatch() {
+    let mut wrong = Vec::new();
+    for (position, finished) in [(2_000, true), (50_000, false)] {
+        let app = crate::auth_integration_tests::fixture();
+        movie_played_elsewhere(&app.db.lock().unwrap(), position, TIME + 60);
+        for (timestamp, finished) in [(TIME, finished), (TIME, finished), (TIME + 120, true)] {
+            assert!(merge(&app.db.lock().unwrap(), 1, "source", &finished_movie(timestamp), Summary::default(), true).is_ok());
+            let read = |list: &'static str| request(&app, "member-token-1", "GET", if list == "history" { "/api/profiles/1/history" } else { "/api/profiles/1/continue" }, Value::Null);
+            let (history, page) = (read("history").await.1, read("continue").await.1);
+            if (page["entries"] == json!([]), history[0]["resume_active"] == false) != (finished, finished) {
+                wrong.push(format!("{position}, finish at {timestamp}: {history} {page}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

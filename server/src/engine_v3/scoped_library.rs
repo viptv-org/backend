@@ -1,6 +1,6 @@
 use super::continuation::releases;
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use viptv_engine::{
     continuation::{ContinuationEntry, ContinuationStatus, NextEpisode},
     library::{Entry, LibraryMembershipSnapshot, LibraryStatistics},
@@ -78,8 +78,20 @@ pub(crate) fn raw_key(card: &Card) -> Result<Key, ApiError> {
 }
 fn verified_key(card: &Card) -> Result<Key, ApiError> {
     let mut c = card.clone();
-    c.identity = verified_storage_identity(card);
+    c.identity = anime_show_identity(card).unwrap_or_else(|| verified_storage_identity(card));
     raw_key(&c)
+}
+fn anime_show_identity(card: &Card) -> Option<viptv_engine::identity::MediaIdentity> {
+    let title = card.parent_identity.as_ref().unwrap_or(&card.identity);
+    if card.identity.kind != "series" || !title.id.starts_with("simkl:anime:") {
+        return None;
+    }
+    let mut season = card.clone();
+    season.identity.id = "season".into();
+    if let Some(parent) = &mut season.parent_identity {
+        parent.id = "season".into();
+    }
+    Some(verified_storage_identity(&season)).filter(shared_identity)
 }
 fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key>, ApiError> {
     if !card
@@ -118,10 +130,32 @@ fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key
     if !shared_identity(&identity) {
         return Err(conflict());
     }
+    if identity.id == card.identity.id {
+        return Ok(None);
+    }
     Ok(Some(Key("shared".into(), identity.kind, identity.id)))
 }
 fn verified_key_db(db: &Connection, profile: i64, card: &Card) -> Result<Key, ApiError> {
     Ok(imported_key(db, profile, card)?.unwrap_or(verified_key(card)?))
+}
+pub(crate) fn anime_season_episode(card: &Card) -> bool {
+    card.identity.kind == "series"
+        && card.identity.episode.is_some()
+        && card.identity.id.starts_with("simkl:anime:")
+}
+/// Where the newest state of a card is: a season keeps an episode whose place in the show wasn't known.
+fn stored_key_db(db: &Connection, profile: i64, card: &Card) -> Result<Key, ApiError> {
+    let shown = verified_key_db(db, profile, card)?;
+    if !anime_season_episode(card) {
+        return Ok(shown);
+    }
+    let own = raw_key(card)?;
+    let written = |key: &Key| -> Result<Option<u64>, ApiError> {
+        let record = by_key::<PlaybackRecord>(db, profile, "playback", key)?;
+        let row = legacy_playback_key(db, profile, key)?;
+        Ok(record.into_iter().chain(row).map(|saved| saved.updated).max())
+    };
+    Ok(if own != shown && written(&own)? > written(&shown)? { own } else { shown })
 }
 fn promotable_simkl(card: &Card, key: &Key) -> bool {
     key.0 == "shared"
@@ -240,7 +274,7 @@ fn count_db(db: &Connection, profile: i64, kind: &str) -> Result<usize, ApiError
     )
     .map_err(db_error)
 }
-fn by_key<T: serde::de::DeserializeOwned>(
+pub(super) fn by_key<T: serde::de::DeserializeOwned>(
     db: &Connection,
     profile: i64,
     kind: &str,
@@ -258,7 +292,7 @@ fn by_key<T: serde::de::DeserializeOwned>(
     })
     .transpose()
 }
-fn legacy_playback_key(
+pub(super) fn legacy_playback_key(
     db: &Connection,
     profile: i64,
     key: &Key,
@@ -377,14 +411,10 @@ fn lookup_for_write<T: Lookup>(
     kind: &str,
     card: &Card,
     verified: bool,
+    desired: &Key,
 ) -> Result<Option<Saved<T>>, ApiError> {
-    let desired = if verified {
-        verified_key_db(db, profile, card)?
-    } else {
-        raw_key(card)?
-    };
     let mut old = if verified {
-        by_key::<T>(db, profile, kind, &desired)?
+        by_key::<T>(db, profile, kind, desired)?
     } else {
         None
     };
@@ -393,10 +423,10 @@ fn lookup_for_write<T: Lookup>(
     }
     if verified {
         if let Some(saved) = &old {
-            let compatible = (desired.0 == "shared" && saved.key == desired)
+            let compatible = (desired.0 == "shared" && saved.key == *desired)
                 || metadata_assertions_match(&saved.value.card(), card);
             if !compatible {
-                if saved.key == desired {
+                if saved.key == *desired {
                     return Err(conflict());
                 }
                 // A lost alias proof must not fall back to the shared record.
@@ -405,7 +435,7 @@ fn lookup_for_write<T: Lookup>(
         }
     }
     if old.is_none() && (!verified || desired.0 != "shared") {
-        if by_key::<T>(db, profile, kind, &desired)?.is_some() {
+        if by_key::<T>(db, profile, kind, desired)?.is_some() {
             return Err(conflict());
         }
     }
@@ -477,7 +507,7 @@ fn store<T: serde::Serialize>(
     }
     Ok(())
 }
-fn delete_key(db: &Connection, profile: i64, kind: &str, key: &Key) -> Result<usize, ApiError> {
+pub(super) fn delete_key(db: &Connection, profile: i64, kind: &str, key: &Key) -> Result<usize, ApiError> {
     db.execute("DELETE FROM engine_scoped_records WHERE profile_id=?1 AND record_kind=?2 AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![profile,kind,key.0,key.1,key.2]).map_err(db_error)
 }
 fn clean(mut card: Card) -> Card {
@@ -494,14 +524,12 @@ pub(crate) fn save_db(
 ) -> Result<Option<viptv_engine::identity::MediaIdentity>, ApiError> {
     let (card, verified) = evidence(db, app, profile, e)?;
     card.validate_library().map_err(|_| invalid())?;
-    let old = lookup_for_write::<Card>(db, profile, "favorite", card, verified)?
+    let desired = if verified { verified_key_db(db, profile, card)? } else { raw_key(card)? };
+    let old = lookup_for_write::<Card>(db, profile, "favorite", card, verified, &desired)?
         .filter(|old| !verified || old.verified || metadata_assertions_match(&old.value, card));
-    let key = if verified {
-        verified_key_db(db, profile, card)?
-    } else {
-        old.as_ref()
-            .map(|s| s.key.clone())
-            .unwrap_or(raw_key(card)?)
+    let key = match &old {
+        Some(old) if !verified => old.key.clone(),
+        _ => desired,
     };
     let mut c = clean(card.clone());
     if !verified {
@@ -650,6 +678,7 @@ pub(crate) fn record_db(
     profile: i64,
     record: &PlaybackRecord,
     e: &origins::MetadataEvidence,
+    place: Option<&str>,
     ended: bool,
 ) -> Result<Recorded, ApiError> {
     let (card, verified) = evidence(db, app, profile, e)?;
@@ -669,15 +698,16 @@ pub(crate) fn record_db(
     if position == 0 && !ended {
         return Ok(Recorded::Title);
     }
-    let old = lookup_for_write::<PlaybackRecord>(db, profile, "playback", card, verified)?.filter(
-        |old| !verified || old.verified || metadata_assertions_match(&old.value.card(), card),
-    );
-    let key = if verified {
-        verified_key_db(db, profile, card)?
-    } else {
-        old.as_ref()
-            .map(|s| s.key.clone())
-            .unwrap_or(raw_key(card)?)
+    let own = raw_key(card)?;
+    let shown = if verified { verified_key_db(db, profile, card)? } else { own.clone() };
+    let unplaced = verified && anime_season_episode(card) && place != Some(shown.2.as_str());
+    let desired = if unplaced { own } else { shown };
+    let old = lookup_for_write::<PlaybackRecord>(db, profile, "playback", card, verified, &desired)?
+        .filter(|old| !verified || old.verified || metadata_assertions_match(&old.value.card(), card))
+        .filter(|old| !unplaced || old.key == desired);
+    let key = match &old {
+        Some(old) if !verified => old.key.clone(),
+        _ => desired,
     };
     crate::gateway::diagnostics::record_key(&key.0, &key.1, &key.2);
     let prior = by_key::<PlaybackRecord>(db, profile, "playback", &key)?
@@ -784,7 +814,7 @@ pub(crate) fn record_db(
     )?;
     Ok(Recorded::Title)
 }
-fn past_watch_db(db: &Connection, profile: i64, key: &Key, at: u64) -> Result<(), ApiError> {
+pub(super) fn past_watch_db(db: &Connection, profile: i64, key: &Key, at: u64) -> Result<(), ApiError> {
     db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1,'$.times_watched',CASE WHEN json_type(value,'$.times_watched')='integer' THEN json_extract(value,'$.times_watched')+1 ELSE json_extract(value,'$.times_watched') END) WHERE profile_id=?2 AND record_kind='playback' AND identity_scope=?3 AND kind=?4 AND identity_id=?5 AND json_extract(value,'$.completed_at_millis') IS NULL",params![at,profile,key.0,key.1,key.2]).map_err(db_error)?;
     if key.0 == "shared" {
         db.execute("UPDATE engine_watch_counts SET count=1 WHERE profile_id=?1 AND type=?2 AND id=?3 AND count=0",params![profile,key.1,key.2]).map_err(db_error)?;
@@ -799,16 +829,33 @@ pub(crate) fn settle_progress_db(
     at: u64,
     completed: bool,
 ) -> Result<Option<i64>, ApiError> {
+    let settled = progress_settles_db(db, profile, kind, id, at, completed)?;
+    if settled.is_none() && completed {
+        past_watch_db(db, profile, &Key("shared".into(), kind.into(), id.into()), at)?;
+    }
+    Ok(settled)
+}
+pub(crate) fn progress_settles_db(
+    db: &Connection,
+    profile: i64,
+    kind: &str,
+    id: &str,
+    at: u64,
+    completed: bool,
+) -> Result<Option<i64>, ApiError> {
     let key = Key("shared".into(), kind.into(), id.into());
     let row = legacy_playback_key(db, profile, &key)?;
     let record = by_key(db, profile, "playback", &key)?;
-    let Some(updated) = super::rewatch::settles_at(row.as_ref(), record.as_ref(), at, completed) else {
-        if completed {
-            past_watch_db(db, profile, &key, at)?;
-        }
-        return Ok(None);
-    };
-    Ok(Some((updated / 1000) as i64 + i64::from(updated > at)))
+    Ok(super::rewatch::settles_at(row.as_ref(), record.as_ref(), at, completed)
+        .map(|settled| settled_seconds(settled, at)))
+}
+pub(super) fn settled_seconds(settled_at: u64, at: u64) -> i64 {
+    (settled_at / 1000) as i64 + i64::from(settled_at > at)
+}
+pub(crate) fn finished(value: &Value, record: &PlaybackRecord) -> bool {
+    value["_current_completed"]
+        .as_bool()
+        .unwrap_or_else(|| !record.can_resume() && record.completed_at_millis.is_some())
 }
 /// A correction rewrites the title's engine record; the returned seconds are what the correction settled on.
 pub(crate) fn correct_db(
@@ -1104,8 +1151,12 @@ pub(crate) fn continuation_key_db(
     } else {
         None
     };
+    let own = raw_key(&card)?;
     let saved = Saved {
-        key: imported.unwrap_or(raw_key(&card)?),
+        key: match imported {
+            Some(shown) if stored_key_db(db, profile, &card)? != own => shown,
+            _ => own,
+        },
         updated: record.updated_at_millis,
         value: record,
         added: None,
@@ -1132,6 +1183,62 @@ fn removed_db(db: &Connection, profile: i64) -> Result<HashMap<Key, releases::Re
     Ok(rows)
 }
 pub(crate) type Titles = BTreeMap<Key, Vec<Saved<PlaybackRecord>>>;
+
+pub(crate) fn queue_key(kind: &str, title: &str) -> Key {
+    shared_title(kind, title).unwrap_or_else(|| Key("legacy".into(), kind.into(), title.into()))
+}
+
+/// Titles removed in the middle and not played since, whichever store holds the newest activity.
+pub(crate) fn dropped_db(
+    db: &Connection,
+    profile: i64,
+    queue: &[Value],
+    titles: &Titles,
+) -> Result<HashSet<Key>, ApiError> {
+    let mut removed: HashMap<Key, u64> = removed_db(db, profile)?
+        .into_iter()
+        .filter(|(_, removed)| removed.hidden)
+        .map(|(key, removed)| (key, removed.at_millis))
+        .collect();
+    let mut queued = HashMap::new();
+    for item in queue {
+        let (Some(hidden_at), Some(record)) = (item["queue_hidden_at"].as_u64(), super::history::record(item)) else {
+            continue;
+        };
+        let key = queue_key(&record.identity.kind, item["queue_title_id"].as_str().unwrap_or_default());
+        removed.entry(key.clone()).or_insert(hidden_at.saturating_mul(1000));
+        let paused = super::continuation::state(item, &record) == ContinuationStatus::Resume;
+        queued.insert(key, (record.updated_at_millis, paused));
+    }
+    Ok(removed
+        .into_iter()
+        .filter(|(key, removed_at)| {
+            let scoped = titles
+                .get(key)
+                .and_then(|records| records.iter().max_by_key(|saved| saved.updated))
+                .map(|saved| (saved.updated, standing(&saved.value) == Some(ContinuationStatus::Resume)));
+            [scoped, queued.get(key).copied()]
+                .into_iter()
+                .flatten()
+                .max_by_key(|(played_at, _)| *played_at)
+                .is_some_and(|(played_at, paused)| paused && played_at <= *removed_at)
+        })
+        .map(|(key, _)| key)
+        .collect())
+}
+
+pub(crate) fn finished_since_db(
+    db: &Connection,
+    profile: i64,
+    key: &Key,
+    played_at: u64,
+) -> Result<bool, ApiError> {
+    let row = legacy_playback_key(db, profile, key).ok().flatten();
+    let record = by_key::<PlaybackRecord>(db, profile, "playback", key)?;
+    Ok([row, record].into_iter().flatten().any(|saved| {
+        saved.updated > played_at && saved.value.completed_at_millis.is_some() && !saved.value.can_resume()
+    }))
+}
 
 pub(crate) fn titles_db(db: &Connection, app: &App, profile: i64) -> Result<Titles, ApiError> {
     let mut titles = Titles::new();
@@ -1241,14 +1348,18 @@ pub(crate) fn bring_back_db(
     app: &App,
     profile: i64,
     titles: &Titles,
+    dropped: &HashSet<Key>,
     facts: &releases::Facts,
     now_millis: u64,
 ) -> Result<(), ApiError> {
     let outlook = Outlook::read(db, app, profile, facts, now_millis)?;
-    for (key, removed) in removed_db(db, profile)?.iter().filter(|(_, removed)| removed.hidden) {
+    for (key, removed) in removed_db(db, profile)?
+        .iter()
+        .filter(|(key, removed)| removed.hidden && !dropped.contains(key))
+    {
         let Some((records, record)) = titles.get(key).and_then(|records| {
             let record = &series_point(records)?.value;
-            (standing(record) == Some(ContinuationStatus::Pending)).then_some((records, record))
+            standing(record).map(|_| (records, record))
         }) else {
             continue;
         };
@@ -1277,13 +1388,14 @@ pub(crate) fn continuation_db(
     app: &App,
     profile: i64,
     titles: &Titles,
+    dropped: &HashSet<Key>,
     facts: &releases::Facts,
     now_millis: u64,
 ) -> Result<Vec<(Key, u64, ContinuationEntry)>, ApiError> {
     let outlook = Outlook::read(db, app, profile, facts, now_millis)?;
     let removed = removed_db(db, profile)?;
     let mut entries = Vec::new();
-    for (key, records) in titles {
+    for (key, records) in titles.iter().filter(|(key, _)| !dropped.contains(key)) {
         let played_at = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
         let Some(record) = series_point(records).map(|saved| saved.value.clone()) else {
             continue;
@@ -1470,21 +1582,31 @@ pub(crate) fn set_hidden_db(
     key: &Key,
     hidden: bool,
 ) -> rusqlite::Result<()> {
-    if !hidden {
-        db.execute(
-            "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4",
-            params![profile, key.0, key.1, key.2],
-        )?;
-        return Ok(());
+    if hidden {
+        return set_removal_db(db, profile, key, now(), true);
     }
     db.execute(
-        "INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)",
+        "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4",
         params![profile, key.0, key.1, key.2],
     )?;
-    set_removed_at_db(db, profile, key, now())
+    Ok(())
 }
 
-fn set_removed_at_db(db: &Connection, profile: i64, key: &Key, at_millis: u64) -> rusqlite::Result<()> {
+pub(crate) fn set_removal_db(
+    db: &Connection,
+    profile: i64,
+    key: &Key,
+    at_millis: u64,
+    hidden: bool,
+) -> rusqlite::Result<()> {
+    if hidden {
+        db.execute(
+            "INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)",
+            params![profile, key.0, key.1, key.2],
+        )?;
+    } else {
+        set_hidden_db(db, profile, key, false)?;
+    }
     db.execute(
         "INSERT INTO engine_scoped_queue_hidden_times(profile_id,identity_scope,kind,identity_id,removed_at_millis) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,identity_scope,kind,identity_id) DO UPDATE SET removed_at_millis=excluded.removed_at_millis",
         params![profile, key.0, key.1, key.2, at_millis],
@@ -1500,8 +1622,10 @@ pub(crate) fn unhide_db(db: &Connection, profile: i64, key: &Key) -> rusqlite::R
             |r| r.get(0),
         )
         .optional()?;
-    set_hidden_db(db, profile, key, false)?;
-    removed_at.map_or(Ok(()), |at| set_removed_at_db(db, profile, key, at))
+    match removed_at {
+        Some(at) => set_removal_db(db, profile, key, at, false),
+        None => set_hidden_db(db, profile, key, false),
+    }
 }
 
 pub(crate) fn resume_db(
@@ -1524,7 +1648,7 @@ pub(crate) fn resume_db(
         }
         Err(error) => {
             if error.0 == StatusCode::CONFLICT {
-                let lookup = verified_key_db(db, profile, card).ok();
+                let lookup = stored_key_db(db, profile, card).ok();
                 crate::gateway::diagnostics::resume("conflict", 0.0, "", &lookup.as_ref().map(tag).unwrap_or_default());
             }
             Err(error)
@@ -1544,7 +1668,7 @@ pub(crate) fn resume_outcome_db(
     profile: i64,
     card: &Card,
 ) -> Result<ResumeOutcome, ApiError> {
-    let desired = verified_key_db(db, profile, card)?;
+    let desired = stored_key_db(db, profile, card)?;
     let mut prior = by_key::<PlaybackRecord>(db, profile, "playback", &desired)?;
     if let Some(saved) = &prior {
         if desired.0 != "shared" && !metadata_assertions_match(&saved.value.card(), card) {
@@ -1598,7 +1722,7 @@ pub(crate) fn resume_outcome_checked_db(
 }
 
 pub(crate) fn playback_keys_db(db: &Connection, profile: i64, card: &Card) -> Vec<Key> {
-    let mut keys: Vec<Key> = verified_key_db(db, profile, card).into_iter().collect();
+    let mut keys: Vec<Key> = stored_key_db(db, profile, card).into_iter().collect();
     if let Ok(raw) = raw_key(card) {
         if !keys.contains(&raw) {
             keys.push(raw);

@@ -392,3 +392,425 @@ async fn a_title_hidden_from_continue_watching_stays_hidden_under_the_show() {
     assert_eq!(times, vec![(SHOW.to_owned(), 1234)]);
     task.abort();
 }
+
+const AT: i64 = 1_780_000_000;
+const SEASON: &str = "simkl:anime:5000";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Finished,
+    ShortOpen,
+    Rewatch,
+    Unwatched,
+}
+use Held::*;
+
+impl Held {
+    fn position(self) -> f64 {
+        match self {
+            Finished => 24.0,
+            ShortOpen => 0.5,
+            Rewatch => 12.0,
+            Unwatched => 0.0,
+        }
+    }
+}
+
+fn coordinates(id: &str) -> (&str, u64, u64) {
+    let mut parts = id.rsplitn(3, ':');
+    let episode = parts.next().unwrap().parse().unwrap();
+    let season = parts.next().unwrap().parse().unwrap();
+    (parts.next().unwrap(), season, episode)
+}
+
+fn hold(app: &App, scoped: bool, id: &str, state: Held, at: i64) {
+    let (title, season, episode) = coordinates(id);
+    let finished = state == Finished;
+    let millis = at * 1000;
+    if !scoped {
+        let mut context = json!({"series_id":title,"season":season,"episode":episode,"engine_provider_id":"library"});
+        if state == Unwatched {
+            context["progress_corrected"] = json!(true);
+            context["progress_corrected_at"] = json!(millis);
+            context["watched_override"] = json!(false);
+        }
+        insert(app, id, title, context, state.position(), at);
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO engine_watch_counts(profile_id,type,id,count) VALUES(1,'series',?1,?2)",
+                params![id, i64::from(finished)],
+            )
+            .unwrap();
+        return;
+    }
+    let origin = if title.starts_with("simkl:") {
+        json!({"provider_id":"simkl","connection_id":null,"incarnation":null})
+    } else {
+        json!({"provider_id":"stremio","connection_id":"addon:4","incarnation":"0".repeat(32)})
+    };
+    let identity = json!({"id":id,"kind":"series","ids":[],"episode":{"order":"aired","season":season,"episode":episode},"edition":null});
+    let value = json!({
+        "identity":identity,
+        "parent_identity":{"id":title,"kind":"series","ids":[],"episode":null,"edition":null},
+        "metadata_origin":origin,
+        "provider_id":"simkl",
+        "title":"Attack on Titan",
+        "poster":null,
+        "landscape":null,
+        "position_millis":(state.position() * 1000.0) as u64,
+        "duration_millis":24_000,
+        "updated_at_millis":millis,
+        "completed_at_millis":finished.then_some(millis),
+        "times_watched":u64::from(finished),
+        "_current_completed":finished,
+    });
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_scoped_records(profile_id,record_kind,identity_scope,kind,identity_id,lookup_origin,lookup_id,lookup_identity,value,added_at_millis,updated_at_millis,verified) VALUES(1,'playback','shared','series',?1,?2,?1,?3,?4,NULL,?5,1)",
+            params![id, origin.to_string(), identity.to_string(), value.to_string(), millis],
+        )
+        .unwrap();
+}
+
+fn clear(app: &App) {
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch("DELETE FROM progress;DELETE FROM engine_watch_counts;DELETE FROM engine_scoped_records;DELETE FROM queue_hidden;DELETE FROM queue_hidden_times;DELETE FROM engine_scoped_queue_hidden;DELETE FROM engine_scoped_queue_hidden_times;")
+        .unwrap();
+}
+
+fn remove(app: &App, title: &str, at: i64) {
+    let db = app.db.lock().unwrap();
+    crate::continuation::hide(&db, 1, "series", title).unwrap();
+    db.execute("UPDATE queue_hidden_times SET hidden_at=?2 WHERE title_id=?1", params![title, at]).unwrap();
+    db.execute("UPDATE engine_scoped_queue_hidden_times SET removed_at_millis=?2 WHERE identity_id=?1", params![title, at * 1000]).unwrap();
+}
+
+fn removals(app: &App) -> Vec<(String, String, i64, bool)> {
+    let db = app.db.lock().unwrap();
+    let mut query = db
+        .prepare("SELECT 'progress',title_id,hidden_at,EXISTS(SELECT 1 FROM queue_hidden h WHERE h.profile_id=t.profile_id AND h.type=t.type AND h.title_id=t.title_id) FROM queue_hidden_times t UNION ALL SELECT identity_scope,identity_id,removed_at_millis/1000,EXISTS(SELECT 1 FROM engine_scoped_queue_hidden h WHERE h.profile_id=t.profile_id AND h.identity_scope=t.identity_scope AND h.kind=t.kind AND h.identity_id=t.identity_id) FROM engine_scoped_queue_hidden_times t ORDER BY 1,2")
+        .unwrap();
+    query
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+fn in_both_stores(title: &str, at: i64, hidden: bool) -> Vec<(String, String, i64, bool)> {
+    vec![
+        ("progress".into(), title.into(), at, hidden),
+        ("shared".into(), title.into(), at, hidden),
+    ]
+}
+
+fn scoped_records(app: &App) -> Vec<String> {
+    let db = app.db.lock().unwrap();
+    let mut query = db
+        .prepare("SELECT identity_id FROM engine_scoped_records WHERE profile_id=1 ORDER BY identity_id")
+        .unwrap();
+    query
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+async fn queue(app: &App) -> Vec<Value> {
+    let (status, page) =
+        crate::test_support::request(app, "member-token-1", "GET", "/api/profiles/1/continue", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["entries"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_removed_season_keeps_its_show_removed_in_both_stores_since_the_same_time() {
+    let (app, task) = stack().await;
+    let mut wrong = Vec::new();
+    for release in ["mal:16498", SEASON] {
+        for scoped in [true, false] {
+            clear(&app);
+            remove(&app, release, AT);
+            run(&app).await.unwrap();
+            if removals(&app) != in_both_stores(SHOW, AT, true) {
+                wrong.push(format!("{release}: {:?}", removals(&app)));
+            }
+            hold(&app, scoped, "tt2560140:1:1", Rewatch, AT + 60);
+            let shown = queue(&app).await.len();
+            if shown != 0 {
+                wrong.push(format!("{release}, replayed scoped={scoped}: {shown} entries"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_removed_season_and_its_removed_show_count_from_the_later_removal() {
+    let (app, task) = stack().await;
+    for (season, show) in [(AT, AT + 60), (AT + 60, AT)] {
+        clear(&app);
+        remove(&app, SEASON, season);
+        remove(&app, SHOW, show);
+        run(&app).await.unwrap();
+        assert_eq!(removals(&app), in_both_stores(SHOW, AT + 60, true), "{season} {show}");
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_a_release_brought_back_keeps_its_place_under_the_show() {
+    let (app, task) = stack().await;
+    let bring_back = |title: &str, at: i64| {
+        remove(&app, title, at);
+        crate::continuation::bring_back(&app.db.lock().unwrap(), 1, "series", title, at).unwrap();
+    };
+    bring_back(SEASON, AT);
+    assert_eq!(removals(&app), in_both_stores(SEASON, AT, false));
+    run(&app).await.unwrap();
+    assert_eq!(removals(&app), in_both_stores(SHOW, AT, false));
+
+    for (returned, removed, hidden) in [(AT, AT + 60, true), (AT + 60, AT, false), (AT, AT, true)] {
+        for (one, other) in [(SEASON, SHOW), (SHOW, SEASON)] {
+            clear(&app);
+            bring_back(one, returned);
+            remove(&app, other, removed);
+            run(&app).await.unwrap();
+            assert_eq!(
+                removals(&app),
+                in_both_stores(SHOW, returned.max(removed), hidden),
+                "{one} returned at {returned}, {other} removed at {removed}"
+            );
+        }
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_played_in_both_stores_stays_one_series_and_stays_removed() {
+    let (app, task) = stack().await;
+    hold(&app, true, "simkl:anime:5000:3:13", Rewatch, AT);
+    hold(&app, false, "simkl:anime:5000:3:14", Rewatch, AT + 60);
+    assert_eq!(queue(&app).await.len(), 1);
+
+    run(&app).await.unwrap();
+
+    assert_eq!(episodes(&app), vec![("tt2560140:3:14".into(), SHOW.into())]);
+    assert_eq!(scoped_records(&app), vec!["tt2560140:3:13"]);
+    assert_eq!(queue(&app).await.len(), 1);
+
+    clear(&app);
+    hold(&app, true, "simkl:anime:5000:3:13", Rewatch, AT);
+    hold(&app, false, "simkl:anime:5000:3:14", Rewatch, AT + 60);
+    remove(&app, SEASON, AT + 120);
+    assert_eq!(queue(&app).await.len(), 0);
+
+    run(&app).await.unwrap();
+
+    assert_eq!(queue(&app).await.len(), 0);
+    crate::continuation::show(&app.db.lock().unwrap(), 1, "series", SHOW).unwrap();
+    assert_eq!(queue(&app).await.len(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn two_rows_of_one_episode_settle_like_two_writes_whichever_store_holds_them() {
+    let (app, task) = stack().await;
+    let show = "tt2560140:3:13";
+    let mut wrong = Vec::new();
+    for (first, second, finished, position) in [
+        (Finished, ShortOpen, true, 24_000),
+        (ShortOpen, Finished, true, 24_000),
+        (Finished, Rewatch, false, 12_000),
+        (Rewatch, Finished, true, 24_000),
+        (Finished, Unwatched, false, 0),
+        (Unwatched, Finished, true, 24_000),
+        (ShortOpen, Rewatch, false, 12_000),
+        (Rewatch, ShortOpen, false, 500),
+    ] {
+        for (one, other) in [("simkl:anime:5000:3:13", show), (show, "simkl:anime:5000:3:13")] {
+            for (left, right) in [(true, true), (true, false), (false, true), (false, false)] {
+                if (first == Unwatched && left) || (second == Unwatched && right) {
+                    continue;
+                }
+                let context = format!("{first:?} in {one} scoped={left}, then {second:?} in {other} scoped={right}");
+                clear(&app);
+                hold(&app, left, one, first, AT);
+                hold(&app, right, other, second, AT + 60);
+                for again in [false, true] {
+                    run(&app).await.unwrap();
+                    let watched =
+                        crate::library::was_item_watched(&app.db.lock().unwrap(), 1, None, "series", show).unwrap();
+                    let entries = queue(&app).await;
+                    let stands = entries.iter().map(|entry| entry["record"]["position_millis"].clone()).collect::<Vec<_>>();
+                    if watched != finished || stands != [json!(position)] {
+                        wrong.push(format!("{context}, again={again}: finished={watched} at {stands:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_finish_behind_a_rewatch_of_the_same_episode_still_counts_as_one_watch() {
+    let (app, task) = stack().await;
+    let show = "tt2560140:3:13";
+    let mut wrong = Vec::new();
+    for (finish, rewatch) in [("simkl:anime:5000:3:13", show), (show, "simkl:anime:5000:3:13")] {
+        for scoped in [true, false] {
+            clear(&app);
+            hold(&app, scoped, finish, Finished, AT);
+            hold(&app, scoped, rewatch, Rewatch, AT + 60);
+            run(&app).await.unwrap();
+            let counted: Vec<(Option<i64>, Option<i64>)> = {
+                let db = app.db.lock().unwrap();
+                let mut query = db
+                    .prepare("SELECT count,NULL FROM engine_watch_counts WHERE id=?1 UNION ALL SELECT json_extract(value,'$.times_watched'),json_extract(value,'$.completed_at_millis') FROM engine_scoped_records WHERE identity_id=?1")
+                    .unwrap();
+                query
+                    .query_map([show], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            if counted != [(Some(1), scoped.then_some(AT * 1000))] {
+                wrong.push(format!("finish in {finish} scoped={scoped}: {counted:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_in_the_scoped_store_stays_whole_while_its_show_has_no_public_id() {
+    let (app, task) = stack().await;
+    hold(&app, true, "simkl:anime:403:2:1", Rewatch, AT);
+    hold(&app, false, "simkl:anime:403:2:2", Rewatch, AT + 60);
+
+    run(&app).await.unwrap();
+
+    assert_eq!(episodes(&app), vec![("simkl:anime:403:2:2".into(), "simkl:anime:403".into())]);
+    assert_eq!(scoped_records(&app), vec!["simkl:anime:403:2:1"]);
+    assert_eq!(queue(&app).await.len(), 1);
+
+    remove(&app, "simkl:anime:403", AT + 120);
+    run(&app).await.unwrap();
+    assert_eq!(removals(&app), in_both_stores("simkl:anime:403", AT + 120, true));
+    assert_eq!(queue(&app).await.len(), 0);
+
+    clear(&app);
+    hold(&app, false, "simkl:anime:403:2:2", Rewatch, AT);
+    run(&app).await.unwrap();
+    assert_eq!(episodes(&app), vec![("tvdb:999:2:2".into(), "tvdb:999".into())]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_saved_in_both_stores_is_one_saved_show() {
+    let (app, task) = stack().await;
+    saved(&app, SEASON, AT * 1000);
+    let origin = json!({"provider_id":"simkl","connection_id":null,"incarnation":null});
+    let identity = json!({"id":SEASON,"kind":"series","ids":[],"episode":null,"edition":null});
+    let card = json!({"identity":identity,"metadata_origin":origin,"provider_id":"simkl","title":"Attack on Titan","badges":[]});
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_scoped_records(profile_id,record_kind,identity_scope,kind,identity_id,lookup_origin,lookup_id,lookup_identity,value,added_at_millis,updated_at_millis,verified) VALUES(1,'favorite','shared','series',?1,?2,?1,?3,?4,?5,?5,1)",
+            params![SEASON, origin.to_string(), identity.to_string(), card.to_string(), AT * 1000],
+        )
+        .unwrap();
+
+    run(&app).await.unwrap();
+
+    assert_eq!(saved_titles(&app), vec![SHOW]);
+    assert_eq!(scoped_records(&app), vec![SHOW]);
+    let (status, library) =
+        crate::test_support::request(&app, "member-token-1", "GET", "/api/profiles/1/library", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{library}");
+    assert_eq!(library["cards"].as_array().unwrap().len(), 1, "{library}");
+
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE favorites SET context=json_set(context,'$.identity.id',?1)", [SEASON])
+        .unwrap();
+    run(&app).await.unwrap();
+    assert_eq!(saved_titles(&app), vec![SHOW]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_marked_unwatched_is_unwatched_in_the_shows_scoped_record_too() {
+    let (app, task) = stack().await;
+    let show = "tt2560140:3:13";
+    for scoped in [show, "simkl:anime:5000:3:13"] {
+        clear(&app);
+        hold(&app, true, scoped, Finished, AT);
+        hold(&app, false, "simkl:anime:5000:3:13", Unwatched, AT + 60);
+        run(&app).await.unwrap();
+        let finished: Vec<(Option<i64>, Option<i64>)> = {
+            let db = app.db.lock().unwrap();
+            let mut query = db
+                .prepare("SELECT json_extract(value,'$.completed_at_millis'),json_extract(value,'$.times_watched') FROM engine_scoped_records WHERE identity_id=?1")
+                .unwrap();
+            query
+                .query_map([show], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(finished.iter().all(|record| *record == (None, Some(0))), "{scoped}: {finished:?}");
+        assert!(!crate::library::was_item_watched(&app.db.lock().unwrap(), 1, None, "series", show).unwrap());
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn what_an_earlier_run_moved_in_one_store_only_is_completed_unless_the_series_is_shown() {
+    let (app, task) = stack().await;
+    let removed_in_progress_only = |at: i64| {
+        remove(&app, SHOW, at);
+        app.db.lock().unwrap().execute("DELETE FROM engine_scoped_queue_hidden", []).unwrap();
+    };
+
+    hold(&app, true, "simkl:anime:5000:3:13", Rewatch, AT);
+    remove(&app, SEASON, AT + 60);
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch("UPDATE queue_hidden SET title_id='tt2560140';UPDATE queue_hidden_times SET title_id='tt2560140';")
+        .unwrap();
+    run(&app).await.unwrap();
+    assert_eq!(removals(&app), in_both_stores(SHOW, AT + 60, true));
+    assert_eq!(scoped_records(&app), vec!["tt2560140:3:13"]);
+    assert_eq!(queue(&app).await.len(), 0);
+
+    clear(&app);
+    removed_in_progress_only(AT);
+    run(&app).await.unwrap();
+    assert_eq!(removals(&app), in_both_stores(SHOW, AT, true));
+    hold(&app, true, "tt2560140:3:13", Rewatch, AT + 60);
+    assert_eq!(queue(&app).await.len(), 0);
+
+    for played_at in [AT - 60, AT + 60] {
+        clear(&app);
+        hold(&app, true, "tt2560140:3:13", Rewatch, played_at);
+        removed_in_progress_only(AT);
+        run(&app).await.unwrap();
+        assert_eq!(removals(&app), vec![("progress".into(), SHOW.into(), AT, true)]);
+        assert_eq!(queue(&app).await.len(), 1, "{played_at}");
+    }
+    task.abort();
+}

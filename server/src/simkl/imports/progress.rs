@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine_v3::rewatch;
+use crate::engine_v3::{rewatch, scoped_library};
 use viptv_engine::presentation::Card;
 pub(super) fn millis(value: &Value) -> Option<u64> {
     u64::try_from(
@@ -82,8 +82,15 @@ pub(super) fn apply(
             return Ok(false);
         }
     }
+    let seconds = if completed {
+        let Some(settled) = scoped_library::settle_progress_db(db, profile, kind, id, updated, true)? else {
+            return Ok(false);
+        };
+        settled as u64
+    } else {
+        updated / 1000
+    };
     let context=json!({"engine_identity":card.identity,"engine_parent_identity":parent.map(|p|&p.identity),"engine_provider_id":"simkl","background":card.landscape,"series_id":parent.map(|p|&p.identity.id),"season":card.identity.episode.as_ref().and_then(|e|e.season),"episode":card.identity.episode.as_ref().map(|e|e.episode),"watched_override":completed,"simkl_import":{"link_revision":revision,"source_updated_at_millis":updated,"position_basis":if completed{"recorded_completion"}else{"provider_percentage"}}}).to_string();
-    let seconds = updated / 1000;
     db.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=excluded.context",params![profile,id,kind,parent.unwrap_or(&card).title,card.poster,position,duration,seconds,context,title]).map_err(db_error)?;
     db.execute("INSERT INTO simkl_import_progress VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,type,id) DO UPDATE SET receipt=excluded.receipt,source_updated_at_millis=excluded.source_updated_at_millis",params![profile,kind,id,receipt(position,duration,seconds,&context),updated]).map_err(db_error)?;
     Ok(true)

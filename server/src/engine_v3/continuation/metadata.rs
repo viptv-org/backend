@@ -62,8 +62,12 @@ pub(super) async fn document(
     } else {
         parent.kind.as_str()
     };
+    let anime_season = parent.id.starts_with("simkl:anime:");
     if fresh {
         let _ = host.addons.forget_meta(query_kind, &parent.id).await;
+        if let Some(show) = parent.ids.iter().find(|id| anime_season && id.namespace == "imdb") {
+            let _ = host.addons.forget_meta("series", &show.value).await;
+        }
     }
     let (raw, issuer, resolved_kind) = match host.addons.meta_with_origin(query_kind, &parent.id).await {
         Ok((raw, issuer)) => (raw, issuer, query_kind),
@@ -87,8 +91,15 @@ pub(super) async fn document(
     if meta["id"].as_str() != Some(&parent.id) {
         return Err("Metadata returned a different parent".into());
     }
+    let shown = if anime_season {
+        super::super::anime_show::tvdb_document(app, lease, profile, meta).await
+    } else {
+        None
+    };
+    let served = meta;
+    let meta = shown.as_ref().unwrap_or(served);
     let mut detail = viptv_engine::stremio::detail_page(
-        &raw.to_string(),
+        &json!({"meta":meta}).to_string(),
         &origin,
         resolved_kind,
         &parent.id,
@@ -96,6 +107,9 @@ pub(super) async fn document(
         1,
     )
     .map_err(|_| ApiError::from("Parent metadata unavailable"))?;
+    if shown.is_some() {
+        super::super::provider_identity::merge(&mut detail.item.identity, served);
+    }
     let mut cards = viptv_engine::stremio::episode_cards(meta, &origin, &detail.item)
         .map_err(|_| ApiError::from("Episode metadata unavailable"))?;
     let scope = match metadata_origin {
