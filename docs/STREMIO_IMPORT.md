@@ -44,7 +44,9 @@ queue ordering retains the original series activity date. Normal playback and
 next-episode resolution are unchanged. Newer playback, manual corrections and
 missing/excluded target records take precedence over the marker. A newer Stremio
 position below 5 % of the length leaves a title that is finished in VIPTV, in
-either store, as it is and counts as preserved. Legacy receipts
+either store, as it is and counts as preserved. A dated completion outlasts a later
+open in the scoped store that stayed below 5 %; behind anything else that is newer
+there it only counts as a watch and is reported as preserved. Legacy receipts
 allow one context-only anchor repair of an unchanged import-owned resume; replay
 cannot repeatedly reset its continuation.
 

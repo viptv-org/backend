@@ -1159,6 +1159,25 @@ async fn a_series_removed_in_the_middle_of_an_episode_stays_removed_until_it_is_
 }
 
 #[tokio::test]
+async fn a_film_finished_in_either_store_is_no_longer_offered_from_the_other() {
+    let mut wrong = Vec::new();
+    for (paused_scoped, finished_scoped) in [(true, false), (false, true), (true, true), (false, false)] {
+        let show = show(season(1)).await;
+        let app = &show.app;
+        let card = film(app, "tt200").await;
+        for (position, ended, offered) in [(50_000, false, 1), (100_000, true, 0), (40_000, false, 1)] {
+            play(app, &held(card.clone(), if ended { finished_scoped } else { paused_scoped }), position, ended).await;
+            let entries = entries(app).await;
+            if entries.len() != offered || entries.iter().any(|entry| entry["record"]["position_millis"] != position) {
+                wrong.push(format!("paused scoped={paused_scoped}, finished scoped={finished_scoped}, {position}: {entries:?}"));
+            }
+            pass(app, 60 * MINUTE);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
 async fn a_returned_series_stands_at_that_release_until_it_is_watched_again() {
     for (series, scoped) in STORES {
         let start = now();

@@ -1252,15 +1252,31 @@ fn merge(
                 .map_err(|_| STORAGE)?;
             let replayed =
                 p.timestamp <= progress_receipt && !(completion && completion_version < 1);
+            let decided = protected || newer || replayed || add_fact || add_anchor;
+            let dated_finish = p.context["watched_override"] == true
+                && p.context["stremio_watch_date_unknown"] != true
+                && p.timestamp > 0;
+            let settled = if dated_finish && !decided {
+                let settle = if write {
+                    engine_v3::scoped_library::settle_progress_db
+                } else {
+                    engine_v3::scoped_library::progress_settles_db
+                };
+                settle(db, profile, &c.kind, &c.id, p.timestamp as u64 * 1000, true)
+                    .map_err(|_| STORAGE)?
+            } else {
+                Some(p.timestamp)
+            };
             if protected || (replayed && !add_fact && !add_anchor) {
                 if replayed {
                     summary.already_imported += 1;
                 } else {
                     summary.existing_preserved += 1;
                 }
-            } else if (newer || short_open) && !add_fact && !add_anchor {
+            } else if (newer || short_open || settled.is_none()) && !add_fact && !add_anchor {
                 summary.existing_preserved += 1;
             } else if write {
+                let at = settled.unwrap_or(p.timestamp);
                 if let Some((_, _, local_duration)) = &existing {
                     let mut context = local.unwrap();
                     if completion {
@@ -1309,11 +1325,11 @@ fn merge(
                                 .unwrap()
                                 .remove("stremio_watch_date_unknown");
                         }
-                        db.execute("UPDATE progress SET position=?4,duration=?5,updated_at=?6,context=?7 WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,c.id,position,duration,p.timestamp,context.to_string()]).map_err(|_| STORAGE)?;
+                        db.execute("UPDATE progress SET position=?4,duration=?5,updated_at=?6,context=?7 WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,c.id,position,duration,at,context.to_string()]).map_err(|_| STORAGE)?;
                     }
                     summary.progress_updated += 1;
                 } else {
-                    db.execute("INSERT INTO progress(profile_id,type,id,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![profile,c.kind,c.id,c.name,mapper::poster(&c.title),p.position,p.duration,p.timestamp,p.context.to_string(),c.title]).map_err(|_| STORAGE)?;
+                    db.execute("INSERT INTO progress(profile_id,type,id,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![profile,c.kind,c.id,c.name,mapper::poster(&c.title),p.position,p.duration,at,p.context.to_string(),c.title]).map_err(|_| STORAGE)?;
                     summary.progress_added += 1;
                 }
             } else if existing.is_some() {

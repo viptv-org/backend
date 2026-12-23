@@ -814,16 +814,25 @@ pub(crate) fn settle_progress_db(
     at: u64,
     completed: bool,
 ) -> Result<Option<i64>, ApiError> {
+    let settled = progress_settles_db(db, profile, kind, id, at, completed)?;
+    if settled.is_none() && completed {
+        past_watch_db(db, profile, &Key("shared".into(), kind.into(), id.into()), at)?;
+    }
+    Ok(settled)
+}
+pub(crate) fn progress_settles_db(
+    db: &Connection,
+    profile: i64,
+    kind: &str,
+    id: &str,
+    at: u64,
+    completed: bool,
+) -> Result<Option<i64>, ApiError> {
     let key = Key("shared".into(), kind.into(), id.into());
     let row = legacy_playback_key(db, profile, &key)?;
     let record = by_key(db, profile, "playback", &key)?;
-    let Some(updated) = super::rewatch::settles_at(row.as_ref(), record.as_ref(), at, completed) else {
-        if completed {
-            past_watch_db(db, profile, &key, at)?;
-        }
-        return Ok(None);
-    };
-    Ok(Some(settled_seconds(updated, at)))
+    Ok(super::rewatch::settles_at(row.as_ref(), record.as_ref(), at, completed)
+        .map(|settled| settled_seconds(settled, at)))
 }
 pub(super) fn settled_seconds(settled_at: u64, at: u64) -> i64 {
     (settled_at / 1000) as i64 + i64::from(settled_at > at)
@@ -1197,6 +1206,19 @@ pub(crate) fn dropped_db(
         })
         .map(|(key, _)| key)
         .collect())
+}
+
+pub(crate) fn finished_since_db(
+    db: &Connection,
+    profile: i64,
+    key: &Key,
+    played_at: u64,
+) -> Result<bool, ApiError> {
+    let row = legacy_playback_key(db, profile, key).ok().flatten();
+    let record = by_key::<PlaybackRecord>(db, profile, "playback", key)?;
+    Ok([row, record].into_iter().flatten().any(|saved| {
+        saved.updated > played_at && saved.value.completed_at_millis.is_some() && !saved.value.can_resume()
+    }))
 }
 
 pub(crate) fn titles_db(db: &Connection, app: &App, profile: i64) -> Result<Titles, ApiError> {

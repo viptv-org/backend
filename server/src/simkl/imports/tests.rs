@@ -131,6 +131,49 @@ async fn an_imported_position_reopens_a_finished_title_only_as_a_newer_rewatch()
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+fn played_elsewhere(db: &rusqlite::Connection, position: u64, at: u64) {
+    finished_film(db, true);
+    db.execute("UPDATE engine_scoped_records SET updated_at_millis=?1,value=json_set(value,'$.position_millis',?2,'$.updated_at_millis',?1,'$.completed_at_millis',NULL,'$.times_watched',0,'$._current_completed',json('false'))", params![at, position]).unwrap();
+}
+
+#[tokio::test]
+async fn an_imported_finish_outlasts_a_later_short_open_in_the_other_store_but_no_rewatch() {
+    let mut wrong = Vec::new();
+    for (position, finished) in [(2_000, true), (50_000, false)] {
+        let app = crate::auth_integration_tests::fixture();
+        {
+            let db = app.db.lock().unwrap();
+            played_elsewhere(&db, position, FINISHED_AT + DAY);
+            let stored = progress::apply(&db, 1, &film(), None, 100.0, 100.0, FINISHED_AT, true, 1).unwrap();
+            if stored != finished {
+                wrong.push(format!("{position}: stored={stored}"));
+            }
+        }
+        for again in [false, true] {
+            let (history, entries) = seen(&app).await;
+            if (entries == json!([]), history[0]["resume_active"] == false) != (finished, finished) {
+                wrong.push(format!("{position}, again={again}: {history} {entries}"));
+            }
+            assert!(!progress::apply(&app.db.lock().unwrap(), 1, &film(), None, 100.0, 100.0, FINISHED_AT, true, 1).unwrap());
+        }
+        let counted: (Option<u64>, Option<u64>) = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT json_extract(value,'$.completed_at_millis'),json_extract(value,'$.times_watched') FROM engine_scoped_records", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        if !finished && counted != (Some(FINISHED_AT), Some(1)) {
+            wrong.push(format!("{position}: the rewatch carries {counted:?}"));
+        }
+        assert!(progress::apply(&app.db.lock().unwrap(), 1, &film(), None, 100.0, 100.0, FINISHED_AT + 2 * DAY, true, 1).unwrap());
+        let (history, entries) = seen(&app).await;
+        if history[0]["resume_active"] != false || entries != json!([]) {
+            wrong.push(format!("{position}, finished later: {history} {entries}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn original_episode_import_does_not_invent_missing_watched_rows_dates_or_anime_seasons() {
     let app = crate::auth_integration_tests::fixture();

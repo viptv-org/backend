@@ -245,7 +245,13 @@ pub(crate) fn snapshot(
         attribute(&db, &serving, &mut entry.card)?;
         keep(&mut merged, key, active, entry);
     }
-    entries = merged.into_values().chain(unkeyed).collect();
+    for ((key, ..), (order, entry)) in merged {
+        let film = entry.record.identity.episode.is_none();
+        if !film || !super::super::scoped_library::finished_since_db(&db, profile, &key, entry.record.updated_at_millis)? {
+            entries.push((order, entry));
+        }
+    }
+    entries.extend(unkeyed);
     for (_, entry) in &mut entries {
         if entry
             .card
