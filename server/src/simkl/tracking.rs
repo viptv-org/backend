@@ -75,6 +75,14 @@ impl PathA {
     fn history(&self) -> Value {
         json!({"shows":[{"ids":self.ids,"use_tvdb_anime_seasons":true,"seasons":[{"number":self.season,"episodes":[{"number":self.episode}]}]}]})
     }
+
+    pub(super) fn names(&self, show: &Value) -> bool {
+        self.ids.as_object().is_some_and(|ids| {
+            ids.iter().all(|(namespace, value)| {
+                value.as_str().is_some_and(|value| external_id::same(&show["ids"][namespace], value))
+            })
+        })
+    }
 }
 
 /// What a completed watch writes to Simkl.
@@ -443,4 +451,27 @@ pub(super) async fn anime_number(
         .ok_or("Simkl anime episode mapping is unavailable")?;
     store::validate(app, profile, credential)?;
     Ok(number)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scrobble_answer_names_the_show_in_either_id_form() {
+        let sent = PathA {
+            parent: "simkl:anime:831411".into(),
+            ids: json!({"tmdb":"85937","tvdb":"348545"}),
+            season: 1,
+            episode: 1,
+        };
+        for (answer, named) in [
+            (json!({"simkl":831411,"imdb":"tt9335498","mal":"38000","tmdb":"85937","tvdb":"348545"}), true),
+            (json!({"simkl":831411,"tmdb":85937,"tvdb":348545}), true),
+            (json!({"simkl":831411,"tmdb":"85937","tvdb":"267440"}), false),
+            (json!({"simkl":831411,"tmdb":"85937"}), false),
+        ] {
+            assert_eq!(sent.names(&json!({"ids":answer})), named, "{answer}");
+        }
+    }
 }

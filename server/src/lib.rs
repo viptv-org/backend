@@ -6,6 +6,7 @@ mod continuation;
 mod crash_reports;
 mod db_pool;
 mod engine_v3;
+mod external_id;
 #[cfg(test)]
 mod discovery_error_tests;
 mod gateway;

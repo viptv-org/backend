@@ -67,9 +67,9 @@ pub(super) fn document(id: &str) -> Option<Value> {
 
 pub(super) fn simkl_title(id: &str) -> Option<Value> {
     let (id, show, ..) = RELEASES.into_iter().find(|entry| entry.0.to_string() == id && entry.0 != NO_TITLE)?;
-    let mut ids = json!({"simkl":id,"mal":80000 + id});
+    let mut ids = json!({"simkl":id,"mal":(80000 + id).to_string()});
     if id != NO_SHOW {
-        ids["tvdb"] = json!(show[2..].parse::<u64>().unwrap());
+        ids["tvdb"] = json!(show[2..].parse::<u64>().unwrap().to_string());
         if id != NO_IMDB {
             ids["imdb"] = json!(show);
         }

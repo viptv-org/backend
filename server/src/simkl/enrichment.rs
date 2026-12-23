@@ -93,9 +93,9 @@ fn cross_ids(value: &Value) -> Option<SimklCrossIds> {
         simkl_id,
         category: category.into(),
         imdb_id: imdb_id(&ids["imdb"]),
-        tmdb_id: ids["tmdb"].as_u64().filter(|id| *id > 0),
-        tvdb_id: ids["tvdb"].as_u64().filter(|id| *id > 0),
-        mal_id: ids["mal"].as_u64().filter(|id| *id > 0),
+        tmdb_id: external_id::number(&ids["tmdb"]),
+        tvdb_id: external_id::number(&ids["tvdb"]),
+        mal_id: external_id::number(&ids["mal"]),
     })
 }
 
@@ -354,9 +354,9 @@ mod tests {
             "simkl": 42,
             "type": "movie",
             "imdb": "tt1234567",
-            "tmdb": 99,
-            "tvdb": 7,
-            "mal": 3
+            "tmdb": "99",
+            "tvdb": "7",
+            "mal": "3"
         }))
         .unwrap();
         assert_eq!(ids.simkl_id, 42);
@@ -387,7 +387,7 @@ mod tests {
                 get(|| async {
                     axum::Json(json!({
                         "title": "Parent",
-                        "ids": {"simkl": 42, "imdb": "tt1234567", "tmdb": 99, "tvdb": 7, "mal": 3},
+                        "ids": {"simkl": 42, "imdb": "tt1234567", "tmdb": "99", "tvdb": "7", "mal": "3"},
                         "users_recommendations": [
                             {"title":"Related","type":"movie","ids":{"simkl":7,"imdb":"tt7654321"},"year":2020},
                             {"title":"Offline","type":"movie","ids":{"simkl":8}},

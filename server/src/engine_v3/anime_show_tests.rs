@@ -211,16 +211,16 @@ async fn simkl_redirect(
 
 async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
     axum::Json(match id.as_str() {
-        "401" => json!({"title":"Naruto","ids":{"simkl":401,"mal":20,"kitsu":11,"imdb":"tt0409591","tmdb":46260,"tvdb":78857}}),
-        "402" => json!({"title":"One Piece","ids":{"simkl":402,"mal":21,"imdb":"tt0388629","tvdb":81797}}),
-        "403" => json!({"title":"Coordinates missing","ids":{"simkl":403,"mal":31,"tvdb":999}}),
+        "401" => json!({"title":"Naruto","ids":{"simkl":401,"mal":"20","kitsu":"11","imdb":"tt0409591","tmdb":"46260","tvdb":"78857"}}),
+        "402" => json!({"title":"One Piece","ids":{"simkl":402,"mal":"21","imdb":"tt0388629","tvdb":"81797"}}),
+        "403" => json!({"title":"Coordinates missing","ids":{"simkl":403,"mal":"31","tvdb":"999"}}),
         "404" => json!({"title":"Attack on Titan Season 3 Part 2","ids":{"simkl":404,"kitsu":"41983","imdb":"tt2560140","tvdb":"267440"}}),
-        "5000" => json!({"title":"Attack on Titan Season 3 Part 2","type":"anime","anime_type":"tv","ids":{"simkl":5000,"mal":38524,"imdb":"tt2560140","tmdb":1429,"tvdb":267440}}),
-        "5001" => json!({"title":"Attack on Titan","type":"anime","anime_type":"tv","ids":{"simkl":5001,"mal":16498,"imdb":"tt2560140","tmdb":1429,"tvdb":267440}}),
-        "7000" => json!({"title":"Naruto Shippuden","type":"anime","anime_type":"tv","ids":{"simkl":7000,"mal":1735,"imdb":"tt0988824","tmdb":31910,"tvdb":79824}}),
-        "7001" => json!({"title":"Twin Cour","type":"anime","anime_type":"tv","ids":{"simkl":7001,"mal":99001,"imdb":"tt5559900","tmdb":7990,"tvdb":79900}}),
-        "7002" => json!({"title":"Twin Cour Recap","type":"anime","anime_type":"tv","ids":{"simkl":7002,"mal":99002,"imdb":"tt5559900","tmdb":7990,"tvdb":79900}}),
-        "6000" => json!({"title":"Black Clover Second Season","type":"anime","anime_type":"tv","ids":{"simkl":6000,"imdb":"tt7441658","tmdb":336735,"tvdb":364223}}),
+        "5000" => json!({"title":"Attack on Titan Season 3 Part 2","type":"anime","anime_type":"tv","ids":{"simkl":5000,"mal":"38524","imdb":"tt2560140","tmdb":"1429","tvdb":"267440"}}),
+        "5001" => json!({"title":"Attack on Titan","type":"anime","anime_type":"tv","ids":{"simkl":5001,"mal":"16498","imdb":"tt2560140","tmdb":"1429","tvdb":"267440"}}),
+        "7000" => json!({"title":"Naruto Shippuden","type":"anime","anime_type":"tv","ids":{"simkl":7000,"mal":"1735","imdb":"tt0988824","tmdb":"31910","tvdb":"79824"}}),
+        "7001" => json!({"title":"Twin Cour","type":"anime","anime_type":"tv","ids":{"simkl":7001,"mal":"99001","imdb":"tt5559900","tmdb":"7990","tvdb":"79900"}}),
+        "7002" => json!({"title":"Twin Cour Recap","type":"anime","anime_type":"tv","ids":{"simkl":7002,"mal":"99002","imdb":"tt5559900","tmdb":"7990","tvdb":"79900"}}),
+        "6000" => json!({"title":"Black Clover Second Season","type":"anime","anime_type":"tv","ids":{"simkl":6000,"imdb":"tt7441658","tmdb":"336735","tvdb":"364223"}}),
         _ => Value::Null,
     })
 }
