@@ -1682,3 +1682,147 @@ async fn paired_device_session_unlocked_kids_and_refresh_step_up_invariants() {
     assert_eq!(status, StatusCode::OK, "device rename failed: {renamed}");
     assert_eq!(renamed["passkey"]["name"], "TV Renamed Key");
 }
+
+const APP_CERTIFICATE: [u8; 32] = [0x14; 32];
+
+fn app_fingerprint(certificate: [u8; 32]) -> String {
+    certificate.map(|byte| format!("{byte:02X}")).join(":")
+}
+
+fn app_origin(certificate: [u8; 32]) -> String {
+    format!("android:apk-key-hash:{}", URL_SAFE_NO_PAD.encode(certificate))
+}
+
+fn app_with_certificates(certificates: &[[u8; 32]]) -> App {
+    let mut app = crate::test_support::app();
+    let fingerprints = certificates.iter().copied().map(app_fingerprint).collect::<Vec<_>>().join(",");
+    app.android_app =
+        crate::android_links::AndroidApp::parse(Some("org.viptv.app"), Some(&fingerprints)).map(Arc::new);
+    app
+}
+
+async fn native_request(router: &Router, path: &str, bearer: Option<&str>, body: Value) -> (StatusCode, Value) {
+    let (status, _, body) =
+        send_json(router, "POST", path, None, None, bearer, Some("https://tv.example"), Some(body)).await;
+    (status, body)
+}
+
+async fn native_account(router: &Router) -> String {
+    register_account(router, "dana", "dana-strong-password").await;
+    let (status, session) = native_request(
+        router,
+        "/api/auth/device/login",
+        None,
+        json!({"username": "dana", "password": "dana-strong-password", "device_name": "Pixel 9"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "device login failed: {session}");
+    let bearer = session["access_token"].as_str().unwrap().to_owned();
+    let (status, body) =
+        native_request(router, "/api/auth/step-up", Some(&bearer), json!({"password": "dana-strong-password"})).await;
+    assert_eq!(status, StatusCode::OK, "step-up failed: {body}");
+    bearer
+}
+
+async fn native_enroll(router: &Router, bearer: &str, auth: &mut TestAuthenticator) -> (StatusCode, Value) {
+    let (status, start) = native_request(router, "/api/auth/passkeys/register/start", Some(bearer), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "register start failed: {start}");
+    let credential = auth.register(&start["publicKey"]);
+    native_request(
+        router,
+        "/api/auth/passkeys/register/finish",
+        Some(bearer),
+        json!({"challenge_id": start["challenge_id"], "credential": credential}),
+    )
+    .await
+}
+
+async fn native_sign_in(router: &Router, auth: &mut TestAuthenticator) -> (StatusCode, Value) {
+    let (status, start) =
+        native_request(router, "/api/auth/passkeys/login/start", None, json!({"session_kind": "device"})).await;
+    assert_eq!(status, StatusCode::OK, "login start failed: {start}");
+    let credential = auth.authenticate(&start["publicKey"]);
+    native_request(
+        router,
+        "/api/auth/passkeys/login/finish",
+        None,
+        json!({
+            "challenge_id": start["challenge_id"],
+            "credential": credential,
+            "session_kind": "device",
+            "device_name": "Pixel 9",
+        }),
+    )
+    .await
+}
+
+async fn native_step_up(router: &Router, bearer: &str, auth: &mut TestAuthenticator) -> (StatusCode, Value) {
+    let (status, start) = native_request(router, "/api/auth/passkeys/step-up/start", Some(bearer), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "step-up start failed: {start}");
+    let credential = auth.authenticate(&start["publicKey"]);
+    native_request(
+        router,
+        "/api/auth/passkeys/step-up/finish",
+        Some(bearer),
+        json!({"challenge_id": start["challenge_id"], "credential": credential}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn android_app_passkeys_register_sign_in_and_step_up_for_every_configured_certificate() {
+    let second = [0xAB; 32];
+    for certificate in [APP_CERTIFICATE, second] {
+        let app = app_with_certificates(&[APP_CERTIFICATE, second]);
+        let router = crate::router(app);
+        let bearer = native_account(&router).await;
+        let mut auth = TestAuthenticator::new(&app_origin(certificate), "tv.example");
+        let (status, body) = native_enroll(&router, &bearer, &mut auth).await;
+        assert_eq!(status, StatusCode::OK, "register refused: {body}");
+        let (status, body) = native_sign_in(&router, &mut auth).await;
+        assert_eq!(status, StatusCode::OK, "sign-in refused: {body}");
+        assert!(body["access_token"].is_string() && body["refresh_token"].is_string());
+        let (status, body) = native_step_up(&router, &bearer, &mut auth).await;
+        assert_eq!(status, StatusCode::OK, "step-up refused: {body}");
+        assert_eq!(body["method"], "passkey");
+    }
+}
+
+#[tokio::test]
+async fn only_the_configured_android_certificates_are_accepted_as_passkey_origins() {
+    let other = app_origin([0x99; 32]);
+    let padded = format!("{}=", app_origin(APP_CERTIFICATE));
+    let truncated = app_origin(APP_CERTIFICATE)[..40].to_owned();
+    for (certificates, origin) in [
+        (vec![APP_CERTIFICATE], other.as_str()),
+        (vec![APP_CERTIFICATE], padded.as_str()),
+        (vec![APP_CERTIFICATE], truncated.as_str()),
+        (vec![APP_CERTIFICATE], "android:apk-key-hash:"),
+        (vec![APP_CERTIFICATE], "https://evil.example"),
+        (vec![], app_origin(APP_CERTIFICATE).as_str()),
+    ] {
+        let app = app_with_certificates(&certificates);
+        let router = crate::router(app);
+        let bearer = native_account(&router).await;
+
+        let mut refused = TestAuthenticator::new(origin, "tv.example");
+        let (status, body) = native_enroll(&router, &bearer, &mut refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{origin} registered");
+        assert_eq!(body["error_code"], CODE_PASSKEY_VERIFICATION_FAILED);
+
+        let mut enrolled = TestAuthenticator::new("https://tv.example", "tv.example");
+        let (status, body) = native_enroll(&router, &bearer, &mut enrolled).await;
+        assert_eq!(status, StatusCode::OK, "web passkey refused: {body}");
+        enrolled.origin = origin.to_owned();
+        let (status, body) = native_sign_in(&router, &mut enrolled).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{origin} signed in");
+        assert_eq!(body["error_code"], CODE_PASSKEY_VERIFICATION_FAILED);
+        assert!(body.get("access_token").is_none());
+        let (status, _) = native_step_up(&router, &bearer, &mut enrolled).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{origin} stepped up");
+
+        enrolled.origin = "https://tv.example".to_owned();
+        let (status, body) = native_sign_in(&router, &mut enrolled).await;
+        assert_eq!(status, StatusCode::OK, "web origin refused: {body}");
+    }
+}

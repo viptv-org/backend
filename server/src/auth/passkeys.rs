@@ -525,7 +525,7 @@ async fn step_up_start(
     {
         return resp;
     }
-    let webauthn = match webauthn_from_env(&headers) {
+    let webauthn = match configured_webauthn(&app, &headers) {
         Ok(w) => w,
         Err(error) => return auth_error(error),
     };
@@ -600,7 +600,7 @@ async fn step_up_finish(
     {
         return resp;
     }
-    let webauthn = match webauthn_from_env(&headers) {
+    let webauthn = match configured_webauthn(&app, &headers) {
         Ok(w) => w,
         Err(error) => return auth_error(error),
     };
@@ -739,7 +739,7 @@ async fn register_start(
     {
         return resp;
     }
-    let webauthn = match webauthn_from_env(&headers) {
+    let webauthn = match configured_webauthn(&app, &headers) {
         Ok(w) => w,
         Err(error) => return auth_error(error),
     };
@@ -858,7 +858,7 @@ async fn register_finish(
     {
         return resp;
     }
-    let webauthn = match webauthn_from_env(&headers) {
+    let webauthn = match configured_webauthn(&app, &headers) {
         Ok(w) => w,
         Err(error) => return auth_error(error),
     };
@@ -1206,7 +1206,7 @@ async fn login_start(
     if let Err(resp) = enforce_limits(&app, "/auth/passkeys/login/start", subject, 600, 30).await {
         return resp;
     }
-    let webauthn = match webauthn_from_env(&headers) {
+    let webauthn = match configured_webauthn(&app, &headers) {
         Ok(w) => w,
         Err(error) => return auth_error(error),
     };
@@ -1358,7 +1358,7 @@ async fn login_finish(
         Ok(cred) => cred,
         Err(error) => return auth_error(error),
     };
-    let webauthn = match webauthn_from_env(&headers) {
+    let webauthn = match configured_webauthn(&app, &headers) {
         Ok(w) => w,
         Err(error) => return auth_error(error),
     };
