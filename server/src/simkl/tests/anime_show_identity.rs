@@ -4,6 +4,7 @@ use crate::test_support::encrypt_fixture_sources;
 use axum::routing::{get, post};
 
 const SHOW: &str = "tt2560140";
+const SEASON: &str = "simkl:anime:5000";
 
 fn videos() -> Value {
     Value::Array(
@@ -21,6 +22,12 @@ fn videos() -> Value {
 async fn addon_meta(Path((_, _, id)): Path<(i64, String, String)>) -> axum::Json<Value> {
     axum::Json(match id.trim_end_matches(".json") {
         SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Attack on Titan","tvdb_id":"267440","moviedb_id":"1429","videos":videos()}}),
+        SEASON => {
+            let videos: Vec<Value> = (13..=22)
+                .map(|episode| json!({"id":format!("{SEASON}:3:{episode}"),"season":3,"episode":episode,"name":format!("Episode 3x{episode}")}))
+                .collect();
+            json!({"meta":{"id":SEASON,"type":"series","name":"Attack on Titan","imdb_id":SHOW,"videos":videos}})
+        }
         _ => json!({}),
     })
 }
@@ -61,6 +68,16 @@ async fn simkl_redirect(
 }
 
 async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+    stack_with(None).await
+}
+
+async fn stack_with_seasons() -> (App, tokio::task::JoinHandle<()>) {
+    let manifest = json!({"id":"seasons","name":"Season Metadata","resources":["meta"],"types":["series"],"idPrefixes":["simkl:"]});
+    let (app, task, _) = stack_with(Some((16, "Season Metadata", manifest))).await;
+    (app, task)
+}
+
+async fn stack_with(addon: Option<(i64, &str, Value)>) -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
     let (mut app, token_server, _) = server().await;
     link(&app).await;
     token_server.abort();
@@ -131,7 +148,10 @@ async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
             "AIO Metadata",
             json!({"id":"aio","name":"AIO Metadata","resources":["meta"],"types":["movie","series"],"idPrefixes":["mal"]}),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(addon)
+    {
         app.db
             .lock()
             .unwrap()
@@ -283,5 +303,90 @@ async fn a_show_identity_episode_scrobbles_with_its_imdb_id() {
     assert_eq!(write["body"]["shows"][0]["ids"]["imdb"], "tt0944947");
     assert_eq!(write["body"]["shows"][0]["seasons"][0]["number"], 1);
     assert_eq!(write["body"]["shows"][0]["seasons"][0]["episodes"][0]["number"], 1);
+    task.abort();
+}
+
+async fn call(app: &App, method: &str, path: &str, body: Value) -> Value {
+    let (status, value) = request(app, "member-token-1", method, path, body).await;
+    assert_eq!(status, StatusCode::OK, "{method} {path}: {value}");
+    value
+}
+
+async fn season_detail(app: &App) -> Value {
+    call(app, "GET", &format!("/api/meta/series/{SEASON}?provider_id=simkl"), Value::Null).await
+}
+
+fn season_episode(detail: &Value, number: u64) -> Value {
+    let id = format!("{SEASON}:3:{number}");
+    detail["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["identity"]["id"] == id)
+        .unwrap_or_else(|| panic!("{id} missing: {detail}"))
+        .clone()
+}
+
+fn scoped_keys(app: &App) -> Vec<(String, String)> {
+    let db = app.db.lock().unwrap();
+    let mut query = db
+        .prepare("SELECT record_kind,identity_id FROM engine_scoped_records WHERE profile_id=1 ORDER BY record_kind,identity_id")
+        .unwrap();
+    query
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+async fn play_season_episode(app: &App, number: u64, position: u64) {
+    let card = season_episode(&season_detail(app).await, number);
+    call(
+        app,
+        "PUT",
+        "/api/profiles/1/progress",
+        json!({"ended":false,"record":{"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":card["metadata_origin"],"provider_id":card["provider_id"],"title":"Attack on Titan","poster":null,"landscape":null,"position_millis":position,"duration_millis":100_000,"updated_at_millis":0,"completed_at_millis":null,"presentation":card}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_season_played_from_simkl_stays_one_series_with_its_show() {
+    let (app, task) = stack_with_seasons().await;
+    play_season_episode(&app, 13, 40_000).await;
+    crate::engine_v3::anime_show_migration::run(&app).await.unwrap();
+    for (number, position) in [(13, 50_000), (14, 30_000)] {
+        play_season_episode(&app, number, position).await;
+        let entries = call(&app, "GET", "/api/profiles/1/continue", Value::Null).await["entries"].clone();
+        assert_eq!(entries.as_array().unwrap().len(), 1, "{entries}");
+        assert_eq!(entries[0]["record"]["position_millis"], position, "{entries}");
+        let card = season_episode(&season_detail(&app).await, number);
+        assert_eq!(card["progress"], position as f64 / 100_000.0, "{card}");
+    }
+    assert_eq!(
+        scoped_keys(&app),
+        [13, 14].map(|number| ("playback".to_owned(), format!("{SHOW}:3:{number}")))
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_saved_from_simkl_is_saved_as_its_show() {
+    let (app, task) = stack_with_seasons().await;
+    let card = season_detail(&app).await["item"].clone();
+    let saved = call(&app, "PUT", "/api/profiles/1/library", json!({"card":card})).await;
+    assert_eq!(scoped_keys(&app), vec![("favorite".to_owned(), SHOW.to_owned())]);
+    let identities = &saved["library_membership"]["identities"];
+    assert_eq!(identities[0]["id"], SHOW, "{saved}");
+    play_season_episode(&app, 13, 95_000).await;
+    let library = call(&app, "GET", "/api/profiles/1/library", Value::Null).await;
+    assert_eq!(library["cards"].as_array().unwrap().len(), 1, "{library}");
+    assert_eq!(library["statistics"][0]["watched_episode_count"], 1, "{library}");
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("metadata_origin", &card["metadata_origin"].to_string())
+        .append_pair("card", &card.to_string())
+        .finish();
+    let removed = call(&app, "DELETE", &format!("/api/profiles/1/library/series/{SEASON}?{query}"), Value::Null).await;
+    assert_eq!(removed["library_membership"]["identities"], json!([]), "{removed}");
     task.abort();
 }

@@ -145,10 +145,7 @@ pub(crate) fn was_item_watched(
     let scoped_state = scoped.and_then(|(raw, updated)| {
         let value = serde_json::from_str::<Value>(&raw).ok()?;
         let record = serde_json::from_value::<viptv_engine::playback::PlaybackRecord>(value.clone()).ok()?;
-        let is_watched = value
-            .get("_current_completed")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| !record.can_resume() && record.completed_at_millis.is_some());
+        let is_watched = crate::engine_v3::scoped_library::finished(&value, &record);
         Some((is_watched, updated))
     });
     Ok(match (legacy_state, scoped_state) {

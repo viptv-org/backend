@@ -1,7 +1,10 @@
 use super::anime_show::{AnimeShow, TvdbEpisode};
 use super::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use viptv_engine::identity::{EpisodeCoordinates, ExternalId, MediaIdentity};
+
+mod moves;
+use moves::{Row, Store};
 
 const MAX_ROWS: usize = 20_000;
 
@@ -39,23 +42,42 @@ fn owners(app: &App) -> Result<Vec<(i64, i64)>, ApiError> {
 }
 
 struct Episode {
-    rowid: i64,
+    store: Store,
     id: String,
-    title_id: String,
-    updated_at: i64,
-    context: Value,
+    release: String,
+    coordinates: EpisodeCoordinates,
+    stored: Value,
 }
 
 struct SavedTitle {
-    rowid: i64,
+    store: Store,
     id: String,
-    added_at: i64,
-    context: Value,
+    release: String,
+    stored: Value,
 }
 
-struct Hidden {
-    title_id: String,
-    hidden_at: i64,
+struct Removal {
+    title: String,
+    release: String,
+}
+
+#[derive(Default)]
+struct Seasons {
+    releases: BTreeMap<String, MediaIdentity>,
+    episodes: Vec<Episode>,
+    saved: Vec<SavedTitle>,
+    removals: Vec<Removal>,
+    in_scoped_store: BTreeSet<String>,
+}
+impl Seasons {
+    fn of(&mut self, store: Store, release: MediaIdentity) -> String {
+        let id = release.id.clone();
+        if store == Store::Scoped {
+            self.in_scoped_store.insert(id.clone());
+        }
+        self.releases.entry(id.clone()).or_insert(release);
+        id
+    }
 }
 
 struct Target {
@@ -76,124 +98,163 @@ impl Target {
 }
 
 async fn migrate(app: &App, profile: i64) -> Result<(), ApiError> {
-    let mut shows = HashMap::new();
-    for row in episodes(app, profile)? {
-        let Some((release, coordinates)) = release_episode(&row) else {
+    let seasons = {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        crate::continuation::complete_removals(&db, profile, "series").map_err(db_error)?;
+        seasons(&db, profile)?
+    };
+    let mut shows: BTreeMap<String, Vec<(&str, AnimeShow)>> = BTreeMap::new();
+    for release in seasons.releases.values() {
+        let Some(show) = anime_show::resolve(app, release).await else {
             continue;
         };
-        let Some(show) = show_of(app, &mut shows, &release).await else {
+        let id = show.identity().id.clone();
+        // The scoped store shares public ids only, and one title's rows must not part.
+        if scoped_library::shared_title("series", &id).is_none()
+            && seasons.in_scoped_store.contains(&release.id)
+        {
             continue;
-        };
-        let Some(tvdb) = show.tvdb_episode(&coordinates) else {
-            continue;
-        };
-        let target = episode_target(show, &row.context["engine_parent_identity"]["ids"], tvdb);
-        apply_episode(app, profile, &row, &target, tvdb)?;
+        }
+        shows.entry(id).or_default().push((release.id.as_str(), show));
     }
-    for row in saved_titles(app, profile)? {
-        let Some(release) = release_of_saved_title(&row) else {
-            continue;
-        };
-        let Some(show) = show_of(app, &mut shows, &release).await else {
-            continue;
-        };
-        let target = target(show, &row.context["identity"]["ids"]);
-        apply_saved_title(app, profile, &row, &target)?;
-    }
-    for row in hidden_titles(app, profile)? {
-        let Some(release) = release_id(&row.title_id, &Value::Null) else {
-            continue;
-        };
-        let Some(show) = show_of(app, &mut shows, &release).await else {
-            continue;
-        };
-        apply_hidden_title(app, profile, &row, &show.identity().id)?;
+    for (show, releases) in shows {
+        let mut db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        let tx = db.transaction().map_err(db_error)?;
+        unite(&tx, profile, &show, &releases, &seasons)?;
+        tx.commit().map_err(db_error)?;
     }
     Ok(())
 }
 
-fn episodes(app: &App, profile: i64) -> Result<Vec<Episode>, ApiError> {
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let mut query = db
-        .prepare("SELECT rowid,id,title_id,updated_at,context FROM progress WHERE profile_id=?1 AND type='series' ORDER BY rowid LIMIT ?2")
-        .map_err(db_error)?;
-    let rows = query
-        .query_map(params![profile, MAX_ROWS as i64], |r| {
-            Ok(Episode {
-                rowid: r.get(0)?,
-                id: r.get(1)?,
-                title_id: r.get(2)?,
-                updated_at: r.get(3)?,
-                context: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
-            })
-        })
-        .map_err(db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error);
-    rows
-}
-
-fn saved_titles(app: &App, profile: i64) -> Result<Vec<SavedTitle>, ApiError> {
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let mut query = db
-        .prepare("SELECT rowid,id,COALESCE(added_at_millis,0),context FROM favorites WHERE profile_id=?1 AND type='series' ORDER BY rowid LIMIT ?2")
-        .map_err(db_error)?;
-    let rows = query
-        .query_map(params![profile, MAX_ROWS as i64], |r| {
-            Ok(SavedTitle {
-                rowid: r.get(0)?,
-                id: r.get(1)?,
-                added_at: r.get(2)?,
-                context: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
-            })
-        })
-        .map_err(db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error);
-    rows
-}
-
-fn hidden_titles(app: &App, profile: i64) -> Result<Vec<Hidden>, ApiError> {
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let mut query = db
-        .prepare("SELECT h.title_id,COALESCE(t.hidden_at,0) FROM queue_hidden h LEFT JOIN queue_hidden_times t ON t.profile_id=h.profile_id AND t.type=h.type AND t.title_id=h.title_id WHERE h.profile_id=?1 AND h.type='series' ORDER BY h.title_id LIMIT ?2")
-        .map_err(db_error)?;
-    let rows = query
-        .query_map(params![profile, MAX_ROWS as i64], |r| {
-            Ok(Hidden {
-                title_id: r.get(0)?,
-                hidden_at: r.get(1)?,
-            })
-        })
-        .map_err(db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error);
-    rows
-}
-
-async fn show_of<'a>(
-    app: &App,
-    shows: &'a mut HashMap<String, Option<AnimeShow>>,
-    release: &MediaIdentity,
-) -> Option<&'a AnimeShow> {
-    if !shows.contains_key(&release.id) {
-        let show = anime_show::resolve(app, release).await;
-        shows.insert(release.id.clone(), show);
+fn unite(
+    tx: &Connection,
+    profile: i64,
+    show: &str,
+    releases: &[(&str, AnimeShow)],
+    seasons: &Seasons,
+) -> Result<(), ApiError> {
+    let of = |release: &str| {
+        releases
+            .iter()
+            .find_map(|(id, show)| (*id == release).then_some(show))
+    };
+    for removal in seasons.removals.iter().filter(|removal| of(&removal.release).is_some()) {
+        crate::continuation::move_removal(tx, profile, "series", &removal.title, show)
+            .map_err(db_error)?;
     }
-    shows.get(&release.id).and_then(Option::as_ref)
+    let mut rows = Vec::new();
+    for episode in &seasons.episodes {
+        let Some(show) = of(&episode.release) else {
+            continue;
+        };
+        let Some(tvdb) = show.tvdb_episode(&episode.coordinates) else {
+            continue;
+        };
+        if let Ok(Some(row)) = Row::read(tx, profile, episode.store, &episode.id) {
+            rows.push((row, episode, episode_target(show, &episode.stored, tvdb), tvdb));
+        }
+    }
+    rows.sort_by_key(|(row, ..)| row.turn());
+    for (row, episode, target, tvdb) in &rows {
+        moves::episode(tx, profile, episode.store, &episode.id, row, target, *tvdb)?;
+    }
+    for saved in &seasons.saved {
+        if let Some(show) = of(&saved.release) {
+            moves::saved_title(tx, profile, saved.store, &saved.id, &target(show, &saved.stored))?;
+        }
+    }
+    Ok(())
 }
 
-fn release_episode(row: &Episode) -> Option<(MediaIdentity, EpisodeCoordinates)> {
-    let context = &row.context;
+fn seasons(db: &Connection, profile: i64) -> Result<Seasons, ApiError> {
+    let mut seasons = Seasons::default();
+    let mut query = db
+        .prepare("SELECT id,title_id,context FROM progress WHERE profile_id=?1 AND type='series' ORDER BY rowid LIMIT ?2")
+        .map_err(db_error)?;
+    let mut rows = query.query(params![profile, MAX_ROWS as i64]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let id: String = row.get(0).map_err(db_error)?;
+        let title: String = row.get(1).map_err(db_error)?;
+        let context = json_column(row, 2)?;
+        let Some((release, coordinates)) = release_episode(&id, &title, &context) else {
+            continue;
+        };
+        let release = seasons.of(Store::Progress, release);
+        let stored = context["engine_parent_identity"]["ids"].clone();
+        seasons.episodes.push(Episode { store: Store::Progress, id, release, coordinates, stored });
+    }
+    let mut query = db
+        .prepare("SELECT id,context FROM favorites WHERE profile_id=?1 AND type='series' ORDER BY rowid LIMIT ?2")
+        .map_err(db_error)?;
+    let mut rows = query.query(params![profile, MAX_ROWS as i64]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let id: String = row.get(0).map_err(db_error)?;
+        let context = json_column(row, 1)?;
+        let Some(release) = release_of_saved_title(&id, &context) else {
+            continue;
+        };
+        let release = seasons.of(Store::Progress, release);
+        let stored = context["identity"]["ids"].clone();
+        seasons.saved.push(SavedTitle { store: Store::Progress, id, release, stored });
+    }
+    let mut query = db
+        .prepare("SELECT record_kind,identity_id,value FROM engine_scoped_records WHERE profile_id=?1 AND record_kind IN ('playback','favorite') AND identity_scope='shared' AND kind='series' AND identity_id>='simkl:anime:' AND identity_id<'simkl:anime;' ORDER BY rowid LIMIT ?2")
+        .map_err(db_error)?;
+    let mut rows = query.query(params![profile, MAX_ROWS as i64]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let playback = row.get::<_, String>(0).map_err(db_error)? == "playback";
+        let id: String = row.get(1).map_err(db_error)?;
+        let value = json_column(row, 2)?;
+        let title = &value[if playback { "parent_identity" } else { "identity" }];
+        let Some(release) = release_id(&id, &json!({"identity":title})) else {
+            continue;
+        };
+        let release = seasons.of(Store::Scoped, release);
+        let stored = title["ids"].clone();
+        if !playback {
+            seasons.saved.push(SavedTitle { store: Store::Scoped, id, release, stored });
+        } else if let Some(coordinates) = coordinates_of(&id) {
+            seasons.episodes.push(Episode { store: Store::Scoped, id, release, coordinates, stored });
+        }
+    }
+    for (title, scoped) in crate::continuation::removed_titles(db, profile, "series").map_err(db_error)? {
+        let Some(release) = release_id(&title, &Value::Null) else {
+            continue;
+        };
+        let store = if scoped { Store::Scoped } else { Store::Progress };
+        let release = seasons.of(store, release);
+        seasons.removals.push(Removal { title, release });
+    }
+    Ok(seasons)
+}
+
+fn json_column(row: &rusqlite::Row, index: usize) -> Result<Value, ApiError> {
+    let raw: String = row.get(index).map_err(db_error)?;
+    Ok(serde_json::from_str(&raw).unwrap_or(Value::Null))
+}
+
+fn coordinates_of(id: &str) -> Option<EpisodeCoordinates> {
+    let mut parts = id.rsplit(':');
+    let episode = parts.next()?.parse().ok()?;
+    let season = parts.next()?.parse().ok()?;
+    Some(EpisodeCoordinates {
+        order: "aired".into(),
+        season: Some(season),
+        episode,
+    })
+}
+
+fn release_episode(
+    id: &str,
+    title: &str,
+    context: &Value,
+) -> Option<(MediaIdentity, EpisodeCoordinates)> {
     let parent = &context["engine_parent_identity"];
     let coordinates = EpisodeCoordinates {
         order: "aired".into(),
@@ -210,17 +271,16 @@ fn release_episode(row: &Episode) -> Option<(MediaIdentity, EpisodeCoordinates)>
         .as_str()
         .or(context["series_id"].as_str())
         .and_then(|id| release_id(id, context))
-        .or_else(|| release_id(&row.id, context))
-        .or_else(|| release_id(&row.title_id, context))?;
+        .or_else(|| release_id(id, context))
+        .or_else(|| release_id(title, context))?;
     Some((release, coordinates))
 }
 
-fn release_of_saved_title(row: &SavedTitle) -> Option<MediaIdentity> {
-    let context = &row.context;
+fn release_of_saved_title(id: &str, context: &Value) -> Option<MediaIdentity> {
     context["identity"]["id"]
         .as_str()
         .and_then(|id| release_id(id, context))
-        .or_else(|| release_id(&row.id, context))
+        .or_else(|| release_id(id, context))
 }
 
 fn release_id(candidate: &str, context: &Value) -> Option<MediaIdentity> {
@@ -314,139 +374,4 @@ fn episode_context(context: &Value, target: &Target, tvdb: TvdbEpisode) -> Value
     );
     context["engine_parent_identity"] = identity(&target.show, &target.ids, None);
     context
-}
-
-fn apply_episode(
-    app: &App,
-    profile: i64,
-    row: &Episode,
-    target: &Target,
-    tvdb: TvdbEpisode,
-) -> Result<(), ApiError> {
-    let mut db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let tx = db.transaction().map_err(db_error)?;
-    let existing: Option<(i64, i64)> = tx
-        .query_row(
-            "SELECT rowid,updated_at FROM progress WHERE profile_id=?1 AND type='series' AND id=?2",
-            params![profile, target.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(db_error)?;
-    if let Some((rowid, updated_at)) = existing.filter(|(rowid, _)| *rowid != row.rowid) {
-        if updated_at >= row.updated_at {
-            tx.execute("DELETE FROM progress WHERE rowid=?1", [row.rowid])
-                .map_err(db_error)?;
-            tx.commit().map_err(db_error)?;
-            return Ok(());
-        }
-        tx.execute("DELETE FROM progress WHERE rowid=?1", [rowid])
-            .map_err(db_error)?;
-    }
-    tx.execute(
-        "UPDATE progress SET id=?2,title_id=?3,context=?4,poster=COALESCE(NULLIF(poster,''),?6) WHERE rowid=?1 AND id=?5",
-        params![
-            row.rowid,
-            target.id,
-            target.show,
-            episode_context(&row.context, target, tvdb).to_string(),
-            row.id,
-            super::art::identity_poster(&target.identity())
-        ],
-    )
-    .map_err(db_error)?;
-    tx.execute(
-        "UPDATE OR REPLACE engine_watch_counts SET id=?3 WHERE profile_id=?1 AND type='series' AND id=?2",
-        params![profile, row.id, target.id],
-    )
-    .map_err(db_error)?;
-    tx.commit().map_err(db_error)?;
-    Ok(())
-}
-
-fn apply_saved_title(
-    app: &App,
-    profile: i64,
-    row: &SavedTitle,
-    target: &Target,
-) -> Result<(), ApiError> {
-    if row.id == target.id {
-        return Ok(());
-    }
-    let mut context = row.context.clone();
-    if context["identity"].is_object() {
-        context["identity"] = identity(&target.id, &target.ids, None);
-    }
-    let mut db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let tx = db.transaction().map_err(db_error)?;
-    let existing: Option<(i64, i64)> = tx
-        .query_row(
-            "SELECT rowid,COALESCE(added_at_millis,0) FROM favorites WHERE profile_id=?1 AND type='series' AND id=?2",
-            params![profile, target.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(db_error)?;
-    if let Some((rowid, added_at)) = existing {
-        if added_at >= row.added_at {
-            tx.execute("DELETE FROM favorites WHERE rowid=?1", [row.rowid])
-                .map_err(db_error)?;
-            tx.commit().map_err(db_error)?;
-            return Ok(());
-        }
-        tx.execute("DELETE FROM favorites WHERE rowid=?1", [rowid])
-            .map_err(db_error)?;
-    }
-    tx.execute(
-        "UPDATE favorites SET id=?2,context=?3,poster=COALESCE(NULLIF(poster,''),?5) WHERE rowid=?1 AND id=?4",
-        params![
-            row.rowid,
-            target.id,
-            context.to_string(),
-            row.id,
-            super::art::identity_poster(&target.identity())
-        ],
-    )
-    .map_err(db_error)?;
-    tx.commit().map_err(db_error)?;
-    Ok(())
-}
-
-fn apply_hidden_title(
-    app: &App,
-    profile: i64,
-    row: &Hidden,
-    show: &str,
-) -> Result<(), ApiError> {
-    if row.title_id == show {
-        return Ok(());
-    }
-    let mut db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let tx = db.transaction().map_err(db_error)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO queue_hidden(profile_id,type,title_id) VALUES(?1,'series',?2)",
-        params![profile, show],
-    )
-    .map_err(db_error)?;
-    tx.execute(
-        "INSERT OR REPLACE INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(?1,'series',?2,?3)",
-        params![profile, show, row.hidden_at],
-    )
-    .map_err(db_error)?;
-    tx.execute(
-        "DELETE FROM queue_hidden WHERE profile_id=?1 AND type='series' AND title_id=?2",
-        params![profile, row.title_id],
-    )
-    .map_err(db_error)?;
-    tx.commit().map_err(db_error)?;
-    Ok(())
 }

@@ -88,22 +88,11 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS continuation_releases(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,series_id TEXT NOT NULL,from_id TEXT NOT NULL,checked_at INTEGER NOT NULL,document TEXT,next_check_at INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(profile_id,series_id));")
 }
 
-fn set_shared_hidden(db: &Connection, profile: i64, kind: &str, title: &str, hidden: bool) -> rusqlite::Result<()> {
-    match engine_v3::scoped_library::shared_title(kind, title) {
-        Some(key) => engine_v3::scoped_library::set_hidden_db(db, profile, &key, hidden),
-        None => Ok(()),
-    }
-}
-
 /// Hide a queue title now. Re-hiding a title a release brought back restarts its clock.
 pub(crate) fn hide(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<()> {
     let title = crate::simkl::key::media(kind, title);
-    db.execute(
-        "INSERT OR IGNORE INTO queue_hidden(profile_id,type,title_id) VALUES(?1,?2,?3)",
-        params![profile, kind, title.as_ref()],
-    )?;
-    db.execute("INSERT INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(?1,?2,?3,?4) ON CONFLICT(profile_id,type,title_id) DO UPDATE SET hidden_at=excluded.hidden_at",params![profile,kind,title.as_ref(),util::now()])?;
-    set_shared_hidden(db, profile, kind, &title, true)
+    let now = util::now_millis().max(0) as u64;
+    set_removal(db, profile, kind, &title, Removal { at_millis: now, hidden: true })
 }
 
 pub(crate) fn show(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<()> {
@@ -112,7 +101,84 @@ pub(crate) fn show(db: &Connection, profile: i64, kind: &str, title: &str) -> ru
             "DELETE FROM queue_hidden WHERE profile_id=?1 AND type=?2 AND title_id=?3",
             params![profile, kind, title],
         )?;
-        set_shared_hidden(db, profile, kind, &title, false)?;
+        if let Some(key) = engine_v3::scoped_library::shared_title(kind, &title) {
+            engine_v3::scoped_library::set_hidden_db(db, profile, &key, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Removal {
+    at_millis: u64,
+    hidden: bool,
+}
+
+fn set_removal(db: &Connection, profile: i64, kind: &str, title: &str, removal: Removal) -> rusqlite::Result<()> {
+    db.execute(
+        if removal.hidden {
+            "INSERT OR IGNORE INTO queue_hidden(profile_id,type,title_id) VALUES(?1,?2,?3)"
+        } else {
+            "DELETE FROM queue_hidden WHERE profile_id=?1 AND type=?2 AND title_id=?3"
+        },
+        params![profile, kind, title],
+    )?;
+    db.execute(
+        "INSERT INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(?1,?2,?3,?4) ON CONFLICT(profile_id,type,title_id) DO UPDATE SET hidden_at=excluded.hidden_at",
+        params![profile, kind, title, removal.at_millis / 1000],
+    )?;
+    match engine_v3::scoped_library::shared_title(kind, title) {
+        Some(key) => engine_v3::scoped_library::set_removal_db(db, profile, &key, removal.at_millis, removal.hidden),
+        None => Ok(()),
+    }
+}
+
+fn removals(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<Vec<Removal>> {
+    db.prepare("SELECT hidden_at*1000,EXISTS(SELECT 1 FROM queue_hidden h WHERE h.profile_id=t.profile_id AND h.type=t.type AND h.title_id=t.title_id) FROM queue_hidden_times t WHERE t.profile_id=?1 AND t.type=?2 AND t.title_id=?3 UNION ALL SELECT removed_at_millis,EXISTS(SELECT 1 FROM engine_scoped_queue_hidden h WHERE h.profile_id=t.profile_id AND h.identity_scope=t.identity_scope AND h.kind=t.kind AND h.identity_id=t.identity_id) FROM engine_scoped_queue_hidden_times t WHERE t.profile_id=?1 AND t.identity_scope='shared' AND t.kind=?2 AND t.identity_id=?3")?
+        .query_map(params![profile, kind, title], |r| Ok(Removal { at_millis: r.get(0)?, hidden: r.get(1)? }))?
+        .collect()
+}
+
+/// The titles with a removal, and whether the scoped store holds one for them.
+pub(crate) fn removed_titles(db: &Connection, profile: i64, kind: &str) -> rusqlite::Result<Vec<(String, bool)>> {
+    db.prepare("SELECT title,MAX(scoped) FROM (SELECT title_id AS title,0 AS scoped FROM queue_hidden_times WHERE profile_id=?1 AND type=?2 UNION ALL SELECT identity_id,1 FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND identity_scope='shared' AND kind=?2) GROUP BY title ORDER BY title")?
+        .query_map(params![profile, kind], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// Moves a removal to another id of the title. Of two removals the later one counts.
+pub(crate) fn move_removal(db: &Connection, profile: i64, kind: &str, from: &str, to: &str) -> rusqlite::Result<()> {
+    let mut states = removals(db, profile, kind, from)?;
+    if states.is_empty() {
+        return Ok(());
+    }
+    states.extend(removals(db, profile, kind, to)?);
+    let at_millis = states.iter().map(|removal| removal.at_millis).max().unwrap_or_default();
+    let hidden = states
+        .iter()
+        .any(|removal| removal.hidden && removal.at_millis / 1000 == at_millis / 1000);
+    show(db, profile, kind, from)?;
+    db.execute(
+        "DELETE FROM queue_hidden_times WHERE profile_id=?1 AND type=?2 AND title_id=?3",
+        params![profile, kind, from],
+    )?;
+    db.execute(
+        "DELETE FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND identity_scope='shared' AND kind=?2 AND identity_id=?3",
+        params![profile, kind, from],
+    )?;
+    set_removal(db, profile, kind, to, Removal { at_millis, hidden })
+}
+
+/// Hides a public title in the scoped store too when only `queue_hidden` names it and nothing there was played.
+pub(crate) fn complete_removals(db: &Connection, profile: i64, kind: &str) -> rusqlite::Result<()> {
+    let halves = db
+        .prepare("SELECT h.title_id,t.hidden_at*1000 FROM queue_hidden h JOIN queue_hidden_times t USING(profile_id,type,title_id) WHERE h.profile_id=?1 AND h.type=?2 AND NOT EXISTS(SELECT 1 FROM engine_scoped_queue_hidden_times s WHERE s.profile_id=?1 AND s.identity_scope='shared' AND s.kind=?2 AND s.identity_id=h.title_id) AND NOT EXISTS(SELECT 1 FROM engine_scoped_records r WHERE r.profile_id=?1 AND r.record_kind='playback' AND r.identity_scope='shared' AND r.kind=?2 AND (r.identity_id=h.title_id OR (r.identity_id>h.title_id||':' AND r.identity_id<h.title_id||';')))")?
+        .query_map(params![profile, kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (title, at_millis) in halves {
+        if let Some(key) = engine_v3::scoped_library::shared_title(kind, &title) {
+            engine_v3::scoped_library::set_removal_db(db, profile, &key, at_millis, true)?;
+        }
     }
     Ok(())
 }

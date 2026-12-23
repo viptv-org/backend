@@ -78,8 +78,20 @@ pub(crate) fn raw_key(card: &Card) -> Result<Key, ApiError> {
 }
 fn verified_key(card: &Card) -> Result<Key, ApiError> {
     let mut c = card.clone();
-    c.identity = verified_storage_identity(card);
+    c.identity = anime_show_identity(card).unwrap_or_else(|| verified_storage_identity(card));
     raw_key(&c)
+}
+fn anime_show_identity(card: &Card) -> Option<viptv_engine::identity::MediaIdentity> {
+    let title = card.parent_identity.as_ref().unwrap_or(&card.identity);
+    if card.identity.kind != "series" || !title.id.starts_with("simkl:anime:") {
+        return None;
+    }
+    let mut season = card.clone();
+    season.identity.id = "season".into();
+    if let Some(parent) = &mut season.parent_identity {
+        parent.id = "season".into();
+    }
+    Some(verified_storage_identity(&season)).filter(shared_identity)
 }
 fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key>, ApiError> {
     if !card
@@ -117,6 +129,9 @@ fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key
     }
     if !shared_identity(&identity) {
         return Err(conflict());
+    }
+    if identity.id == card.identity.id {
+        return Ok(None);
     }
     Ok(Some(Key("shared".into(), identity.kind, identity.id)))
 }
@@ -240,7 +255,7 @@ fn count_db(db: &Connection, profile: i64, kind: &str) -> Result<usize, ApiError
     )
     .map_err(db_error)
 }
-fn by_key<T: serde::de::DeserializeOwned>(
+pub(super) fn by_key<T: serde::de::DeserializeOwned>(
     db: &Connection,
     profile: i64,
     kind: &str,
@@ -258,7 +273,7 @@ fn by_key<T: serde::de::DeserializeOwned>(
     })
     .transpose()
 }
-fn legacy_playback_key(
+pub(super) fn legacy_playback_key(
     db: &Connection,
     profile: i64,
     key: &Key,
@@ -477,7 +492,7 @@ fn store<T: serde::Serialize>(
     }
     Ok(())
 }
-fn delete_key(db: &Connection, profile: i64, kind: &str, key: &Key) -> Result<usize, ApiError> {
+pub(super) fn delete_key(db: &Connection, profile: i64, kind: &str, key: &Key) -> Result<usize, ApiError> {
     db.execute("DELETE FROM engine_scoped_records WHERE profile_id=?1 AND record_kind=?2 AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![profile,kind,key.0,key.1,key.2]).map_err(db_error)
 }
 fn clean(mut card: Card) -> Card {
@@ -784,7 +799,7 @@ pub(crate) fn record_db(
     )?;
     Ok(Recorded::Title)
 }
-fn past_watch_db(db: &Connection, profile: i64, key: &Key, at: u64) -> Result<(), ApiError> {
+pub(super) fn past_watch_db(db: &Connection, profile: i64, key: &Key, at: u64) -> Result<(), ApiError> {
     db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1,'$.times_watched',CASE WHEN json_type(value,'$.times_watched')='integer' THEN json_extract(value,'$.times_watched')+1 ELSE json_extract(value,'$.times_watched') END) WHERE profile_id=?2 AND record_kind='playback' AND identity_scope=?3 AND kind=?4 AND identity_id=?5 AND json_extract(value,'$.completed_at_millis') IS NULL",params![at,profile,key.0,key.1,key.2]).map_err(db_error)?;
     if key.0 == "shared" {
         db.execute("UPDATE engine_watch_counts SET count=1 WHERE profile_id=?1 AND type=?2 AND id=?3 AND count=0",params![profile,key.1,key.2]).map_err(db_error)?;
@@ -808,7 +823,15 @@ pub(crate) fn settle_progress_db(
         }
         return Ok(None);
     };
-    Ok(Some((updated / 1000) as i64 + i64::from(updated > at)))
+    Ok(Some(settled_seconds(updated, at)))
+}
+pub(super) fn settled_seconds(settled_at: u64, at: u64) -> i64 {
+    (settled_at / 1000) as i64 + i64::from(settled_at > at)
+}
+pub(crate) fn finished(value: &Value, record: &PlaybackRecord) -> bool {
+    value["_current_completed"]
+        .as_bool()
+        .unwrap_or_else(|| !record.can_resume() && record.completed_at_millis.is_some())
 }
 /// A correction rewrites the title's engine record; the returned seconds are what the correction settled on.
 pub(crate) fn correct_db(
@@ -1470,21 +1493,31 @@ pub(crate) fn set_hidden_db(
     key: &Key,
     hidden: bool,
 ) -> rusqlite::Result<()> {
-    if !hidden {
-        db.execute(
-            "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4",
-            params![profile, key.0, key.1, key.2],
-        )?;
-        return Ok(());
+    if hidden {
+        return set_removal_db(db, profile, key, now(), true);
     }
     db.execute(
-        "INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)",
+        "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4",
         params![profile, key.0, key.1, key.2],
     )?;
-    set_removed_at_db(db, profile, key, now())
+    Ok(())
 }
 
-fn set_removed_at_db(db: &Connection, profile: i64, key: &Key, at_millis: u64) -> rusqlite::Result<()> {
+pub(crate) fn set_removal_db(
+    db: &Connection,
+    profile: i64,
+    key: &Key,
+    at_millis: u64,
+    hidden: bool,
+) -> rusqlite::Result<()> {
+    if hidden {
+        db.execute(
+            "INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)",
+            params![profile, key.0, key.1, key.2],
+        )?;
+    } else {
+        set_hidden_db(db, profile, key, false)?;
+    }
     db.execute(
         "INSERT INTO engine_scoped_queue_hidden_times(profile_id,identity_scope,kind,identity_id,removed_at_millis) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,identity_scope,kind,identity_id) DO UPDATE SET removed_at_millis=excluded.removed_at_millis",
         params![profile, key.0, key.1, key.2, at_millis],
@@ -1500,8 +1533,10 @@ pub(crate) fn unhide_db(db: &Connection, profile: i64, key: &Key) -> rusqlite::R
             |r| r.get(0),
         )
         .optional()?;
-    set_hidden_db(db, profile, key, false)?;
-    removed_at.map_or(Ok(()), |at| set_removed_at_db(db, profile, key, at))
+    match removed_at {
+        Some(at) => set_removal_db(db, profile, key, at, false),
+        None => set_hidden_db(db, profile, key, false),
+    }
 }
 
 pub(crate) fn resume_db(
