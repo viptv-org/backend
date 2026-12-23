@@ -1707,6 +1707,15 @@ async fn native_request(router: &Router, path: &str, bearer: Option<&str>, body:
     (status, body)
 }
 
+fn as_android_response(mut credential: Value) -> Value {
+    credential.as_object_mut().unwrap().remove("extensions");
+    credential["authenticatorAttachment"] = json!("platform");
+    credential["clientExtensionResults"] = json!({"credProps": {"rk": true}});
+    credential["response"]["transports"] = json!(["internal", "hybrid"]);
+    credential["response"]["publicKeyAlgorithm"] = json!(-7);
+    credential
+}
+
 async fn native_account(router: &Router) -> String {
     register_account(router, "dana", "dana-strong-password").await;
     let (status, session) = native_request(
@@ -1727,7 +1736,7 @@ async fn native_account(router: &Router) -> String {
 async fn native_enroll(router: &Router, bearer: &str, auth: &mut TestAuthenticator) -> (StatusCode, Value) {
     let (status, start) = native_request(router, "/api/auth/passkeys/register/start", Some(bearer), json!({})).await;
     assert_eq!(status, StatusCode::OK, "register start failed: {start}");
-    let credential = auth.register(&start["publicKey"]);
+    let credential = as_android_response(auth.register(&start["publicKey"]));
     native_request(
         router,
         "/api/auth/passkeys/register/finish",
@@ -1741,7 +1750,7 @@ async fn native_sign_in(router: &Router, auth: &mut TestAuthenticator) -> (Statu
     let (status, start) =
         native_request(router, "/api/auth/passkeys/login/start", None, json!({"session_kind": "device"})).await;
     assert_eq!(status, StatusCode::OK, "login start failed: {start}");
-    let credential = auth.authenticate(&start["publicKey"]);
+    let credential = as_android_response(auth.authenticate(&start["publicKey"]));
     native_request(
         router,
         "/api/auth/passkeys/login/finish",
@@ -1759,7 +1768,7 @@ async fn native_sign_in(router: &Router, auth: &mut TestAuthenticator) -> (Statu
 async fn native_step_up(router: &Router, bearer: &str, auth: &mut TestAuthenticator) -> (StatusCode, Value) {
     let (status, start) = native_request(router, "/api/auth/passkeys/step-up/start", Some(bearer), json!({})).await;
     assert_eq!(status, StatusCode::OK, "step-up start failed: {start}");
-    let credential = auth.authenticate(&start["publicKey"]);
+    let credential = as_android_response(auth.authenticate(&start["publicKey"]));
     native_request(
         router,
         "/api/auth/passkeys/step-up/finish",
