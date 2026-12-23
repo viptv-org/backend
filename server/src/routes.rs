@@ -464,6 +464,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .layer(packaged_tv_cors());
     let mut r = Router::new()
         .route("/api/images/clearlogo/v1/:id", get(images::clearlogo).options(images::options))
+        .route("/api/images/clearlogo/v2/:id", get(images::clearlogo).options(images::options))
         .route("/api/avatars/:version/:file", get(auth::avatar_image))
         .route(
             "/api/cast/artwork/:id/:slot",

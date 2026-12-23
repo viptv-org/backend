@@ -6,9 +6,9 @@ async fn prepared_clearlogos_are_public_shared_revalidated_and_not_an_arbitrary_
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut png=Vec::new();
     {
-        let mut encoder=png::Encoder::new(&mut png,3,1);
+        let mut encoder=png::Encoder::new(&mut png,5,1);
         encoder.set_color(png::ColorType::Rgba);encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header().unwrap().write_image_data(&[0,0,0,0,0,0,0,255,0,0,0,0]).unwrap();
+        encoder.write_header().unwrap().write_image_data(&[0,0,0,0,0,0,0,255,0,0,0,0,0,0,0,255,0,0,0,0]).unwrap();
     }
     let count=Arc::new(AtomicUsize::new(0));let reads=count.clone();
     let upstream=axum::Router::new().route("/clearlogo/tt123",axum::routing::get(move |headers:axum::http::HeaderMap| {
@@ -30,15 +30,109 @@ async fn prepared_clearlogos_are_public_shared_revalidated_and_not_an_arbitrary_
     let etag=first.headers()[header::ETAG].clone();
     let bytes=axum::body::to_bytes(first.into_body(),1024*1024).await.unwrap();
     let mut reader=png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
-    assert_eq!((reader.info().width,reader.info().height),(1,1));
+    assert_eq!((reader.info().width,reader.info().height),(3,1));
     let mut output=vec![0;reader.output_buffer_size()];reader.next_frame(&mut output).unwrap();
-    assert_eq!(output,[255,255,255,255]);
+    assert_eq!(output,[244,242,238,255,244,242,238,0,244,242,238,255]);
     let second=router.clone().oneshot(axum::http::Request::builder().uri("/api/images/clearlogo/v1/tt123.png")
         .header(header::IF_NONE_MATCH,etag).body(axum::body::Body::empty()).unwrap()).await.unwrap();
     assert_eq!(second.status(),StatusCode::NOT_MODIFIED);assert_eq!(count.load(Ordering::SeqCst),1);
     let invalid=router.oneshot(axum::http::Request::builder().uri("/api/images/clearlogo/v1/arbitrary")
         .body(axum::body::Body::empty()).unwrap()).await.unwrap();
     assert_eq!(invalid.status(),StatusCode::BAD_REQUEST);assert_eq!(count.load(Ordering::SeqCst),1);
+    server.abort();
+}
+#[tokio::test]
+async fn clearlogo_for_text_title_answers_404_cached_and_revalidated_like_an_image() {
+    use tower::ServiceExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    fn letters_png(colours: &[[u8; 4]]) -> Vec<u8> {
+        let (width, height) = (640u32, 180u32);
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for (index, colour) in colours.iter().enumerate() {
+            let left = 20u32 + index as u32 * 100;
+            for y in 20..140 {
+                for x in left..left + 70 {
+                    let at = ((y * width + x) * 4) as usize;
+                    pixels[at..at + 4].copy_from_slice(colour);
+                }
+            }
+        }
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        png
+    }
+    const NAVY: [u8; 4] = [0x0A, 0x10, 0x3C, 255];
+    const RED: [u8; 4] = [0xE6, 0x1E, 0x1E, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    let dark = letters_png(&[NAVY, NAVY, NAVY, NAVY, NAVY, RED]);
+    let light = letters_png(&[WHITE; 6]);
+    let generation = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let upstream_generation = generation.clone();
+    let upstream_reads = reads.clone();
+    let upstream = axum::Router::new().route(
+        "/clearlogo/tt578",
+        axum::routing::get(move || {
+            let generation = upstream_generation.clone();
+            let reads = upstream_reads.clone();
+            let dark = dark.clone();
+            let light = light.clone();
+            async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                if generation.load(Ordering::SeqCst) == 0 { dark } else { light }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = crate::test_support::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let app = crate::auth_integration_tests::fixture();
+    app.images.deliver_from(url::Url::parse(&format!("http://{address}/")).unwrap());
+    let images = app.images.clone();
+    let router = crate::router(app);
+    let fetch = move |uri: &'static str, conditional: Option<String>| {
+        let router = router.clone();
+        async move {
+            let mut request = axum::http::Request::builder().uri(uri);
+            if let Some(etag) = conditional { request = request.header(header::IF_NONE_MATCH, etag); }
+            router.oneshot(request.body(axum::body::Body::empty()).unwrap()).await.unwrap()
+        }
+    };
+    let uri = "/api/images/clearlogo/v1/tt578.png";
+    let first = fetch(uri, None).await;
+    assert_eq!(first.status(), StatusCode::NOT_FOUND);
+    assert_eq!(first.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert!(!first.headers().contains_key(header::SET_COOKIE));
+    let policy = first.headers()[header::CACHE_CONTROL].to_str().unwrap().to_owned();
+    assert!(policy.contains("max-age=86400") && policy.contains("s-maxage=604800") && policy.contains("stale-while-revalidate=604800"));
+    let etag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert!(axum::body::to_bytes(first.into_body(), 1024).await.unwrap().is_empty());
+    let cached = fetch(uri, None).await;
+    assert_eq!(cached.status(), StatusCode::NOT_FOUND);
+    assert_eq!(cached.headers()[header::ETAG], etag.as_str());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let revalidated = fetch(uri, Some(etag.clone())).await;
+    assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(revalidated.headers()[header::ETAG], etag.as_str());
+    assert_eq!(revalidated.headers()[header::CACHE_CONTROL], policy.as_str());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    images.expire().await;
+    let unchanged = fetch(uri, Some(etag.clone())).await;
+    assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    generation.store(1, Ordering::SeqCst);
+    images.expire().await;
+    let replaced = fetch(uri, Some(etag.clone())).await;
+    assert_eq!(replaced.status(), StatusCode::OK);
+    assert_ne!(replaced.headers()[header::ETAG], etag.as_str());
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert!(!axum::body::to_bytes(replaced.into_body(), 1024 * 1024).await.unwrap().is_empty());
+    let v2 = fetch("/api/images/clearlogo/v2/tt578.png", None).await;
+    assert_eq!(v2.status(), StatusCode::OK);
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
     server.abort();
 }
 #[test]
