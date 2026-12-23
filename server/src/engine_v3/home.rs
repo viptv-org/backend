@@ -39,6 +39,8 @@ pub(super) async fn load_with_continuation(
     preloaded_continuation: Option<viptv_engine::continuation::ContinuationPage>,
 ) -> Result<PresentedHome, ApiError> {
     let app = app.with_lease(lease.clone());
+    // Before the Discovery scope: next episodes may come from an add-on without catalogs.
+    super::continuation::releases::schedule(&app, &lease, profile);
     let (app, configuration_revision) = configuration::apply(
         app,
         &lease,
@@ -47,7 +49,6 @@ pub(super) async fn load_with_continuation(
     )?;
     let home_addon_revision = app.addons.revision()?;
     crate::simkl::imports::schedule(&app, &lease, profile);
-    super::continuation::releases::schedule(&app, &lease, profile);
     // Reuse continuation if bootstrap already computed it; avoids duplicate 50k-row progress scan.
     let continuation = match preloaded_continuation {
         Some(existing) => existing,
