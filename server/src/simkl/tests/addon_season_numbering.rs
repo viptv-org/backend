@@ -508,6 +508,39 @@ async fn a_season_removed_from_continue_stays_removed_when_its_place_becomes_kno
     .await;
 }
 
+#[tokio::test]
+async fn a_show_only_the_request_names_is_not_the_seasons() {
+    let cases = [true, false].into_iter().flat_map(|scoped| [(scoped, true), (scoped, false)]).collect();
+    check(cases, |mut stack, (scoped, known)| async move {
+        let page = stack.card(SHIFTED, 1).await;
+        let mut card = page.clone();
+        for title in ["identity", "parent_identity"] {
+            for id in card[title]["ids"].as_array_mut().unwrap() {
+                match id["namespace"].as_str().unwrap() {
+                    "imdb" => id["value"] = json!(NO_PAGE.show),
+                    "tvdb" => id["value"] = json!(NO_PAGE.show[2..]),
+                    _ => {}
+                }
+            }
+        }
+        if !known {
+            forget_places(&stack.app);
+        }
+        stack.set(true, !scoped);
+        let mut found = vec![stack.play(scoped, &card, 40_000).await];
+        found.push(if scoped {
+            under_the_season(&BTreeMap::new(), &stack.app, true, SHIFTED, 1)
+        } else {
+            let rows: Vec<String> = stored(&stack.app).into_keys().collect();
+            (rows == [key(false, &SHIFTED.shown_id(1))]).then_some(()).ok_or(format!("saved as {rows:?}"))
+        });
+        stack.set(true, true);
+        found.push((stack.card(SHIFTED, 1).await["identity"] == page["identity"]).then_some(()).ok_or("the page names another show".into()));
+        (format!("scoped={scoped} known={known}"), found)
+    })
+    .await;
+}
+
 fn forget_places(app: &App) {
     let _ = app.db.lock().unwrap().execute("DELETE FROM anime_season_places", []);
 }

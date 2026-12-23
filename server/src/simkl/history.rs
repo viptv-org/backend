@@ -100,6 +100,9 @@ pub(crate) async fn progress(
             let mut listed = value.clone();
             listed["engine_identity"] = json!(card.identity);
             listed["engine_parent_identity"] = json!(card.parent_identity);
+            if matches!(&evidence, crate::engine_v3::origins::MetadataEvidence::Unverified(_)) {
+                listed["engine_parent_identity"]["ids"] = json!([]);
+            }
             crate::engine_v3::anime_show::canonical_progress(&app, &listed).await
         } else {
             None

@@ -812,7 +812,15 @@ pub(crate) async fn canonical_progress(app: &App, value: &Value) -> Option<Value
     let coordinates = episode_coordinates(value)?;
     let release = release_identity(value)?;
     let id = value["id"].as_str()?;
-    let show = resolve(app, &release).await?;
+    let unnamed = MediaIdentity {
+        ids: Vec::new(),
+        ..release.clone()
+    };
+    let show = match resolve(app, &unnamed).await {
+        Some(show) => show,
+        None if release.ids.is_empty() => return None,
+        None => resolve(app, &release).await?,
+    };
     let tvdb = show.place(&release.id, id, &coordinates)?;
     let id = format!("{0}:{1}:{2}", show.identity().id, tvdb.season, tvdb.episode);
     let mut value = value.clone();
@@ -934,6 +942,7 @@ pub(crate) async fn resolve(app: &App, release: &MediaIdentity) -> Option<AnimeS
 }
 
 /// A source that doesn't answer leaves a season where it was last known to be.
+/// That place counts for the whole account, so it never comes from ids a request names.
 async fn resolve_with(
     app: &App,
     release: &MediaIdentity,
@@ -943,10 +952,11 @@ async fn resolve_with(
     if release.kind != "series" || release.episode.is_some() || !anime_release(&release.id) {
         return None;
     }
+    let served = release_document.is_some() || release.ids.is_empty();
     let mut unanswered = false;
     let show = look_up(app, release, release_document, with_simkl_episodes, &mut unanswered).await;
     if !unanswered {
-        if with_simkl_episodes {
+        if with_simkl_episodes && served {
             known::write(app, &release.id, show.as_ref().filter(|show| show.places_episodes()));
         }
         return show;
@@ -975,7 +985,7 @@ async fn look_up(
     let mut identity = MediaIdentity {
         id: release.id.clone(),
         kind: "series".into(),
-        ids: release.ids.clone(),
+        ids: cross_ids_of(release),
         episode: None,
         edition: None,
     };
