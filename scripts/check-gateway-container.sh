@@ -57,6 +57,26 @@ stage_images_newest_first() {
     | LC_ALL=C sort -r | cut -f2-
 }
 
+remove_fixture_image() {
+  local tag=$1 id parent count
+  local -a parents=()
+  id=$(docker image inspect "$tag" --format '{{.Id}}' 2>/dev/null || true)
+  if [[ "$id" == sha256:* ]]; then
+    parent=$(docker image inspect "$id" --format '{{.Parent}}' 2>/dev/null || true)
+    while [[ "$parent" == sha256:* ]]; do
+      count=$(docker image inspect "$parent" --format '{{len .RepoTags}}' 2>/dev/null || true)
+      [[ "$count" == 0 ]] || break
+      parents+=("$parent")
+      parent=$(docker image inspect "$parent" --format '{{.Parent}}' 2>/dev/null || true)
+    done
+  fi
+  if docker image rm "$tag" >/dev/null 2>&1; then
+    for parent in "${parents[@]}"; do
+      docker image rm "$parent" >/dev/null 2>&1 || break
+    done
+  fi
+}
+
 remove_fixture_leftovers() {
   local tag kept=0
   while IFS= read -r tag; do
@@ -66,7 +86,7 @@ remove_fixture_leftovers() {
       kept=$((kept + 1))
       continue
     fi
-    docker image rm "$tag" >/dev/null 2>&1 || true
+    remove_fixture_image "$tag"
   done < <(fixture_tags_newest_first)
 }
 

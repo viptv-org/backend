@@ -179,6 +179,11 @@ def image_inspect(args):
             return img['id'] + '\n', '', 0
         if fmt == '{{.Created}}':
             return img['created'] + '\n', '', 0
+        if fmt == '{{.Parent}}':
+            parent = img.get('parent')
+            return (parent + '\n' if parent else ''), '', 0
+        if fmt == '{{len .RepoTags}}':
+            return str(len(img['tags'])) + '\n', '', 0
         needle = 'tech.syek.viptv.fixture.gateway-image'
         if 'Config.Labels' in fmt and needle in fmt:
             return img['labels'].get(needle, '') + '\n', '', 0
@@ -255,16 +260,24 @@ def build_finish(args):
             parent = img['id']
         if os.environ.get('FAKE_BUILD_FAIL') == '1':
             return '', 'fixture build failed\n', 1
+        labels = {
+            'tech.syek.viptv.fixture.backend': build_args.get('BACKEND_REVISION', ''),
+            'tech.syek.viptv.fixture.gateway-image': build_args.get('GATEWAY_REVISION_IMAGE', ''),
+        }
+        parent = None
+        gateway = resolve(state, build_args.get('GATEWAY_IMAGE', ''))
+        if gateway is not None:
+            parent = gateway['id']
+        for _ in range(int(os.environ.get('FAKE_FINAL_INTERMEDIATES', '2'))):
+            img = new_image(state, labels=labels, parent=parent)
+            parent = img['id']
         previous = state['tags'].get(tag)
         if previous is not None:
             prev_img = state['images'][previous]
             if tag in prev_img['tags']:
                 prev_img['tags'].remove(tag)
             del state['tags'][tag]
-        new_image(state, tags=[tag], labels={
-            'tech.syek.viptv.fixture.backend': build_args.get('BACKEND_REVISION', ''),
-            'tech.syek.viptv.fixture.gateway-image': build_args.get('GATEWAY_REVISION_IMAGE', ''),
-        })
+        new_image(state, tags=[tag], labels=labels, parent=parent)
         return '', '', 0
 
     return run
@@ -492,11 +505,23 @@ class GatewayContainerCleanupTests(unittest.TestCase):
     def seed_old_fixtures(self, count=4):
         state = self.read_state()
         images = []
+        self.fixture_chains = {}
         for number in range(1, count + 1):
+            tag = f'viptv-backend-gateway-fixture:old{number}'
+            parent = self.gateway_id
+            chain = []
+            for _ in range(2):
+                intermediate = self.seed_into(
+                    state, [],
+                    labels={'tech.syek.viptv.fixture.gateway-image': self.gateway_id},
+                    created=f'2026-11-0{number}T00:00:00Z', parent=parent)
+                chain.append(intermediate['id'])
+                parent = intermediate['id']
+            self.fixture_chains[tag] = chain
             images.append(self.seed_into(
-                state, [f'viptv-backend-gateway-fixture:old{number}'],
+                state, [tag],
                 labels={'tech.syek.viptv.fixture.gateway-image': self.gateway_id},
-                created=f'2026-11-0{number}T00:00:00Z'))
+                created=f'2026-11-0{number}T00:00:00Z', parent=parent))
         self.write_state(state)
         return images
 
@@ -513,7 +538,7 @@ class GatewayContainerCleanupTests(unittest.TestCase):
         self.seed_into(state, ['foreign:latest'], created='2026-10-02T00:00:00Z')
         self.seed_into(state, ['viptv-backend-gateway-fixture-extra:keep'], created='2026-10-03T00:00:00Z')
         self.seed_into(state, ['viptv-qualification-parent-extra:keep'], created='2026-10-04T00:00:00Z')
-        self.seed_into(state, [], labels={'unrelated': 'yes'}, created='2026-10-05T00:00:00Z')
+        foreign_untagged = self.seed_into(state, [], labels={'unrelated': 'yes'}, created='2026-10-05T00:00:00Z')
         self.write_state(state)
 
         result = self.run_check()
@@ -528,15 +553,32 @@ class GatewayContainerCleanupTests(unittest.TestCase):
         self.assertIn('foreign:latest', state['tags'])
         self.assertIn('viptv-backend-gateway-fixture-extra:keep', state['tags'])
         self.assertIn('viptv-qualification-parent-extra:keep', state['tags'])
+        self.assertIn(foreign_untagged['id'], state['images'])
         self.assertEqual(state['containers'], {})
-        removed = {args[2] for args in self.image_rm_calls(state)
+        calls = self.image_rm_calls(state)
+        self.assertTrue(all(len(args) == 3 for args in calls))
+        for args in calls:
+            ref = args[2]
+            hex_id = len(ref) == 12 and all(ch in '0123456789abcdef' for ch in ref)
+            self.assertTrue(ref.startswith((
+                'viptv-backend-gateway-fixture:', 'viptv-qualification-parent:', 'sha256:')) or hex_id, ref)
+        removed = {args[2] for args in calls
                    if args[2].startswith(('viptv-backend-gateway-fixture:', 'viptv-qualification-parent:'))}
         self.assertEqual(removed, {
             'viptv-backend-gateway-fixture:old1',
             'viptv-backend-gateway-fixture:old2',
             other_parent,
         })
-        self.assertTrue(all(len(args) == 3 for args in self.image_rm_calls(state)))
+        removed_ids = {args[2] for args in calls if args[2].startswith('sha256:')}
+        removed_chains = set(self.fixture_chains['viptv-backend-gateway-fixture:old1']
+                             + self.fixture_chains['viptv-backend-gateway-fixture:old2'])
+        self.assertEqual(removed_ids, removed_chains)
+        self.assertEqual(removed_ids & {
+            self.fixture_chains['viptv-backend-gateway-fixture:old3'][0],
+            self.fixture_chains['viptv-backend-gateway-fixture:old4'][0],
+        }, set())
+        self.assertIn(self.fixture_chains['viptv-backend-gateway-fixture:old3'][0], state['images'])
+        self.assertIn(self.fixture_chains['viptv-backend-gateway-fixture:old4'][0], state['images'])
 
     def test_skips_image_in_use_and_keeps_exit_status(self):
         images = self.seed_old_fixtures()
@@ -559,6 +601,10 @@ class GatewayContainerCleanupTests(unittest.TestCase):
         self.assertIn('in-use-container', state['containers'])
         self.assertIn('viptv-backend-gateway-fixture:old1',
                       {args[2] for args in self.image_rm_calls(state)})
+        for intermediate in self.fixture_chains['viptv-backend-gateway-fixture:old1']:
+            self.assertIn(intermediate, state['images'])
+        for intermediate in self.fixture_chains['viptv-backend-gateway-fixture:old2']:
+            self.assertNotIn(intermediate, state['images'])
 
     def test_failed_check_cleans_up_and_still_fails(self):
         images = self.seed_old_fixtures()
@@ -579,7 +625,12 @@ class GatewayContainerCleanupTests(unittest.TestCase):
             'viptv-backend-gateway-fixture:old4',
         })
         self.assertEqual({cid for cid in state['containers']}, {'in-use-container'})
-        self.assertFalse(any('build' in img['labels'].values() for img in state['images'].values()))
+        self.assertFalse(any(img['labels'].get('tech.syek.viptv.fixture.stage') == 'build'
+                             for img in state['images'].values()))
+        for intermediate in self.fixture_chains['viptv-backend-gateway-fixture:old1']:
+            self.assertIn(intermediate, state['images'])
+        for intermediate in self.fixture_chains['viptv-backend-gateway-fixture:old2']:
+            self.assertNotIn(intermediate, state['images'])
 
     def test_failed_build_removes_stage_images_and_keeps_failure(self):
         self.seed_old_fixtures()
@@ -593,6 +644,10 @@ class GatewayContainerCleanupTests(unittest.TestCase):
         self.assertFalse(any(img['labels'].get('tech.syek.viptv.fixture.stage') == 'build'
                              for img in state['images'].values()))
         self.assertEqual(state['containers'], {})
+        for intermediate in self.fixture_chains['viptv-backend-gateway-fixture:old2']:
+            self.assertNotIn(intermediate, state['images'])
+        for intermediate in self.fixture_chains['viptv-backend-gateway-fixture:old3']:
+            self.assertIn(intermediate, state['images'])
 
     def test_removes_stale_labelled_stages_children_first_and_keeps_foreign(self):
         state = self.read_state()
