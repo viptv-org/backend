@@ -181,7 +181,7 @@ pub(crate) async fn resolve(
         || input
             .parent_identity
             .as_ref()
-            .is_some_and(|hint| hint.id != parent.identity.id || hint.kind != parent.identity.kind)
+            .is_some_and(|hint| !super::metadata::answers(&parent, hint) || hint.kind != parent.identity.kind)
         || output.item.as_ref().is_some_and(|card| {
             if metadata_proof.is_some() {
                 kids::scoped::require_card_db(&db, &lease.principal, card).is_err()
@@ -198,8 +198,9 @@ pub(crate) async fn resolve(
     {
         return Ok(axum::Json(serde_json::to_value(unavailable()).unwrap()));
     }
+    let series = input.parent_identity.as_ref().filter(|asked| asked.id != parent.identity.id).unwrap_or(&parent.identity);
     let learn = |origin: Option<&viptv_engine::origin::MetadataOrigin>| {
-        let Some(key) = super::releases::row_key(origin, &parent.identity, &input.identity)? else {
+        let Some(key) = super::releases::row_key(origin, series, &input.identity)? else {
             return Ok(());
         };
         super::releases::learn_db(
@@ -236,8 +237,8 @@ pub(crate) async fn resolve(
     legacy["metadata_account_id"] = json!(lease.principal.account_id());
     legacy["metadata_addon_revision"] = json!(addon_revision);
     legacy["metadata_configuration_revision"] = json!(config.scope.revision);
-    let previous:Option<String>=db.query_row("SELECT result FROM continuation_cache WHERE profile_id=?1 AND series_id=?2 AND from_id=?3",params![profile,parent.identity.id,input.identity.id],|r|r.get(0)).optional().map_err(db_error)?;
-    db.execute("INSERT INTO continuation_cache(profile_id,series_id,from_id,result,updated_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,series_id,from_id) DO UPDATE SET result=excluded.result,updated_at=excluded.updated_at",params![profile,parent.identity.id,input.identity.id,legacy.to_string(),util::now()]).map_err(db_error)?;
+    let previous:Option<String>=db.query_row("SELECT result FROM continuation_cache WHERE profile_id=?1 AND series_id=?2 AND from_id=?3",params![profile,series.id,input.identity.id],|r|r.get(0)).optional().map_err(db_error)?;
+    db.execute("INSERT INTO continuation_cache(profile_id,series_id,from_id,result,updated_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,series_id,from_id) DO UPDATE SET result=excluded.result,updated_at=excluded.updated_at",params![profile,series.id,input.identity.id,legacy.to_string(),util::now()]).map_err(db_error)?;
     if previous.as_deref() != Some(&legacy.to_string()) {
         db.execute("INSERT INTO engine_library_revisions VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
     }

@@ -4,7 +4,7 @@ use viptv_engine::identity::{EpisodeCoordinates, ExternalId, MediaIdentity};
 use viptv_engine::presentation::{Card, DetailSnapshot};
 
 mod known;
-pub(crate) use known::init;
+pub(crate) use known::{init, seasons_of, Places};
 
 const ANIME_ADDONS: [&str; 4] = ["mal:", "kitsu:", "anilist:", "anidb:"];
 const ANIME_SOURCES: [&str; 4] = ["mal", "kitsu", "anilist", "anidb"];
@@ -18,6 +18,8 @@ pub(crate) struct AnimeShow {
     layout: Layout,
     #[serde(skip)]
     document: Option<Value>,
+    #[serde(default)]
+    listed: BTreeSet<(u32, u32)>,
     numbers: OwnNumbers,
 }
 
@@ -68,10 +70,19 @@ impl AnimeShow {
 
     fn places_episodes(&self) -> bool {
         match &self.layout {
-            Layout::Aired => true,
-            Layout::Segments { segments, .. } => !segments.is_empty(),
-            Layout::Listed { episodes, .. } => !episodes.is_empty(),
+            Layout::Aired | Layout::Listed { .. } => true,
+            Layout::Segments {
+                release_season,
+                segments,
+            } => {
+                let numbered_like_the_show = self.numbers.spans_seasons || release_season.is_some_and(|season| season != 1);
+                !segments.is_empty() || (numbered_like_the_show && !self.listed.is_empty())
+            }
         }
+    }
+
+    pub(crate) fn names(&self, id: &str) -> bool {
+        id.strip_prefix(&self.identity.id).is_some_and(|rest| rest.starts_with(':'))
     }
 
     pub(crate) fn tvdb_episode(&self, release: &EpisodeCoordinates) -> Option<TvdbEpisode> {
@@ -103,9 +114,14 @@ impl AnimeShow {
     }
 
     pub(crate) fn lists(&self, tvdb: TvdbEpisode) -> bool {
-        self.document
-            .as_ref()
-            .is_some_and(|document| lists_episode(document, tvdb.season, tvdb.episode))
+        self.listed.contains(&(tvdb.season, tvdb.episode))
+    }
+
+    fn show(&mut self, document: Option<Value>) {
+        if let Some(document) = &document {
+            self.listed = listed_episodes(document);
+        }
+        self.document = document;
     }
 
     pub(crate) fn canonical_episode(&self, release: &EpisodeCoordinates) -> Option<TvdbEpisode> {
@@ -120,7 +136,7 @@ impl AnimeShow {
     }
 
     pub(crate) fn place(&self, release: &str, id: &str, held: &EpisodeCoordinates) -> Option<TvdbEpisode> {
-        if id.strip_prefix(&self.identity.id).is_some_and(|rest| rest.starts_with(':')) {
+        if self.names(id) {
             return Some(TvdbEpisode {
                 season: held.season?,
                 episode: held.episode,
@@ -478,15 +494,6 @@ pub(crate) fn anime_release(id: &str) -> bool {
     anime_season(id) && (!id.starts_with(SIMKL_ANIME) || simkl_anime(id).is_some())
 }
 
-pub(crate) fn anime_seasons_of(identity: &MediaIdentity) -> impl Iterator<Item = String> + '_ {
-    let titles = identity.ids.iter().filter_map(|id| match id.namespace.as_str() {
-        "simkl" => Some(format!("{SIMKL_ANIME}{}", id.value)),
-        namespace if ANIME_SOURCES.contains(&namespace) => Some(format!("{namespace}:{}", id.value)),
-        _ => None,
-    });
-    std::iter::once(identity.id.clone()).filter(|id| anime_season(id)).chain(titles)
-}
-
 fn cross_ids_of(identity: &MediaIdentity) -> Vec<ExternalId> {
     let mut ids = identity.ids.clone();
     let (namespace, value) = match identity.id.split_once(':') {
@@ -760,19 +767,18 @@ fn identity_ids(identity: &MediaIdentity) -> Value {
     Value::Object(ids)
 }
 
-fn lists_episode(document: &Value, season: u32, episode: u32) -> bool {
+fn listed_episodes(document: &Value) -> BTreeSet<(u32, u32)> {
     document["videos"]
         .as_array()
         .into_iter()
         .flatten()
         .take(MAX_ROWS)
-        .any(|video| {
-            video["season"].as_u64() == Some(u64::from(season))
-                && video["episode"]
-                    .as_u64()
-                    .or_else(|| video["number"].as_u64())
-                    == Some(u64::from(episode))
+        .filter_map(|video| {
+            let season = video["season"].as_u64()?;
+            let episode = video["episode"].as_u64().or_else(|| video["number"].as_u64())?;
+            Some((u32::try_from(season).ok()?, u32::try_from(episode).ok()?))
         })
+        .collect()
 }
 
 pub(crate) async fn canonical_episode(
@@ -808,18 +814,14 @@ pub(crate) async fn canonical_id(app: &App, kind: &str, id: &str) -> Option<Stri
     canonical_show(app, &release).await.map(|show| show.id)
 }
 
+/// Only a known place moves an episode to the show, or the season's page wouldn't find it again.
 pub(crate) async fn canonical_progress(app: &App, value: &Value) -> Option<Value> {
     let coordinates = episode_coordinates(value)?;
     let release = release_identity(value)?;
     let id = value["id"].as_str()?;
-    let unnamed = MediaIdentity {
-        ids: Vec::new(),
-        ..release.clone()
-    };
-    let show = match resolve(app, &unnamed).await {
+    let show = match known_show(app, &release).await {
         Some(show) => show,
-        None if release.ids.is_empty() => return None,
-        None => resolve(app, &release).await?,
+        None => resolve(app, &release).await.filter(|show| show.names(id))?,
     };
     let tvdb = show.place(&release.id, id, &coordinates)?;
     let id = format!("{0}:{1}:{2}", show.identity().id, tvdb.season, tvdb.episode);
@@ -937,6 +939,15 @@ fn parent_identity(show: &MediaIdentity) -> Value {
     })
 }
 
+/// The show of a season whose place is known, whatever ids come with the request or the row.
+pub(crate) async fn known_show(app: &App, release: &MediaIdentity) -> Option<AnimeShow> {
+    let unnamed = MediaIdentity {
+        ids: Vec::new(),
+        ..release.clone()
+    };
+    resolve(app, &unnamed).await.filter(AnimeShow::places_episodes)
+}
+
 pub(crate) async fn resolve(app: &App, release: &MediaIdentity) -> Option<AnimeShow> {
     resolve_with(app, release, None, true).await
 }
@@ -952,25 +963,31 @@ async fn resolve_with(
     if release.kind != "series" || release.episode.is_some() || !anime_release(&release.id) {
         return None;
     }
-    let served = release_document.is_some() || release.ids.is_empty();
+    let stored = with_simkl_episodes && (release_document.is_some() || release.ids.is_empty());
     let mut unanswered = false;
     let show = look_up(app, release, release_document, with_simkl_episodes, &mut unanswered).await;
+    let placed = show.as_ref().filter(|show| show.places_episodes());
     if !unanswered {
-        if with_simkl_episodes && served {
-            known::write(app, &release.id, show.as_ref().filter(|show| show.places_episodes()));
+        if stored {
+            known::write(app, &release.id, placed);
         }
         return show;
     }
     let Some(mut known) = known::read(app, &release.id) else {
+        if stored && placed.is_some() {
+            known::write(app, &release.id, placed);
+        }
         return show;
     };
+    let mut document = None;
     if let Some(show) = show {
         known.numbers.by_id.extend(show.numbers.by_id);
-        known.document = show.document.filter(|_| show.identity.id == known.identity.id);
+        document = show.document.filter(|_| show.identity.id == known.identity.id);
     }
-    if known.document.is_none() {
-        known.document = show_document(app, &mut known.identity).await;
+    if document.is_none() {
+        document = show_document(app, &mut known.identity).await;
     }
+    known.show(document);
     Some(known)
 }
 
@@ -1055,9 +1072,9 @@ async fn look_up(
         };
         if segments.is_empty() && simkl.is_none() {
             segments = release_segments(&release.id, &videos, document.as_ref());
-            if segments.is_empty() && document.is_none() {
-                *unanswered = true;
-            }
+        }
+        if segments.is_empty() && document.is_none() {
+            *unanswered = true;
         }
         if segments.is_empty() && simkl.is_none() && show_level_document(&identity, &videos) {
             Layout::Aired
@@ -1078,6 +1095,7 @@ async fn look_up(
     Some(AnimeShow {
         identity,
         layout,
+        listed: document.as_ref().map(listed_episodes).unwrap_or_default(),
         document,
         numbers: own_numbers(&release.id, &videos),
     })
@@ -1284,6 +1302,9 @@ async fn simkl_lookup(
             Ok(record) => record,
             Err(miss) => {
                 missed |= app.simkl.public_configured() && !matches!(miss, VerifiedMiss::Unknown | VerifiedMiss::Invalid);
+                if miss == VerifiedMiss::Unavailable {
+                    tracing::warn!(namespace, value, "Simkl didn't answer for this release");
+                }
                 continue;
             }
         };

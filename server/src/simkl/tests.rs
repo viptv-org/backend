@@ -194,3 +194,4 @@ mod anime_season_numbering;
 mod anime_show_identity;
 mod anime_tracking_identity;
 mod paused_title_scope;
+mod season_page_marks;

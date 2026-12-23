@@ -8,17 +8,64 @@ pub(super) async fn series_document(
     fresh: bool,
     timeout: Duration,
 ) -> Result<(Card, Vec<EpisodeAvailability>), ApiError> {
-    request
+    let show = request
         .parent_identity
         .as_ref()
         .ok_or_else(|| ApiError::from("An explicit parent identity is required"))?;
     let deadline = tokio::time::Instant::now() + timeout;
-    tokio::time::timeout_at(
-        deadline,
-        document(app, lease, profile, request, None, None, fresh),
-    )
-    .await
-    .map_err(|_| ApiError::from("Metadata unavailable"))?
+    let found = async {
+        match document(app, lease, profile, request, None, None, fresh).await {
+            Err(error) => season_document(app, lease, profile, request, show, fresh).await.ok_or(error),
+            found => found,
+        }
+    };
+    tokio::time::timeout_at(deadline, found)
+        .await
+        .map_err(|_| ApiError::from("Metadata unavailable"))?
+}
+
+/// Only a season's page answers for another id: the one of its show.
+pub(super) fn answers(parent: &Card, asked: &MediaIdentity) -> bool {
+    use crate::engine_v3::anime_show::anime_season;
+    parent.identity.id == asked.id || anime_season(&parent.identity.id) && !anime_season(&asked.id)
+}
+
+/// The cards stay the season's; only the asked episode keeps the id it was asked with.
+async fn season_document(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    request: &NextEpisodeRequest,
+    show: &MediaIdentity,
+    fresh: bool,
+) -> Option<(Card, Vec<EpisodeAvailability>)> {
+    use crate::engine_v3::anime_show::{anime_season, seasons_of};
+    if show.kind != "series" || request.identity.episode.is_none() || anime_season(&show.id) {
+        return None;
+    }
+    for id in seasons_of(app, &show.id).ok()? {
+        let explicit = id.starts_with("simkl:").then(|| ("simkl".to_owned(), None, "simkl".to_owned()));
+        let season = MediaIdentity {
+            id,
+            kind: "series".into(),
+            ids: Vec::new(),
+            episode: None,
+            edition: None,
+        };
+        let input = NextEpisodeRequest {
+            identity: request.identity.clone(),
+            parent_identity: Some(season),
+        };
+        let Ok((parent, mut episodes)) = document(app, lease, profile, &input, explicit.as_ref(), None, fresh).await else {
+            continue;
+        };
+        let asked = episodes.iter_mut().find(|entry| entry.card.identity.episode == request.identity.episode);
+        if let Some(asked) = asked {
+            asked.card.identity.id = request.identity.id.clone();
+            return Some((parent, episodes));
+        }
+    }
+    None
 }
 
 pub(super) async fn document(
