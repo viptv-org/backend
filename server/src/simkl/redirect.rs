@@ -118,15 +118,6 @@ pub(crate) fn detail_path(kind: &str, id: u64) -> Option<String> {
     Some(format!("/{endpoint}/{id}?extended=full"))
 }
 
-fn same_external_id(value: &Value, wanted: &str) -> bool {
-    value
-        .as_str()
-        .is_some_and(|value| value == wanted)
-        || value
-            .as_u64()
-            .is_some_and(|value| value.to_string() == wanted)
-}
-
 pub(crate) fn record_carries(document: &Value, namespace: &str, value: &str) -> bool {
     let alias = format!("{namespace}_id");
     [
@@ -137,8 +128,8 @@ pub(crate) fn record_carries(document: &Value, namespace: &str, value: &str) -> 
     ]
     .iter()
     .any(|container| {
-        same_external_id(&container[namespace], value)
-            || same_external_id(&container[alias.as_str()], value)
+        external_id::same(&container[namespace], value)
+            || external_id::same(&container[alias.as_str()], value)
     })
 }
 

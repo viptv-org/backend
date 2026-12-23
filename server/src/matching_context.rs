@@ -335,25 +335,6 @@ fn tmdb_find_result(body: &Value) -> Option<String> {
         .map(|id| id.to_string())
 }
 
-#[cfg(test)]
-fn simkl_result(body: &Value) -> ResolvedIds {
-    let entry = body
-        .as_array()
-        .and_then(|entries| entries.first())
-        .unwrap_or(body);
-    let ids = entry.get("ids").unwrap_or(entry);
-    ResolvedIds {
-        tmdb: ids
-            .get("tmdb")
-            .and_then(Value::as_u64)
-            .map(|id| id.to_string()),
-        tvdb: ids
-            .get("tvdb")
-            .and_then(Value::as_u64)
-            .map(|id| id.to_string()),
-    }
-}
-
 fn tmdb_base() -> String {
     std::env::var("VIPTV_TMDB_BASE")
         .ok()
@@ -509,11 +490,29 @@ mod tests {
             Some("2345".into())
         );
         assert_eq!(tmdb_find_result(&json!({})), None);
-        let ids = simkl_result(&json!([{"ids":{"tmdb":2345,"tvdb":76543}}]));
-        assert_eq!(ids.tmdb.as_deref(), Some("2345"));
-        assert_eq!(ids.tvdb.as_deref(), Some("76543"));
-        let ids = simkl_result(&json!({"ids":{"tmdb":1}}));
-        assert_eq!(ids.tmdb.as_deref(), Some("1"));
-        assert_eq!(ids.tvdb, None);
+    }
+
+    #[tokio::test]
+    async fn a_tmdb_id_from_simkl_reaches_source_matching() {
+        let simkl = Router::new()
+            .route("/redirect", get(|| async { crate::simkl::redirect::fixture::answer("movies/53536/terminator-3") }))
+            .route(
+                "/movies/53536",
+                get(|| async {
+                    axum::Json(json!({"title":"Terminator 3","ids":{"simkl":53536,"tmdb":"296","imdb":"tt0181852","tvdb":"663"}}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = crate::test_support::spawn(async move { axum::serve(listener, simkl).await.unwrap() });
+        let mut app = crate::test_support::app();
+        app.simkl = Arc::new(crate::simkl::Service::fixture_public(&format!("http://{address}")));
+        let ids = simkl_lookup(&app, "tt0181852").await.unwrap();
+        task.abort();
+        assert_eq!(ids, ResolvedIds { tmdb: Some("296".into()), tvdb: Some("663".into()) });
+        let mut value = json!({"id":"tt0181852","type":"movie","name":"Terminator 3"});
+        apply_ids(&mut value, &ids);
+        let request = viptv_provider::candidate::MatchRequest::parse(&value, "movie").unwrap();
+        assert!(request.ids.contains("tmdb:296"), "{:?}", request.ids);
     }
 }

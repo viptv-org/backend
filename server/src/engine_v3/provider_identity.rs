@@ -16,24 +16,23 @@ const FIELDS: [(&str, &[&str]); 6] = [
 ];
 
 fn bounded(namespace: &str, value: &Value) -> Option<ExternalId> {
-    let text = value
-        .as_str()
-        .filter(|value| value.len() <= 32)
-        .map(str::to_owned)
-        .or_else(|| value.as_u64().map(|value| value.to_string()))?;
-    let valid = if namespace == "imdb" {
-        text.strip_prefix("tt").is_some_and(|digits| {
-            !digits.is_empty()
-                && digits.len() <= 16
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    let value = if namespace == "imdb" {
+        value
+            .as_str()
+            .filter(|text| {
+                text.strip_prefix("tt").is_some_and(|digits| {
+                    !digits.is_empty()
+                        && digits.len() <= 16
+                        && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })?
+            .to_owned()
     } else {
-        text.parse::<u64>()
-            .is_ok_and(|number| number > 0 && number.to_string() == text)
+        external_id::number(value)?.to_string()
     };
-    valid.then(|| ExternalId {
+    Some(ExternalId {
         namespace: namespace.into(),
-        value: text,
+        value,
     })
 }
 

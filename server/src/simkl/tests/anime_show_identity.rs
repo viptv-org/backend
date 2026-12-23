@@ -41,7 +41,7 @@ async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
         return axum::Json(title);
     }
     axum::Json(match id.as_str() {
-        "5000" => json!({"title":"Attack on Titan Season 3 Part 2","type":"anime","anime_type":"tv","ids":{"simkl":5000,"mal":38524,"imdb":SHOW,"tmdb":1429,"tvdb":267440}}),
+        "5000" => json!({"title":"Attack on Titan Season 3 Part 2","type":"anime","anime_type":"tv","ids":{"simkl":5000,"mal":"38524","imdb":SHOW,"tmdb":"1429","tvdb":"267440"}}),
         _ => Value::Null,
     })
 }

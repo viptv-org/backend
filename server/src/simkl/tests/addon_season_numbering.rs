@@ -179,7 +179,7 @@ impl Stack {
                 "/anime/:id",
                 get(move |Path(id): Path<String>| async move {
                     let title = on_simkl(&id).map(|season| {
-                        let mut ids = json!({"simkl":id.parse::<u64>().unwrap(),"tvdb":season.show.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().unwrap()});
+                        let mut ids = json!({"simkl":id.parse::<u64>().unwrap(),"tvdb":season.show.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().unwrap().to_string()});
                         if season.show.starts_with("tt") {
                             ids["imdb"] = json!(season.show);
                         }

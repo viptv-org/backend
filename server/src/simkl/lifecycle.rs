@@ -332,7 +332,7 @@ pub(crate) async fn playback(
         app.simkl.tracking.events.validate(&fence)?;
         store::validate(&app, profile, &credential)?;
         let correct_identity=if let Some(mapped)=&mapped {
-            mapped.ids.as_object().is_some_and(|ids| ids.iter().all(|(key,value)| result["show"]["ids"][key]==*value))
+            mapped.names(&result["show"])
                 && (result["episode"]["season"].as_u64()==Some(u64::from(mapped.season))&&result["episode"]["number"].as_u64()==Some(u64::from(mapped.episode))
                     || result["episode"]["tvdb_season"].as_u64()==Some(u64::from(mapped.season))&&result["episode"]["tvdb_number"].as_u64()==Some(u64::from(mapped.episode)))
         } else if let Target::Imdb(t) = &target {
