@@ -314,7 +314,8 @@ pub(crate) async fn save_progress(
     let mut db = a.db.lock().unwrap();
     a.require_profile(&db, profile)?;
     kids::require_item(&db, &a.identity(), kind, id)?;
-    let duration = (d * 1000.0) as u64;
+    let position = (p * 1000.0).round() as u64;
+    let duration = (d * 1000.0).round() as u64;
     if engine_v3::stand_in::possible(duration) {
         let item = engine_v3::stand_in::Title {
             kind,
@@ -328,6 +329,9 @@ pub(crate) async fn save_progress(
             crate::gateway::diagnostics::stand_in("progress_write", duration, &clip);
             return Ok(false);
         }
+    }
+    if engine_v3::rewatch::short_open(&db, profile, Some("shared"), kind, id, position, duration)? {
+        return Ok(false);
     }
     let tx=db.transaction().map_err(db_error)?;
     engine_v3::library_stats::observe(&tx,profile,kind,id,library::watched(&v,&context))?;

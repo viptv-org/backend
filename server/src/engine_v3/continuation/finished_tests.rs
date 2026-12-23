@@ -57,12 +57,17 @@ async fn show(episodes: Vec<(u32, u32, u64)>) -> Show {
                 axum::Json(json!({"meta":{"id":id,"type":"series","name":format!("Fixture Show {addon}"),"contentRating":"TV-PG","videos":videos}}))
             }
         }),
+    ).route(
+        "/a/:addon/meta/movie/:file",
+        axum::routing::get(|axum::extract::Path((_, file)): axum::extract::Path<(i64, String)>| async move {
+            axum::Json(json!({"meta":{"id":file.trim_end_matches(".json"),"type":"movie","name":"Fixture Film","contentRating":"PG"}}))
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     for id in [1, 2] {
-        app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(?1,'Metadata',?2,?3,1)",params![id,format!("http://{address}/a/{id}/manifest.json"),json!({"id":format!("metadata{id}"),"name":"Metadata","version":"1","resources":["meta"],"types":["series"]}).to_string()]).unwrap();
+        app.db.lock().unwrap().execute("INSERT INTO addons(id,name,manifest_url,manifest,account_id) VALUES(?1,'Metadata',?2,?3,1)",params![id,format!("http://{address}/a/{id}/manifest.json"),json!({"id":format!("metadata{id}"),"name":"Metadata","version":"1","resources":["meta"],"types":["series","movie"]}).to_string()]).unwrap();
     }
     crate::test_support::encrypt_fixture_sources(&app);
     Show {
@@ -107,7 +112,11 @@ async fn episode(app: &App, addon: i64, series: &str, season: u32, number: u32) 
 }
 
 async fn play(app: &App, card: &Value, position: u64, ended: bool) {
-    let mut record = json!({"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":card["metadata_origin"],"provider_id":card["provider_id"],"title":"Fixture Show","poster":null,"landscape":null,"position_millis":position,"duration_millis":100_000,"updated_at_millis":0,"completed_at_millis":null,"presentation":card});
+    play_for(app, card, position, 100_000, ended, 0).await;
+}
+
+async fn play_for(app: &App, card: &Value, position: u64, duration: u64, ended: bool, at: u64) {
+    let mut record = json!({"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":card["metadata_origin"],"provider_id":card["provider_id"],"title":"Fixture Show","poster":null,"landscape":null,"position_millis":position,"duration_millis":duration,"updated_at_millis":at,"completed_at_millis":null,"presentation":card});
     if card["metadata_origin"].is_null() {
         record.as_object_mut().unwrap().remove("metadata_origin");
     }
@@ -450,19 +459,229 @@ async fn a_rewatch_resumes_where_it_was_left() {
     }
 }
 
+fn held(card: Value, scoped: bool) -> Value {
+    if scoped { card } else { legacy(&card) }
+}
+
+async fn film(app: &App, id: &str) -> Value {
+    let detail = call(app, "GET", &format!("/api/meta/movie/{id}?provider_id=stremio&addon_id=1"), Value::Null).await;
+    assert_eq!(detail["item"]["identity"]["id"], id, "{detail}");
+    detail["item"].clone()
+}
+
+async fn all(app: &App, list: &str) -> Vec<Value> {
+    let page = call(app, "GET", &format!("/api/profiles/1/{list}?limit=100"), Value::Null).await;
+    page.as_array().or(page["entries"].as_array()).unwrap_or_else(|| panic!("{page}")).clone()
+}
+
+fn stored(app: &App) -> Vec<String> {
+    let db = app.db.lock().unwrap();
+    let rows = |sql: &str| {
+        db.prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let mut stored = rows("SELECT json_array(id,position,duration,updated_at,json(context)) FROM progress ORDER BY profile_id,type,id");
+    stored.extend(rows("SELECT json_array(id,count) FROM engine_watch_counts ORDER BY profile_id,type,id"));
+    stored.extend(rows("SELECT json_array(identity_scope,identity_id,updated_at_millis,json(value)) FROM engine_scoped_records WHERE record_kind='playback' ORDER BY identity_scope,identity_id"));
+    stored
+}
+
+async fn shown(app: &App) -> Value {
+    let bootstrap = call(app, "GET", "/api/bootstrap", Value::Null).await;
+    json!({
+        "entries": entries(app).await,
+        "row": continue_row(&bootstrap["home"]),
+        "history": call(app, "GET", "/api/profiles/1/history", Value::Null).await,
+    })
+}
+
 #[tokio::test]
-async fn opening_a_finished_episode_for_a_few_seconds_moves_the_entry_back_to_it() {
+async fn a_short_open_changes_nothing_about_a_finished_title() {
     for scoped in [true, false] {
-        let show = show(season(4)).await;
+        for (title, number) in [("an episode with a next one", 1), ("a finale", 3), ("a film", 0)] {
+            let show = show(season(3)).await;
+            let app = &show.app;
+            let card = if number == 0 { held(film(app, "tt200").await, scoped) } else { chapter(app, scoped, 1, number).await };
+            finish(app, &card).await;
+            releases::wait(app, 1).await;
+            pass(app, 2 * DAY);
+            finish(app, &episode(app, 1, "tt300", 1, 1).await).await;
+            releases::wait(app, 1).await;
+            pass(app, DAY);
+            let (kept, visible) = (stored(app), shown(app).await);
+            for (position, duration) in [(1, 100_000), (4_999, 100_000), (50_000, 0)] {
+                let context = format!("scoped={scoped}, {title}, {position} of {duration}");
+                play_for(app, &card, position, duration, false, 0).await;
+                releases::wait(app, 1).await;
+                assert_eq!(stored(app), kept, "{context}");
+                assert_eq!(shown(app).await, visible, "{context}");
+            }
+            let entries = visible["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), if number == 0 { 1 } else { 2 }, "scoped={scoped}, {title}: {visible}");
+            assert_eq!(entries[0]["card"]["identity"]["id"], "tt300:1:2", "scoped={scoped}, {title}: {visible}");
+            let history = visible["history"].as_array().unwrap();
+            assert!(history.len() == 2 && history.iter().all(|item| item["watched"] == true), "scoped={scoped}, {title}: {visible}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rewatch_begins_at_five_percent_of_the_length() {
+    let show = show(season(3)).await;
+    let app = &show.app;
+    let mut cases = Vec::new();
+    for scoped in [true, false] {
+        for number in [1, 3, 0] {
+            for position in [5_000, 5_001, 50_000] {
+                let title = format!("tt9{:03}", cases.len());
+                let card = if number == 0 { film(app, &title).await } else { episode(app, 1, &title, 1, number).await };
+                let card = held(card, scoped);
+                finish(app, &card).await;
+                cases.push((format!("scoped={scoped}, title {number}, {position}"), card, position));
+            }
+        }
+    }
+    releases::wait(app, 1).await;
+    pass(app, 6 * MINUTE);
+    for (_, card, position) in &cases {
+        play(app, card, *position, false).await;
+    }
+    let entries = all(app, "continue").await;
+    assert_eq!(entries.len(), cases.len(), "{entries:?}");
+    for (context, card, position) in &cases {
+        let entry = entries.iter().find(|entry| entry["card"]["identity"] == card["identity"]).unwrap_or_else(|| panic!("{context}: {entries:?}"));
+        assert_eq!(entry["status"], "Resume", "{context}: {entry}");
+        assert_eq!(entry["record"]["position_millis"], *position, "{context}: {entry}");
+    }
+}
+
+#[tokio::test]
+async fn a_short_open_that_goes_on_becomes_a_rewatch_and_stays_one() {
+    for scoped in [true, false] {
+        let show = show(season(3)).await;
         let app = &show.app;
         let context = format!("scoped={scoped}");
-        let first = chapter(app, scoped, 1, 1).await;
-        finish(app, &first).await;
+        let card = chapter(app, scoped, 1, 1).await;
+        finish(app, &card).await;
         releases::wait(app, 1).await;
         pass(app, 6 * MINUTE);
-        play(app, &first, 5_000, false).await;
-        assert_resumes(app, "tt100:1:1", 5_000, &context).await;
+        play(app, &card, 3_000, false).await;
+        assert_continues_with(app, "tt100:1:2", &context).await;
+        play(app, &card, 6_000, false).await;
+        assert_resumes(app, "tt100:1:1", 6_000, &context).await;
+        play(app, &card, 2_000, false).await;
+        assert_resumes(app, "tt100:1:1", 2_000, &context).await;
+        finish(app, &card).await;
+        play(app, &card, 2_000, false).await;
+        assert_continues_with(app, "tt100:1:2", &context).await;
     }
+}
+
+#[tokio::test]
+async fn a_title_that_is_not_finished_shows_up_after_a_short_open() {
+    for scoped in [true, false] {
+        let show = show(season(3)).await;
+        let app = &show.app;
+        let card = chapter(app, scoped, 1, 1).await;
+        play(app, &card, 1_000, false).await;
+        assert_resumes(app, "tt100:1:1", 1_000, &format!("scoped={scoped}, first open")).await;
+        finish(app, &card).await;
+        releases::wait(app, 1).await;
+        assert_continues_with(app, "tt100:1:2", &format!("scoped={scoped}, finished")).await;
+        call(
+            app,
+            "PUT",
+            "/api/profiles/1/progress/correct",
+            json!({"id":"tt100:1:1","type":"series","name":"Fixture Show","series_id":"tt100","season":1,"episode":1,"action":"unwatched"}),
+        )
+        .await;
+        let history = shown(app).await["history"].clone();
+        assert!(history.as_array().unwrap().iter().all(|item| item["watched"] != true), "scoped={scoped}: {history}");
+        play(app, &card, 1_000, false).await;
+        assert_resumes(app, "tt100:1:1", 1_000, &format!("scoped={scoped}, marked unwatched")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_finish_and_a_later_short_open_settle_alike_in_either_order_and_across_stores() {
+    let start = now();
+    let (finished_at, opened_at) = (start - 60 * MINUTE, start - 30 * MINUTE);
+    let show = show(season(3)).await;
+    let app = &show.app;
+    let mut cases = Vec::new();
+    for (finish_scoped, open_scoped) in [(true, true), (true, false), (false, true), (false, false)] {
+        for ended in [true, false] {
+            for finish_first in [true, false] {
+                for (position, duration) in [(3_000, 100_000), (50_000, 0)] {
+                    let title = format!("tt9{:03}", cases.len());
+                    let card = episode(app, 1, &title, 1, 1).await;
+                    for finishes in [finish_first, !finish_first] {
+                        if finishes {
+                            play_for(app, &held(card.clone(), finish_scoped), if ended { 100_000 } else { 95_000 }, 100_000, ended, finished_at).await;
+                        } else {
+                            play_for(app, &held(card.clone(), open_scoped), position, duration, false, opened_at).await;
+                        }
+                    }
+                    let context = format!("finish scoped={finish_scoped} ended={ended}, open scoped={open_scoped}, finish first={finish_first}, {position} of {duration}");
+                    cases.push((context, title, finish_scoped && open_scoped));
+                }
+            }
+        }
+    }
+    releases::wait(app, 1).await;
+    let (entries, history) = (all(app, "continue").await, all(app, "history").await);
+    assert_eq!((entries.len(), history.len()), (cases.len(), cases.len()), "{entries:?}");
+    for (context, title, same_scoped_store) in cases {
+        let entry = entries.iter().find(|entry| entry["card"]["parent_identity"]["id"] == title).unwrap_or_else(|| panic!("{context}: {entries:?}"));
+        assert_eq!(entry["status"], "Next", "{context}: {entry}");
+        assert_eq!(entry["card"]["identity"]["id"], format!("{title}:1:2"), "{context}: {entry}");
+        if same_scoped_store {
+            assert_eq!(entry["record"]["updated_at_millis"], finished_at, "{context}: {entry}");
+        }
+        let watch = history.iter().find(|item| item["card"]["identity"]["id"] == format!("{title}:1:1")).unwrap_or_else(|| panic!("{context}: {history:?}"));
+        assert_eq!((&watch["watched"], &watch["resume_active"]), (&json!(true), &json!(false)), "{context}: {watch}");
+    }
+}
+
+#[tokio::test]
+async fn a_late_finish_never_replaces_a_rewatch_or_a_mark_as_unwatched() {
+    let start = now();
+    let finished_at = start - 60 * MINUTE;
+    let show = show(season(3)).await;
+    let app = &show.app;
+    let card = chapter(app, true, 1, 1).await;
+    play_for(app, &card, 50_000, 100_000, false, start - 30 * MINUTE).await;
+    play_for(app, &card, 100_000, 100_000, true, finished_at).await;
+    assert_resumes(app, "tt100:1:1", 50_000, "a rewatch").await;
+    call(
+        app,
+        "PUT",
+        "/api/profiles/1/progress/correct",
+        json!({"id":"tt100:1:1","type":"series","name":"Fixture Show","series_id":"tt100","season":1,"episode":1,"action":"unwatched"}),
+    )
+    .await;
+    pass(app, 20 * MINUTE);
+    play_for(app, &card, 3_000, 100_000, false, start - 10 * MINUTE).await;
+    play_for(app, &card, 100_000, 100_000, true, finished_at).await;
+    assert_resumes(app, "tt100:1:1", 3_000, "marked unwatched").await;
+}
+
+#[tokio::test]
+async fn another_source_with_the_same_id_is_not_finished_with_it() {
+    let show = show(season(3)).await;
+    let app = &show.app;
+    finish(app, &episode(app, 1, "opaque", 1, 1).await).await;
+    releases::wait(app, 1).await;
+    pass(app, 6 * MINUTE);
+    let other = episode(app, 2, "opaque", 1, 1).await;
+    play(app, &other, 1_000, false).await;
+    let entries = entries(app).await;
+    let resumed = entries.iter().find(|entry| entry["status"] == "Resume").unwrap_or_else(|| panic!("{entries:?}"));
+    assert_eq!(resumed["card"]["metadata_origin"], other["metadata_origin"], "{entries:?}");
 }
 
 #[tokio::test]

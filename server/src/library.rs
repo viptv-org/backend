@@ -109,21 +109,25 @@ pub async fn history_page(
     }).await
 }
 
-fn was_item_watched(
+pub(crate) fn was_item_watched(
     tx: &Connection,
     profile: i64,
+    scope: Option<&str>,
     kind: &str,
     id: &str,
 ) -> Result<bool, ApiError> {
     use rusqlite::OptionalExtension;
-    let legacy: Option<(f64, f64, i64, String)> = tx
-        .query_row(
+    let legacy: Option<(f64, f64, i64, String)> = if scope.is_some_and(|scope| scope != "shared") {
+        None
+    } else {
+        tx.query_row(
             "SELECT position,duration,updated_at,context FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3",
             params![profile, kind, id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
-        .map_err(db_error)?;
+        .map_err(db_error)?
+    };
     let legacy_state = legacy.map(|(pos, dur, updated, raw)| {
         let context = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
         let is_watched = watched(&json!({"position": pos, "duration": dur}), &context);
@@ -132,8 +136,8 @@ fn was_item_watched(
     });
     let scoped: Option<(String, u64)> = tx
         .query_row(
-            "SELECT value,updated_at_millis FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND kind=?2 AND (identity_id=?3 OR lookup_id=?3) ORDER BY updated_at_millis DESC LIMIT 1",
-            params![profile, kind, id],
+            "SELECT value,updated_at_millis FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND kind=?2 AND (identity_id=?3 OR lookup_id=?3) AND (?4 IS NULL OR identity_scope=?4) ORDER BY updated_at_millis DESC LIMIT 1",
+            params![profile, kind, id, scope],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
@@ -308,7 +312,7 @@ async fn correct_episodes_batch(
                 .map(str::to_owned)
                 .or_else(|| parent_poster.clone());
             let ep_context = matching_context(&ep_obj)?;
-            let was_watched = was_item_watched(&tx, profile, "series", &ep_id)?;
+            let was_watched = was_item_watched(&tx, profile, None, "series", &ep_id)?;
             let previous: Option<(f64, String)> = tx
                 .query_row(
                     "SELECT duration,context FROM progress WHERE profile_id=?1 AND type='series' AND id=?2",
@@ -465,7 +469,7 @@ pub async fn correct(
         let mut db=app.db.lock().unwrap(); app.require_profile(&db,profile)?;
         kids::require_item(&db,&app.identity(),kind,id)?;
         let tx=db.transaction().map_err(db_error)?;
-        let was_watched = was_item_watched(&tx, profile, kind, id)?;
+        let was_watched = was_item_watched(&tx, profile, None, kind, id)?;
         let previous:Option<(f64,String)>=tx.query_row("SELECT duration,context FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,kind,id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
         let mut duration=previous.as_ref().map(|v|v.0).filter(|v|*v>0.0).unwrap_or_else(||item["duration"].as_f64().unwrap_or(0.0));
         if !duration.is_finite() || !(0.0..=1e9).contains(&duration){return Err("Invalid duration".into());}

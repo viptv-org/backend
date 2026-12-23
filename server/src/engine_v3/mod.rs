@@ -391,6 +391,7 @@ mod episode_progress;
 mod episode_progress_tests;
 #[cfg(test)]
 mod progress_event_time_tests;
+pub(crate) mod rewatch;
 pub(crate) mod stand_in;
 #[cfg(test)]
 mod stand_in_tests;

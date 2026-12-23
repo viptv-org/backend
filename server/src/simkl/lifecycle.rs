@@ -101,11 +101,39 @@ fn stand_in(app: &App, lease: &ResourceLease, profile: i64, q: &Playback) -> Res
         return Ok(false);
     };
     crate::gateway::diagnostics::stand_in("playback_event", q.duration_millis, &clip);
-    // Later events of this attempt are refused unless its first one was admitted.
-    let _ = app.simkl.tracking.events.admit(
-        &db, lease, profile, &q.attempt_id, &q.identity.id, q.sequence, &q.event,
-    );
+    admit_unreported(app, &db, lease, profile, q);
     Ok(true)
+}
+
+async fn short_open(app: &App, lease: &ResourceLease, profile: i64, q: &Playback) -> Result<bool, ApiError> {
+    use crate::engine_v3::{anime_show::canonical_progress, rewatch};
+    if q.ended || rewatch::begun(q.position_millis, q.duration_millis) {
+        return Ok(false);
+    }
+    let Ok(value) = identity_value(&q.identity, q.parent_identity.as_ref()) else {
+        return Ok(false);
+    };
+    let canonical = canonical_progress(app, &value).await.unwrap_or(value);
+    let db = app
+        .db
+        .lock()
+        .map_err(|_| ApiError::from("Database unavailable"))?;
+    let mut ids = vec![q.identity.id.as_str()];
+    ids.extend(canonical["id"].as_str().filter(|id| *id != q.identity.id));
+    for id in ids {
+        if rewatch::short_open(&db, profile, None, &q.identity.kind, id, q.position_millis, q.duration_millis)? {
+            admit_unreported(app, &db, lease, profile, q);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Later events of an attempt are refused unless its first one was admitted.
+fn admit_unreported(app: &App, db: &Connection, lease: &ResourceLease, profile: i64, q: &Playback) {
+    let _ = app.simkl.tracking.events.admit(
+        db, lease, profile, &q.attempt_id, &q.identity.id, q.sequence, &q.event,
+    );
 }
 
 pub(crate) async fn playback(
@@ -129,9 +157,16 @@ pub(crate) async fn playback(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         app.require_profile(&db, profile)?;
     }
-    if stand_in(&app, &lease, profile, &q)? {
+    let unreported = if stand_in(&app, &lease, profile, &q)? {
+        Some("stand_in_clip")
+    } else if short_open(&app, &lease, profile, &q).await? {
+        Some("finished_title")
+    } else {
+        None
+    };
+    if let Some(reason) = unreported {
         return Ok(axum::Json(
-            json!({"state":"ignored","provider_id":"simkl","reason":"stand_in_clip"}),
+            json!({"state":"ignored","provider_id":"simkl","reason":reason}),
         ));
     }
     let credential = match store::credential(&app, profile, Capability::Tracking) {
