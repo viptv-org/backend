@@ -26,6 +26,9 @@ no published ports and only the fixture capability. A 120-second outer bound
 prevents indefinite acceptance waits. Success requires the named real-media test
 to execute exactly once; a successful exit with zero selected tests fails.
 Cleanup removes only the new container ID returned by this run and its anonymous
-test volumes. Images/aliases remain locally for reproduction; no registry push
-or production migration occurs.
+test volumes; each run keeps this run's fixture image and the two newest earlier
+fixture images, and removes older fixture images with their untagged parent
+layers, unreferenced `viptv-qualification-parent` tags and build-stage images
+labelled `tech.syek.viptv.fixture.stage=build`. No registry push or production
+migration occurs.
 
