@@ -88,6 +88,13 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS continuation_releases(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,series_id TEXT NOT NULL,from_id TEXT NOT NULL,checked_at INTEGER NOT NULL,document TEXT,next_check_at INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(profile_id,series_id));")
 }
 
+fn set_shared_hidden(db: &Connection, profile: i64, kind: &str, title: &str, hidden: bool) -> rusqlite::Result<()> {
+    match engine_v3::scoped_library::shared_title(kind, title) {
+        Some(key) => engine_v3::scoped_library::set_hidden_db(db, profile, &key, hidden),
+        None => Ok(()),
+    }
+}
+
 /// Hide a queue title now. Re-hiding a title a release brought back restarts its clock.
 pub(crate) fn hide(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<()> {
     let title = crate::simkl::key::media(kind, title);
@@ -96,7 +103,7 @@ pub(crate) fn hide(db: &Connection, profile: i64, kind: &str, title: &str) -> ru
         params![profile, kind, title.as_ref()],
     )?;
     db.execute("INSERT INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(?1,?2,?3,?4) ON CONFLICT(profile_id,type,title_id) DO UPDATE SET hidden_at=excluded.hidden_at",params![profile,kind,title.as_ref(),util::now()])?;
-    Ok(())
+    set_shared_hidden(db, profile, kind, &title, true)
 }
 
 pub(crate) fn show(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<()> {
@@ -105,6 +112,7 @@ pub(crate) fn show(db: &Connection, profile: i64, kind: &str, title: &str) -> ru
             "DELETE FROM queue_hidden WHERE profile_id=?1 AND type=?2 AND title_id=?3",
             params![profile, kind, title],
         )?;
+        set_shared_hidden(db, profile, kind, &title, false)?;
     }
     Ok(())
 }
@@ -119,6 +127,7 @@ pub(crate) fn bring_back(db: &Connection, profile: i64, kind: &str, title: &str,
         "INSERT OR REPLACE INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(?1,?2,?3,?4)",
         params![profile, kind, title, hidden_at],
     )?;
+    set_shared_hidden(&tx, profile, kind, title, false)?;
     tx.commit()
 }
 

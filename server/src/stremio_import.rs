@@ -1239,6 +1239,17 @@ fn merge(
             let newer = existing
                 .as_ref()
                 .is_some_and(|(time, _, _)| *time >= p.timestamp);
+            let short_open = p.context["watched_override"] != true
+                && engine_v3::rewatch::short_open(
+                    db,
+                    profile,
+                    Some("shared"),
+                    &c.kind,
+                    &c.id,
+                    (p.position * 1000.0).round() as u64,
+                    (p.duration * 1000.0).round() as u64,
+                )
+                .map_err(|_| STORAGE)?;
             let replayed =
                 p.timestamp <= progress_receipt && !(completion && completion_version < 1);
             if protected || (replayed && !add_fact && !add_anchor) {
@@ -1247,7 +1258,7 @@ fn merge(
                 } else {
                     summary.existing_preserved += 1;
                 }
-            } else if newer && !add_fact && !add_anchor {
+            } else if (newer || short_open) && !add_fact && !add_anchor {
                 summary.existing_preserved += 1;
             } else if write {
                 if let Some((_, _, local_duration)) = &existing {

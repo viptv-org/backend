@@ -4057,3 +4057,60 @@ async fn tracking_addon_review_surfaces_capability_and_import_never_grants_conse
     assert_eq!(listed["items"][0]["tracking"]["state"], "not_sharing");
     upstream.abort();
 }
+
+#[tokio::test]
+async fn an_imported_short_open_keeps_a_finished_title_finished() {
+    use viptv_engine::playback::PlaybackRecord;
+    let later = json!("2025-01-01T01:00:00.123Z");
+    let scoped = |id: &str| {
+        let record: PlaybackRecord = serde_json::from_value(json!({"identity":{"id":id,"kind":"movie","ids":[]},"parent_identity":null,"provider_id":"stremio","title":"Local","poster":null,"landscape":null,"position_millis":100000,"duration_millis":100000,"updated_at_millis":TIME*1000,"completed_at_millis":TIME*1000})).unwrap();
+        let mut value = serde_json::to_value(record).unwrap();
+        value["_current_completed"] = json!(true);
+        value.to_string()
+    };
+    let cases = [
+        ("tt0000001", "progress", 1, 100_000, false, false),
+        ("tt0000002", "progress", 4_999, 100_000, false, false),
+        ("tt0000003", "progress", 4_999, 100_000, true, false),
+        ("tt0000004", "imported", 4_999, 100_000, true, false),
+        ("tt0000005", "scoped", 4_999, 100_000, false, false),
+        ("tt0000006", "progress", 5_000, 100_000, false, true),
+        ("tt0000007", "scoped", 5_000, 100_000, false, true),
+        ("tt0000008", "unfinished", 1, 100_000, false, true),
+    ];
+    let items = cases
+        .iter()
+        .map(|(id, _, offset, duration, watched, _)| {
+            let mut item = movie(id);
+            item["state"] = json!({"lastWatched":later,"timeOffset":offset,"duration":duration,"timesWatched":u8::from(*watched)});
+            item
+        })
+        .collect();
+    let f = fixture(items, login()).await;
+    let read = |id: &str| -> Option<(f64, i64)> {
+        f.app.db.lock().unwrap().query_row("SELECT position,updated_at FROM progress WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().unwrap()
+    };
+    for (id, store, ..) in &cases {
+        let db = f.app.db.lock().unwrap();
+        if *store == "scoped" {
+            db.execute("INSERT INTO engine_scoped_records(profile_id,record_kind,identity_scope,kind,identity_id,lookup_origin,lookup_id,lookup_identity,value,added_at_millis,updated_at_millis,verified) VALUES(1,'playback','shared','movie',?1,'fixture',?1,'{}',?2,NULL,?3,0)", params![id, scoped(id), TIME * 1000]).unwrap();
+        } else {
+            let position = if *store == "unfinished" { 50.0 } else { 100.0 };
+            let context = if *store == "imported" { json!({"stremio_import_watched":true,"watched_override":true}) } else { json!({}) };
+            db.execute("INSERT INTO progress(profile_id,type,id,name,position,duration,updated_at,context,title_id) VALUES(1,'movie',?1,'Local',?2,100,?3,?4,?1)", params![id, position, TIME, context.to_string()]).unwrap();
+        }
+        if *store == "imported" {
+            db.execute("INSERT INTO stremio_import_receipts(profile_id,source_account,type,id,favorite,progress_timestamp,completion_version) VALUES(1,?1,'movie',?2,0,?3,1)", params![format!("{:x}", Sha256::digest(b"synthetic-source-account")), id, TIME]).unwrap();
+        }
+    }
+    let preview = get_preview(&f.app).await;
+    let (status, result) = apply_preview(&f.app, &preview).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let mut wrong = Vec::new();
+    for (id, store, offset, _, watched, applied) in &cases {
+        let kept = if *store == "scoped" { None } else { Some((if *store == "unfinished" { 50.0 } else { 100.0 }, TIME)) };
+        let expected = if *applied { Some((f64::from(*offset) / 1000.0, TIME + 3600)) } else { kept };
+        if read(id) != expected { wrong.push(format!("{id} {store} at {offset}, watched in Stremio={watched}: {:?} instead of {expected:?}", read(id))); }
+    }
+    assert!(wrong.is_empty(), "{preview}\n{result}\n{}", wrong.join("\n"));
+}

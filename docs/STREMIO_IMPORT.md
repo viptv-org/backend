@@ -42,7 +42,9 @@ use the highest verified watched episode in the same regular/special episode
 sequence as its continuation anchor. Undated completion records remain undated;
 queue ordering retains the original series activity date. Normal playback and
 next-episode resolution are unchanged. Newer playback, manual corrections and
-missing/excluded target records take precedence over the marker. Legacy receipts
+missing/excluded target records take precedence over the marker. A newer Stremio
+position below 5 % of the length leaves a title that is finished in VIPTV, in
+either store, as it is and counts as preserved. Legacy receipts
 allow one context-only anchor repair of an unchanged import-owned resume; replay
 cannot repeatedly reset its continuation.
 
