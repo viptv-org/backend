@@ -668,6 +668,31 @@ async fn a_season_simkl_knows_without_tvdb_coordinates_keeps_the_place_its_addon
     task.abort();
 }
 
+#[tokio::test]
+async fn a_simkl_that_never_answers_holds_a_page_for_one_short_wait_not_one_per_id() {
+    let (mut app, task) = stack().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let silent = crate::test_support::spawn(async move {
+        axum::serve(listener, Router::new().fallback(std::future::pending::<StatusCode>)).await.unwrap()
+    });
+    app.simkl = Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
+    let release = release("kitsu:41982", &[("mal", "38524"), ("kitsu", "41982")]);
+    let show = tokio::time::timeout(Duration::from_secs(9), resolve(&app, &release))
+        .await
+        .expect("the page stops waiting before a single lookup runs out")
+        .unwrap();
+    assert_eq!(
+        show.tvdb_episode(&episode(1, 1)),
+        Some(TvdbEpisode {
+            season: 3,
+            episode: 13
+        })
+    );
+    silent.abort();
+    task.abort();
+}
+
 async fn detail(app: &App, path: &str) -> Value {
     let (status, body) = request(app, "member-token-1", "GET", path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{path}: {body}");
