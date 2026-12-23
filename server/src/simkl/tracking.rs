@@ -392,11 +392,7 @@ pub(super) async fn record(
         }
     };
     let result = store::request(app, profile, credential, "/sync/history", Some(body)).await?;
-    let missed = result["not_found"].as_object().is_some_and(|o| {
-        o.values()
-            .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-    });
-    if missed || result["added"][field].as_u64() != Some(1) {
+    if !answer::added(&result, field) {
         return Err(ApiError(
             StatusCode::BAD_GATEWAY,
             "Simkl did not confirm the watch update".into(),
