@@ -62,7 +62,7 @@ pub(super) async fn document(
     } else {
         parent.kind.as_str()
     };
-    let anime_season = parent.id.starts_with("simkl:anime:");
+    let anime_season = crate::engine_v3::anime_show::anime_season(&parent.id);
     if fresh {
         let _ = host.addons.forget_meta(query_kind, &parent.id).await;
         if let Some(show) = parent.ids.iter().find(|id| anime_season && id.namespace == "imdb") {

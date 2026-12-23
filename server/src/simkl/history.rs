@@ -94,13 +94,15 @@ pub(crate) async fn progress(
         let expected = q.record.card();
         let evidence = crate::engine_v3::origins::persistence_card(&app, &expected).await?;
         let tracking = matches!(&evidence,crate::engine_v3::origins::MetadataEvidence::Verified(card,_) if card.metadata_origin.as_ref().is_some_and(|origin|origin.provider_id=="simkl"));
-        let place = match &evidence {
-            crate::engine_v3::origins::MetadataEvidence::Verified(card, _)
-                if crate::engine_v3::scoped_library::anime_season_episode(card) =>
-            {
-                crate::engine_v3::anime_show::canonical_progress(&app, &value).await
-            }
-            _ => None,
+        let (crate::engine_v3::origins::MetadataEvidence::Verified(card, _)
+        | crate::engine_v3::origins::MetadataEvidence::Unverified(card)) = &evidence;
+        let place = if crate::engine_v3::scoped_library::anime_season_episode(card) {
+            let mut listed = value.clone();
+            listed["engine_identity"] = json!(card.identity);
+            listed["engine_parent_identity"] = json!(card.parent_identity);
+            crate::engine_v3::anime_show::canonical_progress(&app, &listed).await
+        } else {
+            None
         };
         let recorded = {
             let mut db = app

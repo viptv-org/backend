@@ -42,7 +42,7 @@ fn state(db: &Connection, profile: i64, card: &Card) -> Option<State> {
     let mut newest: Option<State> = None;
     let mut legacy_ids = Vec::new();
     for key in scoped_library::playback_keys_db(db, profile, card) {
-        if key.0 == "shared" || key.0 == "legacy" {
+        if key.0 == "shared" || key.0 == "legacy" || anime_show::anime_season(&key.2) {
             legacy_ids.push(key.2.clone());
         }
         if newest.is_none() {

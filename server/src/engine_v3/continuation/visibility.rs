@@ -39,7 +39,12 @@ pub(crate) async fn update(
     lease.validate(&db)?;
     let configuration_revision = configuration_revision(&db, profile)?;
     let tx = db.transaction().map_err(db_error)?;
-    let (mut identity, keys) = titles(&tx, &app, &lease, profile, &input)?;
+    let (mut identity, mut keys) = titles(&tx, &app, &lease, profile, &input)?;
+    for key in scoped_library::queued_seasons_db(&tx, profile, &identity)? {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     crate::simkl::key::identity(&mut identity);
     for key in &keys {
         match (key.0.as_str(), input.hidden) {
@@ -97,7 +102,7 @@ fn titles(
             );
             return Ok((identity, keys));
         }
-        if scoped_library::raw_key(card)?.0 != "shared" {
+        if scoped_library::raw_key(card)?.0 != "shared" && !scoped_library::anime_season_episode(card) {
             return Err(unavailable());
         }
     }

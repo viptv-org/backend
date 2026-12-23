@@ -1,3 +1,4 @@
+use super::anime_show::anime_season;
 use super::continuation::releases;
 use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -83,7 +84,7 @@ fn verified_key(card: &Card) -> Result<Key, ApiError> {
 }
 fn anime_show_identity(card: &Card) -> Option<viptv_engine::identity::MediaIdentity> {
     let title = card.parent_identity.as_ref().unwrap_or(&card.identity);
-    if card.identity.kind != "series" || !title.id.starts_with("simkl:anime:") {
+    if card.identity.kind != "series" || !anime_season(&title.id) {
         return None;
     }
     let mut season = card.clone();
@@ -138,10 +139,23 @@ fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key
 fn verified_key_db(db: &Connection, profile: i64, card: &Card) -> Result<Key, ApiError> {
     Ok(imported_key(db, profile, card)?.unwrap_or(verified_key(card)?))
 }
+fn season_show(title: &viptv_engine::identity::MediaIdentity) -> Option<Key> {
+    if title.kind != "series" || !anime_season(&title.id) {
+        return None;
+    }
+    let mut named = title.ids.iter().filter(|id| id.namespace == "imdb").map(|id| id.value.as_str());
+    let show = named.next()?;
+    named.all(|other| other == show).then(|| shared_title("series", show))?
+}
 pub(crate) fn anime_season_episode(card: &Card) -> bool {
+    let title = card.parent_identity.as_ref().unwrap_or(&card.identity);
     card.identity.kind == "series"
         && card.identity.episode.is_some()
-        && card.identity.id.starts_with("simkl:anime:")
+        && !card.identity.id.starts_with("tt")
+        && anime_season(&title.id)
+}
+pub(super) fn unplaced(saved: &Saved<PlaybackRecord>) -> bool {
+    saved.key.2 == saved.value.identity.id && anime_season_episode(&saved.value.card())
 }
 /// Where the newest state of a card is: a season keeps an episode whose place in the show wasn't known.
 fn stored_key_db(db: &Connection, profile: i64, card: &Card) -> Result<Key, ApiError> {
@@ -297,7 +311,7 @@ pub(super) fn legacy_playback_key(
     profile: i64,
     key: &Key,
 ) -> Result<Option<Saved<PlaybackRecord>>, ApiError> {
-    if key.0 != "shared" {
+    if key.0 != "shared" && !anime_season(&key.2) {
         return Ok(None);
     }
     let raw:Option<(String,Option<u64>)>=db.query_row("SELECT json_object('id',p.id,'type',p.type,'name',p.name,'poster',p.poster,'position',p.position,'duration',p.duration,'updated_at',p.updated_at,'context',p.context,'series_id',p.title_id),w.count FROM progress p LEFT JOIN engine_watch_counts w ON w.profile_id=p.profile_id AND w.type=p.type AND w.id=p.id WHERE p.profile_id=?1 AND p.type=?2 AND p.id=?3",params![profile,key.1,key.2],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
@@ -699,12 +713,17 @@ pub(crate) fn record_db(
         return Ok(Recorded::Title);
     }
     let own = raw_key(card)?;
-    let shown = if verified { verified_key_db(db, profile, card)? } else { own.clone() };
-    let unplaced = verified && anime_season_episode(card) && place != Some(shown.2.as_str());
-    let desired = if unplaced { own } else { shown };
-    let old = lookup_for_write::<PlaybackRecord>(db, profile, "playback", card, verified, &desired)?
-        .filter(|old| !verified || old.verified || metadata_assertions_match(&old.value.card(), card))
-        .filter(|old| !unplaced || old.key == desired);
+    let (desired, old) = if anime_season_episode(card) {
+        let shown = verified_key_db(db, profile, card).or_else(|error| if verified { Err(error) } else { Ok(own.clone()) })?;
+        let desired = if place == Some(shown.2.as_str()) { shown } else { own };
+        let old = by_key::<PlaybackRecord>(db, profile, "playback", &desired)?;
+        (desired, old)
+    } else {
+        let desired = if verified { verified_key_db(db, profile, card)? } else { own };
+        let old = lookup_for_write::<PlaybackRecord>(db, profile, "playback", card, verified, &desired)?
+            .filter(|old| !verified || old.verified || metadata_assertions_match(&old.value.card(), card));
+        (desired, old)
+    };
     let key = match &old {
         Some(old) if !verified => old.key.clone(),
         _ => desired,
@@ -1117,6 +1136,9 @@ fn parent_key(s: &Saved<PlaybackRecord>) -> Result<Option<Key>, ApiError> {
     let Some(parent) = &s.value.parent_identity else {
         return Ok(None);
     };
+    if let Some(show) = season_show(parent).filter(|_| unplaced(s)) {
+        return Ok(Some(show));
+    }
     if s.key.0 == "shared" {
         let mut identity = s.value.identity.clone();
         identity.id = s.key.2.clone();
@@ -1184,8 +1206,39 @@ fn removed_db(db: &Connection, profile: i64) -> Result<HashMap<Key, releases::Re
 }
 pub(crate) type Titles = BTreeMap<Key, Vec<Saved<PlaybackRecord>>>;
 
-pub(crate) fn queue_key(kind: &str, title: &str) -> Key {
-    shared_title(kind, title).unwrap_or_else(|| Key("legacy".into(), kind.into(), title.into()))
+pub(crate) fn queue_key(record: &PlaybackRecord, title: &str) -> Key {
+    let kind = &record.identity.kind;
+    record
+        .parent_identity
+        .as_ref()
+        .and_then(season_show)
+        .or_else(|| shared_title(kind, title))
+        .unwrap_or_else(|| Key("legacy".into(), kind.clone(), title.into()))
+}
+
+pub(crate) fn queued_seasons_db(
+    db: &Connection,
+    profile: i64,
+    title: &viptv_engine::identity::MediaIdentity,
+) -> Result<Vec<Key>, ApiError> {
+    let Some(show) = season_show(title).or_else(|| shared_title(&title.kind, &title.id)).filter(|show| show.1 == "series") else {
+        return Ok(Vec::new());
+    };
+    let queue = crate::continuation::queue_items(db, profile, 0, 50000, true)?;
+    let mut keys: Vec<Key> = queue["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let title = item["queue_title_id"].as_str()?;
+            let belongs = anime_season(title) && queue_key(&super::history::record(item)?, title) == show;
+            belongs.then(|| Key("legacy".into(), "series".into(), title.into()))
+        })
+        .collect();
+    if season_show(title).is_some() {
+        keys.push(show);
+    }
+    Ok(keys)
 }
 
 /// Titles removed in the middle and not played since, whichever store holds the newest activity.
@@ -1205,10 +1258,12 @@ pub(crate) fn dropped_db(
         let (Some(hidden_at), Some(record)) = (item["queue_hidden_at"].as_u64(), super::history::record(item)) else {
             continue;
         };
-        let key = queue_key(&record.identity.kind, item["queue_title_id"].as_str().unwrap_or_default());
+        let key = queue_key(&record, item["queue_title_id"].as_str().unwrap_or_default());
         removed.entry(key.clone()).or_insert(hidden_at.saturating_mul(1000));
         let paused = super::continuation::state(item, &record) == ContinuationStatus::Resume;
-        queued.insert(key, (record.updated_at_millis, paused));
+        if queued.get(&key).is_none_or(|(played_at, _)| *played_at < record.updated_at_millis) {
+            queued.insert(key, (record.updated_at_millis, paused));
+        }
     }
     Ok(removed
         .into_iter()
@@ -1305,13 +1360,15 @@ impl<'a> Outlook<'a> {
         &self,
         key: &Key,
         records: &[Saved<PlaybackRecord>],
-        record: &PlaybackRecord,
+        anchor: &Saved<PlaybackRecord>,
     ) -> Result<Option<Onward>, ApiError> {
+        let record = &anchor.value;
         let watched = releases::Watched::read(
             self.db,
             self.profile,
             (key.0 == "shared").then_some(key.2.as_str()),
-            records.iter().map(|saved| &saved.value),
+            records.iter().map(|saved| (&saved.value, unplaced(saved))),
+            unplaced(anchor),
         )?;
         let Some(verdict) = self.facts.verdict(record, &watched, self.now_millis)? else {
             return Ok(None);
@@ -1358,8 +1415,8 @@ pub(crate) fn bring_back_db(
         .filter(|(key, removed)| removed.hidden && !dropped.contains(key))
     {
         let Some((records, record)) = titles.get(key).and_then(|records| {
-            let record = &series_point(records)?.value;
-            standing(record).map(|_| (records, record))
+            let record = series_point(records)?;
+            standing(&record.value).map(|_| (records, record))
         }) else {
             continue;
         };
@@ -1397,9 +1454,10 @@ pub(crate) fn continuation_db(
     let mut entries = Vec::new();
     for (key, records) in titles.iter().filter(|(key, _)| !dropped.contains(key)) {
         let played_at = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
-        let Some(record) = series_point(records).map(|saved| saved.value.clone()) else {
+        let Some(anchor) = series_point(records) else {
             continue;
         };
+        let record = anchor.value.clone();
         let Some(mut status) = standing(&record) else {
             continue;
         };
@@ -1410,7 +1468,7 @@ pub(crate) fn continuation_db(
         if status == ContinuationStatus::Pending {
             card.progress = None;
             card.subtitle = None;
-            if let Some(onward) = outlook.onward(key, records, &record)? {
+            if let Some(onward) = outlook.onward(key, records, anchor)? {
                 status = onward.status;
                 next_episode = onward.upcoming;
                 if let Some((next, up_next)) = onward.next {
@@ -1440,10 +1498,15 @@ pub(crate) fn continuation_db(
 
 fn series_point(records: &[Saved<PlaybackRecord>]) -> Option<&Saved<PlaybackRecord>> {
     let newest = records.iter().max_by_key(|saved| saved.updated)?;
+    let own = unplaced(newest);
+    let counted_alike = |saved: &&Saved<PlaybackRecord>| {
+        unplaced(saved) == own
+            && (!own || title_identity(saved).id == title_identity(newest).id)
+    };
     let order = (!newest.value.can_resume())
         .then(|| newest.value.identity.episode.as_ref().map(|e| e.order.clone()))
         .flatten();
-    records.iter().max_by_key(|saved| {
+    records.iter().filter(counted_alike).max_by_key(|saved| {
         let episode = order.as_ref().and_then(|order| {
             saved.value.identity.episode.as_ref().filter(|e| &e.order == order)
         });
@@ -1671,7 +1734,7 @@ pub(crate) fn resume_outcome_db(
     let desired = stored_key_db(db, profile, card)?;
     let mut prior = by_key::<PlaybackRecord>(db, profile, "playback", &desired)?;
     if let Some(saved) = &prior {
-        if desired.0 != "shared" && !metadata_assertions_match(&saved.value.card(), card) {
+        if desired.0 != "shared" && !metadata_assertions_match(&origins::counted_like(&saved.value.card(), card), card) {
             return Err(conflict());
         }
     }
@@ -1685,7 +1748,7 @@ pub(crate) fn resume_outcome_db(
         prior = matched;
         mismatch = other;
     }
-    if prior.is_none() && desired.0 == "shared" {
+    if prior.is_none() {
         prior = legacy_playback_key(db, profile, &desired)?;
     }
     if prior.is_none() && mismatch.is_none() {

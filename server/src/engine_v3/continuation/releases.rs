@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine_v3::anime_show::anime_season;
 use serde::Serialize;
 use viptv_engine::origin::{metadata_assertions_match, MetadataOrigin};
 use std::cell::RefCell;
@@ -221,14 +222,15 @@ impl Watched {
         db: &Connection,
         profile: i64,
         series: Option<&str>,
-        scoped: impl IntoIterator<Item = &'a PlaybackRecord>,
+        scoped: impl IntoIterator<Item = (&'a PlaybackRecord, bool)>,
+        anchor_counts_own: bool,
     ) -> Result<Self, ApiError> {
         let mut watched = Watched::default();
-        for record in scoped {
+        for (record, counts_own) in scoped {
             if record.can_resume() || record.completed_at_millis.is_none() {
                 continue;
             }
-            if let Some(at) = record.identity.episode.as_ref().filter(|at| at.order == "aired") {
+            if let Some(at) = record.identity.episode.as_ref().filter(|at| !anchor_counts_own && !counts_own && at.order == "aired") {
                 watched.coordinates.insert((at.season_number(), at.episode));
             }
             watched.ids.insert(record.identity.id.clone());
@@ -264,7 +266,9 @@ impl Watched {
                     .as_u64()
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
-                watched.coordinates.insert((season, episode));
+                if !anchor_counts_own && !anime_season(&id) {
+                    watched.coordinates.insert((season, episode));
+                }
             }
             watched.ids.insert(id);
         }
@@ -389,10 +393,14 @@ impl Known {
     fn answers(&self, anchor: &PlaybackRecord) -> bool {
         match &anchor.metadata_origin {
             Some(origin) => self.origin.as_ref() == Some(origin),
-            None => crate::continuation::same_origin(
-                &anchor.provider_id,
-                self.episodes.first().map(|entry| entry.card.provider_id.as_str()),
-            ),
+            None => {
+                let shared = |show: &MediaIdentity| super::super::scoped_library::shared_title("series", &show.id).is_some();
+                anchor.parent_identity.as_ref().is_some_and(shared)
+                    || crate::continuation::same_origin(
+                        &anchor.provider_id,
+                        self.episodes.first().map(|entry| entry.card.provider_id.as_str()),
+                    )
+            }
         }
     }
 
@@ -927,10 +935,10 @@ fn legacy_anchors(
             continue;
         };
         let title = item["queue_title_id"].as_str().unwrap_or(&series);
-        let given_up = dropped.contains(&super::super::scoped_library::queue_key("series", title));
+        let given_up = dropped.contains(&super::super::scoped_library::queue_key(&anchor, title));
         if let Some(hidden) = item["queue_hidden_at"].as_u64().filter(|_| !given_up) {
             let removed = Removed { at_millis: hidden.saturating_mul(1000), hidden: true };
-            let watched = watched_db(db, profile, &series, titles)?;
+            let watched = watched_db(db, profile, &anchor, &series, titles)?;
             let returned = facts
                 .verdict(&anchor, &watched, now_millis)?
                 .and_then(|verdict| verdict.next)
@@ -950,12 +958,17 @@ fn legacy_anchors(
 pub(super) fn watched_db(
     db: &Connection,
     profile: i64,
+    anchor: &PlaybackRecord,
     series: &str,
     titles: &super::super::scoped_library::Titles,
 ) -> Result<Watched, ApiError> {
-    let key = super::super::scoped_library::Key("shared".into(), "series".into(), series.into());
-    let scoped = titles.get(&key).into_iter().flatten().map(|saved| &saved.value);
-    Watched::read(db, profile, Some(series), scoped)
+    let key = super::super::scoped_library::queue_key(anchor, series);
+    let scoped = titles
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .map(|saved| (&saved.value, super::super::scoped_library::unplaced(saved)));
+    Watched::read(db, profile, Some(series), scoped, anime_season(&anchor.identity.id))
 }
 
 async fn refresh(app: &App, lease: &ResourceLease, profile: i64, candidates: Vec<Candidate>) {

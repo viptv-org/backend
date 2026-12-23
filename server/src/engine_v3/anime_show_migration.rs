@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use viptv_engine::identity::{EpisodeCoordinates, ExternalId, MediaIdentity};
 
 mod moves;
-use moves::{Row, Store};
+use moves::{key, Row, Store};
+use scoped_library::Key;
 
 const MAX_ROWS: usize = 20_000;
 
@@ -43,6 +44,7 @@ fn owners(app: &App) -> Result<Vec<(i64, i64)>, ApiError> {
 
 struct Episode {
     store: Store,
+    key: Key,
     id: String,
     release: String,
     coordinates: EpisodeCoordinates,
@@ -51,12 +53,13 @@ struct Episode {
 
 struct SavedTitle {
     store: Store,
-    id: String,
+    key: Key,
     release: String,
     stored: Value,
 }
 
 struct Removal {
+    scope: String,
     title: String,
     release: String,
 }
@@ -78,6 +81,25 @@ impl Seasons {
         self.releases.entry(id.clone()).or_insert(release);
         id
     }
+
+    /// The scoped store shares public ids only, and one title's rows must not part.
+    fn can_move(&self, release: &str, show: &str) -> bool {
+        scoped_library::shared_title("series", show).is_some() || !self.in_scoped_store.contains(release)
+    }
+}
+
+pub(super) fn settle(tx: &Connection, profile: i64, release: &str, show: &AnimeShow) -> Result<(), ApiError> {
+    let seasons = seasons(tx, profile, Some(release))?;
+    let id = show.identity().id.clone();
+    if seasons.can_move(release, &id) {
+        unite(tx, profile, &id, &[(release, show.clone())], &seasons)?;
+    }
+    tx.execute(
+        "DELETE FROM continuation_releases WHERE profile_id=?1 AND instr('|'||series_id||'|','|'||?2||'|')>0",
+        params![profile, release],
+    )
+    .map_err(db_error)?;
+    Ok(())
 }
 
 struct Target {
@@ -104,7 +126,7 @@ async fn migrate(app: &App, profile: i64) -> Result<(), ApiError> {
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         crate::continuation::complete_removals(&db, profile, "series").map_err(db_error)?;
-        seasons(&db, profile)?
+        seasons(&db, profile, None)?
     };
     let mut shows: BTreeMap<String, Vec<(&str, AnimeShow)>> = BTreeMap::new();
     for release in seasons.releases.values() {
@@ -112,10 +134,7 @@ async fn migrate(app: &App, profile: i64) -> Result<(), ApiError> {
             continue;
         };
         let id = show.identity().id.clone();
-        // The scoped store shares public ids only, and one title's rows must not part.
-        if scoped_library::shared_title("series", &id).is_none()
-            && seasons.in_scoped_store.contains(&release.id)
-        {
+        if !seasons.can_move(&release.id, &id) {
             continue;
         }
         shows.entry(id).or_default().push((release.id.as_str(), show));
@@ -145,7 +164,7 @@ fn unite(
             .find_map(|(id, show)| (*id == release).then_some(show))
     };
     for removal in seasons.removals.iter().filter(|removal| of(&removal.release).is_some()) {
-        crate::continuation::move_removal(tx, profile, "series", &removal.title, show)
+        crate::continuation::move_removal(tx, profile, "series", (&removal.scope, &removal.title), show)
             .map_err(db_error)?;
     }
     let mut rows = Vec::new();
@@ -153,83 +172,87 @@ fn unite(
         let Some(show) = of(&episode.release) else {
             continue;
         };
-        let Some(tvdb) = show.tvdb_episode(&episode.coordinates) else {
+        let Some(tvdb) = show.place(&episode.release, &episode.id, &episode.coordinates) else {
             continue;
         };
-        if let Ok(Some(row)) = Row::read(tx, profile, episode.store, &episode.id) {
+        if let Ok(Some(row)) = Row::read(tx, profile, episode.store, &episode.key) {
             rows.push((row, episode, episode_target(show, &episode.stored, tvdb), tvdb));
         }
     }
     rows.sort_by_key(|(row, ..)| row.turn());
     for (row, episode, target, tvdb) in &rows {
-        moves::episode(tx, profile, episode.store, &episode.id, row, target, *tvdb)?;
+        moves::episode(tx, profile, episode.store, &episode.key, row, target, *tvdb)?;
     }
     for saved in &seasons.saved {
         if let Some(show) = of(&saved.release) {
-            moves::saved_title(tx, profile, saved.store, &saved.id, &target(show, &saved.stored))?;
+            moves::saved_title(tx, profile, saved.store, &saved.key, &target(show, &saved.stored))?;
         }
     }
     Ok(())
 }
 
-fn seasons(db: &Connection, profile: i64) -> Result<Seasons, ApiError> {
+fn seasons(db: &Connection, profile: i64, only: Option<&str>) -> Result<Seasons, ApiError> {
+    let wanted = |release: &MediaIdentity| only.is_none_or(|only| only == release.id);
     let mut seasons = Seasons::default();
     let mut query = db
-        .prepare("SELECT id,title_id,context FROM progress WHERE profile_id=?1 AND type='series' ORDER BY rowid LIMIT ?2")
+        .prepare("SELECT id,title_id,context FROM progress WHERE profile_id=?1 AND type='series' AND (?3 IS NULL OR instr(id||' '||title_id||' '||context,?3)>0) ORDER BY rowid LIMIT ?2")
         .map_err(db_error)?;
-    let mut rows = query.query(params![profile, MAX_ROWS as i64]).map_err(db_error)?;
+    let mut rows = query.query(params![profile, MAX_ROWS as i64, only]).map_err(db_error)?;
     while let Some(row) = rows.next().map_err(db_error)? {
         let id: String = row.get(0).map_err(db_error)?;
         let title: String = row.get(1).map_err(db_error)?;
         let context = json_column(row, 2)?;
-        let Some((release, coordinates)) = release_episode(&id, &title, &context) else {
+        let Some((release, coordinates)) = release_episode(&id, &title, &context).filter(|(release, _)| wanted(release)) else {
             continue;
         };
         let release = seasons.of(Store::Progress, release);
         let stored = context["engine_parent_identity"]["ids"].clone();
-        seasons.episodes.push(Episode { store: Store::Progress, id, release, coordinates, stored });
+        seasons.episodes.push(Episode { store: Store::Progress, key: key(&id), id, release, coordinates, stored });
     }
     let mut query = db
-        .prepare("SELECT id,context FROM favorites WHERE profile_id=?1 AND type='series' ORDER BY rowid LIMIT ?2")
+        .prepare("SELECT id,context FROM favorites WHERE profile_id=?1 AND type='series' AND (?3 IS NULL OR instr(id||' '||context,?3)>0) ORDER BY rowid LIMIT ?2")
         .map_err(db_error)?;
-    let mut rows = query.query(params![profile, MAX_ROWS as i64]).map_err(db_error)?;
+    let mut rows = query.query(params![profile, MAX_ROWS as i64, only]).map_err(db_error)?;
     while let Some(row) = rows.next().map_err(db_error)? {
         let id: String = row.get(0).map_err(db_error)?;
         let context = json_column(row, 1)?;
-        let Some(release) = release_of_saved_title(&id, &context) else {
+        let Some(release) = release_of_saved_title(&id, &context).filter(wanted) else {
             continue;
         };
         let release = seasons.of(Store::Progress, release);
         let stored = context["identity"]["ids"].clone();
-        seasons.saved.push(SavedTitle { store: Store::Progress, id, release, stored });
+        seasons.saved.push(SavedTitle { store: Store::Progress, key: key(&id), release, stored });
     }
     let mut query = db
-        .prepare("SELECT record_kind,identity_id,value FROM engine_scoped_records WHERE profile_id=?1 AND record_kind IN ('playback','favorite') AND identity_scope='shared' AND kind='series' AND identity_id>='simkl:anime:' AND identity_id<'simkl:anime;' ORDER BY rowid LIMIT ?2")
+        .prepare("SELECT record_kind,identity_id,value,identity_scope FROM engine_scoped_records WHERE profile_id=?1 AND record_kind IN ('playback','favorite') AND kind='series' AND (identity_scope!='shared' OR (identity_id>='simkl:anime:' AND identity_id<'simkl:anime;')) AND (?3 IS NULL OR instr(identity_id||' '||value,?3)>0) ORDER BY rowid LIMIT ?2")
         .map_err(db_error)?;
-    let mut rows = query.query(params![profile, MAX_ROWS as i64]).map_err(db_error)?;
+    let mut rows = query.query(params![profile, MAX_ROWS as i64, only]).map_err(db_error)?;
     while let Some(row) = rows.next().map_err(db_error)? {
         let playback = row.get::<_, String>(0).map_err(db_error)? == "playback";
         let id: String = row.get(1).map_err(db_error)?;
         let value = json_column(row, 2)?;
+        let key = Key(row.get(3).map_err(db_error)?, "series".into(), id.clone());
         let title = &value[if playback { "parent_identity" } else { "identity" }];
-        let Some(release) = release_id(&id, &json!({"identity":title})) else {
+        let named = title["id"].as_str().filter(|_| key.0 != "shared").unwrap_or(&id);
+        let Some(release) = release_id(named, &json!({"identity":title})).filter(wanted) else {
             continue;
         };
         let release = seasons.of(Store::Scoped, release);
         let stored = title["ids"].clone();
+        let held = || serde_json::from_value(value["identity"]["episode"].clone()).ok();
         if !playback {
-            seasons.saved.push(SavedTitle { store: Store::Scoped, id, release, stored });
-        } else if let Some(coordinates) = coordinates_of(&id) {
-            seasons.episodes.push(Episode { store: Store::Scoped, id, release, coordinates, stored });
+            seasons.saved.push(SavedTitle { store: Store::Scoped, key, release, stored });
+        } else if let Some(coordinates) = held().filter(|_| key.0 != "shared").or_else(|| coordinates_of(&id)) {
+            seasons.episodes.push(Episode { store: Store::Scoped, key, id, release, coordinates, stored });
         }
     }
-    for (title, scoped) in crate::continuation::removed_titles(db, profile, "series").map_err(db_error)? {
-        let Some(release) = release_id(&title, &Value::Null) else {
+    for (scope, title, scoped) in crate::continuation::removed_titles(db, profile, "series").map_err(db_error)? {
+        let Some(release) = release_id(&title, &Value::Null).filter(wanted) else {
             continue;
         };
         let store = if scoped { Store::Scoped } else { Store::Progress };
         let release = seasons.of(store, release);
-        seasons.removals.push(Removal { title, release });
+        seasons.removals.push(Removal { scope, title, release });
     }
     Ok(seasons)
 }

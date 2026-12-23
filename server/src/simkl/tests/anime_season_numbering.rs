@@ -34,7 +34,7 @@ fn shown((season, episode): (u32, u32), length: u32, number: u32) -> (u32, u32) 
     (season + index / length, index % length + 1)
 }
 
-fn video(id: String, season: u32, episode: u32, name: String) -> Value {
+pub(super) fn video(id: String, season: u32, episode: u32, name: String) -> Value {
     json!({"id":id,"season":season,"episode":episode,"name":name,"released":"2020-01-01T00:00:00.000Z"})
 }
 
@@ -102,12 +102,12 @@ async fn page(app: &App, title: &str) -> Vec<Value> {
     }
 }
 
-fn numbers(card: &Value) -> (u32, u32) {
+pub(super) fn numbers(card: &Value) -> (u32, u32) {
     let episode = &card["identity"]["episode"];
     (episode["season"].as_u64().unwrap() as u32, episode["episode"].as_u64().unwrap() as u32)
 }
 
-fn brief(card: &Value) -> String {
+pub(super) fn brief(card: &Value) -> String {
     let (season, episode) = numbers(card);
     format!("{}@{season}:{episode} {}", card["identity"]["id"].as_str().unwrap(), card["title"].as_str().unwrap())
 }
@@ -174,19 +174,20 @@ const SHIFTED: [Case; 6] = [
     Case { release: 8014, own: 13 },
 ];
 
-fn millis_ago(hours: u64) -> u64 {
+pub(super) fn millis_ago(hours: u64) -> u64 {
     (now() as u64 - hours * 3600) * 1000
 }
 
-fn clear(app: &App) {
+pub(super) fn clear(app: &App) {
     app.db
         .lock()
         .unwrap()
-        .execute_batch("DELETE FROM progress;DELETE FROM engine_scoped_records;DELETE FROM engine_verified_lookup_bindings;DELETE FROM engine_watch_counts;DELETE FROM continuation_releases;DELETE FROM continuation_cache;DELETE FROM simkl_import_entries;")
+        .execute_batch("DELETE FROM progress;DELETE FROM engine_scoped_records;DELETE FROM engine_verified_lookup_bindings;DELETE FROM engine_watch_counts;DELETE FROM continuation_releases;DELETE FROM continuation_cache;DELETE FROM simkl_import_entries;DELETE FROM queue_hidden;DELETE FROM queue_hidden_times;DELETE FROM engine_scoped_queue_hidden;DELETE FROM engine_scoped_queue_hidden_times;")
         .unwrap();
+    let _ = app.db.lock().unwrap().execute("DELETE FROM anime_season_places", []);
 }
 
-fn stored(app: &App) -> BTreeMap<String, Value> {
+pub(super) fn stored(app: &App) -> BTreeMap<String, Value> {
     let db = app.db.lock().unwrap();
     let mut query = db
         .prepare("SELECT 'progress '||p.id,json_object('position',position,'duration',duration,'updated_at',updated_at,'context',json(context),'count',(SELECT count FROM engine_watch_counts c WHERE c.profile_id=p.profile_id AND c.type=p.type AND c.id=p.id)) FROM progress p UNION ALL SELECT identity_scope||' '||identity_id,value FROM engine_scoped_records")
@@ -198,12 +199,12 @@ fn stored(app: &App) -> BTreeMap<String, Value> {
         .unwrap()
 }
 
-fn key(scoped: bool, id: &str) -> String {
+pub(super) fn key(scoped: bool, id: &str) -> String {
     format!("{} {id}", if scoped { "shared" } else { "progress" })
 }
 
 /// A finished episode as the store holds it.
-fn finished(app: &App, scoped: bool, title: &str, id: &str, numbers: (Option<u32>, u32), at: u64) {
+pub(super) fn finished(app: &App, scoped: bool, title: &str, id: &str, numbers: (Option<u32>, u32), at: u64) {
     let (season, episode) = numbers;
     let order = if season.is_some() { "aired" } else { "anidb" };
     let identity = json!({"id":id,"kind":"series","ids":[],"episode":{"order":order,"season":season,"episode":episode},"edition":null});
@@ -239,15 +240,19 @@ fn finish_earlier(app: &App, scoped: bool, case: Case) {
     }
 }
 
-async fn play(app: &App, scoped: bool, card: &Value, position: u64) -> (StatusCode, Value) {
+pub(super) async fn play(app: &App, scoped: bool, card: &Value, position: u64) -> (StatusCode, Value) {
     let (origin, presentation) = if scoped { (card["metadata_origin"].clone(), card.clone()) } else { (Value::Null, Value::Null) };
     request(app, "member-token-1", "PUT", "/api/profiles/1/progress", json!({"ended":false,"record":{"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":origin,"provider_id":card["provider_id"],"title":card["title"],"poster":null,"landscape":null,"position_millis":position,"duration_millis":100_000,"updated_at_millis":0,"completed_at_millis":null,"presentation":presentation}})).await
 }
 
+fn only_finished(app: &App, scoped: bool, case: Case, before: BTreeMap<String, Value>) -> Result<(), String> {
+    only_stored(app, scoped, &case.shown_id(), case.shown(), before)
+}
+
 /// The show's episode holds one watch and nothing else changed.
-fn only_finished(app: &App, scoped: bool, case: Case, mut before: BTreeMap<String, Value>) -> Result<(), String> {
+pub(super) fn only_stored(app: &App, scoped: bool, id: &str, shown: (u32, u32), mut before: BTreeMap<String, Value>) -> Result<(), String> {
     let mut after = stored(app);
-    let Some(row) = after.remove(&key(scoped, &case.shown_id())) else {
+    let Some(row) = after.remove(&key(scoped, id)) else {
         after.retain(|id, _| !before.contains_key(id));
         return Err(format!("not stored, new rows: {:?}", after.keys()));
     };
@@ -256,7 +261,7 @@ fn only_finished(app: &App, scoped: bool, case: Case, mut before: BTreeMap<Strin
     } else {
         (row["position"].as_f64() >= Some(90.0), &row["count"], &row["context"]["engine_identity"]["episode"])
     };
-    let (season, episode) = case.shown();
+    let (season, episode) = shown;
     if !done || count != 1 || *held != json!({"order":"aired","season":season,"episode":episode}) {
         return Err(format!("stored as {row}"));
     }
@@ -295,7 +300,7 @@ async fn offers_the_next(app: &App, scoped: bool, case: Case) -> Result<(), Stri
     Ok(())
 }
 
-fn none(wrong: Vec<String>) {
+pub(super) fn none(wrong: Vec<String>) {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
@@ -446,11 +451,11 @@ async fn a_season_and_its_show_answer_with_the_newer_state_of_an_episode() {
     for scoped in [true, false] {
         for (own, shown) in [(40, None), (40, Some(30)), (30, Some(40))] {
             clear(&app);
+            let page = page(&app, "simkl:anime:8001").await;
             finished(&app, scoped, "simkl:anime:8001", "simkl:anime:8001:1:3", (Some(1), 3), millis_ago(own));
             if let Some(shown) = shown {
                 finished(&app, scoped, "tt7770001", "tt7770001:1:3", (Some(1), 3), millis_ago(shown));
             }
-            let page = page(&app, "simkl:anime:8001").await;
             let card: viptv_engine::presentation::Card = serde_json::from_value(page[2].clone()).unwrap();
             let record = scoped_library::resume_outcome_db(&app.db.lock().unwrap(), 1, &card).unwrap().record;
             let newest = if shown.is_some_and(|shown| shown < own) { "tt7770001:1:3" } else { "simkl:anime:8001:1:3" };
