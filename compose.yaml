@@ -23,6 +23,9 @@ services:
       VIPTV_TV_DIST: /app/tv
       # Google Cast receiver App ID from the Cast SDK Developer Console; unset hides casting.
       VIPTV_CAST_APP_ID: "${VIPTV_CAST_APP_ID:-}"
+      # Android app that may open this server's links and use its passkeys; both or neither.
+      VIPTV_ANDROID_PACKAGE: "${VIPTV_ANDROID_PACKAGE:-}"
+      VIPTV_ANDROID_CERT_SHA256: "${VIPTV_ANDROID_CERT_SHA256:-}"
       # Optional bare mapping: an absent keyring is omitted, never an empty JSON
       # value. Configured host/project values pass through without public defaults.
       VIPTV_SECRETS_KEYRING:

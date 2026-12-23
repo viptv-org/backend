@@ -35,6 +35,14 @@ Browser authentication sets Secure, HttpOnly, SameSite=Strict access and refresh
 
 Fresh accounts remain at zero profiles until an authenticated household browser or paired device creates one. Imported historical profiles retain their ID, favorites, and progress but require one presentation setup step. Catalog, discovery, favorites, progress, source, and playback access derive profile scope from the session; client profile headers cannot grant access.
 
+## Passkeys
+
+The relying party is the canonical origin's host unless `VIPTV_WEBAUTHN_RP_ID` names a parent domain. A passkey response is accepted from the `VIPTV_AUTH_ORIGIN` origins, the extra `VIPTV_WEBAUTHN_ORIGINS`, and the Android app signed with a configured certificate; every other origin, `android:` ones included, is refused.
+
+`VIPTV_ANDROID_PACKAGE` and `VIPTV_ANDROID_CERT_SHA256` (colon-separated hex fingerprints, comma-separated when the app has several signing certificates; never a key) configure that app. The server derives its `android:apk-key-hash:` origins from them and serves `/.well-known/assetlinks.json`, which lets the app open links and use the credentials saved for this host. Without both values the file answers 404 and no Android origin is accepted.
+
+A native sign-in sends `session_kind: "device"` to `POST /auth/passkeys/login/start` and `/finish`, and gets the same tokens as `/auth/device/login`.
+
 ## Device pairing
 
 Pairing keeps the origin check, widened by the origin that served the request:

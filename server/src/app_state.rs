@@ -285,6 +285,7 @@ pub struct App {
     pub(crate) secret_vault: Option<Arc<secret_store::Vault>>,
     #[cfg(feature = "vsources-runtime")]
     pub(crate) cloudflare: Option<Arc<viptv_engine::vsources_cloudflare::SolverChain>>,
+    pub(crate) android_app: Option<Arc<android_links::AndroidApp>>,
     pub(crate) gateway_client: gateway::client::Client,
     pub(crate) direct_probe: Arc<gateway::direct_probe::Probe>,
     pub(crate) gateway_playbacks: Arc<gateway::playback::Registry>,
@@ -659,6 +660,7 @@ impl App {
                 .and_then(|url| url::Url::parse(&url).ok())
                 .and_then(|url| viptv_engine::vsources_runtime::flaresolverr_chain(url).ok())
                 .map(Arc::new),
+            android_app: android_links::AndroidApp::from_env().map(Arc::new),
             gateway_client: Default::default(),
             direct_probe: Default::default(),
             gateway_playbacks,

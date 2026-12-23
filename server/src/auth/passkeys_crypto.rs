@@ -177,20 +177,24 @@ fn read_optional_env(key: &str) -> Result<Option<String>, ApiError> {
     }
 }
 
-pub(crate) fn webauthn_from_env(headers: &HeaderMap) -> Result<Webauthn, ApiError> {
+pub(crate) fn configured_webauthn(app: &App, headers: &HeaderMap) -> Result<Webauthn, ApiError> {
     let auth_origins = required_origins().map_err(|_| webauthn_not_configured())?;
     let rp_id_override = read_optional_env("VIPTV_WEBAUTHN_RP_ID")?;
     let rp_name_override = read_optional_env("VIPTV_WEBAUTHN_RP_NAME")?;
     let extra_raw = read_optional_env("VIPTV_WEBAUTHN_ORIGINS")?;
+    let app_origins = app
+        .android_app
+        .as_deref()
+        .map(android_links::AndroidApp::passkey_origins)
+        .unwrap_or_default();
     let extra_list: Vec<&str> = extra_raw
         .as_deref()
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .chain(app_origins.iter().map(String::as_str))
+        .collect();
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     build_webauthn(
         &auth_origins,

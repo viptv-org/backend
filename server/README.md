@@ -16,6 +16,7 @@ See ../tests/README.md for disposable network-none gateway acceptance.
 | --- | --- |
 | VIPTV_BIND | 0.0.0.0:8080 |
 | VIPTV_AUTH_ORIGIN | One exact public HTTPS origin, required for normal public browser deployment |
+| VIPTV_ANDROID_PACKAGE, VIPTV_ANDROID_CERT_SHA256 | Package and signing certificate fingerprints of the Android app that may open links and use passkeys for this server; see AUTH.md |
 | VIPTV_DATABASE | data/viptv.sqlite |
 | VIPTV_TV_DIST | The KMP viewing app dist (owns / and every UI route, including /device) |
 | VIPTV_SECRETS_KEYRING | Operator-managed encrypted source/gateway storage; no insecure default |
