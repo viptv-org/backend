@@ -106,8 +106,16 @@ pub(crate) async fn progress(
             tx.commit().map_err(db_error)?;
             recorded
         };
-        if tracking && recorded == crate::engine_v3::scoped_library::Recorded::Title {
-            schedule_progress(app.clone(), profile, value, false).await;
+        if recorded == crate::engine_v3::scoped_library::Recorded::Title {
+            crate::engine_v3::continuation::releases::schedule_played(
+                &app,
+                &app.request_lease(),
+                profile,
+                q.record,
+            );
+            if tracking {
+                schedule_progress(app.clone(), profile, value, false).await;
+            }
         }
         return Ok(axum::Json(json!({"ok":true})));
     }

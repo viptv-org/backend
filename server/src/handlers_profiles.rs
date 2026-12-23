@@ -297,6 +297,7 @@ pub(crate) async fn save_progress(
     let tracking_value=v.clone();
     let v=match engine_v3::anime_show::canonical_progress(&a,&v).await{Some(value)=>value,None=>v};
     crate::gateway::diagnostics::record_key("shared",v["type"].as_str().unwrap_or_default(),v["id"].as_str().unwrap_or_default());
+    let played=engine_v3::history::record(&v);
     let recorded=blocking(move || {
     let id = text(&v, "id", 512)?;
     let kind = media_type(&v)?;
@@ -335,6 +336,9 @@ pub(crate) async fn save_progress(
     Ok(true)
     }).await?;
     if recorded {
+        if let Some(played)=played {
+            engine_v3::continuation::releases::schedule_played(&tracking_app,&tracking_app.request_lease(),profile,played);
+        }
         crate::simkl::schedule_progress(tracking_app,profile,tracking_value,false).await;
     }
     Ok(axum::Json(json!({"ok":true})))

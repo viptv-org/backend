@@ -114,11 +114,6 @@ fn seed(app: &App, account: i64) {
         [profile],
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO engine_scoped_next VALUES(?1,'selector','{}','{}',0)",
-        [profile],
-    )
-    .unwrap();
     db.execute("INSERT INTO engine_watch_counts VALUES(?1,'movie','tt1',1)", [profile])
         .unwrap();
     db.execute("INSERT INTO engine_profile_presentation VALUES(?1,'critters')", [profile])

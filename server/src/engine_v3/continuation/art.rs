@@ -2,15 +2,16 @@ use super::*;
 
 pub(super) fn fill(
     db: &Connection,
-    lease: &ResourceLease,
+    facts: &super::releases::Facts,
     profile: i64,
     restricted: bool,
     card: &mut Card,
 ) -> Result<(), ApiError> {
     if card.landscape.is_none() {
         if let Some(series) = &card.parent_identity {
-            card.landscape =
-                super::releases::landscape_db(db, lease, profile, &series.id, &card.identity.id)?;
+            if let Some(key) = super::releases::row_key(None, series, &card.identity)? {
+                card.landscape = facts.landscape(&key, &card.identity.id)?;
+            }
         }
         if card.landscape.is_none() && !restricted {
             let title = card.parent_identity.as_ref().unwrap_or(&card.identity);

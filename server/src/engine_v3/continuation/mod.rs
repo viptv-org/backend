@@ -16,6 +16,8 @@ mod tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
+mod finished_tests;
+#[cfg(test)]
 mod merge_tests;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

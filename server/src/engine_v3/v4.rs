@@ -1,7 +1,7 @@
 use super::*;
 use axum::http::{HeaderMap, HeaderValue};
 use viptv_engine::{
-    continuation::ContinuationPage,
+    continuation::{ContinuationPage, ContinuationStatus},
     origin::MetadataOrigin,
     presentation::{Card, HomeRow},
 };
@@ -741,6 +741,9 @@ pub(crate) async fn boot(
     let need_saved = profile_id.is_some() && rev_changed("library");
     let need_discovery = profile_id.is_some()
         && (rev_changed("configuration") || rev_changed("addons") || rev_changed("policy"));
+    if let (false, Some(profile)) = (need_home, profile_id) {
+        continuation::releases::schedule(&app, &lease, profile);
+    }
 
     // Coalesce concurrent identical v4 boot requests via revision-keyed singleflight snapshot cache!
     if app.read_pool.is_pooled() && refreshed_tokens.is_none() {
@@ -1290,7 +1293,8 @@ pub(crate) async fn sync(
                     &entry.card,
                     &mut origins,
                     CardProjection::for_home_row("continue", client),
-                    Some("play"),
+                    matches!(entry.status, ContinuationStatus::Resume | ContinuationStatus::Next)
+                        .then_some("play"),
                     pos,
                     next_ep.as_ref(),
                 )

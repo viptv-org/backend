@@ -1174,13 +1174,18 @@ async fn continue_watching_reads_hidden_queue_once_across_large_rows() {
     }
 
     let db = app.db.lock().unwrap();
-    let new_keys: Vec<Key> = continuation_db(&db, &owned, 1)
-        .unwrap()
+    let lease = owned.request_lease();
+    let continuation = || {
+        let titles = titles_db(&db, &owned, 1).unwrap();
+        let facts = releases::Facts::read(&db, &owned, &lease, 1).unwrap();
+        continuation_db(&db, &owned, 1, &titles, &facts, now()).unwrap()
+    };
+    let new_keys: Vec<Key> = continuation()
         .into_iter()
         .map(|(k, _, _)| k)
         .collect();
     let new_reads = table_reads(&db, "engine_scoped_queue_hidden", || {
-        continuation_db(&db, &owned, 1).unwrap();
+        continuation();
     });
     let old_reads = table_reads(&db, "engine_scoped_queue_hidden", || {
         old_continuation_keys(&db, 1);

@@ -1,6 +1,9 @@
 use super::*;
+use super::continuation::releases;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use viptv_engine::{playback::PlaybackRecord, presentation::Card};
+use viptv_engine::{
+    continuation::ContinuationStatus, playback::PlaybackRecord, presentation::Card,
+};
 
 pub(crate) const BADGE: &str = "Watched";
 
@@ -28,7 +31,6 @@ impl Watched {
                 watched.insert("movie", &id, &context);
             }
         }
-        let durable = super::continuation::releases::verdicts_db(db, profile)?;
         let mut series = db
             .prepare("WITH ranked AS (SELECT id,title_id,position,duration,context,ROW_NUMBER() OVER(PARTITION BY title_id ORDER BY updated_at DESC,rowid DESC) AS rank FROM progress WHERE profile_id=?1 AND type='series' AND title_id!='') SELECT r.title_id,r.position,r.duration,r.context,c.result,r.id FROM ranked r LEFT JOIN continuation_cache c ON c.profile_id=?1 AND c.series_id=r.title_id AND c.from_id=r.id WHERE r.rank=1 LIMIT 50001")
             .map_err(db_error)?;
@@ -47,15 +49,23 @@ impl Watched {
         for row in rows {
             let (title, position, duration, context, cached, from) = row.map_err(db_error)?;
             let context = serde_json::from_str::<Value>(&context).unwrap_or(Value::Null);
-            let status = match durable.get(&title) {
-                Some((verified, status)) if *verified == from => Some((*status).to_owned()),
-                _ => cached
+            if !crate::library::watched(&json!({"position":position,"duration":duration}), &context) {
+                continue;
+            }
+            let special = progress_coordinates(&from, &context).is_some_and(|(season, _)| season == 0);
+            let key = releases::series_key(&title, "aired", special);
+            let finished = match releases::standing_db(db, profile, &key, &from)? {
+                Some(status) => matches!(
+                    status,
+                    ContinuationStatus::CaughtUp | ContinuationStatus::Upcoming
+                ),
+                None => cached
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .and_then(|verdict| verdict["status"].as_str().map(str::to_owned)),
+                    .is_some_and(|verdict| {
+                        matches!(verdict["status"].as_str(), Some("caught_up" | "upcoming"))
+                    }),
             };
-            if matches!(status.as_deref(), Some("caught_up" | "upcoming"))
-                && crate::library::watched(&json!({"position":position,"duration":duration}), &context)
-            {
+            if finished {
                 watched.insert("series", &title, &context);
             }
         }

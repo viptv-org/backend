@@ -101,6 +101,7 @@ async fn watch_file(app: &App, identity: Value, parent: Option<Value>, ended: bo
 }
 
 async fn resolve(app: &App, from: u32) {
+    super::releases::wait(app, 1).await;
     app.addons.forget_responses();
     let (status, next) = request(
         app,
@@ -251,6 +252,7 @@ async fn a_release_promotes_a_caught_up_series_once_and_later_releases_only_coun
     };
     super::releases::wait(app, 1).await;
     assert_eq!(hidden(), 0);
+    assert_eq!(ids(&queue(app).await), ["tt100:1:2", "tt300", "tt200"]);
 
     watch(app, episode(2), Some(series()), true, now()).await;
     resolve(app, 2).await;
@@ -261,6 +263,39 @@ async fn a_release_promotes_a_caught_up_series_once_and_later_releases_only_coun
         "{}",
         entries[0]
     );
+}
+
+#[tokio::test]
+async fn a_series_back_from_hiding_keeps_its_place_until_it_is_watched_again() {
+    let start = now();
+    let show = show(vec![
+        (1, start - 30 * DAY),
+        (2, start - 20 * DAY),
+        (3, start - 19 * DAY),
+        (4, start - HOUR),
+    ])
+    .await;
+    let app = &show.app;
+    watch(app, episode(1), Some(series()), true, start - 10 * DAY).await;
+    let film = json!({"id":"tt200","kind":"movie","ids":[],"episode":null,"edition":null});
+    watch(app, film, None, false, start - 2 * DAY).await;
+    super::releases::wait(app, 1).await;
+    assert_eq!(ids(&queue(app).await), ["tt200", "tt100:1:2"]);
+    {
+        let db = app.db.lock().unwrap();
+        crate::continuation::hide(&db, 1, "series", "tt100").unwrap();
+        db.execute("UPDATE queue_hidden_times SET hidden_at=?1", [((start - 3 * DAY) / 1000) as i64]).unwrap();
+    }
+    assert_eq!(ids(&queue(app).await), ["tt100:1:2", "tt200"]);
+    super::releases::schedule(app, &lease(), 1);
+    super::releases::wait(app, 1).await;
+    let hidden: i64 = app.db.lock().unwrap().query_row("SELECT COUNT(*) FROM queue_hidden", [], |r| r.get(0)).unwrap();
+    assert_eq!(hidden, 0);
+    assert_eq!(ids(&queue(app).await), ["tt100:1:2", "tt200"]);
+
+    watch(app, episode(2), Some(series()), true, start - 5 * DAY / 2).await;
+    super::releases::wait(app, 1).await;
+    assert_eq!(ids(&queue(app).await), ["tt200", "tt100:1:3"]);
 }
 
 #[tokio::test]
@@ -508,9 +543,18 @@ fn import(app: &App, series: &str, at: u64) {
     imported(app, series, 1, 5.0, 100.0, at);
 }
 fn verdict(app: &App, series: &str) -> Option<(String, &'static str)> {
-    super::releases::verdicts_db(&app.db.lock().unwrap(), 1)
-        .unwrap()
-        .remove(series)
+    let db = app.db.lock().unwrap();
+    let from: String = db
+        .query_row("SELECT from_id FROM continuation_releases WHERE profile_id=1 AND series_id=?1", [series], |r| r.get(0))
+        .optional()
+        .unwrap()?;
+    let status = match super::releases::standing_db(&db, 1, series, &from).unwrap()? {
+        ContinuationStatus::Next => "next",
+        ContinuationStatus::CaughtUp => "caught_up",
+        ContinuationStatus::Upcoming => "upcoming",
+        _ => "unavailable",
+    };
+    Some((from, status))
 }
 #[tokio::test]
 async fn imported_history_gets_a_durable_next_episode_verdict_for_the_watched_badge() {
@@ -523,7 +567,7 @@ async fn imported_history_gets_a_durable_next_episode_verdict_for_the_watched_ba
     assert_eq!(verdict(app, "tt100"), Some(("tt100:1:1".to_owned(), "upcoming")));
     let cached: i64 = app.db.lock().unwrap().query_row("SELECT COUNT(*) FROM continuation_cache", [], |r| r.get(0)).unwrap();
     assert_eq!(cached, 0);
-    assert_eq!(show_entry(&queue(app).await)["status"], "Pending");
+    assert_eq!(show_entry(&queue(app).await)["status"], "Upcoming");
     let card: viptv_engine::presentation::Card = serde_json::from_value(json!({"identity":series(),"provider_id":"addon:1","title":"Fixture Show","subtitle":null,"description":null,"poster":null,"landscape":null,"logo":null,"progress":null,"badges":[]})).unwrap();
     let watched = || super::super::watched::Watched::load(&app.db.lock().unwrap(), 1).unwrap();
     assert!(watched().contains(&card));
@@ -561,9 +605,10 @@ async fn one_run_refreshes_every_finished_series_and_never_evicts_their_verdicts
     super::releases::wait(app, 1).await;
     assert_eq!(checked(), 60);
     assert_eq!(show.calls.load(Ordering::SeqCst), 60);
-    let verdicts = super::releases::verdicts_db(&app.db.lock().unwrap(), 1).unwrap();
-    assert_eq!(verdicts.len(), 60);
-    assert!(verdicts.values().all(|(_, status)| *status == "caught_up"));
+    for n in 0..60 {
+        let series = format!("tt{}", 5000 + n);
+        assert_eq!(verdict(app, &series), Some((format!("{series}:1:1"), "caught_up")));
+    }
     let soonest: i64 = app.db.lock().unwrap().query_row("SELECT MIN(next_check_at) FROM continuation_releases", [], |r| r.get(0)).unwrap();
     assert!(soonest >= (start / 1000) as i64 + 24 * 3600 - 60, "{soonest}");
     super::releases::schedule(app, &lease(), 1);
@@ -683,11 +728,13 @@ async fn next_episode_of_an_imported_series_simkl_cannot_map_comes_from_the_add_
     assert_eq!(status, StatusCode::OK, "{integrations}");
     assert_eq!(integrations["configuration"]["browsing_plugin"], "stremio");
     watch(app, episode(1), Some(series()), true, start - 10 * DAY).await;
+    super::releases::wait(app, 1).await;
+    let calls = show.calls.load(Ordering::SeqCst);
     let resolved = next(app, 1).await;
     assert_eq!(resolved["status"], "Next", "{resolved}");
     assert_eq!(resolved["item"]["identity"]["id"], "tt100:1:2");
     assert_eq!(resolved["item"]["parent_identity"]["id"], "tt100");
-    assert_eq!(show.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(show.calls.load(Ordering::SeqCst), calls + 1);
     assert_eq!(show_entry(&queue(app).await)["card"]["badges"], json!(["+1"]));
 }
 
@@ -701,10 +748,12 @@ async fn next_episode_on_a_stremio_profile_comes_from_its_add_ons() {
     assert_eq!(status, StatusCode::OK, "{integrations}");
     assert_eq!(integrations["configuration"]["browsing_plugin"], "stremio");
     watch(app, episode(1), Some(series()), true, start - 10 * DAY).await;
+    super::releases::wait(app, 1).await;
+    let calls = show.calls.load(Ordering::SeqCst);
     let resolved = next(app, 1).await;
     assert_eq!(resolved["status"], "Next", "{resolved}");
     assert_eq!(resolved["item"]["identity"]["id"], "tt100:1:2");
-    assert_eq!(show.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(show.calls.load(Ordering::SeqCst), calls + 1);
 }
 
 #[tokio::test]
@@ -772,7 +821,7 @@ async fn an_imported_finish_with_no_released_next_episode_stays_caught_up() {
     let entry = show_entry(&queue(app).await);
     assert_eq!(entry["card"]["identity"]["id"], "tt100:1:1", "{entry}");
     assert_eq!(entry["card"]["badges"], json!(["Watched"]), "{entry}");
-    assert_eq!(entry["status"], "Pending", "{entry}");
+    assert_eq!(entry["status"], "Upcoming", "{entry}");
     assert!(entry["card"]["subtitle"].is_null(), "{entry}");
 }
 
@@ -845,7 +894,7 @@ async fn a_caught_up_entry_carries_the_next_episode_and_its_release_date() {
     request(app, "member-token-1", "GET", "/api/profiles/1/home", Value::Null).await;
     super::releases::wait(app, 1).await;
     let entry = show_entry(&queue(app).await);
-    assert_eq!(entry["status"], "Pending", "{entry}");
+    assert_eq!(entry["status"], "Upcoming", "{entry}");
     assert_eq!(entry["card"]["identity"]["id"], "tt100:1:1", "{entry}");
     assert_eq!(entry["card"]["badges"], json!(["Watched"]), "{entry}");
     assert_eq!(entry["next_episode"]["identity"]["id"], "tt100:1:2", "{entry}");

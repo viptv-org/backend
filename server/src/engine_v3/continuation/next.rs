@@ -198,9 +198,30 @@ pub(crate) async fn resolve(
     {
         return Ok(axum::Json(serde_json::to_value(unavailable()).unwrap()));
     }
+    let learn = |origin: Option<&viptv_engine::origin::MetadataOrigin>| {
+        let Some(key) = super::releases::row_key(origin, &parent.identity, &input.identity)? else {
+            return Ok(());
+        };
+        super::releases::learn_db(
+            &db,
+            &app,
+            &lease,
+            profile,
+            &key,
+            &super::releases::Learned {
+                anchor: &input.identity,
+                parent: &parent,
+                episodes: &episodes,
+                origin: origin.or(parent.metadata_origin.as_ref()),
+                configuration_revision: config.scope.revision,
+                addon_revision: &addon_revision,
+            },
+        )
+    };
     if let Some(proof) = &metadata_proof {
         proof.validate(&db, &lease)?;
-        super::super::scoped_library::cache_next_db(&db, &app, profile, &proof.card, &output)?;
+        super::super::scoped_library::validate_current(&db, &app, profile, &proof.card)?;
+        learn(request.metadata_origin.as_ref())?;
         return Ok(axum::Json(
             serde_json::to_value(output).map_err(|_| ApiError::from("Next episode unavailable"))?,
         ));
@@ -221,18 +242,7 @@ pub(crate) async fn resolve(
         db.execute("INSERT INTO engine_library_revisions VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
     }
     db.execute("DELETE FROM continuation_cache WHERE profile_id=?1 AND rowid NOT IN(SELECT rowid FROM continuation_cache WHERE profile_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 200)",[profile]).map_err(db_error)?;
-    let _ = super::releases::store_db(
-        &db,
-        &lease,
-        profile,
-        &parent.identity.id,
-        &input.identity,
-        &episodes,
-        config.scope.revision,
-        &addon_revision,
-        parent.landscape.as_deref(),
-        parent.metadata_origin.as_ref(),
-    );
+    let _: Result<(), ApiError> = learn(None);
     drop(db);
     if let Some(card) = output.item.as_ref() {
         super::super::source_integrations::cache_card_at(
