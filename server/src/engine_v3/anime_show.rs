@@ -3,19 +3,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use viptv_engine::identity::{EpisodeCoordinates, ExternalId, MediaIdentity};
 use viptv_engine::presentation::{Card, DetailSnapshot};
 
+mod known;
+pub(crate) use known::init;
+
 const ANIME_ADDONS: [&str; 4] = ["mal:", "kitsu:", "anilist:", "anidb:"];
 const ANIME_SOURCES: [&str; 4] = ["mal", "kitsu", "anilist", "anidb"];
+const SIMKL_ANIME: &str = "simkl:anime:";
 const MAX_EPISODES: u32 = 10_000;
 const MAX_ROWS: usize = 10_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub(crate) struct AnimeShow {
     identity: MediaIdentity,
     layout: Layout,
+    #[serde(skip)]
     document: Option<Value>,
+    numbers: OwnNumbers,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
+struct OwnNumbers {
+    by_id: BTreeMap<String, u32>,
+    spans_seasons: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 enum Layout {
     Aired,
     Segments {
@@ -29,7 +41,7 @@ enum Layout {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 struct Segment {
     season: u32,
     first: u32,
@@ -52,6 +64,14 @@ pub(crate) struct ReleaseEpisode {
 impl AnimeShow {
     pub(crate) fn identity(&self) -> &MediaIdentity {
         &self.identity
+    }
+
+    fn places_episodes(&self) -> bool {
+        match &self.layout {
+            Layout::Aired => true,
+            Layout::Segments { segments, .. } => !segments.is_empty(),
+            Layout::Listed { episodes, .. } => !episodes.is_empty(),
+        }
     }
 
     pub(crate) fn tvdb_episode(&self, release: &EpisodeCoordinates) -> Option<TvdbEpisode> {
@@ -99,6 +119,41 @@ impl AnimeShow {
         self.tvdb_episode(release)
     }
 
+    pub(crate) fn place(&self, release: &str, id: &str, held: &EpisodeCoordinates) -> Option<TvdbEpisode> {
+        if id.strip_prefix(&self.identity.id).is_some_and(|rest| rest.starts_with(':')) {
+            return Some(TvdbEpisode {
+                season: held.season?,
+                episode: held.episode,
+            });
+        }
+        let own = episode_suffix(id, release).or_else(|| self.numbers.by_id.get(id).copied());
+        if let Some(episode) = own {
+            return self.tvdb_episode(&EpisodeCoordinates {
+                order: held.order.clone(),
+                season: held.season,
+                episode,
+            });
+        }
+        let Layout::Segments { segments, .. } = &self.layout else {
+            return self.canonical_episode(held);
+        };
+        let shown = TvdbEpisode {
+            season: held.season_number(),
+            episode: held.episode,
+        };
+        let named = (self.lists(shown) || own_episode(segments, shown).is_some()).then_some(shown);
+        let counted = shown_episode(segments, held.episode);
+        if shown.season != 1 || self.numbers.spans_seasons {
+            return named.or(counted);
+        }
+        // Season 1 is the show's first season or the release's own count, which an id of the release's always is.
+        let counts_own = id.strip_prefix(release).is_some_and(|rest| rest.starts_with(':'));
+        match (named, counted) {
+            (Some(named), Some(counted)) => (counts_own || named == counted).then_some(counted),
+            _ => counted.or(named.filter(|_| !segments.is_empty())),
+        }
+    }
+
     pub(crate) fn release_episode(&self, tvdb: TvdbEpisode) -> Option<ReleaseEpisode> {
         let (season, episode) = match &self.layout {
             Layout::Aired => (Some(tvdb.season), tvdb.episode),
@@ -127,26 +182,30 @@ impl AnimeShow {
         if let Layout::Listed { episodes, segments } = &self.layout {
             return self.season_document(release, episodes, segments);
         }
+        let videos = release["videos"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if self.keeps_own_count(videos) {
+            return release.clone();
+        }
+        let title = release["id"].as_str().unwrap_or_default().to_owned();
+        let place = |video: &Value| self.place(&title, video["id"].as_str()?, &video_coordinates(video)?);
         if let Some(document) = &self.document {
-            let ids = release["videos"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let ids = videos
+                .iter()
                 .take(MAX_ROWS)
                 .filter_map(|video| {
-                    let tvdb = self.tvdb_episode(&video_coordinates(video)?)?;
+                    let tvdb = place(video)?;
                     Some(((tvdb.season, tvdb.episode), video["id"].as_str()?.to_owned()))
                 })
                 .collect();
-            return titled(document, release, ids);
+            return self.titled(document, release, ids);
         }
         let mut release = release.clone();
+        if self.places_episodes() {
+            release["ids"] = identity_ids(&self.identity);
+        }
         if let Some(videos) = release["videos"].as_array_mut() {
             for video in videos.iter_mut().take(MAX_ROWS) {
-                let Some(release_episode) = video_coordinates(video) else {
-                    continue;
-                };
-                let Some(tvdb) = self.tvdb_episode(&release_episode) else {
+                let Some(tvdb) = place(video) else {
                     continue;
                 };
                 video["season"] = json!(tvdb.season);
@@ -154,6 +213,13 @@ impl AnimeShow {
             }
         }
         release
+    }
+
+    fn keeps_own_count(&self, videos: &[Value]) -> bool {
+        matches!(&self.layout, Layout::Segments { segments, .. } if segments.is_empty())
+            && !videos.is_empty()
+            && !spans_seasons(videos)
+            && single_season(videos).is_none_or(|season| season == 1)
     }
 
     /// An id stays where it names the same episode of the show, everywhere else the show's id takes its place.
@@ -200,20 +266,21 @@ impl AnimeShow {
             shown.push(video);
         }
         if let Some(document) = &self.document {
-            return titled(document, release, ids);
+            return self.titled(document, release, ids);
         }
         let mut release = release.clone();
         release["videos"] = json!(shown);
         release
     }
-}
 
-fn titled(show: &Value, release: &Value, ids: BTreeMap<(u32, u32), String>) -> Value {
-    let mut document = show.clone();
-    document["id"] = release["id"].clone();
-    document["type"] = release["type"].clone();
-    keep_release_ids(&mut document, ids);
-    document
+    fn titled(&self, show: &Value, release: &Value, ids: BTreeMap<(u32, u32), String>) -> Value {
+        let mut document = show.clone();
+        document["id"] = release["id"].clone();
+        document["type"] = release["type"].clone();
+        document["ids"] = identity_ids(&self.identity);
+        keep_release_ids(&mut document, ids);
+        document
+    }
 }
 
 fn counts_from_one(videos: &[Value], episodes: &BTreeSet<(u32, u32)>, segments: &[Segment]) -> bool {
@@ -372,7 +439,7 @@ async fn simkl_episode_coordinates(app: &App, title: &str) -> Vec<(u32, u32)> {
     let Some(id) = simkl_anime(title) else {
         return Vec::new();
     };
-    let Some(rows) = simkl_episodes(app, id).await else {
+    let Some(rows) = simkl_episodes(app, id, &mut false).await else {
         return Vec::new();
     };
     rows.iter()
@@ -403,11 +470,21 @@ fn video_coordinates(video: &Value) -> Option<EpisodeCoordinates> {
     })
 }
 
+pub(crate) fn anime_season(id: &str) -> bool {
+    id.starts_with(SIMKL_ANIME) || ANIME_ADDONS.iter().any(|prefix| id.starts_with(*prefix))
+}
+
 pub(crate) fn anime_release(id: &str) -> bool {
-    simkl_anime(id).is_some()
-        || ANIME_ADDONS
-            .iter()
-            .any(|prefix| id.starts_with(*prefix))
+    anime_season(id) && (!id.starts_with(SIMKL_ANIME) || simkl_anime(id).is_some())
+}
+
+pub(crate) fn anime_seasons_of(identity: &MediaIdentity) -> impl Iterator<Item = String> + '_ {
+    let titles = identity.ids.iter().filter_map(|id| match id.namespace.as_str() {
+        "simkl" => Some(format!("{SIMKL_ANIME}{}", id.value)),
+        namespace if ANIME_SOURCES.contains(&namespace) => Some(format!("{namespace}:{}", id.value)),
+        _ => None,
+    });
+    std::iter::once(identity.id.clone()).filter(|id| anime_season(id)).chain(titles)
 }
 
 fn cross_ids_of(identity: &MediaIdentity) -> Vec<ExternalId> {
@@ -735,22 +812,16 @@ pub(crate) async fn canonical_progress(app: &App, value: &Value) -> Option<Value
     let coordinates = episode_coordinates(value)?;
     let release = release_identity(value)?;
     let id = value["id"].as_str()?;
-    let show = resolve(app, &release).await?;
-    let prefix = format!("{}:", show.identity().id);
-    let tvdb = if id.starts_with(&prefix) {
-        TvdbEpisode {
-            season: coordinates.season?,
-            episode: coordinates.episode,
-        }
-    } else if let Some(episode) = episode_suffix(id, &release.id) {
-        show.tvdb_episode(&EpisodeCoordinates {
-            order: coordinates.order,
-            season: coordinates.season,
-            episode,
-        })?
-    } else {
-        show.canonical_episode(&coordinates)?
+    let unnamed = MediaIdentity {
+        ids: Vec::new(),
+        ..release.clone()
     };
+    let show = match resolve(app, &unnamed).await {
+        Some(show) => show,
+        None if release.ids.is_empty() => return None,
+        None => resolve(app, &release).await?,
+    };
+    let tvdb = show.place(&release.id, id, &coordinates)?;
     let id = format!("{0}:{1}:{2}", show.identity().id, tvdb.season, tvdb.episode);
     let mut value = value.clone();
     value["id"] = json!(id);
@@ -870,27 +941,58 @@ pub(crate) async fn resolve(app: &App, release: &MediaIdentity) -> Option<AnimeS
     resolve_with(app, release, None, true).await
 }
 
+/// A source that doesn't answer leaves a season where it was last known to be.
+/// That place counts for the whole account, so it never comes from ids a request names.
 async fn resolve_with(
+    app: &App,
+    release: &MediaIdentity,
+    release_document: Option<Value>,
+    with_simkl_episodes: bool,
+) -> Option<AnimeShow> {
+    if release.kind != "series" || release.episode.is_some() || !anime_release(&release.id) {
+        return None;
+    }
+    let served = release_document.is_some() || release.ids.is_empty();
+    let mut unanswered = false;
+    let show = look_up(app, release, release_document, with_simkl_episodes, &mut unanswered).await;
+    if !unanswered {
+        if with_simkl_episodes && served {
+            known::write(app, &release.id, show.as_ref().filter(|show| show.places_episodes()));
+        }
+        return show;
+    }
+    let Some(mut known) = known::read(app, &release.id) else {
+        return show;
+    };
+    if let Some(show) = show {
+        known.numbers.by_id.extend(show.numbers.by_id);
+        known.document = show.document.filter(|_| show.identity.id == known.identity.id);
+    }
+    if known.document.is_none() {
+        known.document = show_document(app, &mut known.identity).await;
+    }
+    Some(known)
+}
+
+async fn look_up(
     app: &App,
     release: &MediaIdentity,
     mut release_document: Option<Value>,
     with_simkl_episodes: bool,
+    unanswered: &mut bool,
 ) -> Option<AnimeShow> {
     let simkl_identity = simkl_anime(&release.id);
-    if release.kind != "series" || release.episode.is_some() || !anime_release(&release.id) {
-        return None;
-    }
     let mut identity = MediaIdentity {
         id: release.id.clone(),
         kind: "series".into(),
-        ids: release.ids.clone(),
+        ids: cross_ids_of(release),
         episode: None,
         edition: None,
     };
     let mut videos = Vec::new();
     let mut simkl = simkl_identity;
     if let Some(id) = simkl {
-        match simkl_record(app, id).await {
+        match simkl_record(app, id, unanswered).await {
             Some(record) => provider_identity::merge(&mut identity, &record),
             None => simkl = None,
         }
@@ -906,18 +1008,20 @@ async fn resolve_with(
         if let Some(meta) = release_document.as_ref() {
             provider_identity::merge(&mut identity, meta);
             videos = meta["videos"].as_array().cloned().unwrap_or_default();
+        } else {
+            *unanswered = true;
         }
     }
     if simkl.is_none() && simkl_identity.is_none() {
         if let Some(id) = id_of(&identity, "simkl").and_then(|value| value.parse::<u64>().ok()) {
-            if let Some(record) = simkl_record(app, id).await {
+            if let Some(record) = simkl_record(app, id, unanswered).await {
                 provider_identity::merge(&mut identity, &record);
                 simkl = Some(id);
             }
         }
     }
     if simkl.is_none() && simkl_identity.is_none() {
-        let found = simkl_lookup(app, &identity).await;
+        let found = simkl_lookup(app, &identity, unanswered).await;
         if let Some((id, record)) = found {
             provider_identity::merge(&mut identity, &record);
             simkl = Some(id);
@@ -926,11 +1030,14 @@ async fn resolve_with(
     let mut identity = show_identity(identity)?;
     let document = show_document(app, &mut identity).await;
     if !mapped(&identity) {
+        if document.is_none() {
+            *unanswered = true;
+        }
         return None;
     }
     let layout = if let Some(id) = simkl_identity {
         let rows = if with_simkl_episodes {
-            simkl_episodes(app, id).await.unwrap_or_default()
+            simkl_episodes(app, id, unanswered).await.unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -940,14 +1047,17 @@ async fn resolve_with(
         }
     } else {
         let mut segments = match simkl {
-            Some(id) if !spans_seasons(&videos) => simkl_episodes(app, id)
+            Some(id) if !spans_seasons(&videos) => simkl_episodes(app, id, unanswered)
                 .await
                 .map(|rows| segments_from(aired_episodes(&rows)))
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
         if segments.is_empty() && simkl.is_none() {
-            segments = release_segments(&release.id, &videos);
+            segments = release_segments(&release.id, &videos, document.as_ref());
+            if segments.is_empty() && document.is_none() {
+                *unanswered = true;
+            }
         }
         if segments.is_empty() && simkl.is_none() && show_level_document(&identity, &videos) {
             Layout::Aired
@@ -969,7 +1079,25 @@ async fn resolve_with(
         identity,
         layout,
         document,
+        numbers: own_numbers(&release.id, &videos),
     })
+}
+
+fn own_numbers(release: &str, videos: &[Value]) -> OwnNumbers {
+    let spans_seasons = spans_seasons(videos);
+    let counted = !spans_seasons && single_season(videos).is_none_or(|season| season == 1);
+    let by_id = videos
+        .iter()
+        .take(MAX_ROWS)
+        .filter_map(|video| {
+            let id = video["id"].as_str()?;
+            let number = episode_suffix(id, release).or_else(|| {
+                video_coordinates(video).filter(|_| counted).map(|coordinates| coordinates.episode)
+            })?;
+            Some((id.to_owned(), number))
+        })
+        .collect();
+    OwnNumbers { by_id, spans_seasons }
 }
 
 fn single_season(videos: &[Value]) -> Option<u32> {
@@ -1006,12 +1134,25 @@ fn aired_episodes(rows: &[Value]) -> impl Iterator<Item = (u32, u32, u32)> + '_ 
     })
 }
 
-fn release_segments(release: &str, videos: &[Value]) -> Vec<Segment> {
+/// A release alone in season 1 may count from one, so its numbers are the show's only when both have the same episodes.
+fn release_segments(release: &str, videos: &[Value], show: Option<&Value>) -> Vec<Segment> {
+    let numbered_like_the_show = spans_seasons(videos)
+        || single_season(videos).is_some_and(|season| season != 1)
+        || show.is_some_and(|show| same_single_season(show, videos));
     segments_from(videos.iter().take(MAX_ROWS).filter_map(|video| {
         let number = episode_suffix(video["id"].as_str()?, release)?;
-        let (season, episode) = show_coordinates(video)?;
+        let named = video["imdbSeason"].is_u64() && video["imdbEpisode"].is_u64();
+        let (season, episode) = show_coordinates(video).filter(|_| named || numbered_like_the_show)?;
         Some((number, season, episode))
     }))
+}
+
+fn same_single_season(show: &Value, videos: &[Value]) -> bool {
+    let regular = |videos: &[Value]| -> Vec<Value> {
+        videos.iter().filter(|video| video["season"] != 0).map(|video| json!({"season":video["season"]})).collect()
+    };
+    let shown = regular(show["videos"].as_array().map(Vec::as_slice).unwrap_or_default());
+    single_season(&shown).is_some() && shown.len() == regular(videos).len()
 }
 
 fn show_level_document(identity: &MediaIdentity, videos: &[Value]) -> bool {
@@ -1124,45 +1265,54 @@ async fn show_document(app: &App, identity: &mut MediaIdentity) -> Option<Value>
     Some(meta)
 }
 
-async fn simkl_lookup(app: &App, identity: &MediaIdentity) -> Option<(u64, Arc<Value>)> {
+async fn simkl_lookup(
+    app: &App,
+    identity: &MediaIdentity,
+    unanswered: &mut bool,
+) -> Option<(u64, Arc<Value>)> {
+    use crate::simkl::redirect::{RedirectPurpose, VerifiedMiss};
+    let mut missed = false;
     for namespace in ANIME_SOURCES {
         let Some(value) = id_of(identity, namespace) else {
             continue;
         };
-        let Ok(record) = app
+        let record = match app
             .simkl
-            .verified_redirect_record(
-                &app.db,
-                namespace,
-                value,
-                crate::simkl::redirect::RedirectPurpose::General,
-            )
+            .verified_redirect_record(&app.db, namespace, value, RedirectPurpose::General)
             .await
-        else {
-            continue;
+        {
+            Ok(record) => record,
+            Err(miss) => {
+                missed |= app.simkl.public_configured() && !matches!(miss, VerifiedMiss::Unknown | VerifiedMiss::Invalid);
+                continue;
+            }
         };
         if record.kind != "anime" {
             continue;
         }
         return Some((record.id, record.document));
     }
+    *unanswered |= missed;
     None
 }
 
-async fn simkl_record(app: &App, id: u64) -> Option<Arc<Value>> {
-    let document = public_lookup(app, &format!("/anime/{id}?extended=full")).await?;
+async fn simkl_record(app: &App, id: u64, unanswered: &mut bool) -> Option<Arc<Value>> {
+    let document = public_lookup(app, &format!("/anime/{id}?extended=full"), unanswered).await?;
     (crate::simkl::json_id(&document) == Some(id)).then_some(document)
 }
 
-async fn simkl_episodes(app: &App, id: u64) -> Option<Vec<Value>> {
-    let document = public_lookup(app, &format!("/anime/episodes/{id}")).await?;
+async fn simkl_episodes(app: &App, id: u64, unanswered: &mut bool) -> Option<Vec<Value>> {
+    let document = public_lookup(app, &format!("/anime/episodes/{id}"), unanswered).await?;
     Some(document.as_array()?.clone())
 }
 
-async fn public_lookup(app: &App, path: &str) -> Option<Arc<Value>> {
+async fn public_lookup(app: &App, path: &str, unanswered: &mut bool) -> Option<Arc<Value>> {
     match crate::simkl::public_document(app, path).await {
         Ok(document) => Some(document),
         Err(error) => {
+            if app.simkl.public_configured() && error.0 != StatusCode::NOT_FOUND {
+                *unanswered = true;
+            }
             if !crate::simkl::public_gate::is_public_refusal(&error) {
                 tracing::warn!(path, error = %error.1, "Simkl public lookup failed");
             }

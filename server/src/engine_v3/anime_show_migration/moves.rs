@@ -26,7 +26,7 @@ pub(super) struct Row {
     context: Value,
 }
 
-fn key(id: &str) -> Key {
+pub(super) fn key(id: &str) -> Key {
     Key("shared".into(), "series".into(), id.into())
 }
 
@@ -35,11 +35,10 @@ impl Row {
         db: &Connection,
         profile: i64,
         store: Store,
-        id: &str,
+        key: &Key,
     ) -> Result<Option<Self>, ApiError> {
-        let key = key(id);
         if store == Store::Scoped {
-            let Some(raw) = scoped_library::by_key::<Value>(db, profile, "playback", &key)? else {
+            let Some(raw) = scoped_library::by_key::<Value>(db, profile, "playback", key)? else {
                 return Ok(None);
             };
             let record = serde_json::from_value::<PlaybackRecord>(raw.value.clone())
@@ -57,13 +56,13 @@ impl Row {
                 },
             }));
         }
-        let Some(saved) = scoped_library::legacy_playback_key(db, profile, &key)? else {
+        let Some(saved) = scoped_library::legacy_playback_key(db, profile, key)? else {
             return Ok(None);
         };
         let (position, duration, context): (f64, f64, String) = db
             .query_row(
                 "SELECT position,duration,context FROM progress WHERE profile_id=?1 AND type='series' AND id=?2",
-                params![profile, id],
+                params![profile, key.2],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(db_error)?;
@@ -97,19 +96,19 @@ pub(super) fn episode(
     db: &Connection,
     profile: i64,
     store: Store,
-    from: &str,
+    from: &Key,
     row: &Row,
     target: &Target,
     tvdb: TvdbEpisode,
 ) -> Result<(), ApiError> {
     let to = target.id.as_str();
     let at = row.saved.updated;
-    if from == to {
+    if *from == key(to) {
         return rename_episode(db, profile, store, from, row, target, tvdb, at);
     }
     let (Ok(own), Ok(other)) = (
-        Row::read(db, profile, store, to),
-        Row::read(db, profile, store.other(), to),
+        Row::read(db, profile, store, &key(to)),
+        Row::read(db, profile, store.other(), &key(to)),
     ) else {
         return Ok(());
     };
@@ -138,7 +137,7 @@ pub(super) fn episode(
     let placed = settled.or((!refused && own.is_none()).then_some(at));
     if let Some(time) = placed {
         if own.is_some() {
-            forget_episode(db, profile, store, to)?;
+            forget_episode(db, profile, store, &key(to))?;
         }
         rename_episode(db, profile, store, from, row, target, tvdb, time)?;
     } else {
@@ -183,7 +182,7 @@ fn rename_episode(
     db: &Connection,
     profile: i64,
     store: Store,
-    from: &str,
+    from: &Key,
     row: &Row,
     target: &Target,
     tvdb: TvdbEpisode,
@@ -191,16 +190,17 @@ fn rename_episode(
 ) -> Result<(), ApiError> {
     if store == Store::Scoped {
         db.execute(
-            "UPDATE engine_scoped_records SET identity_id=?3,updated_at_millis=?4,value=json_set(value,'$.updated_at_millis',?4) WHERE profile_id=?1 AND record_kind='playback' AND identity_scope='shared' AND kind='series' AND identity_id=?2",
-            params![profile, from, target.id, time],
+            "UPDATE engine_scoped_records SET identity_scope='shared',identity_id=?3,updated_at_millis=?4,value=json_set(value,'$.updated_at_millis',?4) WHERE profile_id=?1 AND record_kind='playback' AND identity_scope=?5 AND kind='series' AND identity_id=?2",
+            params![profile, from.2, target.id, time, from.0],
         )
         .map_err(db_error)?;
-        let held = row.saved.value.identity.episode.as_ref();
-        if held.map(|held| (held.season, held.episode)) != Some((Some(tvdb.season), tvdb.episode)) {
-            let ids = &row.saved.value.identity.ids;
-            let shown = identity(&target.id, ids, Some((tvdb.season, tvdb.episode))).to_string();
+        let held = &row.saved.value.identity;
+        if held.episode.as_ref().map(|held| (held.season, held.episode)) != Some((Some(tvdb.season), tvdb.episode)) {
+            // An add-on's id counts within the season, so it still names the episode.
+            let id = if from.0 == "shared" { &target.id } else { &held.id };
+            let shown = identity(id, &held.ids, Some((tvdb.season, tvdb.episode))).to_string();
             db.execute(
-                "UPDATE engine_scoped_records SET lookup_id=?2,lookup_identity=?3,value=CASE WHEN json_type(value,'$.presentation')='object' THEN json_set(value,'$.identity',json(?3),'$.presentation.identity',json(?3)) ELSE json_set(value,'$.identity',json(?3)) END WHERE profile_id=?1 AND record_kind='playback' AND identity_scope='shared' AND kind='series' AND identity_id=?2",
+                "UPDATE engine_scoped_records SET lookup_id=json_extract(?3,'$.id'),lookup_identity=?3,value=CASE WHEN json_type(value,'$.presentation')='object' THEN json_set(value,'$.identity',json(?3),'$.presentation.identity',json(?3)) ELSE json_set(value,'$.identity',json(?3)) END WHERE profile_id=?1 AND record_kind='playback' AND identity_scope='shared' AND kind='series' AND identity_id=?2",
                 params![profile, target.id, shown],
             )
             .map_err(db_error)?;
@@ -211,7 +211,7 @@ fn rename_episode(
         "UPDATE progress SET id=?3,title_id=?4,context=?5,poster=COALESCE(NULLIF(poster,''),?6),updated_at=?7 WHERE profile_id=?1 AND type='series' AND id=?2",
         params![
             profile,
-            from,
+            from.2,
             target.id,
             target.show,
             episode_context(&row.context, target, tvdb).to_string(),
@@ -222,28 +222,28 @@ fn rename_episode(
     .map_err(db_error)?;
     db.execute(
         "UPDATE OR REPLACE engine_watch_counts SET id=?3 WHERE profile_id=?1 AND type='series' AND id=?2",
-        params![profile, from, target.id],
+        params![profile, from.2, target.id],
     )
     .map_err(db_error)?;
     Ok(())
 }
 
-fn forget_episode(db: &Connection, profile: i64, store: Store, id: &str) -> Result<(), ApiError> {
+fn forget_episode(db: &Connection, profile: i64, store: Store, key: &Key) -> Result<(), ApiError> {
     if store == Store::Scoped {
-        return scoped_library::delete_key(db, profile, "playback", &key(id)).map(drop);
+        return scoped_library::delete_key(db, profile, "playback", key).map(drop);
     }
     db.execute(
         "DELETE FROM progress WHERE profile_id=?1 AND type='series' AND id=?2",
-        params![profile, id],
+        params![profile, key.2],
     )
     .map_err(db_error)?;
     Ok(())
 }
 
-fn rebind(db: &Connection, profile: i64, from: &str, to: &str) -> Result<(), ApiError> {
+fn rebind(db: &Connection, profile: i64, from: &Key, to: &str) -> Result<(), ApiError> {
     db.execute(
-        "UPDATE OR REPLACE engine_verified_lookup_bindings SET identity_id=?3 WHERE profile_id=?1 AND identity_scope='shared' AND kind='series' AND identity_id=?2",
-        params![profile, from, to],
+        "UPDATE OR REPLACE engine_verified_lookup_bindings SET identity_scope='shared',identity_id=?3 WHERE profile_id=?1 AND identity_scope=?4 AND kind='series' AND identity_id=?2",
+        params![profile, from.2, to, from.0],
     )
     .map_err(db_error)?;
     Ok(())
@@ -253,46 +253,46 @@ pub(super) fn saved_title(
     db: &Connection,
     profile: i64,
     store: Store,
-    from: &str,
+    from: &Key,
     target: &Target,
 ) -> Result<(), ApiError> {
-    let to = target.id.as_str();
+    let to = key(&target.id);
     let (table, id) = match store {
-        Store::Progress => ("favorites WHERE type='series'", "id"),
+        Store::Progress => ("favorites WHERE type='series' AND ?3='shared'", "id"),
         Store::Scoped => (
-            "engine_scoped_records WHERE record_kind='favorite' AND identity_scope='shared' AND kind='series'",
+            "engine_scoped_records WHERE record_kind='favorite' AND identity_scope=?3 AND kind='series'",
             "identity_id",
         ),
     };
-    let added = |title: &str| -> Result<Option<i64>, ApiError> {
+    let added = |title: &Key| -> Result<Option<i64>, ApiError> {
         db.query_row(
             &format!("SELECT COALESCE(added_at_millis,0) FROM {table} AND profile_id=?1 AND {id}=?2"),
-            params![profile, title],
+            params![profile, title.2, title.0],
             |r| r.get(0),
         )
         .optional()
         .map_err(db_error)
     };
-    let Some(moved) = added(from)?.filter(|_| from != to) else {
+    let Some(moved) = added(from)?.filter(|_| *from != to) else {
         return Ok(());
     };
-    let held = added(to)?;
-    let loser = held.map(|held| if held >= moved { from } else { to });
+    let held = added(&to)?;
+    let loser = held.map(|held| if held >= moved { from } else { &to });
     if let Some(loser) = loser {
         db.execute(
             &format!("DELETE FROM {table} AND profile_id=?1 AND {id}=?2"),
-            params![profile, loser],
+            params![profile, loser.2, loser.0],
         )
         .map_err(db_error)?;
     }
-    rebind(db, profile, from, to)?;
+    rebind(db, profile, from, &to.2)?;
     if loser == Some(from) {
         return Ok(());
     }
     if store == Store::Scoped {
         db.execute(
-            "UPDATE engine_scoped_records SET identity_id=?3 WHERE profile_id=?1 AND record_kind='favorite' AND identity_scope='shared' AND kind='series' AND identity_id=?2",
-            params![profile, from, to],
+            "UPDATE engine_scoped_records SET identity_scope='shared',identity_id=?3 WHERE profile_id=?1 AND record_kind='favorite' AND identity_scope=?4 AND kind='series' AND identity_id=?2",
+            params![profile, from.2, to.2, from.0],
         )
         .map_err(db_error)?;
         return Ok(());
@@ -300,7 +300,7 @@ pub(super) fn saved_title(
     let raw: String = db
         .query_row(
             "SELECT context FROM favorites WHERE profile_id=?1 AND type='series' AND id=?2",
-            params![profile, from],
+            params![profile, from.2],
             |r| r.get(0),
         )
         .map_err(db_error)?;
@@ -312,8 +312,8 @@ pub(super) fn saved_title(
         "UPDATE favorites SET id=?3,context=?4,poster=COALESCE(NULLIF(poster,''),?5) WHERE profile_id=?1 AND type='series' AND id=?2",
         params![
             profile,
-            from,
-            to,
+            from.2,
+            to.2,
             context.to_string(),
             crate::engine_v3::art::identity_poster(&target.identity())
         ],

@@ -164,6 +164,9 @@ impl Addons {
         self.account_id = account_id;
         self
     }
+    pub(crate) fn account(&self) -> i64 {
+        self.account_id
+    }
     pub(crate) fn with_protected_fetch(mut self) -> Self {
         self.protected_fetch = true;
         self

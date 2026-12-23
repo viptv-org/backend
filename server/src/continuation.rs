@@ -139,38 +139,42 @@ fn set_removal(db: &Connection, profile: i64, kind: &str, title: &str, removal: 
     }
 }
 
-fn removals(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<Vec<Removal>> {
-    db.prepare("SELECT hidden_at*1000,EXISTS(SELECT 1 FROM queue_hidden h WHERE h.profile_id=t.profile_id AND h.type=t.type AND h.title_id=t.title_id) FROM queue_hidden_times t WHERE t.profile_id=?1 AND t.type=?2 AND t.title_id=?3 UNION ALL SELECT removed_at_millis,EXISTS(SELECT 1 FROM engine_scoped_queue_hidden h WHERE h.profile_id=t.profile_id AND h.identity_scope=t.identity_scope AND h.kind=t.kind AND h.identity_id=t.identity_id) FROM engine_scoped_queue_hidden_times t WHERE t.profile_id=?1 AND t.identity_scope='shared' AND t.kind=?2 AND t.identity_id=?3")?
-        .query_map(params![profile, kind, title], |r| Ok(Removal { at_millis: r.get(0)?, hidden: r.get(1)? }))?
+fn removals(db: &Connection, profile: i64, scope: &str, kind: &str, title: &str) -> rusqlite::Result<Vec<Removal>> {
+    db.prepare("SELECT hidden_at*1000,EXISTS(SELECT 1 FROM queue_hidden h WHERE h.profile_id=t.profile_id AND h.type=t.type AND h.title_id=t.title_id) FROM queue_hidden_times t WHERE t.profile_id=?1 AND t.type=?2 AND t.title_id=?3 UNION ALL SELECT removed_at_millis,EXISTS(SELECT 1 FROM engine_scoped_queue_hidden h WHERE h.profile_id=t.profile_id AND h.identity_scope=t.identity_scope AND h.kind=t.kind AND h.identity_id=t.identity_id) FROM engine_scoped_queue_hidden_times t WHERE t.profile_id=?1 AND t.identity_scope=?4 AND t.kind=?2 AND t.identity_id=?3")?
+        .query_map(params![profile, kind, title, scope], |r| Ok(Removal { at_millis: r.get(0)?, hidden: r.get(1)? }))?
         .collect()
 }
 
-/// The titles with a removal, and whether the scoped store holds one for them.
-pub(crate) fn removed_titles(db: &Connection, profile: i64, kind: &str) -> rusqlite::Result<Vec<(String, bool)>> {
-    db.prepare("SELECT title,MAX(scoped) FROM (SELECT title_id AS title,0 AS scoped FROM queue_hidden_times WHERE profile_id=?1 AND type=?2 UNION ALL SELECT identity_id,1 FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND identity_scope='shared' AND kind=?2) GROUP BY title ORDER BY title")?
-        .query_map(params![profile, kind], |r| Ok((r.get(0)?, r.get(1)?)))?
+/// The titles with a removal, their scope, and whether the scoped store holds one for them.
+pub(crate) fn removed_titles(db: &Connection, profile: i64, kind: &str) -> rusqlite::Result<Vec<(String, String, bool)>> {
+    db.prepare("SELECT scope,title,MAX(scoped) FROM (SELECT 'shared' AS scope,title_id AS title,0 AS scoped FROM queue_hidden_times WHERE profile_id=?1 AND type=?2 UNION ALL SELECT identity_scope,identity_id,1 FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND kind=?2) GROUP BY scope,title ORDER BY title,scope")?
+        .query_map(params![profile, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect()
 }
 
-/// Moves a removal to another id of the title. Of two removals the later one counts.
-pub(crate) fn move_removal(db: &Connection, profile: i64, kind: &str, from: &str, to: &str) -> rusqlite::Result<()> {
-    let mut states = removals(db, profile, kind, from)?;
+/// Moves a removal to the show's shared title. Of two removals the later one counts.
+pub(crate) fn move_removal(db: &Connection, profile: i64, kind: &str, (scope, from): (&str, &str), to: &str) -> rusqlite::Result<()> {
+    let mut states = removals(db, profile, scope, kind, from)?;
     if states.is_empty() {
         return Ok(());
     }
-    states.extend(removals(db, profile, kind, to)?);
+    states.extend(removals(db, profile, "shared", kind, to)?);
     let at_millis = states.iter().map(|removal| removal.at_millis).max().unwrap_or_default();
     let hidden = states
         .iter()
         .any(|removal| removal.hidden && removal.at_millis / 1000 == at_millis / 1000);
     show(db, profile, kind, from)?;
     db.execute(
+        "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?4 AND kind=?2 AND identity_id=?3",
+        params![profile, kind, from, scope],
+    )?;
+    db.execute(
         "DELETE FROM queue_hidden_times WHERE profile_id=?1 AND type=?2 AND title_id=?3",
         params![profile, kind, from],
     )?;
     db.execute(
-        "DELETE FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND identity_scope='shared' AND kind=?2 AND identity_id=?3",
-        params![profile, kind, from],
+        "DELETE FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND identity_scope=?4 AND kind=?2 AND identity_id=?3",
+        params![profile, kind, from, scope],
     )?;
     set_removal(db, profile, kind, to, Removal { at_millis, hidden })
 }

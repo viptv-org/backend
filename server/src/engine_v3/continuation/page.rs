@@ -84,7 +84,7 @@ pub(crate) fn snapshot(
         };
         let kind = item["type"].as_str().unwrap_or_default();
         let title = item["queue_title_id"].as_str().unwrap_or_default();
-        if dropped.contains(&super::super::scoped_library::queue_key(kind, title)) {
+        if dropped.contains(&super::super::scoped_library::queue_key(&rendered, title)) {
             continue;
         }
         let removed = removed.get(&(kind.to_owned(), crate::simkl::key::media(kind, title).into_owned()));
@@ -135,7 +135,7 @@ pub(crate) fn snapshot(
         });
         let verdict = match &record.parent_identity {
             Some(series) if status != ContinuationStatus::Resume => {
-                let watched = super::releases::watched_db(&db, profile, &series.id, &titles)?;
+                let watched = super::releases::watched_db(&db, profile, &record, &series.id, &titles)?;
                 facts.verdict(&record, &watched, now)?
             }
             _ => None,

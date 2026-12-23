@@ -254,6 +254,17 @@ pub(crate) fn check_expected(
     }
     Ok(())
 }
+/// A season's episode keeps its id when it becomes known where the show has it; only its numbers change.
+pub(super) fn counted_like(
+    expected: &viptv_engine::presentation::Card,
+    listed: &viptv_engine::presentation::Card,
+) -> viptv_engine::presentation::Card {
+    let mut expected = expected.clone();
+    if super::scoped_library::anime_season_episode(&expected) {
+        expected.identity.episode = listed.identity.episode.clone();
+    }
+    expected
+}
 pub(crate) async fn verified_card(
     app: &App,
     expected: &viptv_engine::presentation::Card,
@@ -311,7 +322,7 @@ pub(crate) async fn verified_card(
                 .find(|card| card.identity.id == expected.identity.id)
         };
         if let Some(card) = candidate {
-            check_expected(Some(expected), &card)?;
+            check_expected(Some(&counted_like(expected, &card)), &card)?;
             return Ok(card);
         }
         if detail.next_cursor.is_none() {
