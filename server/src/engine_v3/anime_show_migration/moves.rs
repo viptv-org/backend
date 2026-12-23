@@ -195,6 +195,16 @@ fn rename_episode(
             params![profile, from, target.id, time],
         )
         .map_err(db_error)?;
+        let held = row.saved.value.identity.episode.as_ref();
+        if held.map(|held| (held.season, held.episode)) != Some((Some(tvdb.season), tvdb.episode)) {
+            let ids = &row.saved.value.identity.ids;
+            let shown = identity(&target.id, ids, Some((tvdb.season, tvdb.episode))).to_string();
+            db.execute(
+                "UPDATE engine_scoped_records SET lookup_id=?2,lookup_identity=?3,value=CASE WHEN json_type(value,'$.presentation')='object' THEN json_set(value,'$.identity',json(?3),'$.presentation.identity',json(?3)) ELSE json_set(value,'$.identity',json(?3)) END WHERE profile_id=?1 AND record_kind='playback' AND identity_scope='shared' AND kind='series' AND identity_id=?2",
+                params![profile, target.id, shown],
+            )
+            .map_err(db_error)?;
+        }
         return Ok(());
     }
     db.execute(

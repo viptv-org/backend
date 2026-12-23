@@ -420,15 +420,15 @@ async fn an_attack_on_titan_cour_lands_on_its_show_and_tvdb_season() {
             episode: 13
         }),
         Some(ReleaseEpisode {
-            season: Some(3),
-            episode: 13
+            season: None,
+            episode: 1
         })
     );
     task.abort();
 }
 
 #[tokio::test]
-async fn an_episode_zero_and_an_absent_season_keep_their_coordinates() {
+async fn an_episode_zero_keeps_its_coordinates_and_an_absent_season_counts_from_one() {
     let (app, task) = stack().await;
     let show = resolve(&app, &release("simkl:anime:5000", &[("simkl", "5000")]))
         .await
@@ -455,15 +455,15 @@ async fn an_episode_zero_and_an_absent_season_keep_their_coordinates() {
     assert_eq!(
         show.tvdb_episode(&flat),
         Some(TvdbEpisode {
-            season: 1,
-            episode: 5
+            season: 3,
+            episode: 17
         })
     );
     assert_eq!(
         show.canonical_episode(&flat),
         Some(TvdbEpisode {
-            season: 1,
-            episode: 5
+            season: 3,
+            episode: 17
         })
     );
     task.abort();

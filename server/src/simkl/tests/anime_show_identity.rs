@@ -1,5 +1,5 @@
 use super::tracking_fixture::receipt;
-use super::*;
+use super::{anime_season_numbering as numbering, *};
 use crate::test_support::encrypt_fixture_sources;
 use axum::routing::{get, post};
 
@@ -20,7 +20,11 @@ fn videos() -> Value {
 }
 
 async fn addon_meta(Path((_, _, id)): Path<(i64, String, String)>) -> axum::Json<Value> {
-    axum::Json(match id.trim_end_matches(".json") {
+    let id = id.trim_end_matches(".json");
+    if let Some(document) = numbering::document(id) {
+        return axum::Json(document);
+    }
+    axum::Json(match id {
         SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Attack on Titan","tvdb_id":"267440","moviedb_id":"1429","videos":videos()}}),
         SEASON => {
             let videos: Vec<Value> = (13..=22)
@@ -33,6 +37,9 @@ async fn addon_meta(Path((_, _, id)): Path<(i64, String, String)>) -> axum::Json
 }
 
 async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
+    if let Some(title) = numbering::simkl_title(&id) {
+        return axum::Json(title);
+    }
     axum::Json(match id.as_str() {
         "5000" => json!({"title":"Attack on Titan Season 3 Part 2","type":"anime","anime_type":"tv","ids":{"simkl":5000,"mal":38524,"imdb":SHOW,"tmdb":1429,"tvdb":267440}}),
         _ => Value::Null,
@@ -40,6 +47,9 @@ async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
 }
 
 async fn simkl_episodes(Path(id): Path<String>) -> axum::Json<Value> {
+    if let Some(rows) = numbering::simkl_episodes(&id) {
+        return axum::Json(rows);
+    }
     axum::Json(match id.as_str() {
         "5000" => Value::Array(
             (1..=10)
@@ -58,6 +68,7 @@ async fn simkl_redirect(
     use axum::response::IntoResponse;
     let location = match query.get("mal").map(String::as_str) {
         Some("38524") => "https://simkl.com/anime/5000/attack-on-titan-s3p2",
+        Some("88002") => "https://simkl.com/anime/8002/shifted-show-2",
         _ => "https://simkl.com/",
     };
     (
@@ -71,7 +82,7 @@ async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
     stack_with(None).await
 }
 
-async fn stack_with_seasons() -> (App, tokio::task::JoinHandle<()>) {
+pub(super) async fn stack_with_seasons() -> (App, tokio::task::JoinHandle<()>) {
     let manifest = json!({"id":"seasons","name":"Season Metadata","resources":["meta"],"types":["series"],"idPrefixes":["simkl:"]});
     let (app, task, _) = stack_with(Some((16, "Season Metadata", manifest))).await;
     (app, task)
@@ -306,7 +317,7 @@ async fn a_show_identity_episode_scrobbles_with_its_imdb_id() {
     task.abort();
 }
 
-async fn call(app: &App, method: &str, path: &str, body: Value) -> Value {
+pub(super) async fn call(app: &App, method: &str, path: &str, body: Value) -> Value {
     let (status, value) = request(app, "member-token-1", method, path, body).await;
     assert_eq!(status, StatusCode::OK, "{method} {path}: {value}");
     value
@@ -327,7 +338,7 @@ fn season_episode(detail: &Value, number: u64) -> Value {
         .clone()
 }
 
-fn scoped_keys(app: &App) -> Vec<(String, String)> {
+pub(super) fn scoped_keys(app: &App) -> Vec<(String, String)> {
     let db = app.db.lock().unwrap();
     let mut query = db
         .prepare("SELECT record_kind,identity_id FROM engine_scoped_records WHERE profile_id=1 ORDER BY record_kind,identity_id")

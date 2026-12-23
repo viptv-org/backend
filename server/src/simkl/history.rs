@@ -94,6 +94,14 @@ pub(crate) async fn progress(
         let expected = q.record.card();
         let evidence = crate::engine_v3::origins::persistence_card(&app, &expected).await?;
         let tracking = matches!(&evidence,crate::engine_v3::origins::MetadataEvidence::Verified(card,_) if card.metadata_origin.as_ref().is_some_and(|origin|origin.provider_id=="simkl"));
+        let place = match &evidence {
+            crate::engine_v3::origins::MetadataEvidence::Verified(card, _)
+                if crate::engine_v3::scoped_library::anime_season_episode(card) =>
+            {
+                crate::engine_v3::anime_show::canonical_progress(&app, &value).await
+            }
+            _ => None,
+        };
         let recorded = {
             let mut db = app
                 .db
@@ -101,7 +109,13 @@ pub(crate) async fn progress(
                 .map_err(|_| ApiError::from("Database unavailable"))?;
             let tx = db.transaction().map_err(db_error)?;
             let recorded = crate::engine_v3::scoped_library::record_db(
-                &tx, &app, profile, &q.record, &evidence, q.ended,
+                &tx,
+                &app,
+                profile,
+                &q.record,
+                &evidence,
+                place.as_ref().and_then(|place| place["id"].as_str()),
+                q.ended,
             )?;
             tx.commit().map_err(db_error)?;
             recorded

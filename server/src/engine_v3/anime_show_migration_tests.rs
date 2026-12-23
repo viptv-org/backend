@@ -695,13 +695,13 @@ async fn a_finish_behind_a_rewatch_of_the_same_episode_still_counts_as_one_watch
 #[tokio::test]
 async fn a_season_in_the_scoped_store_stays_whole_while_its_show_has_no_public_id() {
     let (app, task) = stack().await;
-    hold(&app, true, "simkl:anime:403:1:1", Rewatch, AT);
-    hold(&app, false, "simkl:anime:403:1:2", Rewatch, AT + 60);
+    hold(&app, true, "simkl:anime:403:2:1", Rewatch, AT);
+    hold(&app, false, "simkl:anime:403:2:2", Rewatch, AT + 60);
 
     run(&app).await.unwrap();
 
-    assert_eq!(episodes(&app), vec![("simkl:anime:403:1:2".into(), "simkl:anime:403".into())]);
-    assert_eq!(scoped_records(&app), vec!["simkl:anime:403:1:1"]);
+    assert_eq!(episodes(&app), vec![("simkl:anime:403:2:2".into(), "simkl:anime:403".into())]);
+    assert_eq!(scoped_records(&app), vec!["simkl:anime:403:2:1"]);
     assert_eq!(queue(&app).await.len(), 1);
 
     remove(&app, "simkl:anime:403", AT + 120);
@@ -710,9 +710,9 @@ async fn a_season_in_the_scoped_store_stays_whole_while_its_show_has_no_public_i
     assert_eq!(queue(&app).await.len(), 0);
 
     clear(&app);
-    hold(&app, false, "simkl:anime:403:1:2", Rewatch, AT);
+    hold(&app, false, "simkl:anime:403:2:2", Rewatch, AT);
     run(&app).await.unwrap();
-    assert_eq!(episodes(&app), vec![("tvdb:999:1:2".into(), "tvdb:999".into())]);
+    assert_eq!(episodes(&app), vec![("tvdb:999:2:2".into(), "tvdb:999".into())]);
     task.abort();
 }
 

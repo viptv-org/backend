@@ -138,6 +138,25 @@ fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key
 fn verified_key_db(db: &Connection, profile: i64, card: &Card) -> Result<Key, ApiError> {
     Ok(imported_key(db, profile, card)?.unwrap_or(verified_key(card)?))
 }
+pub(crate) fn anime_season_episode(card: &Card) -> bool {
+    card.identity.kind == "series"
+        && card.identity.episode.is_some()
+        && card.identity.id.starts_with("simkl:anime:")
+}
+/// Where the newest state of a card is: a season keeps an episode whose place in the show wasn't known.
+fn stored_key_db(db: &Connection, profile: i64, card: &Card) -> Result<Key, ApiError> {
+    let shown = verified_key_db(db, profile, card)?;
+    if !anime_season_episode(card) {
+        return Ok(shown);
+    }
+    let own = raw_key(card)?;
+    let written = |key: &Key| -> Result<Option<u64>, ApiError> {
+        let record = by_key::<PlaybackRecord>(db, profile, "playback", key)?;
+        let row = legacy_playback_key(db, profile, key)?;
+        Ok(record.into_iter().chain(row).map(|saved| saved.updated).max())
+    };
+    Ok(if own != shown && written(&own)? > written(&shown)? { own } else { shown })
+}
 fn promotable_simkl(card: &Card, key: &Key) -> bool {
     key.0 == "shared"
         && card
@@ -392,14 +411,10 @@ fn lookup_for_write<T: Lookup>(
     kind: &str,
     card: &Card,
     verified: bool,
+    desired: &Key,
 ) -> Result<Option<Saved<T>>, ApiError> {
-    let desired = if verified {
-        verified_key_db(db, profile, card)?
-    } else {
-        raw_key(card)?
-    };
     let mut old = if verified {
-        by_key::<T>(db, profile, kind, &desired)?
+        by_key::<T>(db, profile, kind, desired)?
     } else {
         None
     };
@@ -408,10 +423,10 @@ fn lookup_for_write<T: Lookup>(
     }
     if verified {
         if let Some(saved) = &old {
-            let compatible = (desired.0 == "shared" && saved.key == desired)
+            let compatible = (desired.0 == "shared" && saved.key == *desired)
                 || metadata_assertions_match(&saved.value.card(), card);
             if !compatible {
-                if saved.key == desired {
+                if saved.key == *desired {
                     return Err(conflict());
                 }
                 // A lost alias proof must not fall back to the shared record.
@@ -420,7 +435,7 @@ fn lookup_for_write<T: Lookup>(
         }
     }
     if old.is_none() && (!verified || desired.0 != "shared") {
-        if by_key::<T>(db, profile, kind, &desired)?.is_some() {
+        if by_key::<T>(db, profile, kind, desired)?.is_some() {
             return Err(conflict());
         }
     }
@@ -509,14 +524,12 @@ pub(crate) fn save_db(
 ) -> Result<Option<viptv_engine::identity::MediaIdentity>, ApiError> {
     let (card, verified) = evidence(db, app, profile, e)?;
     card.validate_library().map_err(|_| invalid())?;
-    let old = lookup_for_write::<Card>(db, profile, "favorite", card, verified)?
+    let desired = if verified { verified_key_db(db, profile, card)? } else { raw_key(card)? };
+    let old = lookup_for_write::<Card>(db, profile, "favorite", card, verified, &desired)?
         .filter(|old| !verified || old.verified || metadata_assertions_match(&old.value, card));
-    let key = if verified {
-        verified_key_db(db, profile, card)?
-    } else {
-        old.as_ref()
-            .map(|s| s.key.clone())
-            .unwrap_or(raw_key(card)?)
+    let key = match &old {
+        Some(old) if !verified => old.key.clone(),
+        _ => desired,
     };
     let mut c = clean(card.clone());
     if !verified {
@@ -665,6 +678,7 @@ pub(crate) fn record_db(
     profile: i64,
     record: &PlaybackRecord,
     e: &origins::MetadataEvidence,
+    place: Option<&str>,
     ended: bool,
 ) -> Result<Recorded, ApiError> {
     let (card, verified) = evidence(db, app, profile, e)?;
@@ -684,15 +698,16 @@ pub(crate) fn record_db(
     if position == 0 && !ended {
         return Ok(Recorded::Title);
     }
-    let old = lookup_for_write::<PlaybackRecord>(db, profile, "playback", card, verified)?.filter(
-        |old| !verified || old.verified || metadata_assertions_match(&old.value.card(), card),
-    );
-    let key = if verified {
-        verified_key_db(db, profile, card)?
-    } else {
-        old.as_ref()
-            .map(|s| s.key.clone())
-            .unwrap_or(raw_key(card)?)
+    let own = raw_key(card)?;
+    let shown = if verified { verified_key_db(db, profile, card)? } else { own.clone() };
+    let unplaced = verified && anime_season_episode(card) && place != Some(shown.2.as_str());
+    let desired = if unplaced { own } else { shown };
+    let old = lookup_for_write::<PlaybackRecord>(db, profile, "playback", card, verified, &desired)?
+        .filter(|old| !verified || old.verified || metadata_assertions_match(&old.value.card(), card))
+        .filter(|old| !unplaced || old.key == desired);
+    let key = match &old {
+        Some(old) if !verified => old.key.clone(),
+        _ => desired,
     };
     crate::gateway::diagnostics::record_key(&key.0, &key.1, &key.2);
     let prior = by_key::<PlaybackRecord>(db, profile, "playback", &key)?
@@ -1136,8 +1151,12 @@ pub(crate) fn continuation_key_db(
     } else {
         None
     };
+    let own = raw_key(&card)?;
     let saved = Saved {
-        key: imported.unwrap_or(raw_key(&card)?),
+        key: match imported {
+            Some(shown) if stored_key_db(db, profile, &card)? != own => shown,
+            _ => own,
+        },
         updated: record.updated_at_millis,
         value: record,
         added: None,
@@ -1629,7 +1648,7 @@ pub(crate) fn resume_db(
         }
         Err(error) => {
             if error.0 == StatusCode::CONFLICT {
-                let lookup = verified_key_db(db, profile, card).ok();
+                let lookup = stored_key_db(db, profile, card).ok();
                 crate::gateway::diagnostics::resume("conflict", 0.0, "", &lookup.as_ref().map(tag).unwrap_or_default());
             }
             Err(error)
@@ -1649,7 +1668,7 @@ pub(crate) fn resume_outcome_db(
     profile: i64,
     card: &Card,
 ) -> Result<ResumeOutcome, ApiError> {
-    let desired = verified_key_db(db, profile, card)?;
+    let desired = stored_key_db(db, profile, card)?;
     let mut prior = by_key::<PlaybackRecord>(db, profile, "playback", &desired)?;
     if let Some(saved) = &prior {
         if desired.0 != "shared" && !metadata_assertions_match(&saved.value.card(), card) {
@@ -1703,7 +1722,7 @@ pub(crate) fn resume_outcome_checked_db(
 }
 
 pub(crate) fn playback_keys_db(db: &Connection, profile: i64, card: &Card) -> Vec<Key> {
-    let mut keys: Vec<Key> = verified_key_db(db, profile, card).into_iter().collect();
+    let mut keys: Vec<Key> = stored_key_db(db, profile, card).into_iter().collect();
     if let Ok(raw) = raw_key(card) {
         if !keys.contains(&raw) {
             keys.push(raw);
