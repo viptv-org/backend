@@ -22,21 +22,25 @@ unchanged. No client metadata database is required.
 
 # Prepared public clearlogos
 
-`GET /api/images/clearlogo/v1/tt<digits>.png` loads only the public Metahub
-clearlogo for that IMDb identifier. It accepts no upstream URL or credentials.
-The existing bounded public image service coalesces requests and caches the
-prepared image. PNG decoding has explicit byte, dimension and pixel limits and
-runs outside the async executor. Processing trims transparent padding, removes
-opaque neutral mattes and makes dark monochrome wordmarks legible; colored
-artwork retains its colors. Unsupported artwork fails to the client's text title.
+`GET /api/images/clearlogo/v2/tt<digits>.png` loads only the public Metahub
+clearlogo for that IMDb identifier; `/v1/` remains as a compatibility alias.
+It accepts no upstream URL or credentials. The existing bounded public image
+service coalesces requests and caches the prepared answer. PNG decoding has
+explicit byte, dimension and pixel limits and runs outside the async executor.
+Processing trims transparent padding, removes opaque neutral mattes and measures
+the trimmed logo over the app background with the app's title-logo rule: art
+that reads keeps its pixels, a dark one-colour logo keeps its shape in the light
+text colour, and art whose dark part carries the name answers 404 so the client
+draws its text title. The v2 path is the new cache key for the changed output.
 
-Successful responses have an ETag, public CORS and
+Successful and 404 responses have an ETag, public CORS and
 `public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800`.
-They set no cookies and are eligible for shared image caching. Other metadata
-API responses retain their private/no-store policy because they contain account,
-profile and watch-state fields; no blanket Cloudflare API cache rule is suitable.
-TV clients opt in through `clearlogo_image_supported`; older clients and servers
-retain the existing image path.
+They set no cookies, are eligible for shared image caching and revalidate with
+`If-None-Match`. Other metadata API responses retain their private/no-store
+policy because they contain account, profile and watch-state fields; no blanket
+Cloudflare API cache rule is suitable. TV clients opt in through
+`clearlogo_image_supported`; older clients and servers retain the existing image
+path.
 
 Validation: 936 default-feature tests and 948 live-runtime tests pass, including
 public/private URL isolation, persistent reconstruction, concurrent cold reads,

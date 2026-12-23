@@ -19,10 +19,10 @@ async fn clearlogos_follow_validated_redirects_then_normalize_and_cache_the_imag
                 count.fetch_add(1, Ordering::SeqCst);
                 let mut bytes = Vec::new();
                 {
-                    let mut encoder = png::Encoder::new(&mut bytes, 3, 1);
+                    let mut encoder = png::Encoder::new(&mut bytes, 5, 1);
                     encoder.set_color(png::ColorType::GrayscaleAlpha);
                     encoder.set_depth(png::BitDepth::Eight);
-                    encoder.write_header().unwrap().write_image_data(&[0,0, 0,255, 0,0]).unwrap();
+                    encoder.write_header().unwrap().write_image_data(&[0,0, 0,255, 0,0, 0,255, 0,0]).unwrap();
                 }
                 bytes
             }
@@ -38,8 +38,8 @@ async fn clearlogos_follow_validated_redirects_then_normalize_and_cache_the_imag
     let mut reader = png::Decoder::new(std::io::Cursor::new(&asset.bytes)).read_info().unwrap();
     let mut pixels = vec![0; reader.output_buffer_size()];
     let output = reader.next_frame(&mut pixels).unwrap();
-    assert_eq!((output.width, output.height, output.color_type), (1, 1, png::ColorType::Rgba));
-    assert_eq!(&pixels[..output.buffer_size()], &[255,255,255,255]);
+    assert_eq!((output.width, output.height, output.color_type), (3, 1, png::ColorType::Rgba));
+    assert_eq!(&pixels[..output.buffer_size()], &[244,242,238,255, 244,242,238,0, 244,242,238,255]);
     let cached = service.fetch(image, Some(target.clone())).await.unwrap();
     assert_eq!(cached.etag, asset.etag);
     assert_eq!(reads.load(Ordering::SeqCst), 1);

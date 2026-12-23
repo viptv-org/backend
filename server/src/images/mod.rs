@@ -50,6 +50,12 @@ pub(crate) async fn bytes(app: &App, image: Proxied) -> Option<(Vec<u8>, String)
 fn respond(asset: cache::Asset, headers: &axum::http::HeaderMap, policy: String) -> Result<Response, ApiError> {
     let mut response = if matches_etag(&headers, &asset.etag) {
         StatusCode::NOT_MODIFIED.into_response()
+    } else if asset.missing {
+        (
+            [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            axum::body::Bytes::new(),
+        )
+            .into_response()
     } else {
         (
             [
@@ -60,6 +66,9 @@ fn respond(asset: cache::Asset, headers: &axum::http::HeaderMap, policy: String)
         )
             .into_response()
     };
+    if asset.missing && response.status() != StatusCode::NOT_MODIFIED {
+        *response.status_mut() = StatusCode::NOT_FOUND;
+    }
     let headers = response.headers_mut();
     headers.insert(header::ETAG, asset.etag.parse().unwrap());
     headers.insert(header::CACHE_CONTROL, policy.parse().unwrap());

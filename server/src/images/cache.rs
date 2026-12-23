@@ -9,6 +9,7 @@ pub(super) struct Asset {
     pub bytes: Arc<[u8]>,
     pub content_type: &'static str,
     pub etag: String,
+    pub missing: bool,
 }
 #[derive(Default)]
 struct Cached {
@@ -131,14 +132,32 @@ impl Service {
             .await
             .map_err(|_| {tracing::warn!(image_folder=%image.folder,failure_class="deadline",elapsed_ms=started.elapsed().as_millis() as u64,"Public image fetch failed");()})?
             .map_err(|failure| {tracing::warn!(image_folder=%image.folder,failure_class=failure.provider_code(),elapsed_ms=started.elapsed().as_millis() as u64,"Public image fetch failed");()})?;
-            let bytes = if image.folder == "clearlogo" {
-                zeroize::Zeroizing::new(tokio::task::spawn_blocking(move || super::clearlogo::normalize(&bytes)).await.map_err(|_| ())??)
-            } else { bytes };
+            if image.folder == "clearlogo" {
+                let (source_digest, normalized) = tokio::task::spawn_blocking(move || {
+                    let source_digest = Sha256::digest(&bytes);
+                    let normalized = super::clearlogo::normalize(&bytes)?;
+                    Ok::<_, ()>((source_digest, normalized))
+                }).await.map_err(|_| ())??;
+                return match normalized {
+                    Some(bytes) => {
+                        let bytes = zeroize::Zeroizing::new(bytes);
+                        let content_type = signature(&bytes).ok_or_else(|| {tracing::warn!(image_folder=%image.folder,failure_class="image_signature",elapsed_ms=started.elapsed().as_millis() as u64,"Public image fetch failed");()})?;
+                        Ok(Asset { bytes: Arc::from(bytes.as_slice()), content_type, etag: format!("\"{:x}\"", Sha256::digest(&bytes)), missing: false })
+                    }
+                    None => {
+                        let mut etag = Sha256::new();
+                        etag.update(b"viptv-title-logo-text");
+                        etag.update(source_digest);
+                        Ok(Asset { bytes: Arc::from(&[][..]), content_type: "image/png", etag: format!("\"{:x}\"", etag.finalize()), missing: true })
+                    }
+                };
+            }
             let content_type = signature(&bytes).ok_or_else(|| {tracing::warn!(image_folder=%image.folder,failure_class="image_signature",elapsed_ms=started.elapsed().as_millis() as u64,"Public image fetch failed");()})?;
             Ok(Asset {
                 bytes: Arc::from(bytes.as_slice()),
                 content_type,
                 etag: format!("\"{:x}\"", Sha256::digest(&bytes)),
+                missing: false,
             })
         }
         .await;
