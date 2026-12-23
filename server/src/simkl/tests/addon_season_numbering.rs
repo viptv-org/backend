@@ -213,8 +213,7 @@ impl Stack {
                         let (namespace, value) = season.id.split_once(':').unwrap();
                         season.on_simkl && query.get(namespace).is_some_and(|asked| asked == value)
                     });
-                    let location = season.map_or("https://simkl.com/".into(), |season| format!("https://simkl.com/anime/{}/counted-show", season.number()));
-                    (StatusCode::MOVED_PERMANENTLY, [(axum::http::header::LOCATION, location)]).into_response()
+                    crate::simkl::redirect::fixture::answer(&season.map(|season| format!("anime/{}/counted-show", season.number())).unwrap_or_default())
                 }),
             )
             .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
@@ -625,6 +624,161 @@ async fn rows_kept_under_a_season_move_to_the_show_once_its_place_is_known() {
         (label(season, own, scoped), found)
     })
     .await;
+}
+
+#[derive(Debug, PartialEq)]
+struct Row {
+    position: f64,
+    duration: f64,
+    at: i64,
+    watched: bool,
+    count: u64,
+}
+
+fn progress(app: &App) -> BTreeMap<String, Row> {
+    let db = app.db.lock().unwrap();
+    let mut query = db
+        .prepare("SELECT p.id,p.position,p.duration,p.updated_at,p.context,COALESCE(c.count,0) FROM progress p LEFT JOIN engine_watch_counts c ON c.profile_id=p.profile_id AND c.type=p.type AND c.id=p.id")
+        .unwrap();
+    let rows = query
+        .query_map([], |row| {
+            let (position, duration): (f64, f64) = (row.get(1)?, row.get(2)?);
+            let context: Value = serde_json::from_str(&row.get::<_, String>(4)?).unwrap();
+            let watched = crate::library::watched(&json!({"position":position,"duration":duration}), &context);
+            Ok((row.get(0)?, Row { position, duration, at: row.get(3)?, watched, count: row.get(5)? }))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows
+}
+
+fn imported_row(app: &App, title: &str, id: &str, numbers: (u32, u32), position: f64, at: i64, marked: bool) {
+    let undated = at == 0;
+    let mut context = json!({"series_id":title,"season":numbers.0,"episode":numbers.1});
+    if marked {
+        context["stremio_import_watched"] = json!(true);
+    }
+    if marked && (undated || position == 1400.0) {
+        context["watched_override"] = json!(true);
+    }
+    if undated {
+        context["stremio_completion_only"] = json!(true);
+        context["stremio_watch_date_unknown"] = json!(true);
+    }
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,?1,'series','Counted Show',NULL,?2,?3,?4,?5,?6)",
+            params![id, position, if undated { 0.0 } else { 1400.0 }, at, context.to_string(), title],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn twelve_imported_marks_move_to_an_empty_show_as_they_are() {
+    let stack = Stack::new().await;
+    let app = &stack.app;
+    for own in 1..=SHIFTED.count {
+        let (position, at, marked) = match own {
+            11 => (1400.0, 1_700_000_000, true),
+            12 => (300.0, 1_700_000_500, false),
+            _ => (0.0, 0, true),
+        };
+        imported_row(app, SHIFTED.id, &SHIFTED.own_id(own), (1, own), position, at, marked);
+    }
+    let expected: BTreeMap<String, Row> = progress(app)
+        .into_iter()
+        .map(|(id, row)| {
+            let own = id.rsplit_once(':').unwrap().1.parse().unwrap();
+            (SHIFTED.shown_id(own), row)
+        })
+        .collect();
+    assert_eq!(expected.values().filter(|row| row.watched).count(), 11);
+
+    anime_show_migration::run(app).await.unwrap();
+
+    assert_eq!(progress(app), expected);
+    anime_show_migration::run(app).await.unwrap();
+    assert_eq!(progress(app), expected, "the next start changes nothing");
+}
+
+#[tokio::test]
+async fn an_imported_resume_still_names_the_last_watched_episode_after_the_move() {
+    let stack = Stack::new().await;
+    let app = &stack.app;
+    let at = 1_700_000_000;
+    imported_row(app, SHIFTED.id, &SHIFTED.own_id(2), (1, 2), 300.0, at, true);
+    imported_row(app, SHIFTED.id, &SHIFTED.own_id(4), (1, 4), 0.0, 0, true);
+    let marker = |id: &str| {
+        let db = app.db.lock().unwrap();
+        let context: String = db.query_row("SELECT context FROM progress WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        serde_json::from_str::<Value>(&context).unwrap()["stremio_continuation"].clone()
+    };
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE progress SET context=json_set(context,'$.stremio_continuation',json(?2)) WHERE id=?1",
+            params![SHIFTED.own_id(2), json!({"id":SHIFTED.own_id(4),"activity_at":at}).to_string()],
+        )
+        .unwrap();
+
+    anime_show_migration::run(app).await.unwrap();
+
+    assert_eq!(marker(&SHIFTED.shown_id(2)), json!({"id":SHIFTED.shown_id(4),"activity_at":at}));
+}
+
+#[tokio::test]
+async fn imported_marks_join_a_show_that_already_has_newer_rows() {
+    let stack = Stack::new().await;
+    let app = &stack.app;
+    let under_season = |own: u32, position, at, marked| imported_row(app, SHIFTED.id, &SHIFTED.own_id(own), (1, own), position, at, marked);
+    let under_show = |own: u32, position, at, marked| imported_row(app, SHIFTED.show, &SHIFTED.shown_id(own), SHIFTED.shown(own), position, at, marked);
+    let (old, new) = (1_700_000_000, 1_700_100_000);
+    under_season(1, 0.0, 0, true);
+    under_show(1, 1400.0, new, true);
+    under_season(2, 0.0, 0, true);
+    under_show(2, 700.0, new, false);
+    under_season(3, 700.0, new, false);
+    under_show(3, 0.0, 0, true);
+    under_season(4, 700.0, new, false);
+    under_show(4, 300.0, old, false);
+    under_season(5, 300.0, old, false);
+    under_show(5, 700.0, new, false);
+    under_season(6, 0.0, 0, true);
+    under_season(7, 0.0, 0, true);
+    under_show(7, 0.0, new, false);
+    under_season(8, 300.0, old, true);
+    under_show(8, 700.0, new, false);
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE progress SET context=json_set(context,'$.watched_override',json('false'),'$.progress_corrected',json('true'),'$.progress_corrected_at',?2) WHERE id=?1",
+            params![SHIFTED.shown_id(7), new * 1000],
+        )
+        .unwrap();
+
+    anime_show_migration::run(app).await.unwrap();
+
+    let expected: BTreeMap<String, (f64, i64, bool)> = [
+        (1, (1400.0, new, true)),
+        (2, (700.0, new, true)),
+        (3, (700.0, new, true)),
+        (4, (700.0, new, false)),
+        (5, (700.0, new, false)),
+        (6, (0.0, 0, true)),
+        (7, (0.0, new, false)),
+        (8, (700.0, new, true)),
+    ]
+    .into_iter()
+    .map(|(own, row)| (SHIFTED.shown_id(own), row))
+    .collect();
+    let found: BTreeMap<String, (f64, i64, bool)> =
+        progress(app).into_iter().map(|(id, row)| (id, (row.position, row.at, row.watched))).collect();
+    assert_eq!(found, expected);
 }
 
 #[tokio::test]

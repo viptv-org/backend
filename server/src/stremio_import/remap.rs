@@ -15,16 +15,45 @@ pub(super) struct Remapped {
     pub items: Vec<Value>,
     pub renamed: HashMap<String, String>,
     pub meta: HashMap<(String, String), Value>,
+    pub season_ids: HashMap<(String, String), mapper::SeasonIds>,
     pub unverified: usize,
     pub complete: bool,
 }
 
 impl Remapped {
     pub(super) fn unchanged(items: &[Value]) -> Self {
-        Self { items: items.to_vec(), renamed: HashMap::new(), meta: HashMap::new(), unverified: 0, complete: false }
+        Self { items: items.to_vec(), renamed: HashMap::new(), meta: HashMap::new(), season_ids: HashMap::new(), unverified: 0, complete: false }
     }
     pub(super) fn retained_bytes(&self) -> usize {
-        self.meta.values().map(|m| serde_json::to_vec(m).map_or(usize::MAX, |v| v.len())).fold(0, usize::saturating_add)
+        let meta = self.meta.values().map(|m| serde_json::to_vec(m).map_or(usize::MAX, |v| v.len()));
+        let season_ids = self.season_ids.values().flat_map(|ids| ids.titles.iter().chain(&ids.rows)).map(String::len);
+        meta.chain(season_ids).fold(0, usize::saturating_add)
+    }
+    pub(super) fn trace(&self, candidates: &mut [mapper::Candidate]) {
+        for c in candidates {
+            if let Some(ids) = self.season_ids.get(&(c.kind.clone(), c.id.clone())) {
+                c.season_ids = ids.clone();
+            }
+        }
+    }
+    fn remember(&mut self, kind: &str, target: &str, members: &[(&Value, Option<&Resolution>)]) {
+        let title_of = |item: &Value| item["_id"].as_str().unwrap_or("").to_owned();
+        let show = self.season_ids.entry((kind.to_owned(), target.to_owned())).or_default();
+        for (item, resolution) in members {
+            if !item["removed"].as_bool().unwrap_or(false) && !item["temp"].as_bool().unwrap_or(false) {
+                show.titles.push(title_of(item));
+            }
+            if kind == "movie" && resolution.is_some() {
+                show.rows.push(title_of(item));
+            }
+        }
+        for (item, resolution) in members {
+            let title = title_of(item);
+            for (n, (s, e)) in resolution.iter().flat_map(|r| &r.episodes) {
+                let episode = (kind.to_owned(), format!("{target}:{s}:{e}"));
+                self.season_ids.entry(episode).or_default().rows.push(format!("{title}:{n}"));
+            }
+        }
     }
 }
 
@@ -380,6 +409,7 @@ pub(super) async fn remap(app: &App, items: &[Value]) -> Remapped {
                 (item, resolved.get(&(kind.clone(), id.to_owned())))
             })
             .collect();
+        out.remember(kind, target, &members);
         merged.push_back(merge(kind, target, &members, &out.meta[&(kind.clone(), target.clone())], &mut out.unverified));
         for &i in indices {
             consumed.insert(i);

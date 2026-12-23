@@ -824,8 +824,9 @@ pub(crate) async fn review(
         if slot.expires <= util::now() { return Err("stremio_preview_expired".into()); }
         let preview = slot.preview.as_mut().ok_or("stremio_preview_not_found")?;
         if preview.review_generation != reserved_revision || !preview.review_in_progress || snapshot(db, profile)? != preview.snapshot { return Err("stremio_preview_stale".into()); }
-        let (candidates, mut mapped_summary) = mapper::map_verified(&remapped.items,
+        let (mut candidates, mut mapped_summary) = mapper::map_verified(&remapped.items,
             preview.import_library, preview.import_progress, preview.mapping_now, &metadata);
+        remapped.trace(&mut candidates);
         mapped_summary.needs_review += remapped.unverified;
         let summary = merge(db, profile, &preview.source, &candidates, mapped_summary, false)?;
         let mut row_handles = preview.row_handles.clone();
@@ -1178,6 +1179,32 @@ pub(crate) fn continuation_item(
     Ok(Some(item))
 }
 
+/// An anime season keeps its own row until it is placed in its show, so the import goes on writing that one.
+fn held<'a>(
+    db: &Connection,
+    profile: i64,
+    c: &'a mapper::Candidate,
+) -> Result<(&'a str, Option<mapper::Progress>), Error> {
+    let written = |id: &str| -> Result<Option<i64>, Error> {
+        Ok(db.query_row("SELECT updated_at FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,id],|r| r.get(0)).optional().map_err(|_| STORAGE)?)
+    };
+    let mut progress = c.progress.clone();
+    if progress.is_none() || c.season_ids.rows.is_empty() || written(&c.id)?.is_some() {
+        return Ok((&c.id, progress));
+    }
+    let mut newest: Option<(i64, &str)> = None;
+    for id in &c.season_ids.rows {
+        if let Some(at) = written(id)? {
+            newest = newest.max(Some((at, id)));
+        }
+    }
+    let Some((_, row)) = newest else { return Ok((&c.id, progress)) };
+    if let Some(context) = progress.as_mut().and_then(|p| p.context.as_object_mut()) {
+        context.remove("stremio_continuation");
+    }
+    Ok((row, progress))
+}
+
 fn merge(
     db: &Connection,
     profile: i64,
@@ -1187,12 +1214,28 @@ fn merge(
     write: bool,
 ) -> Result<Summary, Error> {
     for c in candidates {
-        let (favorite_receipt, progress_receipt, completion_version): (bool,i64,i64) = db.query_row(
-            "SELECT favorite,progress_timestamp,completion_version FROM stremio_import_receipts WHERE profile_id=?1 AND source_account=?2 AND type=?3 AND id=?4",
-            params![profile,source,c.kind,c.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
-            .optional().map_err(|_| STORAGE)?.unwrap_or((false,0,0));
+        let receipt = |id: &str| -> Result<(bool, i64, i64), Error> {
+            Ok(db.query_row(
+                "SELECT favorite,progress_timestamp,completion_version FROM stremio_import_receipts WHERE profile_id=?1 AND source_account=?2 AND type=?3 AND id=?4",
+                params![profile,source,c.kind,id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+                .optional().map_err(|_| STORAGE)?.unwrap_or((false,0,0)))
+        };
+        let (mut favorite_receipt, mut progress_receipt, mut completion_version) = receipt(&c.id)?;
+        if !favorite_receipt && !c.season_ids.titles.is_empty() {
+            favorite_receipt = c.season_ids.titles.iter().map(|id| Ok(receipt(id)?.0))
+                .collect::<Result<Vec<_>, Error>>()?.into_iter().all(|imported| imported);
+        }
+        for id in &c.season_ids.rows {
+            let (_, timestamp, version) = receipt(id)?;
+            progress_receipt = progress_receipt.max(timestamp);
+            completion_version = completion_version.max(version.min(1));
+        }
+        let (row, progress) = held(db, profile, c)?;
         if c.favorite {
-            let existing: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3)", params![profile,c.kind,c.id], |r| r.get(0)).map_err(|_| STORAGE)?;
+            let mut existing = false;
+            for id in std::iter::once(&c.id).chain(&c.season_ids.titles) {
+                existing |= db.query_row("SELECT EXISTS(SELECT 1 FROM favorites WHERE profile_id=?1 AND type=?2 AND id=?3)", params![profile,c.kind,id], |r| r.get::<_, bool>(0)).map_err(|_| STORAGE)?;
+            }
             if favorite_receipt {
                 summary.already_imported += 1;
             } else if existing {
@@ -1204,8 +1247,8 @@ fn merge(
                 summary.favorites_to_add += 1;
             }
         }
-        if let Some(p) = &c.progress {
-            let existing: Option<(i64,String,f64)> = db.query_row("SELECT updated_at,context,duration FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,c.id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_| STORAGE)?;
+        if let Some(p) = &progress {
+            let existing: Option<(i64,String,f64)> = db.query_row("SELECT updated_at,context,duration FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,row],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_| STORAGE)?;
             let completion = p.context["stremio_import_watched"] == true;
             let local = existing
                 .as_ref()
@@ -1245,7 +1288,7 @@ fn merge(
                     profile,
                     Some("shared"),
                     &c.kind,
-                    &c.id,
+                    row,
                     (p.position * 1000.0).round() as u64,
                     (p.duration * 1000.0).round() as u64,
                 )
@@ -1262,7 +1305,7 @@ fn merge(
                 } else {
                     engine_v3::scoped_library::progress_settles_db
                 };
-                settle(db, profile, &c.kind, &c.id, p.timestamp as u64 * 1000, true)
+                settle(db, profile, &c.kind, row, p.timestamp as u64 * 1000, true)
                     .map_err(|_| STORAGE)?
             } else {
                 Some(p.timestamp)
@@ -1287,7 +1330,7 @@ fn merge(
                             context["stremio_continuation"] =
                                 p.context["stremio_continuation"].clone();
                         }
-                        db.execute("UPDATE progress SET context=?4 WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,c.id,context.to_string()]).map_err(|_| STORAGE)?;
+                        db.execute("UPDATE progress SET context=?4 WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,row,context.to_string()]).map_err(|_| STORAGE)?;
                     } else {
                         context
                             .as_object_mut()
@@ -1325,7 +1368,7 @@ fn merge(
                                 .unwrap()
                                 .remove("stremio_watch_date_unknown");
                         }
-                        db.execute("UPDATE progress SET position=?4,duration=?5,updated_at=?6,context=?7 WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,c.id,position,duration,at,context.to_string()]).map_err(|_| STORAGE)?;
+                        db.execute("UPDATE progress SET position=?4,duration=?5,updated_at=?6,context=?7 WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,c.kind,row,position,duration,at,context.to_string()]).map_err(|_| STORAGE)?;
                     }
                     summary.progress_updated += 1;
                 } else {
@@ -1339,7 +1382,7 @@ fn merge(
             }
         }
         if write {
-            let completion_version = c.progress.as_ref().map_or(0, |p| {
+            let completion_version = progress.as_ref().map_or(0, |p| {
                 if p.context["stremio_continuation"].is_object() {
                     2
                 } else {

@@ -2,6 +2,9 @@ use super::*;
 use super::public_gate::PublicLookupGate;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+pub(super) const FIXTURE_CLIENT_ID: &str = "fixture-client";
+
 pub(super) struct OAuthConfig {
     pub secret: Zeroizing<String>,
     pub redirect: String,
@@ -22,6 +25,7 @@ pub(crate) struct Service {
     pub(super) next: tokio::sync::Mutex<tokio::time::Instant>,
     pub(super) refresh_gate: tokio::sync::Mutex<()>,
     pub(super) public_gate: Arc<PublicLookupGate>,
+    pub(super) unreadable: std::sync::Mutex<super::redirect::Unreadable>,
 }
 
 impl Service {
@@ -119,6 +123,7 @@ impl Service {
             next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             refresh_gate: tokio::sync::Mutex::new(()),
             public_gate: Arc::new(PublicLookupGate::default()),
+            unreadable: Default::default(),
         })
     }
 
@@ -192,7 +197,7 @@ impl Service {
     #[cfg(test)]
     pub(crate) fn fixture(base: &str) -> Self {
         Self::new(
-            Some("fixture-client".into()),
+            Some(FIXTURE_CLIENT_ID.into()),
             Some(OAuthConfig {
                 secret: Zeroizing::new("fixture-secret".into()),
                 redirect: "https://tv.example/api/simkl/callback".into(),
@@ -204,7 +209,7 @@ impl Service {
 
     #[cfg(test)]
     pub(crate) fn fixture_public(base: &str) -> Self {
-        Self::new(Some("fixture-client".into()), None, base).unwrap()
+        Self::new(Some(FIXTURE_CLIENT_ID.into()), None, base).unwrap()
     }
 }
 

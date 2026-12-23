@@ -130,6 +130,8 @@ fn meta_of(addon: i64, id: &str) -> Value {
         (16, "kitsu:11") => json!({"meta":{"id":"kitsu:11","type":"series","name":"Naruto","imdb_id":"tt0409591","kitsu_id":"11"}}),
         (16, "kitsu:41982") => json!({"meta":{"id":"kitsu:41982","type":"series","name":"Attack on Titan Season 3 Part 2","imdb_id":"tt2560140","kitsu_id":"41982",
             "videos":kitsu_videos("kitsu:41982", 10, 3, 12)}}),
+        (16, "kitsu:41983") => json!({"meta":{"id":"kitsu:41983","type":"series","name":"Attack on Titan Season 3 Part 2","imdb_id":"tt2560140","kitsu_id":"41983",
+            "videos":kitsu_videos("kitsu:41983", 10, 3, 12)}}),
         (16, "kitsu:9") => json!({"meta":{"id":"kitsu:9","type":"series","name":"Unmapped Kitsu","kitsu_id":"9"}}),
         (18, "anilist:6702") => json!({"meta":{"id":"anilist:6702","type":"series","name":"Fairy Tail","anilist_id":"6702",
             "videos":[{"id":"anilist:6702:1:1","season":1,"episode":1,"name":"The Fairy Tail","released":"2009-10-12T00:00:00.000Z"},{"id":"anilist:6702:1:2","season":1,"episode":2,"name":"Fire Dragon, Monkey, and Bull","released":"2009-10-19T00:00:00.000Z"}]}}),
@@ -189,7 +191,6 @@ async fn simkl_search() -> axum::response::Response {
 async fn simkl_redirect(
     Query(query): Query<HashMap<String, String>>,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
     let id = match (
         query.get("mal").map(String::as_str),
         query.get("kitsu").map(String::as_str),
@@ -202,17 +203,10 @@ async fn simkl_redirect(
         (Some("99001"), _) => Some(7001),
         (Some("99002"), _) => Some(7002),
         (Some("20"), _) | (_, Some("11")) => Some(401),
+        (_, Some("41983")) => Some(404),
         _ => None,
     };
-    let location = match id {
-        Some(id) => format!("https://simkl.com/anime/{id}/show"),
-        None => "https://simkl.com/".to_owned(),
-    };
-    (
-        StatusCode::MOVED_PERMANENTLY,
-        [(axum::http::header::LOCATION, location)],
-    )
-        .into_response()
+    crate::simkl::redirect::fixture::answer(&id.map(|id| format!("anime/{id}/show")).unwrap_or_default())
 }
 
 async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
@@ -220,6 +214,7 @@ async fn simkl_title(Path(id): Path<String>) -> axum::Json<Value> {
         "401" => json!({"title":"Naruto","ids":{"simkl":401,"mal":20,"kitsu":11,"imdb":"tt0409591","tmdb":46260,"tvdb":78857}}),
         "402" => json!({"title":"One Piece","ids":{"simkl":402,"mal":21,"imdb":"tt0388629","tvdb":81797}}),
         "403" => json!({"title":"Coordinates missing","ids":{"simkl":403,"mal":31,"tvdb":999}}),
+        "404" => json!({"title":"Attack on Titan Season 3 Part 2","ids":{"simkl":404,"kitsu":"41983","imdb":"tt2560140","tvdb":"267440"}}),
         "5000" => json!({"title":"Attack on Titan Season 3 Part 2","type":"anime","anime_type":"tv","ids":{"simkl":5000,"mal":38524,"imdb":"tt2560140","tmdb":1429,"tvdb":267440}}),
         "5001" => json!({"title":"Attack on Titan","type":"anime","anime_type":"tv","ids":{"simkl":5001,"mal":16498,"imdb":"tt2560140","tmdb":1429,"tvdb":267440}}),
         "7000" => json!({"title":"Naruto Shippuden","type":"anime","anime_type":"tv","ids":{"simkl":7000,"mal":1735,"imdb":"tt0988824","tmdb":31910,"tvdb":79824}}),
@@ -241,7 +236,7 @@ async fn simkl_episodes(Path(id): Path<String>) -> axum::Json<Value> {
                 json!({"type":"episode","episode":number,"aired":true,"tvdb":{"season":season,"episode":episode},"ids":{"simkl_id":4200+number}})
             })
             .collect::<Vec<_>>(),
-        "403" => (1..=2)
+        "403" | "404" => (1..=2)
             .map(|n| json!({"type":"episode","episode":n,"aired":true,"ids":{"simkl_id":4300+n}}))
             .collect::<Vec<_>>(),
         "5000" => (1..=10)
@@ -647,6 +642,54 @@ async fn a_simkl_episode_list_without_tvdb_coordinates_still_resolves_the_show()
         }),
         None
     );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_simkl_knows_without_tvdb_coordinates_keeps_the_place_its_addon_gives() {
+    let (app, task) = stack().await;
+    let show = resolve(&app, &release("kitsu:41983", &[("kitsu", "41983")]))
+        .await
+        .unwrap();
+    let found: i64 = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT simkl_id FROM simkl_redirects WHERE namespace='kitsu' AND value='41983'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(found, 404);
+    assert_eq!(
+        show.tvdb_episode(&episode(1, 1)),
+        Some(TvdbEpisode {
+            season: 3,
+            episode: 13
+        })
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_simkl_that_never_answers_holds_a_page_for_one_short_wait_not_one_per_id() {
+    let (mut app, task) = stack().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let silent = crate::test_support::spawn(async move {
+        axum::serve(listener, Router::new().fallback(std::future::pending::<StatusCode>)).await.unwrap()
+    });
+    app.simkl = Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
+    let release = release("kitsu:41982", &[("mal", "38524"), ("kitsu", "41982")]);
+    let show = tokio::time::timeout(Duration::from_secs(9), resolve(&app, &release))
+        .await
+        .expect("the page stops waiting before a single lookup runs out")
+        .unwrap();
+    assert_eq!(
+        show.tvdb_episode(&episode(1, 1)),
+        Some(TvdbEpisode {
+            season: 3,
+            episode: 13
+        })
+    );
+    silent.abort();
     task.abort();
 }
 
