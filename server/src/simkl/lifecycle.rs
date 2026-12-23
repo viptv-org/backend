@@ -331,26 +331,7 @@ pub(crate) async fn playback(
             .await?;
         app.simkl.tracking.events.validate(&fence)?;
         store::validate(&app, profile, &credential)?;
-        let correct_identity=if let Some(mapped)=&mapped {
-            mapped.names(&result["show"])
-                && (result["episode"]["season"].as_u64()==Some(u64::from(mapped.season))&&result["episode"]["number"].as_u64()==Some(u64::from(mapped.episode))
-                    || result["episode"]["tvdb_season"].as_u64()==Some(u64::from(mapped.season))&&result["episode"]["tvdb_number"].as_u64()==Some(u64::from(mapped.episode)))
-        } else if let Target::Imdb(t) = &target {
-            let media_key = if t.movie { "movie" } else { "show" };
-            result[media_key]["ids"]["imdb"].as_str() == Some(t.title.as_str())
-                && (if t.movie { true } else { t.season.is_none_or(|(season, number)| {
-                    result["episode"]["season"].as_u64()==Some(u64::from(season))
-                        && result["episode"]["number"].as_u64()==Some(u64::from(number))
-                })})
-        } else if let Target::Simkl(t) = &target {
-            let media_key=if t.category=="movie" {"movie"}else if t.category=="anime"{"anime"} else {"show"};
-            crate::simkl::json_id(&result[media_key])==Some(t.id)
-                && (if t.category=="anime" {if let Some(number)=anime_number{result["episode"]["season"].as_u64()==Some(1)&&result["episode"]["number"].as_u64()==Some(u64::from(number))}else{result["episode"].is_null()}}else{t.category=="movie" || (result["episode"]["season"].as_u64()==t.season.map(u64::from)
-                    && result["episode"]["number"].as_u64()==t.episode.map(u64::from))})
-        } else {
-            false
-        };
-        if !correct_identity {return Err(ApiError(StatusCode::BAD_GATEWAY,"Simkl returned a different playback item".into()));}
+        if !answer::scrobbled(&result,&target,mapped.as_ref(),anime_number) {return Err(ApiError(StatusCode::BAD_GATEWAY,"Simkl returned a different playback item".into()));}
         let expected = if action == "stop" { "scrobble" } else { action };
         if result["action"].as_str() != Some(expected) {
             return Err(ApiError(
