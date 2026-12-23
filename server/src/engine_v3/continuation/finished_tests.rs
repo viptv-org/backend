@@ -148,6 +148,7 @@ fn pass(app: &App, millis: u64) {
     db.execute("UPDATE progress SET updated_at=updated_at-?1", [seconds]).unwrap();
     db.execute("UPDATE progress SET context=json_set(context,'$.progress_corrected_at',json_extract(context,'$.progress_corrected_at')-?1) WHERE json_extract(context,'$.progress_corrected_at') IS NOT NULL", [millis]).unwrap();
     db.execute("UPDATE continuation_cache SET updated_at=updated_at-?1", [seconds]).unwrap();
+    db.execute("UPDATE queue_hidden_times SET hidden_at=hidden_at-?1", [seconds]).unwrap();
     db.execute("UPDATE continuation_releases SET checked_at=checked_at-?1,next_check_at=next_check_at-?1", [seconds]).unwrap();
 }
 
@@ -778,6 +779,67 @@ async fn a_locked_kids_profile_only_continues_with_permitted_episodes() {
     assert!(!entry.to_string().contains("tt100:1:3"), "{entry}");
 }
 
+fn removal(card: &Value, origin: bool) -> Value {
+    let mut input = json!({"identity":card["identity"],"parent_identity":card["parent_identity"],"hidden":true});
+    if origin && !card["metadata_origin"].is_null() {
+        input["metadata_origin"] = card["metadata_origin"].clone();
+        input["card"] = card.clone();
+    }
+    input
+}
+
+#[tokio::test]
+async fn every_entry_can_be_removed_and_brought_back_whichever_store_holds_it() {
+    let show = show(season(3)).await;
+    let app = &show.app;
+    let mut cases = Vec::new();
+    for store in ["scoped", "progress", "both"] {
+        for (state, number, status) in [("resume", 1, "Resume"), ("next", 1, "Next"), ("finale", 3, "CaughtUp"), ("film", 0, "Resume")] {
+            for origin in [true, false] {
+                let title = format!("tt9{:03}", cases.len());
+                let card = if number == 0 { film(app, &title).await } else { episode(app, 1, &title, 1, number).await };
+                for scoped in [false, true] {
+                    if store == "both" || scoped == (store == "scoped") {
+                        let card = held(card.clone(), scoped);
+                        if status == "Resume" { play(app, &card, 50_000, false).await } else { finish(app, &card).await }
+                    }
+                }
+                cases.push((format!("{store}, {state}, origin sent={origin}"), title, status, origin));
+            }
+        }
+    }
+    releases::wait(app, 1).await;
+    pass(app, 3 * DAY);
+    let mut wrong = Vec::new();
+    for (context, title, status, origin) in cases {
+        let find = |entries: Vec<Value>| entries.into_iter().find(|entry| {
+            entry["card"]["identity"]["id"] == title || entry["card"]["parent_identity"]["id"] == title
+        });
+        let Some(entry) = find(all(app, "continue").await) else {
+            wrong.push(format!("{context}: no entry to remove"));
+            continue;
+        };
+        assert_eq!(entry["status"], status, "{context}: {entry}");
+        let (code, receipt) = request(app, "member-token-1", "PUT", "/api/profiles/1/continue/visibility", removal(&entry["card"], origin)).await;
+        if code != StatusCode::OK {
+            wrong.push(format!("{context}: remove answers {code} {receipt}"));
+            continue;
+        }
+        if receipt["identity"]["id"] != title { wrong.push(format!("{context}: removed {receipt}")); }
+        if find(all(app, "continue").await).is_some() { wrong.push(format!("{context}: still shown")); }
+        let (code, body) = request(app, "member-token-1", "PUT", "/api/profiles/1/continue/visibility", json!({"identity":receipt["identity"],"hidden":false})).await;
+        if code != StatusCode::OK {
+            wrong.push(format!("{context}: undo answers {code} {body}"));
+            continue;
+        }
+        match find(all(app, "continue").await) {
+            Some(back) if back["card"]["identity"] == entry["card"]["identity"] => {}
+            other => wrong.push(format!("{context}: after undo {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 async fn mark_unwatched(app: &App, card: &Value) {
     let identity = &card["identity"];
     let mut item = json!({"id":identity["id"],"type":identity["kind"],"name":"Fixture Show","action":"unwatched"});
@@ -851,4 +913,74 @@ async fn an_older_finish_completes_a_title_that_was_never_marked() {
         releases::wait(app, 1).await;
         assert_continues_with(app, "tt100:1:2", &format!("scoped={scoped}")).await;
     }
+}
+
+async fn set_hidden(app: &App, input: Value) -> Value {
+    call(app, "PUT", "/api/profiles/1/continue/visibility", input).await
+}
+
+#[tokio::test]
+async fn a_removed_series_stays_removed_in_either_store_until_a_new_episode_is_out() {
+    for scoped in [true, false] {
+        let show = show(season(2)).await;
+        let app = &show.app;
+        let context = format!("replayed scoped={scoped}");
+        finish(app, &chapter(app, false, 1, 1).await).await;
+        releases::wait(app, 1).await;
+        let entry = entries(app).await[0].clone();
+        set_hidden(app, removal(&entry["card"], true)).await;
+        play(app, &chapter(app, scoped, 1, 2).await, 50_000, false).await;
+        assert!(entries(app).await.is_empty(), "{context}");
+        finish(app, &chapter(app, scoped, 1, 2).await).await;
+        releases::wait(app, 1).await;
+        assert!(entries(app).await.is_empty(), "{context}");
+        pass(app, DAY);
+        show.episodes.lock().unwrap().push((1, 3, now() - 60 * MINUTE));
+        app.addons.forget_responses();
+        for _ in 0..2 {
+            call(app, "GET", "/api/profiles/1/home", Value::Null).await;
+            releases::wait(app, 1).await;
+        }
+        assert_continues_with(app, "tt100:1:3", &context).await;
+        play(app, &chapter(app, true, 1, 3).await, 50_000, false).await;
+        assert_resumes(app, "tt100:1:3", 50_000, &context).await;
+    }
+}
+
+#[tokio::test]
+async fn undo_brings_back_the_private_series_that_was_removed_last() {
+    let show = show(season(3)).await;
+    let app = &show.app;
+    let mut cards = Vec::new();
+    for addon in [1, 2] {
+        let card = episode(app, addon, "opaque", 1, 1).await;
+        play(app, &card, 50_000, false).await;
+        cards.push(card);
+    }
+    play(app, &legacy(&cards[0]), 50_000, false).await;
+    assert_eq!(entries(app).await.len(), 3);
+    for card in &cards {
+        let receipt = set_hidden(app, removal(card, true)).await;
+        assert_eq!(receipt["identity"]["id"], "opaque");
+    }
+    let shown = |entries: Vec<Value>| entries.into_iter().map(|entry| entry["card"]["metadata_origin"].clone()).collect::<Vec<_>>();
+    assert_eq!(shown(entries(app).await), [Value::Null]);
+    set_hidden(app, json!({"identity":cards[1]["parent_identity"],"hidden":false})).await;
+    let back = shown(entries(app).await);
+    assert_eq!(back.len(), 2, "{back:?}");
+    assert!(back.contains(&cards[1]["metadata_origin"]), "{back:?}");
+}
+
+#[tokio::test]
+async fn a_title_without_any_record_cannot_be_removed() {
+    let show = show(season(3)).await;
+    let app = &show.app;
+    finish(app, &episode(app, 1, "tt300", 1, 1).await).await;
+    let card = episode(app, 1, "tt100", 1, 2).await;
+    for origin in [true, false] {
+        let (status, body) = request(app, "member-token-1", "PUT", "/api/profiles/1/continue/visibility", removal(&card, origin)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "origin sent={origin}: {body}");
+    }
+    let hidden: i64 = app.db.lock().unwrap().query_row("SELECT (SELECT COUNT(*) FROM queue_hidden)+(SELECT COUNT(*) FROM engine_scoped_queue_hidden)", [], |r| r.get(0)).unwrap();
+    assert_eq!(hidden, 0);
 }

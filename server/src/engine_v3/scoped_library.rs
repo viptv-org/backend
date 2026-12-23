@@ -47,6 +47,16 @@ pub(crate) fn event_time(reported: u64) -> u64 {
         now
     }
 }
+pub(crate) fn shared_title(kind: &str, id: &str) -> Option<Key> {
+    let title = viptv_engine::identity::MediaIdentity {
+        id: id.into(),
+        kind: kind.into(),
+        ids: Vec::new(),
+        episode: None,
+        edition: None,
+    };
+    shared_identity(&title).then(|| Key("shared".into(), title.kind, title.id))
+}
 pub(crate) fn raw_key(card: &Card) -> Result<Key, ApiError> {
     Ok(Key(
         if shared_identity(&card.identity)
@@ -1279,13 +1289,16 @@ fn played_title_db(
     Ok(found.map(|(_, saved)| saved))
 }
 
-pub(crate) fn visibility_db(
+fn title_identity(saved: &Saved<PlaybackRecord>) -> &viptv_engine::identity::MediaIdentity {
+    saved.value.parent_identity.as_ref().unwrap_or(&saved.value.identity)
+}
+
+pub(crate) fn queued_card_db(
     db: &Connection,
     app: &App,
     profile: i64,
     card: &Card,
-    hidden: bool,
-) -> Result<viptv_engine::identity::MediaIdentity, ApiError> {
+) -> Result<Option<(Key, viptv_engine::identity::MediaIdentity)>, ApiError> {
     app.require_profile(db, profile)?;
     app.request_lease().validate(db)?;
     card.metadata_origin
@@ -1311,21 +1324,58 @@ pub(crate) fn visibility_db(
     if saved.is_none() {
         saved = played_title_db(db, profile, card)?;
     }
-    let saved = saved.ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            "Continuation item is unavailable".into(),
-        )
-    })?;
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
     kids::scoped::require_card_db(db, &app.identity(), &saved.value.card())?;
     let key = parent_key(&saved)?.unwrap_or_else(|| saved.key.clone());
-    let identity = saved
-        .value
-        .parent_identity
-        .clone()
-        .unwrap_or_else(|| saved.value.identity.clone());
-    if hidden{db.execute("INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)",params![profile,key.0,key.1,key.2])}else{db.execute("DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4",params![profile,key.0,key.1,key.2])}.map_err(db_error)?;
-    Ok(identity)
+    Ok(Some((key, title_identity(&saved).clone())))
+}
+
+pub(crate) fn queued_identity_db(
+    db: &Connection,
+    app: &App,
+    profile: i64,
+    kind: &str,
+    id: &str,
+    hidden: bool,
+) -> Result<Option<(Key, viptv_engine::identity::MediaIdentity)>, ApiError> {
+    let titles = titles_db(db, app, profile)?;
+    let named = |key: &Key| {
+        let records = titles.get(key).filter(|_| key.1 == kind)?;
+        let saved = records
+            .iter()
+            .find(|saved| key.2 == id || title_identity(saved).id == id)?;
+        Some((key.clone(), title_identity(saved).clone()))
+    };
+    if let Some(found) = titles.keys().filter(|key| key.0 == "shared").find_map(named) {
+        return Ok(Some(found));
+    }
+    if hidden {
+        return Ok(None);
+    }
+    let mut query = db.prepare("SELECT identity_scope,kind,identity_id FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND kind=?2 ORDER BY rowid DESC").map_err(db_error)?;
+    let keys = query
+        .query_map(params![profile, kind], |r| Ok(Key(r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    Ok(keys.iter().find_map(named))
+}
+
+pub(crate) fn set_hidden_db(
+    db: &Connection,
+    profile: i64,
+    key: &Key,
+    hidden: bool,
+) -> rusqlite::Result<()> {
+    let sql = if hidden {
+        "INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)"
+    } else {
+        "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4"
+    };
+    db.execute(sql, params![profile, key.0, key.1, key.2])?;
+    Ok(())
 }
 
 pub(crate) fn resume_db(
