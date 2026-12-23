@@ -345,6 +345,7 @@ async fn correct_episodes_batch(
                 .extend(ep_context.as_object().unwrap().clone());
             merged["series_id"] = json!(series_id);
             merged["progress_corrected"] = json!(true);
+            merged["progress_corrected_at"] = json!(util::now_millis());
             merged["watched_override"] = if action == "watched" {
                 json!(true)
             } else {
@@ -483,6 +484,7 @@ pub async fn correct(
         let mut merged=previous.as_ref().and_then(|v|serde_json::from_str::<Value>(&v.1).ok()).filter(|v|v.is_object()).unwrap_or(json!({}));
         merged.as_object_mut().unwrap().extend(context.as_object().unwrap().clone());
         merged["progress_corrected"]=json!(true);
+        merged["progress_corrected_at"]=json!(util::now_millis());
         merged["watched_override"]=if action=="watched" {json!(true)}else{Value::Null};
         merged.as_object_mut().unwrap().remove("stremio_import_watched");
         merged.as_object_mut().unwrap().remove("stremio_completion_only");

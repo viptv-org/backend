@@ -146,6 +146,7 @@ fn pass(app: &App, millis: u64) {
     db.execute("UPDATE engine_scoped_records SET updated_at_millis=updated_at_millis-?1,value=json_set(value,'$.updated_at_millis',json_extract(value,'$.updated_at_millis')-?1)", [millis]).unwrap();
     db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',json_extract(value,'$.completed_at_millis')-?1) WHERE json_extract(value,'$.completed_at_millis') IS NOT NULL", [millis]).unwrap();
     db.execute("UPDATE progress SET updated_at=updated_at-?1", [seconds]).unwrap();
+    db.execute("UPDATE progress SET context=json_set(context,'$.progress_corrected_at',json_extract(context,'$.progress_corrected_at')-?1) WHERE json_extract(context,'$.progress_corrected_at') IS NOT NULL", [millis]).unwrap();
     db.execute("UPDATE continuation_cache SET updated_at=updated_at-?1", [seconds]).unwrap();
     db.execute("UPDATE continuation_releases SET checked_at=checked_at-?1,next_check_at=next_check_at-?1", [seconds]).unwrap();
 }
@@ -775,4 +776,79 @@ async fn a_locked_kids_profile_only_continues_with_permitted_episodes() {
     pass(app, 6 * MINUTE);
     let entry = assert_offers_nothing(app, "tt100:1:2", "Unavailable", "above the ceiling").await;
     assert!(!entry.to_string().contains("tt100:1:3"), "{entry}");
+}
+
+async fn mark_unwatched(app: &App, card: &Value) {
+    let identity = &card["identity"];
+    let mut item = json!({"id":identity["id"],"type":identity["kind"],"name":"Fixture Show","action":"unwatched"});
+    if !card["parent_identity"].is_null() {
+        item["series_id"] = card["parent_identity"]["id"].clone();
+        item["season"] = identity["episode"]["season"].clone();
+        item["episode"] = identity["episode"]["episode"].clone();
+    }
+    call(app, "PUT", "/api/profiles/1/progress/correct", item).await;
+}
+
+#[tokio::test]
+async fn a_finish_from_before_a_mark_as_unwatched_changes_nothing() {
+    let start = now();
+    let finished_at = start - 60 * MINUTE;
+    let mut wrong = Vec::new();
+    for reopened in [false, true] {
+        for finish_scoped in [true, false] {
+            for late_scoped in [true, false] {
+                for (title, number) in [("an episode", 1), ("a film", 0)] {
+                    let show = show(season(3)).await;
+                    let app = &show.app;
+                    let context = format!("{title}, finish scoped={finish_scoped}, late finish scoped={late_scoped}, reopened={reopened}");
+                    let card = if number == 0 { film(app, "tt200").await } else { episode(app, 1, "tt100", 1, number).await };
+                    play_for(app, &held(card.clone(), finish_scoped), 100_000, 100_000, true, 0).await;
+                    releases::wait(app, 1).await;
+                    mark_unwatched(app, &card).await;
+                    if reopened {
+                        play(app, &held(card.clone(), finish_scoped), 3_000, false).await;
+                    }
+                    releases::wait(app, 1).await;
+                    let (kept, visible) = (stored(app), shown(app).await);
+                    assert!(visible["history"].as_array().unwrap().iter().all(|item| item["watched"] != true), "{context}: {visible}");
+                    for ended in [true, false] {
+                        play_for(app, &held(card.clone(), late_scoped), 95_000, 100_000, ended, finished_at).await;
+                        releases::wait(app, 1).await;
+                        if stored(app) != kept { wrong.push(format!("{context}, ended={ended}: stored {:?} instead of {kept:?}", stored(app))); }
+                        if shown(app).await != visible { wrong.push(format!("{context}, ended={ended}: shown {}", shown(app).await)); }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_finish_after_a_mark_as_unwatched_counts() {
+    for scoped in [true, false] {
+        let show = show(season(3)).await;
+        let app = &show.app;
+        let context = format!("scoped={scoped}");
+        let card = chapter(app, scoped, 1, 1).await;
+        finish(app, &card).await;
+        mark_unwatched(app, &card).await;
+        pass(app, 60 * MINUTE);
+        play_for(app, &card, 100_000, 100_000, true, now() - 30 * MINUTE).await;
+        releases::wait(app, 1).await;
+        assert_continues_with(app, "tt100:1:2", &context).await;
+    }
+}
+
+#[tokio::test]
+async fn an_older_finish_completes_a_title_that_was_never_marked() {
+    for scoped in [true, false] {
+        let show = show(season(3)).await;
+        let app = &show.app;
+        let card = chapter(app, scoped, 1, 1).await;
+        play(app, &card, 3_000, false).await;
+        play_for(app, &card, 100_000, 100_000, true, now() - 60 * MINUTE).await;
+        releases::wait(app, 1).await;
+        assert_continues_with(app, "tt100:1:2", &format!("scoped={scoped}")).await;
+    }
 }

@@ -39,7 +39,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: &str) -> Result<T, ApiError> {
 fn now() -> u64 {
     util::now_millis().max(0) as u64
 }
-fn event_time(reported: u64) -> u64 {
+pub(crate) fn event_time(reported: u64) -> u64 {
     let now = now();
     if reported > 0 && reported.saturating_add(300_000) < now {
         reported
@@ -627,6 +627,7 @@ pub(crate) enum Recorded {
     Title,
     StandIn,
     ShortOpen,
+    Corrected,
 }
 pub(crate) fn record_db(
     db: &Connection,
@@ -680,6 +681,12 @@ pub(crate) fn record_db(
         return Ok(Recorded::StandIn);
     }
     let held = prior.as_ref().map_or(&key, |prior| &prior.key);
+    let at = event_time(record.updated_at_millis);
+    if super::rewatch::corrected_since(db, profile, &held.1, &held.2, at)?
+        || super::rewatch::corrected_since(db, profile, &card.identity.kind, &card.identity.id, at)?
+    {
+        return Ok(Recorded::Corrected);
+    }
     if !ended && super::rewatch::short_open(db, profile, Some(&held.0), &held.1, &held.2, position, duration)? {
         return Ok(Recorded::ShortOpen);
     }
@@ -688,7 +695,6 @@ pub(crate) fn record_db(
     } else {
         None
     };
-    let at = event_time(record.updated_at_millis);
     let completed = ended || viptv_engine::playback::reached_completion(position, duration);
     let legacy = if completed { legacy_playback_key(db, profile, &key)? } else { None };
     let outlasts = completed

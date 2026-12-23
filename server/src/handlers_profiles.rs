@@ -330,7 +330,10 @@ pub(crate) async fn save_progress(
             return Ok(false);
         }
     }
-    if engine_v3::rewatch::short_open(&db, profile, Some("shared"), kind, id, position, duration)? {
+    let at = engine_v3::scoped_library::event_time(v["updated_at_millis"].as_u64().unwrap_or(0));
+    if engine_v3::rewatch::corrected_since(&db, profile, kind, id, at)?
+        || engine_v3::rewatch::short_open(&db, profile, Some("shared"), kind, id, position, duration)?
+    {
         return Ok(false);
     }
     let tx=db.transaction().map_err(db_error)?;

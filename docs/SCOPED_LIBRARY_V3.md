@@ -30,6 +30,8 @@ Server time supplies progress activity/completion timestamps, except that a scop
 
 `engine_v3/rewatch.rs` decides when an opened finished title becomes a rewatch, for scoped records, legacy `progress` rows and tracking events alike. It asks for the newest state across both stores, limited to the record's own origin, so another source's title with the same raw ID is not affected.
 
+A correction stores its time as `progress_corrected_at` in the title's legacy `progress` row, which every correction writes. Progress writes to either store compare their event time with it and are dropped when they are older.
+
 A finished episode's next one comes from the stored release facts (`continuation_releases`), the same for scoped records and legacy `progress` rows. A verified shared series has one row per profile; an opaque series has one per origin. Facts carry the origin they were read from and answer only for a record of that origin while the profile may still use it, so they outlive a configuration change and are refreshed after it. They never expire, do not create history rows, and private history never uses the raw-ID legacy next cache. Gateway resume likewise selects an exact origin/assertion record or a host-verified shared storage key; opaque private lookups never fall back to raw-ID legacy progress, and completed records do not resume.
 
 ## Verification

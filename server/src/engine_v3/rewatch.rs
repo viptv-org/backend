@@ -21,6 +21,21 @@ pub(crate) fn short_open(
         && crate::library::was_item_watched(db, profile, scope, kind, id)?)
 }
 
+pub(crate) fn corrected_since(
+    db: &Connection,
+    profile: i64,
+    kind: &str,
+    id: &str,
+    at_millis: u64,
+) -> Result<bool, ApiError> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3 AND json_extract(context,'$.progress_corrected_at')>?4)",
+        params![profile, kind, id, at_millis],
+        |r| r.get(0),
+    )
+    .map_err(db_error)
+}
+
 pub(crate) fn finish_outlasts(newer: &PlaybackRecord, finished_at: u64) -> bool {
     newer.position_millis > 0
         && !begun(newer.position_millis, newer.duration_millis)
