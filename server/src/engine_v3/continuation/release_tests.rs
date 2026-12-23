@@ -101,6 +101,7 @@ async fn watch_file(app: &App, identity: Value, parent: Option<Value>, ended: bo
 }
 
 async fn resolve(app: &App, from: u32) {
+    super::releases::wait(app, 1).await;
     app.addons.forget_responses();
     let (status, next) = request(
         app,
@@ -251,6 +252,7 @@ async fn a_release_promotes_a_caught_up_series_once_and_later_releases_only_coun
     };
     super::releases::wait(app, 1).await;
     assert_eq!(hidden(), 0);
+    assert_eq!(ids(&queue(app).await), ["tt100:1:2", "tt300", "tt200"]);
 
     watch(app, episode(2), Some(series()), true, now()).await;
     resolve(app, 2).await;
@@ -261,6 +263,39 @@ async fn a_release_promotes_a_caught_up_series_once_and_later_releases_only_coun
         "{}",
         entries[0]
     );
+}
+
+#[tokio::test]
+async fn a_series_back_from_hiding_keeps_its_place_until_it_is_watched_again() {
+    let start = now();
+    let show = show(vec![
+        (1, start - 30 * DAY),
+        (2, start - 20 * DAY),
+        (3, start - 19 * DAY),
+        (4, start - HOUR),
+    ])
+    .await;
+    let app = &show.app;
+    watch(app, episode(1), Some(series()), true, start - 10 * DAY).await;
+    let film = json!({"id":"tt200","kind":"movie","ids":[],"episode":null,"edition":null});
+    watch(app, film, None, false, start - 2 * DAY).await;
+    super::releases::wait(app, 1).await;
+    assert_eq!(ids(&queue(app).await), ["tt200", "tt100:1:2"]);
+    {
+        let db = app.db.lock().unwrap();
+        crate::continuation::hide(&db, 1, "series", "tt100").unwrap();
+        db.execute("UPDATE queue_hidden_times SET hidden_at=?1", [((start - 3 * DAY) / 1000) as i64]).unwrap();
+    }
+    assert_eq!(ids(&queue(app).await), ["tt100:1:2", "tt200"]);
+    super::releases::schedule(app, &lease(), 1);
+    super::releases::wait(app, 1).await;
+    let hidden: i64 = app.db.lock().unwrap().query_row("SELECT COUNT(*) FROM queue_hidden", [], |r| r.get(0)).unwrap();
+    assert_eq!(hidden, 0);
+    assert_eq!(ids(&queue(app).await), ["tt100:1:2", "tt200"]);
+
+    watch(app, episode(2), Some(series()), true, start - 5 * DAY / 2).await;
+    super::releases::wait(app, 1).await;
+    assert_eq!(ids(&queue(app).await), ["tt200", "tt100:1:3"]);
 }
 
 #[tokio::test]

@@ -8,32 +8,39 @@ fn provider_key(card: &Card, id: &str) -> String {
     }
 }
 
-fn hidden_titles(
+struct Removed {
+    at_millis: u64,
+    hidden: bool,
+}
+
+fn removed_titles(
     db: &Connection,
     profile: i64,
-) -> Result<std::collections::HashMap<(String, String), u64>, ApiError> {
-    let mut query = db.prepare("SELECT h.type,h.title_id,COALESCE(t.hidden_at,0) FROM queue_hidden h LEFT JOIN queue_hidden_times t ON t.profile_id=h.profile_id AND t.type=h.type AND t.title_id=h.title_id WHERE h.profile_id=?1").map_err(db_error)?;
+) -> Result<std::collections::HashMap<(String, String), Removed>, ApiError> {
+    let mut query = db.prepare("SELECT h.type,h.title_id,COALESCE(t.hidden_at,0),1 FROM queue_hidden h LEFT JOIN queue_hidden_times t ON t.profile_id=h.profile_id AND t.type=h.type AND t.title_id=h.title_id WHERE h.profile_id=?1 UNION ALL SELECT t.type,t.title_id,t.hidden_at,0 FROM queue_hidden_times t WHERE t.profile_id=?1 AND NOT EXISTS(SELECT 1 FROM queue_hidden h WHERE h.profile_id=t.profile_id AND h.type=t.type AND h.title_id=t.title_id)").map_err(db_error)?;
     let rows = query
         .query_map([profile], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         })
         .map_err(db_error)?;
-    let mut hidden = std::collections::HashMap::new();
+    let mut removed = std::collections::HashMap::new();
     for row in rows {
-        let (kind, title, at) = row.map_err(db_error)?;
-        let at = u64::try_from(at).unwrap_or(0);
+        let (kind, title, at, hidden) = row.map_err(db_error)?;
+        let at_millis = u64::try_from(at).unwrap_or(0).saturating_mul(1000);
         let key = (
             kind.clone(),
             crate::simkl::key::media(&kind, &title).into_owned(),
         );
-        let slot = hidden.entry(key).or_insert(at);
-        *slot = (*slot).max(at);
+        let slot = removed.entry(key).or_insert(Removed { at_millis, hidden });
+        slot.at_millis = slot.at_millis.max(at_millis);
+        slot.hidden |= hidden;
     }
-    Ok(hidden)
+    Ok(removed)
 }
 
 pub(crate) fn snapshot(
@@ -65,7 +72,7 @@ pub(crate) fn snapshot(
         &lease.principal,
         queue["items"].as_array().cloned().unwrap_or_default(),
     )?;
-    let hidden = hidden_titles(&db, profile)?;
+    let removed = removed_titles(&db, profile)?;
     let facts = super::releases::Facts::read(&db, app, lease, profile)?;
     let titles = super::super::scoped_library::titles_db(&db, app, profile)?;
     let mut entries = Vec::new();
@@ -74,14 +81,11 @@ pub(crate) fn snapshot(
             continue;
         };
         let kind = item["type"].as_str().unwrap_or_default();
-        let hidden_at = hidden
-            .get(&(
-                kind.to_owned(),
-                crate::simkl::key::media(kind, item["queue_title_id"].as_str().unwrap_or_default())
-                    .into_owned(),
-            ))
-            .copied()
-            .map(|seconds| seconds.saturating_mul(1000));
+        let removed = removed.get(&(
+            kind.to_owned(),
+            crate::simkl::key::media(kind, item["queue_title_id"].as_str().unwrap_or_default())
+                .into_owned(),
+        ));
         let previous = item
             .get("previous_episode")
             .and_then(super::super::history::record);
@@ -146,19 +150,17 @@ pub(crate) fn snapshot(
             ),
             None => (None, None, None),
         };
-        if let Some(hidden) = hidden_at {
-            match found
-                .as_ref()
-                .and_then(|found| found.released_at_millis.iter().find(|at| **at > hidden))
-            {
-                Some(at) => order = *at,
-                None => continue,
-            }
-        } else if let Some(found) = &found {
-            if let Some(at) = found.new_release_at_millis {
-                order = order.max(at);
-            }
+        let returned_at = removed.and_then(|removed| {
+            let released = &found.as_ref()?.released_at_millis;
+            released.iter().copied().find(|at| *at > removed.at_millis)
+        });
+        if removed.is_some_and(|removed| removed.hidden) && returned_at.is_none() {
+            continue;
         }
+        let returned_at = returned_at
+            .filter(|_| removed.is_some_and(|removed| removed.at_millis >= record.updated_at_millis));
+        let new_release_at = found.as_ref().and_then(|found| found.new_release_at_millis);
+        order = order.max(returned_at.max(new_release_at).unwrap_or_default());
         if let Some(found) = &found {
             let verified = (status == ContinuationStatus::Next).then(|| card.clone());
             card = super::releases::present(found, &record, verified);

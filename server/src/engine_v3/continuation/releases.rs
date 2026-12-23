@@ -915,9 +915,12 @@ fn legacy_anchors(
                         .any(|at| *at > hidden.saturating_mul(1000))
                 });
             if returned {
-                db.execute(
-                    "DELETE FROM queue_hidden WHERE profile_id=?1 AND type='series' AND title_id=?2",
-                    params![profile, item["queue_title_id"].as_str().unwrap_or(&series)],
+                crate::continuation::bring_back(
+                    db,
+                    profile,
+                    "series",
+                    item["queue_title_id"].as_str().unwrap_or(&series),
+                    hidden as i64,
                 )
                 .map_err(db_error)?;
             }

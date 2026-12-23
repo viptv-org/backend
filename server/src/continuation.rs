@@ -79,7 +79,8 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS viewing_settings(profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,autoplay INTEGER NOT NULL DEFAULT 1);")?;
     // When a title was removed from the queue (seconds). Kept beside queue_hidden
     // so its positional shape stays stable; titles hidden before this table
-    // existed count as hidden now. A release after this time brings the title back.
+    // existed count as hidden now. A release after this time brings the title back;
+    // the time then stays without its queue_hidden row and holds the title's place.
     db.execute_batch("CREATE TABLE IF NOT EXISTS queue_hidden_times(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,type TEXT NOT NULL,title_id TEXT NOT NULL,hidden_at INTEGER NOT NULL,PRIMARY KEY(profile_id,type,title_id));
         INSERT OR IGNORE INTO queue_hidden_times(profile_id,type,title_id,hidden_at) SELECT profile_id,type,title_id,strftime('%s','now') FROM queue_hidden;
         CREATE TRIGGER IF NOT EXISTS queue_hidden_times_insert AFTER INSERT ON queue_hidden BEGIN INSERT OR REPLACE INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(NEW.profile_id,NEW.type,NEW.title_id,strftime('%s','now')); END;
@@ -106,6 +107,19 @@ pub(crate) fn show(db: &Connection, profile: i64, kind: &str, title: &str) -> ru
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn bring_back(db: &Connection, profile: i64, kind: &str, title: &str, hidden_at: i64) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM queue_hidden WHERE profile_id=?1 AND type=?2 AND title_id=?3",
+        params![profile, kind, title],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(?1,?2,?3,?4)",
+        params![profile, kind, title, hidden_at],
+    )?;
+    tx.commit()
 }
 
 /// Resolve only an unambiguous actual metadata entry. Never synthesize episode IDs.
