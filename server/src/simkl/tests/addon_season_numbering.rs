@@ -4,47 +4,56 @@ use super::*;
 use crate::engine_v3::{anime_show_migration, continuation::releases, scoped_library};
 use crate::test_support::encrypt_fixture_sources;
 use axum::response::IntoResponse;
+use futures::StreamExt;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
 
 const ADDON: i64 = 15;
 
-const SHOWS: [(&str, &[u32], bool); 4] = [
+const SHOWS: [(&str, &[u32], bool); 5] = [
     ("tt7780001", &[12, 12, 12], true),
     ("tt7780002", &[36], true),
     ("tt7780003", &[12, 12], false),
     ("tt7780004", &[36], false),
+    ("tvdb:7780005", &[12, 12], false),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Season {
-    id: &'static str,
+pub(super) struct Season {
+    pub(super) id: &'static str,
     episodes: &'static str,
-    show: &'static str,
+    pub(super) show: &'static str,
     count: u32,
     first: (u32, u32),
     names_show: bool,
     on_simkl: bool,
+    shows_numbers: bool,
 }
 
-const SHIFTED: Season = Season { id: "mal:601", episodes: "mal:601", show: "tt7780001", count: 12, first: (2, 1), names_show: true, on_simkl: true };
+pub(super) const SHIFTED: Season = Season { id: "mal:601", episodes: "mal:601", show: "tt7780001", count: 12, first: (2, 1), names_show: true, on_simkl: true, shows_numbers: false };
 const UNNAMED: Season = Season { id: "kitsu:602", episodes: "kitsu:602", names_show: false, ..SHIFTED };
 const OTHER_IDS: Season = Season { id: "mal:603", episodes: "kitsu:9603", ..SHIFTED };
-const SPLIT: Season = Season { id: "mal:604", episodes: "mal:604", show: "tt7780002", count: 24, first: (1, 13), ..SHIFTED };
+pub(super) const SPLIT: Season = Season { id: "mal:604", episodes: "mal:604", show: "tt7780002", count: 24, first: (1, 13), ..SHIFTED };
 const TWO_SEASONS: Season = Season { id: "kitsu:605", episodes: "kitsu:605", count: 24, ..SHIFTED };
-const NO_PAGE: Season = Season { id: "mal:606", episodes: "mal:606", show: "tt7780003", ..SHIFTED };
+pub(super) const NO_PAGE: Season = Season { id: "mal:606", episodes: "mal:606", show: "tt7780003", ..SHIFTED };
 const SPLIT_NO_PAGE: Season = Season { id: "anilist:607", episodes: "anilist:607", show: "tt7780004", ..SPLIT };
 const SEASON_IN_ID: Season = Season { id: "mal:608", episodes: "mal:608:1", ..SHIFTED };
-const UNMAPPED: Season = Season { id: "mal:609", episodes: "mal:609", on_simkl: false, ..SHIFTED };
-const UNMAPPED_NO_PAGE: Season = Season { id: "anidb:610", episodes: "anidb:610", on_simkl: false, ..NO_PAGE };
-const UNMAPPED_SPLIT: Season = Season { id: "kitsu:611", episodes: "kitsu:611", on_simkl: false, ..SPLIT };
+pub(super) const UNMAPPED: Season = Season { id: "mal:609", episodes: "mal:609", on_simkl: false, ..SHIFTED };
+pub(super) const UNMAPPED_NO_PAGE: Season = Season { id: "anidb:610", episodes: "anidb:610", on_simkl: false, ..NO_PAGE };
+pub(super) const UNMAPPED_SPLIT: Season = Season { id: "kitsu:611", episodes: "kitsu:611", on_simkl: false, ..SPLIT };
+/// The add-on numbers these like the show, under ids that say nothing about the season.
+pub(super) const NUMBERED: Season = Season { id: "mal:612", episodes: "kitsu:9612", on_simkl: false, shows_numbers: true, ..SHIFTED };
+pub(super) const NUMBERED_TWO: Season = Season { id: "mal:613", episodes: "kitsu:9613", count: 24, ..NUMBERED };
 
-const SEASONS: [Season; 11] = [
-    SHIFTED, UNNAMED, OTHER_IDS, SPLIT, TWO_SEASONS, NO_PAGE, SPLIT_NO_PAGE, SEASON_IN_ID, UNMAPPED, UNMAPPED_NO_PAGE, UNMAPPED_SPLIT,
+/// The show has no IMDb id.
+pub(super) const NO_IMDB: Season = Season { id: "mal:614", episodes: "mal:614", show: "tvdb:7780005", names_show: false, ..SHIFTED };
+
+const SEASONS: [Season; 14] = [
+    SHIFTED, UNNAMED, OTHER_IDS, SPLIT, TWO_SEASONS, NO_PAGE, SPLIT_NO_PAGE, SEASON_IN_ID, UNMAPPED, UNMAPPED_NO_PAGE, UNMAPPED_SPLIT, NUMBERED, NUMBERED_TWO, NO_IMDB,
 ];
 
-const MAPPED: [(Season, u32); 11] = [
+pub(super) const MAPPED: [(Season, u32); 11] = [
     (SHIFTED, 1),
     (SHIFTED, 7),
     (UNNAMED, 1),
@@ -58,7 +67,7 @@ const MAPPED: [(Season, u32); 11] = [
     (SEASON_IN_ID, 1),
 ];
 
-const WITHOUT_MAPPING: [(Season, u32); 4] = [(UNMAPPED, 1), (UNMAPPED_NO_PAGE, 1), (UNMAPPED_SPLIT, 1), (UNMAPPED_SPLIT, 13)];
+pub(super) const WITHOUT_MAPPING: [(Season, u32); 4] = [(UNMAPPED, 1), (UNMAPPED_NO_PAGE, 1), (UNMAPPED_SPLIT, 1), (UNMAPPED_SPLIT, 13)];
 
 fn seasons_of(show: &str) -> &'static [u32] {
     SHOWS.iter().find(|entry| entry.0 == show).unwrap().1
@@ -73,26 +82,29 @@ impl Season {
         self.id.split_once(':').unwrap().1
     }
 
-    fn own_id(self, own: u32) -> String {
+    pub(super) fn own_id(self, own: u32) -> String {
         format!("{}:{own}", self.episodes)
     }
 
-    fn shown(self, own: u32) -> (u32, u32) {
+    pub(super) fn shown(self, own: u32) -> (u32, u32) {
         numbered(seasons_of(self.show)).skip_while(|numbers| *numbers < self.first).nth(own as usize - 1).unwrap()
     }
 
-    fn shown_id(self, own: u32) -> String {
+    pub(super) fn shown_id(self, own: u32) -> String {
         let (season, episode) = self.shown(own);
         format!("{}:{season}:{episode}", self.show)
     }
 
-    fn has_page(self) -> bool {
+    pub(super) fn has_page(self) -> bool {
         SHOWS.iter().any(|(show, _, page)| *show == self.show && *page)
     }
 
-    fn finish_earlier(self, app: &App, scoped: bool, own: u32) {
-        let earlier = numbered(seasons_of(self.show)).take_while(|numbers| *numbers < self.shown(own));
-        for (index, (season, episode)) in earlier.enumerate() {
+    pub(super) fn earlier(self, own: u32) -> impl Iterator<Item = (u32, u32)> {
+        numbered(seasons_of(self.show)).take_while(move |numbers| *numbers < self.shown(own))
+    }
+
+    pub(super) fn finish_earlier(self, app: &App, scoped: bool, own: u32) {
+        for (index, (season, episode)) in self.earlier(own).enumerate() {
             let id = format!("{}:{season}:{episode}", self.show);
             finished(app, scoped, self.show, &id, (Some(season), episode), millis_ago(200) + index as u64 * 60_000);
         }
@@ -107,7 +119,12 @@ fn document(id: &str) -> Option<Value> {
         return Some(json!({"meta":{"id":id,"type":"series","name":"Counted Show","tvdb_id":id[2..],"videos":videos}}));
     }
     let season = SEASONS.into_iter().find(|season| season.id == id)?;
-    let videos: Vec<Value> = (1..=season.count).map(|own| video(season.own_id(own), 1, own, format!("Own {own}"))).collect();
+    let videos: Vec<Value> = (1..=season.count)
+        .map(|own| {
+            let (number, episode) = if season.shows_numbers { season.shown(own) } else { (1, own) };
+            video(season.own_id(own), number, episode, format!("Own {own}"))
+        })
+        .collect();
     let field = match id.split_once(':').unwrap().0 {
         "mal" => "_malId",
         "kitsu" => "kitsu_id",
@@ -125,8 +142,8 @@ fn on_simkl(number: &str) -> Option<Season> {
     SEASONS.into_iter().find(|season| season.on_simkl && season.number() == number)
 }
 
-struct Stack {
-    app: App,
+pub(super) struct Stack {
+    pub(super) app: App,
     address: String,
     simkl_down: Arc<AtomicBool>,
     addon_down: Arc<AtomicBool>,
@@ -140,7 +157,7 @@ impl Drop for Stack {
 }
 
 impl Stack {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let simkl_down = Arc::new(AtomicBool::new(false));
         let addon_down = Arc::new(AtomicBool::new(false));
         fn answer(down: &AtomicBool, body: Option<Value>) -> axum::response::Response {
@@ -162,7 +179,10 @@ impl Stack {
                 "/anime/:id",
                 get(move |Path(id): Path<String>| async move {
                     let title = on_simkl(&id).map(|season| {
-                        let mut ids = json!({"simkl":id.parse::<u64>().unwrap(),"imdb":season.show,"tvdb":season.show[2..].parse::<u64>().unwrap()});
+                        let mut ids = json!({"simkl":id.parse::<u64>().unwrap(),"tvdb":season.show.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().unwrap()});
+                        if season.show.starts_with("tt") {
+                            ids["imdb"] = json!(season.show);
+                        }
                         ids[season.id.split_once(':').unwrap().0] = json!(id);
                         json!({"title":"Counted Show","type":"anime","anime_type":"tv","ids":ids})
                     });
@@ -210,6 +230,7 @@ impl Stack {
         let mut app = fixture();
         app.addons = app.addons.clone().for_account(1);
         app.addons.allow_test_loopback = true;
+        app.addons.page_deadline = Duration::from_secs(600);
         app.simkl = Arc::new(Service::fixture(&address));
         for (id, name, prefixes) in [(4, "Shows", json!(["tt"])), (ADDON, "Anime", json!(["mal", "kitsu", "anilist", "anidb"]))] {
             let manifest = json!({"id":name,"name":name,"resources":["meta"],"types":["series"],"idPrefixes":prefixes});
@@ -226,20 +247,25 @@ impl Stack {
         Self { app, address, simkl_down, addon_down, task }
     }
 
-    /// Nothing answers from a cache afterwards.
-    fn set(&mut self, simkl: bool, addon: bool) {
+    /// Nothing answers from a cache afterwards, nor from a refresh that began before.
+    pub(super) async fn set(&mut self, simkl: bool, addon: bool) {
+        releases::wait(&self.app, 1).await;
         self.simkl_down.store(!simkl, Ordering::SeqCst);
         self.addon_down.store(!addon, Ordering::SeqCst);
         self.app.simkl = Arc::new(Service::fixture(&self.address));
         self.app.addons.forget_responses();
     }
 
-    async fn page(&self, season: Season) -> Vec<Value> {
+    fn remove_addon(&self) {
+        assert_eq!(self.app.db.lock().unwrap().execute("DELETE FROM addons WHERE id=?1", [ADDON]).unwrap(), 1);
+    }
+
+    pub(super) async fn page(&self, season: Season) -> Vec<Value> {
         let path = format!("/api/meta/series/{}?provider_id=stremio&addon_id={ADDON}&limit=128&offset=0", season.id);
         call(&self.app, "GET", &path, Value::Null).await["episodes"].as_array().unwrap().clone()
     }
 
-    async fn card(&self, season: Season, own: u32) -> Value {
+    pub(super) async fn card(&self, season: Season, own: u32) -> Value {
         let page = self.page(season).await;
         let shown = season.shown(own);
         page.iter()
@@ -249,7 +275,7 @@ impl Stack {
             .clone()
     }
 
-    async fn play(&self, scoped: bool, card: &Value, position: u64) -> Result<(), String> {
+    pub(super) async fn play(&self, scoped: bool, card: &Value, position: u64) -> Result<(), String> {
         let (status, reply) = play(&self.app, scoped, card, position).await;
         (status == StatusCode::OK).then_some(()).ok_or(format!("{} at {position} refused: {status} {reply}", brief(card)))
     }
@@ -261,7 +287,7 @@ impl Stack {
         call(&self.app, "GET", "/api/profiles/1/continue", Value::Null).await["entries"].as_array().unwrap().clone()
     }
 
-    async fn only_entry(&self) -> Result<Value, String> {
+    pub(super) async fn only_entry(&self) -> Result<Value, String> {
         let mut entries = self.entries().await;
         if entries.len() != 1 {
             let listed: Vec<String> = entries.iter().map(|entry| format!("{} {}", entry["status"], brief(&entry["card"]))).collect();
@@ -270,7 +296,7 @@ impl Stack {
         Ok(entries.remove(0))
     }
 
-    async fn resumes_at(&self, position: u64) -> Result<(), String> {
+    pub(super) async fn resumes_at(&self, position: u64) -> Result<(), String> {
         let entry = self.only_entry().await?;
         if entry["status"] != "Resume" || entry["record"]["position_millis"] != position {
             return Err(format!("{} {} at {} instead of {position}", entry["status"], brief(&entry["card"]), entry["record"]["position_millis"]));
@@ -278,17 +304,11 @@ impl Stack {
         Ok(())
     }
 
-    async fn offers_after(&self, scoped: bool, season: Season, own: u32) -> Result<(), String> {
+    pub(super) async fn offers_after(&self, season: Season, own: u32) -> Result<(), String> {
         let entry = self.only_entry().await?;
         let offered = format!("{} {}", entry["status"], brief(&entry["card"]));
-        if !scoped && !season.has_page() {
-            return Ok(());
-        }
         if entry["status"] != "Next" || numbers(&entry["card"]) != season.shown(own + 1) {
             return Err(format!("offers {offered}"));
-        }
-        if !scoped {
-            return Ok(());
         }
         let card = &entry["card"];
         let body = json!({"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":card["metadata_origin"],"card":card});
@@ -296,7 +316,8 @@ impl Stack {
         if status != StatusCode::OK || following["status"] != "Next" || numbers(&following["item"]) != season.shown(own + 2) {
             return Err(format!("offers {offered}, which cannot be opened: {status} {following}"));
         }
-        Ok(())
+        self.play(true, card, 20_000).await?;
+        self.resumes_at(20_000).await
     }
 
     fn position(&self, card: &Value) -> f64 {
@@ -334,21 +355,24 @@ fn under_the_season(before: &BTreeMap<String, Value>, app: &App, scoped: bool, s
     }
 }
 
-type Found = Vec<Result<(), String>>;
+pub(super) type Found = Vec<Result<(), String>>;
 
-/// Every case has servers and a database of its own, so none waits for another.
-async fn check<Case, Checked: Future<Output = (String, Found)>>(cases: Vec<Case>, run: impl Fn(Stack, Case) -> Checked) {
+/// More cases at once make each request slow enough to miss a deadline of the server.
+const CASES_AT_ONCE: usize = 8;
+
+pub(super) async fn check<Case, Checked: Future<Output = (String, Found)>>(cases: Vec<Case>, run: impl Fn(Stack, Case) -> Checked) {
     let run = &run;
-    let checked = futures::future::join_all(cases.into_iter().map(|case| async move { run(Stack::new().await, case).await })).await;
+    let cases = cases.into_iter().map(|case| async move { run(Stack::new().await, case).await });
+    let checked: Vec<(String, Found)> = futures::stream::iter(cases).buffered(CASES_AT_ONCE).collect().await;
     let wrong = checked.into_iter().flat_map(|(case, found)| found.into_iter().filter_map(Result::err).map(move |found| format!("{case}: {found}")));
     none(wrong.collect());
 }
 
-fn label(season: Season, own: u32, scoped: bool) -> String {
+pub(super) fn label(season: Season, own: u32, scoped: bool) -> String {
     format!("{} {own} {}", season.id, if scoped { "scoped" } else { "legacy" })
 }
 
-fn each(cases: &[(Season, u32)]) -> Vec<(Season, u32, bool)> {
+pub(super) fn each(cases: &[(Season, u32)]) -> Vec<(Season, u32, bool)> {
     cases.iter().flat_map(|(season, own)| [true, false].map(|scoped| (*season, *own, scoped))).collect()
 }
 
@@ -362,7 +386,7 @@ async fn an_episode_played_from_a_mapped_season_is_the_shows_and_offers_the_next
         let mut found = vec![stack.play(scoped, &card, 40_000).await, stack.shows(season, own, 40_000).await, stack.resumes_at(40_000).await];
         found.push(stack.play(scoped, &card, 95_000).await);
         found.push(only_stored(app, scoped, &season.shown_id(own), season.shown(own), before));
-        found.push(stack.offers_after(scoped, season, own).await);
+        found.push(stack.offers_after(season, own).await);
         (label(season, own, scoped), found)
     })
     .await;
@@ -412,7 +436,7 @@ async fn an_episode_started_while_simkl_is_down_goes_on_once_it_is_back() {
     check(each(&MAPPED), |mut stack, (season, own, scoped)| async move {
         season.finish_earlier(&stack.app, scoped, own);
         let before = stored(&stack.app);
-        stack.set(false, true);
+        stack.set(false, true).await;
         let old = stack.card(season, own).await;
         let mut found = vec![
             stack.play(scoped, &old, 40_000).await,
@@ -422,7 +446,7 @@ async fn an_episode_started_while_simkl_is_down_goes_on_once_it_is_back() {
         if season.names_show {
             found.push(stack.resumes_at(40_000).await);
         }
-        stack.set(true, true);
+        stack.set(true, true).await;
         found.push(stack.shows(season, own, 40_000).await);
         if season.names_show {
             found.push(stack.resumes_at(40_000).await);
@@ -435,7 +459,7 @@ async fn an_episode_started_while_simkl_is_down_goes_on_once_it_is_back() {
         found.push(untouched(&before, &stack.app));
         let count = stored(&stack.app).get(&key(scoped, &season.shown_id(own))).map(|row| row[if scoped { "times_watched" } else { "count" }].clone());
         found.push((count == Some(json!(1))).then_some(()).ok_or(format!("counted {count:?}")));
-        found.push(stack.offers_after(scoped, season, own).await);
+        found.push(stack.offers_after(season, own).await);
         (label(season, own, scoped), found)
     })
     .await;
@@ -450,7 +474,7 @@ async fn an_episode_goes_on_while_simkl_or_the_addon_is_down() {
         let before = stored(&stack.app);
         let card = stack.card(season, own).await;
         let mut found = vec![stack.play(scoped, &card, 40_000).await, stack.resumes_at(40_000).await];
-        stack.set(!addon, addon);
+        stack.set(!addon, addon).await;
         if addon {
             found.push(stack.shows(season, own, 40_000).await);
         }
@@ -462,12 +486,12 @@ async fn an_episode_goes_on_while_simkl_or_the_addon_is_down() {
             found.push(stack.resumes_at(60_000).await);
         }
         let left = if addon { 60_000 } else { 50_000 };
-        stack.set(true, true);
+        stack.set(true, true).await;
         found.push(stack.shows(season, own, left).await);
         found.push(stack.resumes_at(left).await);
         found.push(stack.play(scoped, &card, 95_000).await);
         found.push(untouched(&before, &stack.app));
-        found.push(stack.offers_after(scoped, season, own).await);
+        found.push(stack.offers_after(season, own).await);
         (format!("{} without {down}", label(season, own, scoped)), found)
     })
     .await;
@@ -476,7 +500,7 @@ async fn an_episode_goes_on_while_simkl_or_the_addon_is_down() {
 #[tokio::test]
 async fn a_season_removed_from_continue_stays_removed_when_its_place_becomes_known() {
     check(each(&[(SHIFTED, 1), (UNNAMED, 1), (SPLIT, 13), (NO_PAGE, 1)]), |mut stack, (season, own, scoped)| async move {
-        stack.set(false, true);
+        stack.set(false, true).await;
         if season.names_show {
             season.finish_earlier(&stack.app, scoped, own);
         }
@@ -496,7 +520,7 @@ async fn a_season_removed_from_continue_stays_removed_when_its_place_becomes_kno
                     entries.is_empty().then_some(()).ok_or(format!("{when}: {:?}", entries.iter().map(|entry| brief(&entry["card"])).collect::<Vec<_>>()))
                 };
                 found.push(left(stack.entries().await, "after the removal"));
-                stack.set(true, true);
+                stack.set(true, true).await;
                 stack.page(season).await;
                 found.push(left(stack.entries().await, "with Simkl back"));
                 anime_show_migration::run(&stack.app).await.unwrap();
@@ -526,7 +550,7 @@ async fn a_show_only_the_request_names_is_not_the_seasons() {
         if !known {
             forget_places(&stack.app);
         }
-        stack.set(true, !scoped);
+        stack.set(true, !scoped).await;
         let mut found = vec![stack.play(scoped, &card, 40_000).await];
         found.push(if scoped {
             under_the_season(&BTreeMap::new(), &stack.app, true, SHIFTED, 1)
@@ -534,15 +558,28 @@ async fn a_show_only_the_request_names_is_not_the_seasons() {
             let rows: Vec<String> = stored(&stack.app).into_keys().collect();
             (rows == [key(false, &SHIFTED.shown_id(1))]).then_some(()).ok_or(format!("saved as {rows:?}"))
         });
-        stack.set(true, true);
+        stack.set(true, true).await;
         found.push((stack.card(SHIFTED, 1).await["identity"] == page["identity"]).then_some(()).ok_or("the page names another show".into()));
         (format!("scoped={scoped} known={known}"), found)
     })
     .await;
 }
 
-fn forget_places(app: &App) {
+pub(super) fn forget_places(app: &App) {
     let _ = app.db.lock().unwrap().execute("DELETE FROM anime_season_places", []);
+}
+
+fn places(app: &App) -> Vec<String> {
+    let db = app.db.lock().unwrap();
+    let mut query = db.prepare("SELECT release FROM anime_season_places ORDER BY release").unwrap();
+    let releases = query.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    releases
+}
+
+/// An imported watched mark names nothing but the title and the numbers.
+fn only_numbers_in_context(app: &App, id: &str) {
+    let change = "UPDATE progress SET context=json_remove(context,'$.engine_identity','$.engine_parent_identity','$.engine_provider_id') WHERE id=?1";
+    app.db.lock().unwrap().execute(change, [id]).unwrap();
 }
 
 async fn kept(stack: &Stack, scoped: bool, season: Season, own: u32, at: u64) {
@@ -575,16 +612,16 @@ async fn rows_kept_under_a_season_move_to_the_show_once_its_place_is_known() {
         kept(&stack, scoped, season, own, millis_ago(2)).await;
         forget_places(&stack.app);
         let held = stored(&stack.app);
-        stack.set(false, true);
+        stack.set(false, true).await;
         anime_show_migration::run(&stack.app).await.unwrap();
         let mut found = vec![(stored(&stack.app) == held).then_some(()).ok_or(format!("moved without Simkl to {:?}", stored(&stack.app).keys()))];
-        stack.set(true, true);
+        stack.set(true, true).await;
         anime_show_migration::run(&stack.app).await.unwrap();
         let moved = stored(&stack.app);
         anime_show_migration::run(&stack.app).await.unwrap();
         found.push((stored(&stack.app) == moved).then_some(()).ok_or("moved again at the next start".into()));
         found.push(only_stored(&stack.app, scoped, &season.shown_id(own), season.shown(own), before));
-        found.push(stack.offers_after(scoped, season, own).await);
+        found.push(stack.offers_after(season, own).await);
         (label(season, own, scoped), found)
     })
     .await;
@@ -598,6 +635,40 @@ async fn rows_of_a_season_without_a_mapping_stay_at_the_start() {
         let held = stored(&stack.app);
         anime_show_migration::run(&stack.app).await.unwrap();
         (label(season, own, scoped), vec![(stored(&stack.app) == held).then_some(()).ok_or(format!("moved to {:?}", stored(&stack.app).keys()))])
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_season_no_addon_serves_is_placed_by_simkl_alone() {
+    let cases = [(SHIFTED, 1), (UNNAMED, 1), (SPLIT, 13), (NO_PAGE, 1), (SEASON_IN_ID, 1), (UNMAPPED, 1), (UNMAPPED_NO_PAGE, 1)];
+    check(each(&cases), |mut stack, (season, own, scoped)| async move {
+        season.finish_earlier(&stack.app, scoped, own);
+        let before = stored(&stack.app);
+        let card = serde_json::from_value(stack.card(season, own).await).unwrap();
+        kept(&stack, scoped, season, own, millis_ago(2)).await;
+        only_numbers_in_context(&stack.app, &season.own_id(own));
+        forget_places(&stack.app);
+        stack.remove_addon();
+        let held = stored(&stack.app);
+        let mut found = Vec::new();
+        for (simkl, when) in [(false, "without Simkl"), (true, "with Simkl"), (false, "without Simkl again")] {
+            stack.set(simkl, true).await;
+            anime_show_migration::run(&stack.app).await.unwrap();
+            let moved = season.on_simkl && when != "without Simkl";
+            let rows = if moved {
+                only_stored(&stack.app, scoped, &season.shown_id(own), season.shown(own), before.clone())
+            } else {
+                (stored(&stack.app) == held).then_some(()).ok_or(format!("moved to {:?}", stored(&stack.app).keys()))
+            };
+            found.push(rows.map_err(|error| format!("{when}: {error}")));
+            let placed = places(&stack.app);
+            found.push((placed.iter().eq(moved.then_some(season.id))).then_some(()).ok_or(format!("{when}: places {placed:?}")));
+            let read = scoped_library::resume_outcome_db(&stack.app.db.lock().unwrap(), 1, &card).unwrap().record.map(|key| key.2);
+            let expected = if moved { season.shown_id(own) } else { season.own_id(own) };
+            found.push((read.as_ref() == Some(&expected)).then_some(()).ok_or(format!("{when}: reads {read:?} instead of {expected}")));
+        }
+        (label(season, own, scoped), found)
     })
     .await;
 }
@@ -632,7 +703,7 @@ async fn a_season_saved_before_its_show_was_known_becomes_the_show() {
     let mut wrong = Vec::new();
     for season in [UNNAMED, SHIFTED, SPLIT] {
         clear(&stack.app);
-        stack.set(false, true);
+        stack.set(false, true).await;
         let path = format!("/api/meta/series/{}?provider_id=stremio&addon_id={ADDON}", season.id);
         let mut card = call(&stack.app, "GET", &path, Value::Null).await["item"].clone();
         card["identity"]["ids"] = json!([]);
@@ -647,7 +718,7 @@ async fn a_season_saved_before_its_show_was_known_becomes_the_show() {
                 params![origin.key().unwrap(), season.id, card["identity"].to_string(), card.to_string()],
             )
             .unwrap();
-        stack.set(true, true);
+        stack.set(true, true).await;
         anime_show_migration::run(&stack.app).await.unwrap();
         anime_show_migration::run(&stack.app).await.unwrap();
         let saved: Vec<String> = stored(&stack.app).into_keys().collect();

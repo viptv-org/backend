@@ -92,7 +92,7 @@ pub(super) fn settle(tx: &Connection, profile: i64, release: &str, show: &AnimeS
     let seasons = seasons(tx, profile, Some(release))?;
     let id = show.identity().id.clone();
     if seasons.can_move(release, &id) {
-        unite(tx, profile, &id, &[(release, show.clone())], &seasons)?;
+        unite(tx, profile, &id, &[Placed { release, show: show.clone(), known: true }], &seasons)?;
     }
     tx.execute(
         "DELETE FROM continuation_releases WHERE profile_id=?1 AND instr('|'||series_id||'|','|'||?2||'|')>0",
@@ -100,6 +100,13 @@ pub(super) fn settle(tx: &Connection, profile: i64, release: &str, show: &AnimeS
     )
     .map_err(db_error)?;
     Ok(())
+}
+
+struct Placed<'a> {
+    release: &'a str,
+    show: AnimeShow,
+    /// Reads find an episode under the show only where the season's place is known.
+    known: bool,
 }
 
 struct Target {
@@ -128,16 +135,26 @@ async fn migrate(app: &App, profile: i64) -> Result<(), ApiError> {
         crate::continuation::complete_removals(&db, profile, "series").map_err(db_error)?;
         seasons(&db, profile, None)?
     };
-    let mut shows: BTreeMap<String, Vec<(&str, AnimeShow)>> = BTreeMap::new();
+    let mut shows: BTreeMap<String, Vec<Placed>> = BTreeMap::new();
+    let mut left = 0;
     for release in seasons.releases.values() {
-        let Some(show) = anime_show::resolve(app, release).await else {
-            continue;
+        let known = anime_show::known_show(app, release).await;
+        left += usize::from(known.is_none());
+        let (show, known) = match known {
+            Some(show) => (show, true),
+            None => match anime_show::resolve(app, release).await {
+                Some(show) => (show, false),
+                None => continue,
+            },
         };
         let id = show.identity().id.clone();
         if !seasons.can_move(&release.id, &id) {
             continue;
         }
-        shows.entry(id).or_default().push((release.id.as_str(), show));
+        shows.entry(id).or_default().push(Placed { release: &release.id, show, known });
+    }
+    if left > 0 {
+        tracing::info!(profile, seasons = left, "Anime seasons without a known place keep their episodes");
     }
     for (show, releases) in shows {
         let mut db = app
@@ -155,23 +172,22 @@ fn unite(
     tx: &Connection,
     profile: i64,
     show: &str,
-    releases: &[(&str, AnimeShow)],
+    releases: &[Placed],
     seasons: &Seasons,
 ) -> Result<(), ApiError> {
-    let of = |release: &str| {
-        releases
-            .iter()
-            .find_map(|(id, show)| (*id == release).then_some(show))
-    };
+    let of = |release: &str| releases.iter().find(|placed| placed.release == release);
     for removal in seasons.removals.iter().filter(|removal| of(&removal.release).is_some()) {
         crate::continuation::move_removal(tx, profile, "series", (&removal.scope, &removal.title), show)
             .map_err(db_error)?;
     }
     let mut rows = Vec::new();
     for episode in &seasons.episodes {
-        let Some(show) = of(&episode.release) else {
+        let Some(Placed { show, known, .. }) = of(&episode.release) else {
             continue;
         };
+        if !known && !show.names(&episode.id) {
+            continue;
+        }
         let Some(tvdb) = show.place(&episode.release, &episode.id, &episode.coordinates) else {
             continue;
         };
@@ -184,7 +200,7 @@ fn unite(
         moves::episode(tx, profile, episode.store, &episode.key, row, target, *tvdb)?;
     }
     for saved in &seasons.saved {
-        if let Some(show) = of(&saved.release) {
+        if let Some(Placed { show, .. }) = of(&saved.release) {
             moves::saved_title(tx, profile, saved.store, &saved.key, &target(show, &saved.stored))?;
         }
     }

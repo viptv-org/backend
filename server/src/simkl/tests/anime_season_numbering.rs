@@ -272,7 +272,7 @@ pub(super) fn only_stored(app: &App, scoped: bool, id: &str, shown: (u32, u32), 
     Ok(())
 }
 
-async fn offers_the_next(app: &App, scoped: bool, case: Case) -> Result<(), String> {
+async fn offers_the_next(app: &App, case: Case) -> Result<(), String> {
     releases::wait(app, 1).await;
     call(app, "GET", "/api/profiles/1/home", Value::Null).await;
     releases::wait(app, 1).await;
@@ -280,16 +280,10 @@ async fn offers_the_next(app: &App, scoped: bool, case: Case) -> Result<(), Stri
     let [entry] = entries.as_array().unwrap().as_slice() else {
         return Err(format!("{} entries", entries.as_array().unwrap().len()));
     };
-    if !scoped && !case.documented() {
-        return Ok(());
-    }
     let next = Case { own: case.own + 1, ..case };
     let offered = format!("{} {}", entry["status"].as_str().unwrap(), brief(&entry["card"]));
     if entry["status"] != "Next" || numbers(&entry["card"]) != next.shown() {
         return Err(format!("offers {offered}"));
-    }
-    if !scoped {
-        return Ok(());
     }
     let card = &entry["card"];
     let (status, following) = request(app, "member-token-1", "POST", "/api/profiles/1/continue/next", json!({"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":card["metadata_origin"],"card":card})).await;
@@ -367,7 +361,7 @@ async fn an_episode_of_a_shifted_season_is_the_shows_episode_in_both_stores() {
             }
             play(&app, scoped, &card, 95_000).await;
             found.extend(only_finished(&app, scoped, case, before).err());
-            found.extend(offers_the_next(&app, scoped, case).await.err());
+            found.extend(offers_the_next(&app, case).await.err());
             wrong.extend(found.into_iter().map(|found| format!("{case:?} scoped={scoped} imported={imported}: {found}")));
         }
     }
@@ -491,7 +485,7 @@ async fn a_shifted_season_moves_to_the_shows_episodes_in_both_stores() {
                 found.push("moved again at the next start".into());
             }
             found.extend(only_finished(&app, scoped, case, before).err());
-            found.extend(offers_the_next(&app, scoped, case).await.err());
+            found.extend(offers_the_next(&app, case).await.err());
             wrong.extend(found.into_iter().map(|found| format!("{case:?} as {own} scoped={scoped}: {found}")));
         }
     }

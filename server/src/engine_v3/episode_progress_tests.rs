@@ -215,3 +215,56 @@ async fn credits_stops_saved_before_the_rule_complete_once_on_startup() {
     drop(db);
     task.abort();
 }
+
+fn place(app: &App, release: &str, count: usize) {
+    let place = json!({
+        "identity": {"id": SERIES, "kind": "series", "ids": [{"namespace":"imdb","value":SERIES}], "episode": null, "edition": null},
+        "layout": {"Segments": {"release_season": 1, "segments": [{"season": 2, "first": 1, "last": count, "offset": 0}]}},
+        "numbers": {"by_id": {}, "spans_seasons": false},
+    });
+    app.db.lock().unwrap().execute("INSERT INTO anime_season_places(account_id,release,place) VALUES(1,?1,?2)", params![release, place.to_string()]).unwrap();
+}
+
+fn card_of(title: &str, episode: usize) -> Value {
+    let origin = if title.starts_with("simkl:") {
+        json!({"provider_id":"simkl","connection_id":null,"incarnation":null})
+    } else {
+        json!({"provider_id":"stremio","connection_id":"addon:101","incarnation":"0123456789abcdef0123456789abcdef"})
+    };
+    json!({
+        "identity": {"id": format!("{title}:{episode}"), "kind": "series", "ids": [], "episode": {"order": "aired", "season": 1, "episode": episode}, "edition": null},
+        "parent_identity": {"id": title, "kind": "series", "ids": [{"namespace":"imdb","value":SERIES}], "episode": null, "edition": null},
+        "metadata_origin": origin,
+        "provider_id": "addon:101",
+        "title": format!("Episode {episode}"),
+        "badges": [],
+    })
+}
+
+#[tokio::test]
+async fn a_long_page_takes_as_many_queries_as_a_short_one() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (title, expected) in [("mal:900", 3), (SERIES, 2), ("simkl:tv:900", 3)] {
+        let app = fixture();
+        place(&app, "mal:900", 128);
+        app.db.lock().unwrap().execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(1,?1,'series','Show',NULL,50,100,1792484717,'{}',?2)", params![format!("{SERIES}:2:3"), SERIES]).unwrap();
+        let queries = [3, 128].map(|length| {
+            let mut page = json!({"episodes": (1..=length).map(|episode| card_of(title, episode)).collect::<Vec<_>>()});
+            let counted = Arc::new(AtomicUsize::new(0));
+            let seen = counted.clone();
+            app.db.lock().unwrap().authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(context.action, AuthAction::Select) {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }));
+            crate::engine_v3::episode_progress::mark(&app, 1, &mut page);
+            app.db.lock().unwrap().authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            let started: Vec<usize> = (0..length).filter(|index| !page["episodes"][index]["progress"].is_null()).collect();
+            assert_eq!(started, if title == "mal:900" { vec![2] } else { vec![] }, "{title}");
+            counted.load(Ordering::Relaxed)
+        });
+        assert_eq!(queries, [expected; 2], "{title}");
+    }
+}

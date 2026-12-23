@@ -1,4 +1,5 @@
 use super::*;
+use super::anime_show::{anime_season, Places};
 use super::continuation::releases;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use viptv_engine::{
@@ -209,6 +210,7 @@ pub(crate) struct CalendarWatched {
     by_episode_id: HashMap<String, (u64, bool)>,
     by_scoped_key: HashMap<scoped_library::Key, (u64, bool)>,
     by_coordinate: HashMap<(String, u32, u32), (u64, bool)>,
+    by_season: HashMap<(String, u32, u32), (u64, bool)>,
 }
 
 fn record_state<K: Eq + std::hash::Hash>(
@@ -284,6 +286,10 @@ impl CalendarWatched {
             let updated_millis = u64::try_from(updated).unwrap_or(0).saturating_mul(1000);
             record_state(&mut out.by_episode_id, id.clone(), updated_millis, watched);
             if let Some((season, episode)) = progress_coordinates(&id, &context) {
+                if anime_season(&title_id) && !id.starts_with("tt") {
+                    record_state(&mut out.by_season, (title_id, season, episode), updated_millis, watched);
+                    continue;
+                }
                 let mut parent_keys = Vec::new();
                 if !title_id.is_empty() {
                     parent_keys.push(title_id.clone());
@@ -339,9 +345,16 @@ impl CalendarWatched {
             if !lookup_id.is_empty() {
                 record_state(&mut out.by_episode_id, lookup_id, updated_millis, watched);
             }
-            record_state(&mut out.by_scoped_key, key, updated_millis, watched);
+            record_state(&mut out.by_scoped_key, key.clone(), updated_millis, watched);
             if let (Some(parent), Some(ep)) = (&record.parent_identity, &record.identity.episode) {
-                let season = ep.season_number();
+                let mut numbers = (ep.season_number(), ep.episode);
+                if scoped_library::anime_season_episode(&record.card()) {
+                    if key.2 == record.identity.id {
+                        record_state(&mut out.by_season, (parent.id.clone(), numbers.0, numbers.1), updated_millis, watched);
+                        continue;
+                    }
+                    numbers = progress_coordinates(&key.2, &Value::Null).unwrap_or(numbers);
+                }
                 let mut parent_keys = vec![parent.id.clone()];
                 if parent.id.starts_with("tt") {
                     parent_keys.push(format!("imdb:{}", parent.id));
@@ -352,7 +365,7 @@ impl CalendarWatched {
                 for parent_key in parent_keys {
                     record_state(
                         &mut out.by_coordinate,
-                        (parent_key, season, ep.episode),
+                        (parent_key, numbers.0, numbers.1),
                         updated_millis,
                         watched,
                     );
@@ -364,12 +377,15 @@ impl CalendarWatched {
 
     pub(crate) fn is_watched(
         &self,
+        places: &mut Places,
         card: &Card,
         episode_card: Option<&Card>,
         keys: &[String],
         season: Option<u32>,
         episode: Option<u32>,
     ) -> bool {
+        let season_episode = episode_card.filter(|episode| scoped_library::anime_season_episode(episode));
+        let shown = season_episode.and_then(|episode| places.episode(episode).ok().flatten());
         let mut best: Option<(u64, bool)> = None;
         let mut consider = |candidate: Option<&(u64, bool)>| {
             if let Some(&(updated, watched)) = candidate {
@@ -391,9 +407,21 @@ impl CalendarWatched {
             }
             consider(self.by_episode_id.get(&ep.identity.id));
         }
-        if let (Some(season), Some(episode)) = (season, episode) {
-            for key in keys {
-                consider(self.by_coordinate.get(&(key.clone(), season, episode)));
+        let mut numbers = season.zip(episode);
+        if let Some((show, tvdb)) = &shown {
+            let key = scoped_library::placed_key(show, *tvdb);
+            consider(self.by_scoped_key.get(&key));
+            consider(self.by_episode_id.get(&key.2));
+            numbers = Some((tvdb.season, tvdb.episode));
+        }
+        if let Some((season, episode)) = numbers {
+            if let Some(own) = season_episode.filter(|_| shown.is_none()) {
+                let title = own.parent_identity.as_ref().unwrap_or(&own.identity);
+                consider(self.by_season.get(&(title.id.clone(), season, episode)));
+            } else {
+                for key in keys {
+                    consider(self.by_coordinate.get(&(key.clone(), season, episode)));
+                }
             }
         }
         if let Some((_, watched)) = best {

@@ -180,8 +180,10 @@ pub(crate) async fn get(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         lease.validate(&db)?;
         let watched = super::watched::CalendarWatched::load(&db, profile)?;
+        let mut places = super::anime_show::Places::new(&db, profile);
         for entry in &mut entries {
             entry.watched = watched.is_watched(
+                &mut places,
                 &entry.card,
                 entry.episode_card.as_ref(),
                 &entry.keys,

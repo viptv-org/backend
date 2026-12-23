@@ -1053,7 +1053,7 @@ async fn refresh_one(
     if input
         .parent_identity
         .as_ref()
-        .is_none_or(|expected| expected.id != parent.identity.id)
+        .is_none_or(|expected| !super::metadata::answers(&parent, expected))
     {
         return Err("Metadata returned a different parent".into());
     }

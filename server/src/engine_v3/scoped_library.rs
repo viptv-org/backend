@@ -1,7 +1,7 @@
-use super::anime_show::anime_season;
+use super::anime_show::{anime_season, Places, TvdbEpisode};
 use super::continuation::releases;
 use super::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::Entry as Slot, BTreeMap, HashMap, HashSet};
 use viptv_engine::{
     continuation::{ContinuationEntry, ContinuationStatus, NextEpisode},
     library::{Entry, LibraryMembershipSnapshot, LibraryStatistics},
@@ -94,20 +94,31 @@ fn anime_show_identity(card: &Card) -> Option<viptv_engine::identity::MediaIdent
     }
     Some(verified_storage_identity(&season)).filter(shared_identity)
 }
-fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key>, ApiError> {
-    if !card
-        .metadata_origin
+struct Import {
+    kind: String,
+    id: String,
+    card: String,
+}
+fn import_lookup(card: &Card) -> Option<&viptv_engine::identity::MediaIdentity> {
+    card.metadata_origin
         .as_ref()
         .is_some_and(|origin| origin.provider_id == "simkl")
-    {
-        return Ok(None);
-    }
-    let lookup = card.parent_identity.as_ref().unwrap_or(&card.identity);
-    let row:Option<(String,String,String)>=db.query_row("SELECT local_kind,local_id,card FROM simkl_import_entries WHERE profile_id=?1 AND remote_kind=?2 AND remote_id=?3",params![profile,lookup.kind,lookup.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
-    let Some((kind, id, stored)) = row else {
+        .then(|| card.parent_identity.as_ref().unwrap_or(&card.identity))
+}
+fn import_db(db: &Connection, profile: i64, lookup: &viptv_engine::identity::MediaIdentity) -> Result<Option<Import>, ApiError> {
+    db.query_row("SELECT local_kind,local_id,card FROM simkl_import_entries WHERE profile_id=?1 AND remote_kind=?2 AND remote_id=?3",params![profile,lookup.kind,lookup.id],|r|Ok(Import { kind: r.get(0)?, id: r.get(1)?, card: r.get(2)? })).optional().map_err(db_error)
+}
+fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key>, ApiError> {
+    let Some(lookup) = import_lookup(card) else {
         return Ok(None);
     };
-    let mut imported: Card = decode(&stored)?;
+    match import_db(db, profile, lookup)? {
+        Some(import) => imported_as(&import, lookup, card),
+        None => Ok(None),
+    }
+}
+fn imported_as(import: &Import, lookup: &viptv_engine::identity::MediaIdentity, card: &Card) -> Result<Option<Key>, ApiError> {
+    let mut imported: Card = decode(&import.card)?;
     imported.identity.id = lookup.id.clone();
     imported.identity.kind = lookup.kind.clone();
     imported.metadata_origin = card.metadata_origin.clone();
@@ -118,8 +129,8 @@ fn imported_key(db: &Connection, profile: i64, card: &Card) -> Result<Option<Key
         return Err(conflict());
     }
     let mut identity = lookup.clone();
-    identity.kind = kind;
-    identity.id = id;
+    identity.kind = import.kind.clone();
+    identity.id = import.id.clone();
     if let Some(episode) = &card.identity.episode {
         if episode.order != "aired" {
             return Err(invalid());
@@ -157,19 +168,31 @@ pub(crate) fn anime_season_episode(card: &Card) -> bool {
 pub(super) fn unplaced(saved: &Saved<PlaybackRecord>) -> bool {
     saved.key.2 == saved.value.identity.id && anime_season_episode(&saved.value.card())
 }
+pub(super) fn placed_key(show: &str, shown: TvdbEpisode) -> Key {
+    Key("shared".into(), "series".into(), format!("{show}:{}:{}", shown.season, shown.episode))
+}
+/// The show's key of a season's episode. Only the season's known place names it, never the episode's own numbers.
+fn shown_key(places: &mut Places, card: &Card) -> Result<Option<Key>, ApiError> {
+    Ok(places.episode(card)?.map(|(show, shown)| placed_key(&show, shown)))
+}
 /// Where the newest state of a card is: a season keeps an episode whose place in the show wasn't known.
 fn stored_key_db(db: &Connection, profile: i64, card: &Card) -> Result<Key, ApiError> {
-    let shown = verified_key_db(db, profile, card)?;
     if !anime_season_episode(card) {
-        return Ok(shown);
+        return verified_key_db(db, profile, card);
     }
     let own = raw_key(card)?;
+    let Some(shown) = shown_key(&mut Places::new(db, profile), card)? else {
+        return Ok(own);
+    };
+    Ok(if newer_db(db, profile, &own, &shown)? { own } else { shown })
+}
+fn newer_db(db: &Connection, profile: i64, key: &Key, other: &Key) -> Result<bool, ApiError> {
     let written = |key: &Key| -> Result<Option<u64>, ApiError> {
         let record = by_key::<PlaybackRecord>(db, profile, "playback", key)?;
         let row = legacy_playback_key(db, profile, key)?;
         Ok(record.into_iter().chain(row).map(|saved| saved.updated).max())
     };
-    Ok(if own != shown && written(&own)? > written(&shown)? { own } else { shown })
+    Ok(written(key)? > written(other)?)
 }
 fn promotable_simkl(card: &Card, key: &Key) -> bool {
     key.0 == "shared"
@@ -1176,7 +1199,7 @@ pub(crate) fn continuation_key_db(
     let own = raw_key(&card)?;
     let saved = Saved {
         key: match imported {
-            Some(shown) if stored_key_db(db, profile, &card)? != own => shown,
+            Some(shown) if !anime_season_episode(&card) || !newer_db(db, profile, &own, &shown)? => shown,
             _ => own,
         },
         updated: record.updated_at_millis,
@@ -1738,6 +1761,9 @@ pub(crate) fn resume_outcome_db(
             return Err(conflict());
         }
     }
+    if prior.is_none() && anime_season_episode(card) {
+        prior = legacy_playback_key(db, profile, &desired)?;
+    }
     let mut mismatch = None;
     if prior.is_none() {
         let found = lookup::<PlaybackRecord>(db, profile, "playback", card)?;
@@ -1784,14 +1810,41 @@ pub(crate) fn resume_outcome_checked_db(
     resume_outcome_db(db, profile, card)
 }
 
-pub(crate) fn playback_keys_db(db: &Connection, profile: i64, card: &Card) -> Vec<Key> {
-    let mut keys: Vec<Key> = stored_key_db(db, profile, card).into_iter().collect();
-    if let Ok(raw) = raw_key(card) {
-        if !keys.contains(&raw) {
-            keys.push(raw);
-        }
+/// The keys an episode's state can be under, the show's first.
+pub(crate) struct PlaybackKeys<'a> {
+    db: &'a Connection,
+    profile: i64,
+    places: Places<'a>,
+    imports: HashMap<(String, String), Option<Import>>,
+}
+
+impl<'a> PlaybackKeys<'a> {
+    pub(crate) fn new(db: &'a Connection, profile: i64) -> Self {
+        Self { db, profile, places: Places::new(db, profile), imports: HashMap::new() }
     }
-    keys
+
+    pub(crate) fn of(&mut self, card: &Card) -> Vec<Key> {
+        let shown = if anime_season_episode(card) {
+            shown_key(&mut self.places, card)
+        } else {
+            self.verified(card).map(Some)
+        };
+        let mut keys: Vec<Key> = shown.ok().flatten().into_iter().collect();
+        keys.extend(raw_key(card).ok().filter(|raw| !keys.contains(raw)));
+        keys
+    }
+
+    fn verified(&mut self, card: &Card) -> Result<Key, ApiError> {
+        let Some(title) = import_lookup(card) else {
+            return verified_key(card);
+        };
+        let import = match self.imports.entry((title.kind.clone(), title.id.clone())) {
+            Slot::Occupied(import) => import.into_mut(),
+            Slot::Vacant(import) => import.insert(import_db(self.db, self.profile, title)?),
+        };
+        let imported = import.as_ref().map(|import| imported_as(import, title, card)).transpose()?.flatten();
+        imported.map_or_else(|| verified_key(card), Ok)
+    }
 }
 
 pub(crate) fn home_favorites_db(
