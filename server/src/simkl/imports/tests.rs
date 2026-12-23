@@ -64,6 +64,73 @@ async fn import_never_overwrites_local_progress_or_exports_and_only_advances_unc
         .unwrap();
     assert_eq!(tracking, 0);
 }
+const DAY: u64 = 86_400_000;
+const FINISHED_AT: u64 = 100 * DAY;
+
+fn film() -> viptv_engine::presentation::Card {
+    crate::simkl::projection::card(&json!({"title":"Movie","ids":{"simkl":10,"imdb":"tt1234567"}}), "movie").unwrap()
+}
+
+fn finished_film(db: &rusqlite::Connection, scoped: bool) {
+    let card = film();
+    if !scoped {
+        assert!(progress::apply(db, 1, &card, None, 100.0, 100.0, FINISHED_AT, true, 1).unwrap());
+        return;
+    }
+    let origin = viptv_engine::origin::MetadataOrigin {
+        provider_id: "stremio".into(),
+        connection_id: Some("addon:1".into()),
+        incarnation: Some("0".repeat(32)),
+    };
+    let value = json!({"identity":card.identity,"metadata_origin":origin,"provider_id":"addon:1","title":"Movie","poster":null,"landscape":null,"position_millis":100_000,"duration_millis":100_000,"updated_at_millis":FINISHED_AT,"completed_at_millis":FINISHED_AT,"times_watched":1,"_current_completed":true});
+    db.execute(
+        "INSERT INTO engine_scoped_records(profile_id,record_kind,identity_scope,kind,identity_id,lookup_origin,lookup_id,lookup_identity,value,added_at_millis,updated_at_millis,verified) VALUES(1,'playback','shared','movie',?1,?2,?1,?3,?4,NULL,?5,1)",
+        params![card.identity.id, origin.key().unwrap(), serde_json::to_string(&card.identity).unwrap(), value.to_string(), FINISHED_AT],
+    )
+    .unwrap();
+}
+
+async fn seen(app: &App) -> (Value, Value) {
+    let read = |list: &'static str| async move {
+        let (status, value) = crate::test_support::request(app, "member-token-1", "GET", &format!("/api/profiles/1/{list}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{list}: {value}");
+        value
+    };
+    (read("history").await, read("continue").await["entries"].clone())
+}
+
+#[tokio::test]
+async fn an_imported_position_reopens_a_finished_title_only_as_a_newer_rewatch() {
+    let mut wrong = Vec::new();
+    for scoped in [true, false] {
+        for (position, duration, updated, reopens) in [
+            (1.0, 100.0, FINISHED_AT + DAY, false),
+            (4.99, 100.0, FINISHED_AT + DAY, false),
+            (50.0, 0.0, FINISHED_AT + DAY, false),
+            (5.0, 100.0, FINISHED_AT + DAY, true),
+            (50.0, 100.0, FINISHED_AT + DAY, true),
+            (1.0, 100.0, FINISHED_AT - DAY, false),
+            (5.0, 100.0, FINISHED_AT - DAY, false),
+            (50.0, 100.0, FINISHED_AT - DAY, false),
+        ] {
+            let context = format!("scoped={scoped}, {position} of {duration} at {updated}");
+            let app = crate::auth_integration_tests::fixture();
+            finished_film(&app.db.lock().unwrap(), scoped);
+            let before = seen(&app).await;
+            assert_eq!(before.0[0]["watched"], true, "{context}: {}", before.0);
+            let applied = progress::apply(&app.db.lock().unwrap(), 1, &film(), None, position, duration, updated, false, 1).unwrap();
+            let after = seen(&app).await;
+            if applied != reopens {
+                wrong.push(format!("{context}: applied={applied}"));
+            }
+            if (after != before) != reopens {
+                wrong.push(format!("{context}: {} {}", after.0, after.1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn original_episode_import_does_not_invent_missing_watched_rows_dates_or_anime_seasons() {
     let app = crate::auth_integration_tests::fixture();
