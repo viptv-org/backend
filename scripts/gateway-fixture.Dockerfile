@@ -2,6 +2,7 @@
 # Test-only: never use this image as a backend or gateway deployment.
 ARG GATEWAY_IMAGE
 FROM rust:1.98-trixie AS fixture-build
+LABEL tech.syek.viptv.fixture.stage=build
 WORKDIR /src/server
 COPY server/ ./
 COPY fixtures/ /src/fixtures/
