@@ -1,3 +1,4 @@
+use super::releases::Removed;
 use super::*;
 
 fn provider_key(card: &Card, id: &str) -> String {
@@ -6,11 +7,6 @@ fn provider_key(card: &Card, id: &str) -> String {
     } else {
         card.provider_id.clone()
     }
-}
-
-struct Removed {
-    at_millis: u64,
-    hidden: bool,
 }
 
 fn removed_titles(
@@ -131,7 +127,6 @@ pub(crate) fn snapshot(
             crate::simkl::key::identity(&mut record.identity);
             record.identity
         });
-        let mut order = record.updated_at_millis;
         let verdict = match &record.parent_identity {
             Some(series) if status != ContinuationStatus::Resume => {
                 let watched = super::releases::watched_db(&db, profile, &series.id, &titles)?;
@@ -150,17 +145,9 @@ pub(crate) fn snapshot(
             ),
             None => (None, None, None),
         };
-        let returned_at = removed.and_then(|removed| {
-            let released = &found.as_ref()?.released_at_millis;
-            released.iter().copied().find(|at| *at > removed.at_millis)
-        });
-        if removed.is_some_and(|removed| removed.hidden) && returned_at.is_none() {
+        let Some(order) = super::releases::place(removed, found.as_ref(), record.updated_at_millis) else {
             continue;
-        }
-        let returned_at = returned_at
-            .filter(|_| removed.is_some_and(|removed| removed.at_millis >= record.updated_at_millis));
-        let new_release_at = found.as_ref().and_then(|found| found.new_release_at_millis);
-        order = order.max(returned_at.max(new_release_at).unwrap_or_default());
+        };
         if let Some(found) = &found {
             let verified = (status == ContinuationStatus::Next).then(|| card.clone());
             card = super::releases::present(found, &record, verified);

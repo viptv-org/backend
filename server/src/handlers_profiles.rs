@@ -330,15 +330,27 @@ pub(crate) async fn save_progress(
             return Ok(false);
         }
     }
-    let at = engine_v3::scoped_library::event_time(v["updated_at_millis"].as_u64().unwrap_or(0));
+    let reported = v["updated_at_millis"].as_u64().unwrap_or(0);
+    let at = engine_v3::scoped_library::event_time(reported);
     if engine_v3::rewatch::corrected_since(&db, profile, kind, id, at)?
         || engine_v3::rewatch::short_open(&db, profile, Some("shared"), kind, id, position, duration)?
     {
         return Ok(false);
     }
     let tx=db.transaction().map_err(db_error)?;
-    engine_v3::library_stats::observe(&tx,profile,kind,id,library::watched(&v,&context))?;
-    tx.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster,position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=json_remove(json_patch(progress.context,excluded.context),'$.watched_override','$.stremio_import_watched','$.stremio_completion_only','$.stremio_watch_date_unknown'),title_id=CASE WHEN json_extract(excluded.context,'$.series_id') IS NULL AND json_extract(progress.context,'$.series_id') IS NOT NULL THEN json_extract(progress.context,'$.series_id') ELSE excluded.title_id END",params![profile,id,kind,name,poster,p,d,library::activity_time(&tx,profile)?,context.to_string(),title]).map_err(db_error)?;
+    let completed = library::watched(&v,&context);
+    let updated = match engine_v3::scoped_library::late_time(reported) {
+        None => library::activity_time(&tx,profile)?,
+        Some(at) => match engine_v3::scoped_library::settle_progress_db(&tx,profile,kind,id,at,completed)? {
+            Some(updated) => updated,
+            None => {
+                tx.commit().map_err(db_error)?;
+                return Ok(true);
+            }
+        },
+    };
+    engine_v3::library_stats::observe(&tx,profile,kind,id,completed)?;
+    tx.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster,position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=json_remove(json_patch(progress.context,excluded.context),'$.watched_override','$.stremio_import_watched','$.stremio_completion_only','$.stremio_watch_date_unknown'),title_id=CASE WHEN json_extract(excluded.context,'$.series_id') IS NULL AND json_extract(progress.context,'$.series_id') IS NOT NULL THEN json_extract(progress.context,'$.series_id') ELSE excluded.title_id END",params![profile,id,kind,name,poster,p,d,updated,context.to_string(),title]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     Ok(true)
     }).await?;

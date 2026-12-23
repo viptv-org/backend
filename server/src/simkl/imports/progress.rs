@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine_v3::rewatch;
 use viptv_engine::presentation::Card;
 pub(super) fn millis(value: &Value) -> Option<u64> {
     u64::try_from(
@@ -72,9 +73,14 @@ pub(super) fn apply(
         }
     }
     let title = parent.map(|p| p.identity.id.as_str()).unwrap_or(id);
-    let latest:Option<u64>=db.query_row("SELECT MAX(updated_at) FROM progress WHERE profile_id=?1 AND type=?2 AND (id=?3 OR title_id=?3)",params![profile,kind,title],|r|r.get(0)).map_err(db_error)?;
-    if !completed && latest.is_some_and(|t| t.saturating_mul(1000) >= updated) {
-        return Ok(false);
+    if !completed {
+        let latest:Option<u64>=db.query_row("SELECT MAX(at) FROM (SELECT MAX(updated_at)*1000 AS at FROM progress WHERE profile_id=?1 AND type=?2 AND (id=?3 OR title_id=?3) UNION ALL SELECT MAX(updated_at_millis) FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope='shared' AND kind=?2 AND (identity_id=?3 OR (identity_id>?3||':' AND identity_id<?3||';')))",params![profile,kind,title],|r|r.get(0)).map_err(db_error)?;
+        let millis = |seconds: f64| (seconds * 1000.0).round() as u64;
+        if latest.is_some_and(|latest| latest >= updated)
+            || rewatch::short_open(db, profile, Some("shared"), kind, id, millis(position), millis(duration))?
+        {
+            return Ok(false);
+        }
     }
     let context=json!({"engine_identity":card.identity,"engine_parent_identity":parent.map(|p|&p.identity),"engine_provider_id":"simkl","background":card.landscape,"series_id":parent.map(|p|&p.identity.id),"season":card.identity.episode.as_ref().and_then(|e|e.season),"episode":card.identity.episode.as_ref().map(|e|e.episode),"watched_override":completed,"simkl_import":{"link_revision":revision,"source_updated_at_millis":updated,"position_basis":if completed{"recorded_completion"}else{"provider_percentage"}}}).to_string();
     let seconds = updated / 1000;

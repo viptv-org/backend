@@ -149,6 +149,7 @@ fn pass(app: &App, millis: u64) {
     db.execute("UPDATE progress SET context=json_set(context,'$.progress_corrected_at',json_extract(context,'$.progress_corrected_at')-?1) WHERE json_extract(context,'$.progress_corrected_at') IS NOT NULL", [millis]).unwrap();
     db.execute("UPDATE continuation_cache SET updated_at=updated_at-?1", [seconds]).unwrap();
     db.execute("UPDATE queue_hidden_times SET hidden_at=hidden_at-?1", [seconds]).unwrap();
+    db.execute("UPDATE engine_scoped_queue_hidden_times SET removed_at_millis=removed_at_millis-?1", [millis]).unwrap();
     db.execute("UPDATE continuation_releases SET checked_at=checked_at-?1,next_check_at=next_check_at-?1", [seconds]).unwrap();
 }
 
@@ -651,25 +652,121 @@ async fn a_finish_and_a_later_short_open_settle_alike_in_either_order_and_across
 
 #[tokio::test]
 async fn a_late_finish_never_replaces_a_rewatch_or_a_mark_as_unwatched() {
+    for scoped in [true, false] {
+        let start = now();
+        let finished_at = start - 60 * MINUTE;
+        let show = show(season(3)).await;
+        let app = &show.app;
+        let card = chapter(app, scoped, 1, 1).await;
+        play_for(app, &card, 50_000, 100_000, false, start - 30 * MINUTE).await;
+        play_for(app, &card, 100_000, 100_000, true, finished_at).await;
+        assert_resumes(app, "tt100:1:1", 50_000, &format!("scoped={scoped}, a rewatch")).await;
+        call(
+            app,
+            "PUT",
+            "/api/profiles/1/progress/correct",
+            json!({"id":"tt100:1:1","type":"series","name":"Fixture Show","series_id":"tt100","season":1,"episode":1,"action":"unwatched"}),
+        )
+        .await;
+        pass(app, 20 * MINUTE);
+        play_for(app, &card, 3_000, 100_000, false, start - 10 * MINUTE).await;
+        play_for(app, &card, 100_000, 100_000, true, finished_at).await;
+        assert_resumes(app, "tt100:1:1", 3_000, &format!("scoped={scoped}, marked unwatched")).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Event {
+    number: u32,
+    position: u64,
+    minutes_ago: u64,
+}
+
+fn orders(count: usize) -> Vec<Vec<usize>> {
+    if count == 0 {
+        return vec![vec![]];
+    }
+    orders(count - 1)
+        .into_iter()
+        .flat_map(|order| {
+            (0..count).map(move |at| {
+                let mut order = order.clone();
+                order.insert(at, count - 1);
+                order
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn late_writes_settle_alike_in_any_order_and_across_stores() {
     let start = now();
-    let finished_at = start - 60 * MINUTE;
     let show = show(season(3)).await;
     let app = &show.app;
-    let card = chapter(app, true, 1, 1).await;
-    play_for(app, &card, 50_000, 100_000, false, start - 30 * MINUTE).await;
-    play_for(app, &card, 100_000, 100_000, true, finished_at).await;
-    assert_resumes(app, "tt100:1:1", 50_000, "a rewatch").await;
-    call(
-        app,
-        "PUT",
-        "/api/profiles/1/progress/correct",
-        json!({"id":"tt100:1:1","type":"series","name":"Fixture Show","series_id":"tt100","season":1,"episode":1,"action":"unwatched"}),
-    )
-    .await;
-    pass(app, 20 * MINUTE);
-    play_for(app, &card, 3_000, 100_000, false, start - 10 * MINUTE).await;
-    play_for(app, &card, 100_000, 100_000, true, finished_at).await;
-    assert_resumes(app, "tt100:1:1", 3_000, "marked unwatched").await;
+    let event = |number, position, minutes_ago| Event { number, position, minutes_ago };
+    let stories = [
+        ("finished, then watched again", vec![event(1, 100_000, 60), event(1, 50_000, 40)], ("Resume", 1, 50_000)),
+        ("watched on", vec![event(1, 10_000, 60), event(1, 50_000, 40)], ("Resume", 1, 50_000)),
+        ("watched to the end", vec![event(1, 50_000, 60), event(1, 100_000, 40)], ("Next", 2, 100_000)),
+        ("on to the next one", vec![event(1, 100_000, 60), event(2, 50_000, 40)], ("Resume", 2, 50_000)),
+        ("all of it", vec![event(1, 10_000, 60), event(1, 100_000, 40), event(1, 30_000, 20)], ("Resume", 1, 30_000)),
+    ];
+    let mut cases = Vec::new();
+    for (story, events, expected) in &stories {
+        for order in orders(events.len()) {
+            for stores in 0..1 << events.len() {
+                let title = format!("tt9{:03}", cases.len());
+                let mut context = story.to_string();
+                for at in &order {
+                    let event = events[*at];
+                    let scoped = stores >> at & 1 == 1;
+                    context += &format!(", {event:?} scoped={scoped}");
+                    let card = held(episode(app, 1, &title, 1, event.number).await, scoped);
+                    play_for(app, &card, event.position, 100_000, event.position == 100_000, start - event.minutes_ago * MINUTE).await;
+                }
+                cases.push((context, title, *expected));
+            }
+        }
+    }
+    releases::wait(app, 1).await;
+    let entries = all(app, "continue").await;
+    let wrong = cases
+        .iter()
+        .filter_map(|(context, title, (status, number, position))| {
+            let entry = entries.iter().find(|entry| entry["card"]["parent_identity"]["id"] == *title)?;
+            let right = entry["status"] == *status
+                && entry["card"]["identity"]["id"] == format!("{title}:1:{number}")
+                && entry["record"]["position_millis"] == *position;
+            (!right).then(|| format!("{context}: {} {} {}", entry["status"], entry["card"]["identity"]["id"], entry["record"]["position_millis"]))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), cases.len());
+    assert!(wrong.is_empty(), "{} of {}\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_late_finish_behind_a_rewatch_still_counts_as_one_watch() {
+    for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+        for ended in [true, false] {
+            let start = now();
+            let show = show(season(3)).await;
+            let app = &show.app;
+            let card = episode(app, 1, "tt100", 1, 1).await;
+            play_for(app, &held(card.clone(), first), 50_000, 100_000, false, start - 30 * MINUTE).await;
+            for _ in 0..2 {
+                play_for(app, &held(card.clone(), second), if ended { 100_000 } else { 95_000 }, 100_000, ended, start - 60 * MINUTE).await;
+            }
+            let context = format!("rewatch scoped={first}, finish scoped={second} ended={ended}");
+            assert_resumes(app, "tt100:1:1", 50_000, &context).await;
+            let watches: i64 = app
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT COALESCE((SELECT SUM(count) FROM engine_watch_counts),0)+COALESCE((SELECT SUM(json_extract(value,'$.times_watched')) FROM engine_scoped_records WHERE record_kind='playback'),0)", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(watches, 1, "{context}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -750,13 +847,7 @@ async fn an_episode_marked_watched_gives_way_to_the_next_one() {
     assert_continues_with(app, "tt100:1:3", "a batch").await;
 }
 
-#[tokio::test]
-async fn a_locked_kids_profile_only_continues_with_permitted_episodes() {
-    let show = show(season(4)).await;
-    let app = &show.app;
-    show.mature.store(3, Ordering::SeqCst);
-    let first = episode(app, 1, "tt100", 1, 1).await;
-    let second = episode(app, 1, "tt100", 1, 2).await;
+async fn kids_profile(app: &App) -> i64 {
     let kids = call(app, "POST", "/api/profiles", json!({"name":"Kids"})).await["id"].as_str().unwrap().to_owned();
     call(app, "PUT", "/api/parent/pin", json!({"pin":"7248"})).await;
     call(app, "PUT", &format!("/api/profiles/{kids}/kids"), json!({"enabled":true,"max_age":12,"series_rating":"TV-PG"})).await;
@@ -764,6 +855,17 @@ async fn a_locked_kids_profile_only_continues_with_permitted_episodes() {
     call(app, "POST", "/api/auth/profile", json!({"profile_id":kids})).await;
     let profile = viewer(app);
     assert_eq!(profile.to_string(), kids);
+    profile
+}
+
+#[tokio::test]
+async fn a_locked_kids_profile_only_continues_with_permitted_episodes() {
+    let show = show(season(4)).await;
+    let app = &show.app;
+    show.mature.store(3, Ordering::SeqCst);
+    let first = episode(app, 1, "tt100", 1, 1).await;
+    let second = episode(app, 1, "tt100", 1, 2).await;
+    let profile = kids_profile(app).await;
 
     finish(app, &first).await;
     releases::wait(app, profile).await;
@@ -947,6 +1049,179 @@ async fn a_removed_series_stays_removed_in_either_store_until_a_new_episode_is_o
     }
 }
 
+const STORES: [(&str, bool); 3] = [("tt100", false), ("tt100", true), ("opaque", true)];
+
+async fn load_home(app: &App) {
+    app.addons.forget_responses();
+    for _ in 0..2 {
+        call(app, "GET", "/api/bootstrap", Value::Null).await;
+        releases::wait(app, viewer(app)).await;
+    }
+}
+
+fn removals(app: &App) -> i64 {
+    app.db
+        .lock()
+        .unwrap()
+        .query_row("SELECT (SELECT COUNT(*) FROM queue_hidden)+(SELECT COUNT(*) FROM engine_scoped_queue_hidden)", [], |r| r.get(0))
+        .unwrap()
+}
+
+async fn order(app: &App) -> Vec<String> {
+    entries(app)
+        .await
+        .iter()
+        .map(|entry| entry["card"]["identity"]["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn removed_after_the_first_chapter(show: &Show, series: &str, scoped: bool) {
+    let app = &show.app;
+    finish(app, &held(episode(app, 1, series, 1, 1).await, scoped)).await;
+    releases::wait(app, 1).await;
+    pass(app, 6 * DAY);
+    let entries = entries(app).await;
+    assert_eq!(entries.len(), 1, "{series} scoped={scoped}: {entries:?}");
+    set_hidden(app, removal(&entries[0]["card"], true)).await;
+}
+
+#[tokio::test]
+async fn a_removed_series_returns_for_an_episode_released_since_whichever_store_holds_it() {
+    for (series, scoped) in STORES {
+        let show = show(season(2)).await;
+        let app = &show.app;
+        let context = format!("{series} scoped={scoped}");
+        finish(app, &held(episode(app, 1, series, 1, 2).await, scoped)).await;
+        releases::wait(app, 1).await;
+        set_hidden(app, removal(&entries(app).await[0]["card"], true)).await;
+        pass(app, DAY);
+        load_home(app).await;
+        assert!(entries(app).await.is_empty(), "{context}");
+        pass(app, DAY);
+        show.episodes.lock().unwrap().push((1, 3, now() - 60 * MINUTE));
+        load_home(app).await;
+        assert_continues_with(app, &format!("{series}:1:3"), &context).await;
+        let badges = entries(app).await[0]["card"]["badges"].clone();
+        assert!(badges.as_array().unwrap().contains(&json!("+1")), "{context}: {badges}");
+        assert_eq!(removals(app), 0, "{context}");
+        let third = held(episode(app, 1, series, 1, 3).await, scoped);
+        play(app, &third, 50_000, false).await;
+        assert_resumes(app, &format!("{series}:1:3"), 50_000, &context).await;
+        finish(app, &third).await;
+        releases::wait(app, 1).await;
+        assert_offers_nothing(app, &format!("{series}:1:3"), "CaughtUp", &context).await;
+    }
+}
+
+#[tokio::test]
+async fn a_returned_series_stands_at_that_release_until_it_is_watched_again() {
+    for (series, scoped) in STORES {
+        let start = now();
+        let show = show(vec![(1, 1, start - 30 * DAY), (1, 2, start - 20 * DAY), (1, 3, start - 19 * DAY), (1, 4, start - 2 * DAY)]).await;
+        let app = &show.app;
+        let context = format!("{series} scoped={scoped}");
+        let (earlier, later) = (film(app, "tt200").await, film(app, "tt300").await);
+        removed_after_the_first_chapter(&show, series, scoped).await;
+        pass(app, DAY);
+        play(app, &earlier, 50_000, false).await;
+        pass(app, 2 * DAY);
+        play(app, &later, 50_000, false).await;
+        pass(app, DAY);
+        let next = format!("{series}:1:2");
+        assert_eq!(order(app).await, ["tt300", next.as_str(), "tt200"], "{context}");
+        load_home(app).await;
+        assert_eq!(removals(app), 0, "{context}");
+        assert_eq!(order(app).await, ["tt300", next.as_str(), "tt200"], "{context}, for good");
+
+        finish(app, &held(episode(app, 1, series, 1, 2).await, scoped)).await;
+        releases::wait(app, 1).await;
+        pass(app, DAY / 4);
+        play(app, &later, 50_000, false).await;
+        pass(app, DAY * 9 / 4);
+        assert_eq!(order(app).await, ["tt300", format!("{series}:1:3").as_str(), "tt200"], "{context}, watched again");
+    }
+}
+
+#[tokio::test]
+async fn removing_a_returned_series_again_waits_for_a_newer_release() {
+    for (series, scoped) in STORES {
+        for settled in [false, true] {
+            let start = now();
+            let show = show(vec![(1, 1, start - 30 * DAY), (1, 2, start - 20 * DAY), (1, 3, start - 2 * DAY)]).await;
+            let app = &show.app;
+            let context = format!("{series} scoped={scoped} settled={settled}");
+            removed_after_the_first_chapter(&show, series, scoped).await;
+            pass(app, 4 * DAY);
+            if settled {
+                load_home(app).await;
+            }
+            assert_eq!(removals(app) == 0, settled, "{context}");
+            let page = call(app, "GET", "/api/profiles/1/continue", Value::Null).await;
+            assert_eq!(page["entries"][0]["card"]["identity"]["id"], format!("{series}:1:2"), "{context}: {page}");
+            let receipt = set_hidden(app, removal(&page["entries"][0]["card"], true)).await;
+            assert!(receipt["revision"].as_u64() > page["revision"].as_u64(), "{context}: {receipt}");
+            for elapsed in [0, DAY] {
+                pass(app, elapsed);
+                load_home(app).await;
+                assert!(entries(app).await.is_empty(), "{context}");
+            }
+            pass(app, DAY);
+            show.episodes.lock().unwrap().push((1, 4, now() - 60 * MINUTE));
+            load_home(app).await;
+            assert_continues_with(app, &format!("{series}:1:2"), &context).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_removal_without_a_time_counts_from_the_start_that_finds_it() {
+    for (series, known) in [("opaque", false), ("tt100", true)] {
+        let start = now();
+        let show = show(vec![(1, 1, start - 30 * DAY), (1, 2, start - 20 * DAY), (1, 3, start - 2 * DAY)]).await;
+        let app = &show.app;
+        removed_after_the_first_chapter(&show, series, true).await;
+        pass(app, 4 * DAY);
+        {
+            let db = app.db.lock().unwrap();
+            db.execute("DELETE FROM engine_scoped_queue_hidden_times", []).unwrap();
+            crate::engine_v3::scoped_library::init(&db).unwrap();
+        }
+        load_home(app).await;
+        assert_eq!(entries(app).await.len(), usize::from(known), "{series}");
+        pass(app, DAY);
+        show.episodes.lock().unwrap().push((1, 4, now() - 60 * MINUTE));
+        load_home(app).await;
+        assert_continues_with(app, &format!("{series}:1:2"), series).await;
+    }
+}
+
+#[tokio::test]
+async fn a_removed_series_returns_to_a_kids_profile_only_for_an_episode_within_its_ceiling() {
+    for title in ["tt100", "opaque"] {
+        for mature in [false, true] {
+            let mut episodes = season(2);
+            episodes.push((1, 3, now() + 60 * MINUTE));
+            let show = show(episodes).await;
+            let app = &show.app;
+            show.mature.store(if mature { 3 } else { 0 }, Ordering::SeqCst);
+            let second = episode(app, 1, title, 1, 2).await;
+            let mut rated = url::form_urlencoded::Serializer::new(String::new());
+            rated.append_pair("metadata_origin", &second["metadata_origin"].to_string());
+            call(app, "GET", &format!("/api/meta/series/{title}?{}", rated.finish()), Value::Null).await;
+            let profile = kids_profile(app).await;
+            finish(app, &second).await;
+            releases::wait(app, profile).await;
+            let card = entries(app).await[0]["card"].clone();
+            call(app, "PUT", &format!("/api/profiles/{profile}/continue/visibility"), removal(&card, true)).await;
+            pass(app, DAY);
+            show.episodes.lock().unwrap()[2].2 = now() - 60 * MINUTE;
+            load_home(app).await;
+            let shown = entries(app).await;
+            assert_eq!(shown.is_empty(), mature, "{title}, mature={mature}: {shown:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn undo_brings_back_the_private_series_that_was_removed_last() {
     let show = show(season(3)).await;
@@ -969,6 +1244,13 @@ async fn undo_brings_back_the_private_series_that_was_removed_last() {
     let back = shown(entries(app).await);
     assert_eq!(back.len(), 2, "{back:?}");
     assert!(back.contains(&cards[1]["metadata_origin"]), "{back:?}");
+    for card in [&cards[1], &cards[0]] {
+        pass(app, MINUTE);
+        set_hidden(app, removal(card, true)).await;
+    }
+    set_hidden(app, json!({"identity":cards[0]["parent_identity"],"hidden":false})).await;
+    let back = shown(entries(app).await);
+    assert!(back.contains(&cards[0]["metadata_origin"]), "{back:?}");
 }
 
 #[tokio::test]

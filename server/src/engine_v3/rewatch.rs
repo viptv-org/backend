@@ -1,4 +1,4 @@
-use super::*;
+use super::{scoped_library::Saved, *};
 use viptv_engine::playback::PlaybackRecord;
 
 const BEGINS_AT_PERCENT: u64 = 5;
@@ -36,7 +36,25 @@ pub(crate) fn corrected_since(
     .map_err(db_error)
 }
 
-pub(crate) fn finish_outlasts(newer: &PlaybackRecord, finished_at: u64) -> bool {
+pub(crate) fn settles_at(
+    own: Option<&Saved<PlaybackRecord>>,
+    other: Option<&Saved<PlaybackRecord>>,
+    at_millis: u64,
+    completed: bool,
+) -> Option<u64> {
+    let newer = |saved: &&Saved<PlaybackRecord>| at_millis < saved.updated;
+    let overtaken = [own, other]
+        .into_iter()
+        .flatten()
+        .filter(newer)
+        .any(|saved| !completed || !finish_outlasts(&saved.value, at_millis));
+    if overtaken {
+        return own.or(other).filter(newer).is_none().then_some(at_millis);
+    }
+    Some(other.filter(newer).map_or(at_millis, |other| other.updated + 1))
+}
+
+fn finish_outlasts(newer: &PlaybackRecord, finished_at: u64) -> bool {
     newer.position_millis > 0
         && !begun(newer.position_millis, newer.duration_millis)
         && newer.completed_at_millis.is_none_or(|completed| completed < finished_at)
