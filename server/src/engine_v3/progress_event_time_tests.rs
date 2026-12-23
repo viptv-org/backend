@@ -159,9 +159,9 @@ async fn a_late_completion_still_marks_an_unfinished_record_completed() {
 }
 
 #[tokio::test]
-async fn missing_or_future_event_times_use_server_time() {
+async fn missing_future_or_unset_event_times_use_server_time() {
     let (app, task, episodes) = stack().await;
-    for (card, at) in [(&episodes[0], 0), (&episodes[1], now() + 24 * HOUR)] {
+    for (card, at) in [(&episodes[0], 0), (&episodes[1], now() + 24 * HOUR), (&episodes[3], 60_000)] {
         let before = now();
         write(&app, card, 400_000, at, false).await;
         let (updated, record) = stored(&app, card);

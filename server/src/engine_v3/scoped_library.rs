@@ -39,13 +39,13 @@ fn decode<T: serde::de::DeserializeOwned>(v: &str) -> Result<T, ApiError> {
 fn now() -> u64 {
     util::now_millis().max(0) as u64
 }
+const EARLIEST_EVENT_MILLIS: u64 = 1_577_836_800_000;
+
+pub(crate) fn late_time(reported: u64) -> Option<u64> {
+    (reported >= EARLIEST_EVENT_MILLIS && reported.saturating_add(300_000) < now()).then_some(reported)
+}
 pub(crate) fn event_time(reported: u64) -> u64 {
-    let now = now();
-    if reported > 0 && reported.saturating_add(300_000) < now {
-        reported
-    } else {
-        now
-    }
+    late_time(reported).unwrap_or_else(now)
 }
 pub(crate) fn shared_title(kind: &str, id: &str) -> Option<Key> {
     let title = viptv_engine::identity::MediaIdentity {
@@ -712,21 +712,12 @@ pub(crate) fn record_db(
     };
     let completed = ended || viptv_engine::playback::reached_completion(position, duration);
     let legacy = if completed { legacy_playback_key(db, profile, &key)? } else { None };
-    let outlasts = completed
-        && [&prior, &legacy]
-            .into_iter()
-            .flatten()
-            .filter(|saved| at < saved.updated)
-            .all(|newer| super::rewatch::finish_outlasts(&newer.value, at));
-    if let Some(prior) = prior.as_ref().filter(|prior| at < prior.updated && !outlasts) {
-        if ended && prior.value.completed_at_millis.is_none() {
-            db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1,'$.times_watched',CASE WHEN json_type(value,'$.times_watched')='integer' THEN json_extract(value,'$.times_watched')+1 ELSE json_extract(value,'$.times_watched') END) WHERE profile_id=?2 AND record_kind='playback' AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![at,profile,prior.key.0,prior.key.1,prior.key.2]).map_err(db_error)?;
+    let Some(updated) = super::rewatch::settles_at(prior.as_ref(), legacy.as_ref(), at, completed) else {
+        if completed {
+            past_watch_db(db, profile, held, at)?;
         }
         return Ok(Recorded::Title);
-    }
-    let updated = legacy
-        .filter(|legacy| outlasts && at < legacy.updated)
-        .map_or(at, |legacy| legacy.updated + 1);
+    };
     let mut c = clean(card.clone());
     if !verified {
         if let Some(old) = &old {
@@ -792,6 +783,32 @@ pub(crate) fn record_db(
         verified || old.is_some_and(|o| o.verified),
     )?;
     Ok(Recorded::Title)
+}
+fn past_watch_db(db: &Connection, profile: i64, key: &Key, at: u64) -> Result<(), ApiError> {
+    db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1,'$.times_watched',CASE WHEN json_type(value,'$.times_watched')='integer' THEN json_extract(value,'$.times_watched')+1 ELSE json_extract(value,'$.times_watched') END) WHERE profile_id=?2 AND record_kind='playback' AND identity_scope=?3 AND kind=?4 AND identity_id=?5 AND json_extract(value,'$.completed_at_millis') IS NULL",params![at,profile,key.0,key.1,key.2]).map_err(db_error)?;
+    if key.0 == "shared" {
+        db.execute("UPDATE engine_watch_counts SET count=1 WHERE profile_id=?1 AND type=?2 AND id=?3 AND count=0",params![profile,key.1,key.2]).map_err(db_error)?;
+    }
+    Ok(())
+}
+pub(crate) fn settle_progress_db(
+    db: &Connection,
+    profile: i64,
+    kind: &str,
+    id: &str,
+    at: u64,
+    completed: bool,
+) -> Result<Option<i64>, ApiError> {
+    let key = Key("shared".into(), kind.into(), id.into());
+    let row = legacy_playback_key(db, profile, &key)?;
+    let record = by_key(db, profile, "playback", &key)?;
+    let Some(updated) = super::rewatch::settles_at(row.as_ref(), record.as_ref(), at, completed) else {
+        if completed {
+            past_watch_db(db, profile, &key, at)?;
+        }
+        return Ok(None);
+    };
+    Ok(Some((updated / 1000) as i64 + i64::from(updated > at)))
 }
 /// A correction rewrites the title's engine record; the returned seconds are what the correction settled on.
 pub(crate) fn correct_db(

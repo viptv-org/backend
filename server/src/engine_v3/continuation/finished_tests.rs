@@ -652,25 +652,121 @@ async fn a_finish_and_a_later_short_open_settle_alike_in_either_order_and_across
 
 #[tokio::test]
 async fn a_late_finish_never_replaces_a_rewatch_or_a_mark_as_unwatched() {
+    for scoped in [true, false] {
+        let start = now();
+        let finished_at = start - 60 * MINUTE;
+        let show = show(season(3)).await;
+        let app = &show.app;
+        let card = chapter(app, scoped, 1, 1).await;
+        play_for(app, &card, 50_000, 100_000, false, start - 30 * MINUTE).await;
+        play_for(app, &card, 100_000, 100_000, true, finished_at).await;
+        assert_resumes(app, "tt100:1:1", 50_000, &format!("scoped={scoped}, a rewatch")).await;
+        call(
+            app,
+            "PUT",
+            "/api/profiles/1/progress/correct",
+            json!({"id":"tt100:1:1","type":"series","name":"Fixture Show","series_id":"tt100","season":1,"episode":1,"action":"unwatched"}),
+        )
+        .await;
+        pass(app, 20 * MINUTE);
+        play_for(app, &card, 3_000, 100_000, false, start - 10 * MINUTE).await;
+        play_for(app, &card, 100_000, 100_000, true, finished_at).await;
+        assert_resumes(app, "tt100:1:1", 3_000, &format!("scoped={scoped}, marked unwatched")).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Event {
+    number: u32,
+    position: u64,
+    minutes_ago: u64,
+}
+
+fn orders(count: usize) -> Vec<Vec<usize>> {
+    if count == 0 {
+        return vec![vec![]];
+    }
+    orders(count - 1)
+        .into_iter()
+        .flat_map(|order| {
+            (0..count).map(move |at| {
+                let mut order = order.clone();
+                order.insert(at, count - 1);
+                order
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn late_writes_settle_alike_in_any_order_and_across_stores() {
     let start = now();
-    let finished_at = start - 60 * MINUTE;
     let show = show(season(3)).await;
     let app = &show.app;
-    let card = chapter(app, true, 1, 1).await;
-    play_for(app, &card, 50_000, 100_000, false, start - 30 * MINUTE).await;
-    play_for(app, &card, 100_000, 100_000, true, finished_at).await;
-    assert_resumes(app, "tt100:1:1", 50_000, "a rewatch").await;
-    call(
-        app,
-        "PUT",
-        "/api/profiles/1/progress/correct",
-        json!({"id":"tt100:1:1","type":"series","name":"Fixture Show","series_id":"tt100","season":1,"episode":1,"action":"unwatched"}),
-    )
-    .await;
-    pass(app, 20 * MINUTE);
-    play_for(app, &card, 3_000, 100_000, false, start - 10 * MINUTE).await;
-    play_for(app, &card, 100_000, 100_000, true, finished_at).await;
-    assert_resumes(app, "tt100:1:1", 3_000, "marked unwatched").await;
+    let event = |number, position, minutes_ago| Event { number, position, minutes_ago };
+    let stories = [
+        ("finished, then watched again", vec![event(1, 100_000, 60), event(1, 50_000, 40)], ("Resume", 1, 50_000)),
+        ("watched on", vec![event(1, 10_000, 60), event(1, 50_000, 40)], ("Resume", 1, 50_000)),
+        ("watched to the end", vec![event(1, 50_000, 60), event(1, 100_000, 40)], ("Next", 2, 100_000)),
+        ("on to the next one", vec![event(1, 100_000, 60), event(2, 50_000, 40)], ("Resume", 2, 50_000)),
+        ("all of it", vec![event(1, 10_000, 60), event(1, 100_000, 40), event(1, 30_000, 20)], ("Resume", 1, 30_000)),
+    ];
+    let mut cases = Vec::new();
+    for (story, events, expected) in &stories {
+        for order in orders(events.len()) {
+            for stores in 0..1 << events.len() {
+                let title = format!("tt9{:03}", cases.len());
+                let mut context = story.to_string();
+                for at in &order {
+                    let event = events[*at];
+                    let scoped = stores >> at & 1 == 1;
+                    context += &format!(", {event:?} scoped={scoped}");
+                    let card = held(episode(app, 1, &title, 1, event.number).await, scoped);
+                    play_for(app, &card, event.position, 100_000, event.position == 100_000, start - event.minutes_ago * MINUTE).await;
+                }
+                cases.push((context, title, *expected));
+            }
+        }
+    }
+    releases::wait(app, 1).await;
+    let entries = all(app, "continue").await;
+    let wrong = cases
+        .iter()
+        .filter_map(|(context, title, (status, number, position))| {
+            let entry = entries.iter().find(|entry| entry["card"]["parent_identity"]["id"] == *title)?;
+            let right = entry["status"] == *status
+                && entry["card"]["identity"]["id"] == format!("{title}:1:{number}")
+                && entry["record"]["position_millis"] == *position;
+            (!right).then(|| format!("{context}: {} {} {}", entry["status"], entry["card"]["identity"]["id"], entry["record"]["position_millis"]))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), cases.len());
+    assert!(wrong.is_empty(), "{} of {}\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_late_finish_behind_a_rewatch_still_counts_as_one_watch() {
+    for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+        for ended in [true, false] {
+            let start = now();
+            let show = show(season(3)).await;
+            let app = &show.app;
+            let card = episode(app, 1, "tt100", 1, 1).await;
+            play_for(app, &held(card.clone(), first), 50_000, 100_000, false, start - 30 * MINUTE).await;
+            for _ in 0..2 {
+                play_for(app, &held(card.clone(), second), if ended { 100_000 } else { 95_000 }, 100_000, ended, start - 60 * MINUTE).await;
+            }
+            let context = format!("rewatch scoped={first}, finish scoped={second} ended={ended}");
+            assert_resumes(app, "tt100:1:1", 50_000, &context).await;
+            let watches: i64 = app
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT COALESCE((SELECT SUM(count) FROM engine_watch_counts),0)+COALESCE((SELECT SUM(json_extract(value,'$.times_watched')) FROM engine_scoped_records WHERE record_kind='playback'),0)", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(watches, 1, "{context}");
+        }
+    }
 }
 
 #[tokio::test]
