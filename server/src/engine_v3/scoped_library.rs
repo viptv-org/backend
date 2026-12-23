@@ -1,6 +1,6 @@
 use super::continuation::releases;
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use viptv_engine::{
     continuation::{ContinuationEntry, ContinuationStatus, NextEpisode},
     library::{Entry, LibraryMembershipSnapshot, LibraryStatistics},
@@ -1156,6 +1156,49 @@ fn removed_db(db: &Connection, profile: i64) -> Result<HashMap<Key, releases::Re
 }
 pub(crate) type Titles = BTreeMap<Key, Vec<Saved<PlaybackRecord>>>;
 
+pub(crate) fn queue_key(kind: &str, title: &str) -> Key {
+    shared_title(kind, title).unwrap_or_else(|| Key("legacy".into(), kind.into(), title.into()))
+}
+
+/// Titles removed in the middle and not played since, whichever store holds the newest activity.
+pub(crate) fn dropped_db(
+    db: &Connection,
+    profile: i64,
+    queue: &[Value],
+    titles: &Titles,
+) -> Result<HashSet<Key>, ApiError> {
+    let mut removed: HashMap<Key, u64> = removed_db(db, profile)?
+        .into_iter()
+        .filter(|(_, removed)| removed.hidden)
+        .map(|(key, removed)| (key, removed.at_millis))
+        .collect();
+    let mut queued = HashMap::new();
+    for item in queue {
+        let (Some(hidden_at), Some(record)) = (item["queue_hidden_at"].as_u64(), super::history::record(item)) else {
+            continue;
+        };
+        let key = queue_key(&record.identity.kind, item["queue_title_id"].as_str().unwrap_or_default());
+        removed.entry(key.clone()).or_insert(hidden_at.saturating_mul(1000));
+        let paused = super::continuation::state(item, &record) == ContinuationStatus::Resume;
+        queued.insert(key, (record.updated_at_millis, paused));
+    }
+    Ok(removed
+        .into_iter()
+        .filter(|(key, removed_at)| {
+            let scoped = titles
+                .get(key)
+                .and_then(|records| records.iter().max_by_key(|saved| saved.updated))
+                .map(|saved| (saved.updated, standing(&saved.value) == Some(ContinuationStatus::Resume)));
+            [scoped, queued.get(key).copied()]
+                .into_iter()
+                .flatten()
+                .max_by_key(|(played_at, _)| *played_at)
+                .is_some_and(|(played_at, paused)| paused && played_at <= *removed_at)
+        })
+        .map(|(key, _)| key)
+        .collect())
+}
+
 pub(crate) fn titles_db(db: &Connection, app: &App, profile: i64) -> Result<Titles, ApiError> {
     let mut titles = Titles::new();
     for saved in playback_db(db, app, profile)? {
@@ -1264,14 +1307,18 @@ pub(crate) fn bring_back_db(
     app: &App,
     profile: i64,
     titles: &Titles,
+    dropped: &HashSet<Key>,
     facts: &releases::Facts,
     now_millis: u64,
 ) -> Result<(), ApiError> {
     let outlook = Outlook::read(db, app, profile, facts, now_millis)?;
-    for (key, removed) in removed_db(db, profile)?.iter().filter(|(_, removed)| removed.hidden) {
+    for (key, removed) in removed_db(db, profile)?
+        .iter()
+        .filter(|(key, removed)| removed.hidden && !dropped.contains(key))
+    {
         let Some((records, record)) = titles.get(key).and_then(|records| {
             let record = &series_point(records)?.value;
-            (standing(record) == Some(ContinuationStatus::Pending)).then_some((records, record))
+            standing(record).map(|_| (records, record))
         }) else {
             continue;
         };
@@ -1300,13 +1347,14 @@ pub(crate) fn continuation_db(
     app: &App,
     profile: i64,
     titles: &Titles,
+    dropped: &HashSet<Key>,
     facts: &releases::Facts,
     now_millis: u64,
 ) -> Result<Vec<(Key, u64, ContinuationEntry)>, ApiError> {
     let outlook = Outlook::read(db, app, profile, facts, now_millis)?;
     let removed = removed_db(db, profile)?;
     let mut entries = Vec::new();
-    for (key, records) in titles {
+    for (key, records) in titles.iter().filter(|(key, _)| !dropped.contains(key)) {
         let played_at = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
         let Some(record) = series_point(records).map(|saved| saved.value.clone()) else {
             continue;

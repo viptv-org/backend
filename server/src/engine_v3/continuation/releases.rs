@@ -850,10 +850,13 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
     let playing_since = now_millis.saturating_sub(PLAYING_MILLIS);
     let facts = Facts::read(&db, app, lease, profile)?;
     let titles = super::super::scoped_library::titles_db(&db, app, profile)?;
-    super::super::scoped_library::bring_back_db(&db, app, profile, &titles, &facts, now_millis)?;
+    let queue = crate::continuation::queue_items(&db, profile, 0, 50000, true)?;
+    let queue = queue["items"].as_array().map_or(&[][..], Vec::as_slice);
+    let dropped = super::super::scoped_library::dropped_db(&db, profile, queue, &titles)?;
+    super::super::scoped_library::bring_back_db(&db, app, profile, &titles, &dropped, &facts, now_millis)?;
     let mut anchors = super::super::scoped_library::anchors(&titles, playing_since);
     if !kids::restricted(&db, &lease.principal)? {
-        anchors.extend(legacy_anchors(&db, profile, &titles, &facts, playing_since, now_millis)?);
+        anchors.extend(legacy_anchors(&db, profile, queue, &titles, &dropped, &facts, playing_since, now_millis)?);
     }
     let mut newest = HashMap::<String, PlaybackRecord>::new();
     for anchor in anchors {
@@ -890,25 +893,23 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
 fn legacy_anchors(
     db: &Connection,
     profile: i64,
+    queue: &[Value],
     titles: &super::super::scoped_library::Titles,
+    dropped: &HashSet<super::super::scoped_library::Key>,
     facts: &Facts,
     playing_since: u64,
     now_millis: u64,
 ) -> Result<Vec<PlaybackRecord>, ApiError> {
-    let queue = crate::continuation::queue_items(db, profile, 0, 50000, true)?;
     let mut anchors = Vec::new();
-    for item in queue["items"].as_array().into_iter().flatten() {
+    for item in queue {
         if item["type"] != "series" {
             continue;
         }
         let Some(rendered) = super::super::history::record(item) else {
             continue;
         };
-        if state(item, &rendered) == ContinuationStatus::Resume
-            && rendered.updated_at_millis < playing_since
-        {
-            continue;
-        }
+        let paused = state(item, &rendered) == ContinuationStatus::Resume
+            && rendered.updated_at_millis < playing_since;
         let anchor = if item["previous_episode"].is_object() {
             &item["previous_episode"]
         } else {
@@ -925,7 +926,9 @@ fn legacy_anchors(
         else {
             continue;
         };
-        if let Some(hidden) = item["queue_hidden_at"].as_u64() {
+        let title = item["queue_title_id"].as_str().unwrap_or(&series);
+        let given_up = dropped.contains(&super::super::scoped_library::queue_key("series", title));
+        if let Some(hidden) = item["queue_hidden_at"].as_u64().filter(|_| !given_up) {
             let removed = Removed { at_millis: hidden.saturating_mul(1000), hidden: true };
             let watched = watched_db(db, profile, &series, titles)?;
             let returned = facts
@@ -933,17 +936,13 @@ fn legacy_anchors(
                 .and_then(|verdict| verdict.next)
                 .is_some_and(|found| removed.returned_at(&found).is_some());
             if returned {
-                crate::continuation::bring_back(
-                    db,
-                    profile,
-                    "series",
-                    item["queue_title_id"].as_str().unwrap_or(&series),
-                    hidden as i64,
-                )
-                .map_err(db_error)?;
+                crate::continuation::bring_back(db, profile, "series", title, hidden as i64)
+                    .map_err(db_error)?;
             }
         }
-        anchors.push(anchor);
+        if !paused {
+            anchors.push(anchor);
+        }
     }
     Ok(anchors)
 }

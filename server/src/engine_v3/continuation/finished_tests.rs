@@ -1114,6 +1114,51 @@ async fn a_removed_series_returns_for_an_episode_released_since_whichever_store_
 }
 
 #[tokio::test]
+async fn a_series_removed_in_the_middle_of_an_episode_stays_removed_until_it_is_played_again() {
+    let mut wrong = Vec::new();
+    for (series, finished_scoped, paused_scoped) in [
+        ("tt100", false, false),
+        ("tt100", true, true),
+        ("tt100", false, true),
+        ("tt100", true, false),
+        ("opaque", true, true),
+    ] {
+        let show = show(season(2)).await;
+        let app = &show.app;
+        finish(app, &held(episode(app, 1, series, 1, 1).await, finished_scoped)).await;
+        releases::wait(app, 1).await;
+        pass(app, DAY);
+        let second = held(episode(app, 1, series, 1, 2).await, paused_scoped);
+        play(app, &second, 50_000, false).await;
+        releases::wait(app, 1).await;
+        assert_resumes(app, &format!("{series}:1:2"), 50_000, series).await;
+        set_hidden(app, removal(&entries(app).await[0]["card"], true)).await;
+        let mut check = |step: &str, entries: Vec<Value>, expected: &[(u32, &str)]| {
+            let offered = entries.iter().map(|entry| (entry["card"]["identity"]["id"].clone(), entry["status"].clone())).collect::<Vec<_>>();
+            let expected = expected.iter().map(|(number, status)| (json!(format!("{series}:1:{number}")), json!(status))).collect::<Vec<_>>();
+            if offered != expected {
+                wrong.push(format!("{series}, first scoped={finished_scoped}, paused scoped={paused_scoped}, {step}: {offered:?}"));
+            }
+        };
+        check("removed", entries(app).await, &[]);
+        pass(app, 2 * DAY);
+        show.episodes.lock().unwrap().push((1, 3, now() - 60 * MINUTE));
+        load_home(app).await;
+        check("a new episode is out", entries(app).await, &[]);
+        pass(app, DAY);
+        load_home(app).await;
+        check("a day later", entries(app).await, &[]);
+        play(app, &second, 60_000, false).await;
+        load_home(app).await;
+        check("played again", entries(app).await, &[(2, "Resume")]);
+        finish(app, &second).await;
+        load_home(app).await;
+        check("finished", entries(app).await, &[(3, "Next")]);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
 async fn a_returned_series_stands_at_that_release_until_it_is_watched_again() {
     for (series, scoped) in STORES {
         let start = now();

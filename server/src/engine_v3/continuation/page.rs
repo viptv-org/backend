@@ -71,17 +71,23 @@ pub(crate) fn snapshot(
     let removed = removed_titles(&db, profile)?;
     let facts = super::releases::Facts::read(&db, app, lease, profile)?;
     let titles = super::super::scoped_library::titles_db(&db, app, profile)?;
+    let dropped = super::super::scoped_library::dropped_db(
+        &db,
+        profile,
+        queue["items"].as_array().map_or(&[][..], Vec::as_slice),
+        &titles,
+    )?;
     let mut entries = Vec::new();
     for item in items {
         let Some(rendered) = super::super::history::record(&item) else {
             continue;
         };
         let kind = item["type"].as_str().unwrap_or_default();
-        let removed = removed.get(&(
-            kind.to_owned(),
-            crate::simkl::key::media(kind, item["queue_title_id"].as_str().unwrap_or_default())
-                .into_owned(),
-        ));
+        let title = item["queue_title_id"].as_str().unwrap_or_default();
+        if dropped.contains(&super::super::scoped_library::queue_key(kind, title)) {
+            continue;
+        }
+        let removed = removed.get(&(kind.to_owned(), crate::simkl::key::media(kind, title).into_owned()));
         let previous = item
             .get("previous_episode")
             .and_then(super::super::history::record);
@@ -234,7 +240,7 @@ pub(crate) fn snapshot(
         }
     }
     for (key, active, mut entry) in
-        super::super::scoped_library::continuation_db(&db, app, profile, &titles, &facts, now)?
+        super::super::scoped_library::continuation_db(&db, app, profile, &titles, &dropped, &facts, now)?
     {
         attribute(&db, &serving, &mut entry.card)?;
         keep(&mut merged, key, active, entry);

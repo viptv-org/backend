@@ -92,7 +92,13 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
 pub(crate) fn hide(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<()> {
     let title = crate::simkl::key::media(kind, title);
     let now = util::now_millis().max(0) as u64;
-    set_removal(db, profile, kind, &title, Removal { at_millis: now, hidden: true })
+    // Rows written within one second get later seconds, so a row can be ahead of the clock.
+    let played_at: u64 = db.query_row(
+        "SELECT COALESCE(MAX(updated_at),0)*1000 FROM progress WHERE profile_id=?1 AND type=?2 AND title_id=?3",
+        params![profile, kind, title],
+        |r| r.get(0),
+    )?;
+    set_removal(db, profile, kind, &title, Removal { at_millis: now.max(played_at), hidden: true })
 }
 
 pub(crate) fn show(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<()> {
