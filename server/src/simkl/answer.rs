@@ -60,7 +60,15 @@ pub(super) fn scrobbled(
     }
 }
 
-/// Whether a history answer counts the one title or episode that was sent.
+/// The documented answer for a title already in the library: nothing missed and every count zero.
+fn unchanged(answer: &Value) -> bool {
+    ["movies", "shows", "episodes"].into_iter().all(|key| {
+        answer["added"][key].as_u64() == Some(0)
+            && answer["not_found"][key].as_array().is_some_and(|missed| missed.is_empty())
+    })
+}
+
+/// Whether a history answer counts the one title or episode that was sent, or reports an already listed one.
 pub(super) fn added(answer: &Value, field: &str) -> bool {
     let missed = answer["not_found"]
         .as_object()
@@ -68,12 +76,13 @@ pub(super) fn added(answer: &Value, field: &str) -> bool {
     let one = |field: &str| answer["added"][field].as_u64() == Some(1);
     let filed = &answer["added"]["statuses"][0]["response"];
     let anime_film = filed["simkl_type"] == "anime" && filed["anime_type"] == "movie";
-    !missed
-        && match field {
-            "movies" => one("movies") || one("shows") && anime_film,
-            "shows" => one("shows") || one("movies"),
-            _ => one(field),
-        }
+    unchanged(answer)
+        || !missed
+            && match field {
+                "movies" => one("movies") || one("shows") && anime_film,
+                "shows" => one("shows") || one("movies"),
+                _ => one(field),
+            }
 }
 
 #[cfg(test)]
@@ -244,6 +253,22 @@ mod tests {
         };
         let mut missing = counted(1, 1, 1, "anime", json!("movie"));
         missing["not_found"]["shows"] = json!([{"ids":{"simkl":40}}]);
+        let listed = counted(0, 0, 0, "movie", Value::Null);
+        let uncounted = json!({"added":{"movies":0,"shows":0,"episodes":0},"not_found":{"movies":[],"shows":[],"episodes":[]}});
+        let mut without_not_found = listed.clone();
+        without_not_found.as_object_mut().unwrap().remove("not_found");
+        let mut short = listed.clone();
+        short["not_found"].as_object_mut().unwrap().remove("episodes");
+        let mut missed = listed.clone();
+        missed["not_found"]["shows"] = json!([{"ids":{"simkl":40}}]);
+        let mut absent = listed.clone();
+        absent["added"].as_object_mut().unwrap().remove("episodes");
+        let mut not_a_number = listed.clone();
+        not_a_number["added"]["movies"] = json!("0");
+        let mut two = listed.clone();
+        two["added"]["episodes"] = json!(2);
+        let mut elsewhere = listed.clone();
+        elsewhere["added"]["movies"] = json!(1);
         let wrong: Vec<_> = [
             ("episodes", counted(0, 0, 1, "anime", json!("tv")), true),
             ("episodes", counted(0, 1, 1, "anime", json!("tv")), true),
@@ -253,10 +278,20 @@ mod tests {
             ("movies", counted(0, 1, 0, "anime", json!("movie")), true),
             ("movies", counted(0, 1, 0, "anime", json!("tv")), false),
             ("movies", counted(0, 1, 0, "tv", Value::Null), false),
-            ("movies", counted(0, 0, 0, "movie", Value::Null), false),
+            ("movies", counted(0, 0, 0, "movie", Value::Null), true),
             ("shows", counted(0, 1, 0, "anime", json!("movie")), true),
             ("shows", counted(1, 0, 0, "anime", json!("movie")), true),
-            ("shows", counted(0, 0, 0, "anime", json!("movie")), false),
+            ("shows", counted(0, 0, 0, "anime", json!("movie")), true),
+            ("episodes", counted(0, 0, 0, "anime", json!("tv")), true),
+            ("movies", uncounted, true),
+            ("movies", counted(2, 0, 0, "movie", Value::Null), false),
+            ("movies", without_not_found, false),
+            ("movies", short, false),
+            ("movies", missed, false),
+            ("movies", absent, false),
+            ("movies", not_a_number, false),
+            ("episodes", two, false),
+            ("episodes", elsewhere, false),
             ("episodes", missing.clone(), false),
             ("movies", missing.clone(), false),
             ("shows", missing, false),

@@ -99,3 +99,39 @@ async fn a_film_simkl_counts_as_an_anime_title_leaves_a_done_receipt() {
     assert_eq!(writes.lock().unwrap()[0]["body"]["movies"][0]["ids"]["simkl"], 10);
     task.abort();
 }
+
+#[tokio::test]
+async fn a_film_already_on_a_simkl_list_leaves_a_done_receipt() {
+    let answers = Arc::new(Mutex::new(Value::Null));
+    let (app, task, writes) = tracking_server_with(false, answers.clone()).await;
+    answers.lock().unwrap()["history"] = json!({"added":{"movies":0,"shows":0,"episodes":0},"not_found":{"movies":[],"shows":[],"episodes":[]}});
+    let endpoint = "/api/profiles/1/progress";
+    let (status, answer) = request(&app, "member-token-1", "PUT", endpoint, history_body("simkl:movie:10", 95_000, 100_000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    receipt(&app, "simkl:movie:10", "done").await;
+    let (status, answer) = request(&app, "member-token-1", "PUT", endpoint, history_body("simkl:movie:10", 96_000, 100_000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(writes.lock().unwrap()[0]["body"]["movies"][0]["ids"]["simkl"], 10);
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_episode_already_watched_leaves_a_done_receipt() {
+    let answers = Arc::new(Mutex::new(Value::Null));
+    let (app, task, writes) = tracking_server_with(false, answers.clone()).await;
+    answers.lock().unwrap()["history"] = json!({"added":{"movies":0,"shows":0,"episodes":0},"not_found":{"movies":[],"shows":[],"episodes":[]}});
+    let mut body = history_body("simkl:tv:20:1:2", 95_000, 100_000);
+    body["record"]["identity"] = media_identity("simkl:tv:20:1:2", "series", Some(json!({"order":"aired","season":1,"episode":2})));
+    body["parent_identity"] = media_identity("simkl:tv:20", "series", None);
+    let endpoint = "/api/profiles/1/progress";
+    let (status, answer) = request(&app, "member-token-1", "PUT", endpoint, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    receipt(&app, "simkl:tv:20:1:2", "done").await;
+    assert_eq!(writes.lock().unwrap()[0]["body"]["shows"][0]["seasons"][0]["episodes"][0]["number"], 2);
+    body["record"]["position_millis"] = json!(96_000);
+    let (status, answer) = request(&app, "member-token-1", "PUT", endpoint, body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    task.abort();
+}
