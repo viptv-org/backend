@@ -408,6 +408,26 @@ async fn a_finished_episode_nobody_can_answer_for_is_never_offered_again() {
 }
 
 #[tokio::test]
+async fn a_start_that_skips_an_unchanged_home_still_learns_the_next_episode() {
+    for scoped in [true, false] {
+        let show = show(season(3)).await;
+        let app = &show.app;
+        let context = format!("scoped={scoped}");
+        finish(app, &chapter(app, scoped, 1, 1).await).await;
+        releases::wait(app, 1).await;
+        pass(app, DAY);
+        app.db.lock().unwrap().execute("DELETE FROM continuation_releases", []).unwrap();
+        let known = call(app, "GET", "/api/profiles/1/revisions", Value::Null).await;
+        let boot = call(app, "POST", "/api/v4/boot", json!({"client":"tv","known_revisions":known})).await;
+        assert!(boot.get("home_shell").is_none(), "{context}: {boot}");
+        releases::wait(app, 1).await;
+        let learned = call(app, "GET", "/api/profiles/1/revisions", Value::Null).await;
+        assert_ne!(learned["library"], known["library"], "{context}");
+        assert_continues_with(app, "tt100:1:2", &context).await;
+    }
+}
+
+#[tokio::test]
 async fn a_rewatch_resumes_where_it_was_left() {
     for scoped in [true, false] {
         let show = show(season(4)).await;
