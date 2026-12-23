@@ -118,6 +118,12 @@ pub(super) struct Candidate {
     pub name: String,
     pub favorite: bool,
     pub progress: Option<Progress>,
+    pub season_ids: SeasonIds,
+}
+#[derive(Clone, Default)]
+pub(super) struct SeasonIds {
+    pub titles: Vec<String>,
+    pub rows: Vec<String>,
 }
 #[derive(Clone)]
 pub(super) struct Progress {
@@ -248,6 +254,7 @@ pub(super) fn map_verified(
             name: name.into(),
             favorite,
             progress: None,
+            season_ids: Default::default(),
         };
         if history {
             let completed = match state["watched"].as_str() {
@@ -301,6 +308,7 @@ pub(super) fn map_verified(
                             timestamp: 0,
                             context,
                         }),
+                        season_ids: Default::default(),
                     });
                 }
             }
@@ -385,6 +393,7 @@ pub(super) fn map_verified(
                             name: name.into(),
                             favorite: false,
                             progress: None,
+                            season_ids: Default::default(),
                         };
                     } else {
                         candidate.id = progress_id;

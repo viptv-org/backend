@@ -4,6 +4,7 @@ use rusqlite::OptionalExtension;
 pub(crate) const DAILY_REDIRECT_LIMIT: i64 = 500;
 pub(crate) const IMPORT_REDIRECT_LIMIT: i64 = 200;
 const UNKNOWN_TTL: i64 = 24 * 60 * 60;
+const UNREADABLE_PAUSE: Duration = Duration::from_secs(60 * 60);
 const LOOKUP_NAMESPACES: [&str; 5] = ["mal", "kitsu", "anilist", "anidb", "imdb"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub(crate) enum RedirectMiss {
     Refused,
     Limit,
     Invalid,
+    Unreadable,
     Failed,
 }
 
@@ -40,6 +42,7 @@ pub(crate) enum VerifiedMiss {
     Refused,
     Limit,
     Invalid,
+    Unreadable,
     Unavailable,
 }
 
@@ -50,8 +53,31 @@ impl From<RedirectMiss> for VerifiedMiss {
             RedirectMiss::Refused => Self::Refused,
             RedirectMiss::Limit => Self::Limit,
             RedirectMiss::Invalid => Self::Invalid,
+            RedirectMiss::Unreadable => Self::Unreadable,
             RedirectMiss::Failed => Self::Unavailable,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Unreadable {
+    logged: std::collections::HashSet<&'static str>,
+    paused_until: HashMap<(String, String), tokio::time::Instant>,
+}
+
+impl Unreadable {
+    fn paused(&self, namespace: &str, value: &str, now: tokio::time::Instant) -> bool {
+        self.paused_until
+            .get(&(namespace.to_owned(), value.to_owned()))
+            .is_some_and(|until| now < *until)
+    }
+
+    fn pause(&mut self, namespace: &str, value: &str, now: tokio::time::Instant) {
+        self.paused_until.retain(|_, until| now < *until);
+        self.paused_until.insert(
+            (namespace.to_owned(), value.to_owned()),
+            now + UNREADABLE_PAUSE,
+        );
     }
 }
 
@@ -253,7 +279,7 @@ fn parse_location(location: &str) -> Option<ParsedLocation> {
     if segments.is_empty() {
         return Some(ParsedLocation::Unknown);
     }
-    if url.query().is_some() || url.fragment().is_some() {
+    if url.fragment().is_some() {
         return None;
     }
     if segments.len() < 2 || segments.len() > 3 {
@@ -287,6 +313,31 @@ fn valid_lookup(namespace: &str, value: &str) -> bool {
         && !value.is_empty()
         && value.len() <= 32
         && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Dropping a lookup midway spends quota without an answer, so it goes on after `wait` and stores what it finds.
+pub(crate) async fn verified_within(
+    app: &App,
+    namespace: &str,
+    value: &str,
+    purpose: RedirectPurpose,
+    wait: Duration,
+) -> Result<VerifiedRecord, VerifiedMiss> {
+    use tracing::instrument::WithSubscriber;
+    let (simkl, db) = (app.simkl.clone(), app.db.clone());
+    let (namespace, value) = (namespace.to_owned(), value.to_owned());
+    let lookup = tokio::spawn(
+        async move {
+            simkl
+                .verified_redirect_record(&db, &namespace, &value, purpose)
+                .await
+        }
+        .with_current_subscriber(),
+    );
+    match tokio::time::timeout(wait, lookup).await {
+        Ok(Ok(result)) => result,
+        _ => Err(VerifiedMiss::Unavailable),
+    }
 }
 
 async fn read_body(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
@@ -417,6 +468,13 @@ impl Service {
                 Err(_) => return Err(RedirectMiss::Failed),
             }
         }
+        if self
+            .unreadable
+            .lock()
+            .is_ok_and(|held| held.paused(namespace, value, tokio::time::Instant::now()))
+        {
+            return Err(RedirectMiss::Unreadable);
+        }
         let kind = public_gate::endpoint_kind("/redirect");
         if self.public_gate.paused(kind, tokio::time::Instant::now()) {
             return Err(RedirectMiss::Refused);
@@ -484,11 +542,14 @@ impl Service {
             return Err(RedirectMiss::Refused);
         }
         let _ = read_body(response, 4096).await;
-        if status != 301 {
+        if matches!(status, 408 | 429 | 500..=599) {
             return Err(RedirectMiss::Failed);
         }
+        if status != 301 {
+            return Err(self.unreadable(namespace, value, status, "unexpected_status"));
+        }
         let Some(location) = location else {
-            return Err(RedirectMiss::Invalid);
+            return Err(self.unreadable(namespace, value, status, "no_link"));
         };
         match parse_location(&location) {
             Some(ParsedLocation::Found(target)) => {
@@ -499,8 +560,32 @@ impl Service {
                 store(db, namespace, value, None, util::now());
                 Err(RedirectMiss::Unknown)
             }
-            None => Err(RedirectMiss::Invalid),
+            None => Err(self.unreadable(namespace, value, status, "unknown_link")),
         }
+    }
+
+    /// The link carries the client ID, so the log names the fault only.
+    fn unreadable(
+        &self,
+        namespace: &str,
+        value: &str,
+        status: u16,
+        fault: &'static str,
+    ) -> RedirectMiss {
+        let first = self.unreadable.lock().is_ok_and(|mut held| {
+            held.pause(namespace, value, tokio::time::Instant::now());
+            held.logged.insert(fault)
+        });
+        if first {
+            tracing::warn!(
+                fault,
+                status,
+                namespace,
+                value,
+                "Simkl answered a lookup in a form the server can't read; later answers like it aren't logged"
+            );
+        }
+        RedirectMiss::Unreadable
     }
 
     fn log_redirect_limit(&self, reason: &str) {
@@ -510,6 +595,25 @@ impl Service {
             import_limit = IMPORT_REDIRECT_LIMIT,
             "Simkl /redirect lookup quota reached; public mappings pause until tomorrow"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    /// The address of a page as Simkl returns it; "" is the page for an id it doesn't know.
+    pub(crate) fn link(page: &str) -> String {
+        format!("https://simkl.com/{page}?client_id={}", client::FIXTURE_CLIENT_ID)
+    }
+
+    pub(crate) fn answer(page: &str) -> axum::response::Response {
+        (
+            StatusCode::MOVED_PERMANENTLY,
+            [(axum::http::header::LOCATION, link(page))],
+        )
+            .into_response()
     }
 }
 
@@ -535,21 +639,25 @@ mod tests {
 
     async fn redirect_server(
         status: StatusCode,
-        location: &'static str,
+        location: impl Into<Option<String>>,
         calls: Arc<AtomicUsize>,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        let location = location.into();
         let server = Router::new()
             .route(
                 "/redirect",
                 get(move || {
                     let calls = calls.clone();
+                    let location = location.clone();
                     async move {
                         calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        (
-                            status,
-                            [(axum::http::header::LOCATION, location)],
-                        )
-                            .into_response()
+                        let mut response = status.into_response();
+                        if let Some(location) = location {
+                            response
+                                .headers_mut()
+                                .insert(axum::http::header::LOCATION, location.parse().unwrap());
+                        }
+                        response
                     }
                 }),
             )
@@ -575,7 +683,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let (base, task) = redirect_server(
             StatusCode::MOVED_PERMANENTLY,
-            "https://simkl.com/anime/5000/attack-on-titan",
+            fixture::link("anime/5000/attack-on-titan"),
             calls.clone(),
         )
         .await;
@@ -623,7 +731,7 @@ mod tests {
         let db = test_db();
         let calls = Arc::new(AtomicUsize::new(0));
         let (base, task) =
-            redirect_server(StatusCode::MOVED_PERMANENTLY, "https://simkl.com/", calls.clone()).await;
+            redirect_server(StatusCode::MOVED_PERMANENTLY, fixture::link(""), calls.clone()).await;
         let service = Service::fixture_public(&base);
         assert_eq!(
             service
@@ -655,41 +763,226 @@ mod tests {
         task.abort();
     }
 
-    #[tokio::test]
-    async fn a_wrong_location_is_rejected_and_not_stored() {
-        for location in [
-            "https://evil.example/anime/5000/attack-on-titan",
-            "https://simkl.com/tv/not-a-number",
-            "http://simkl.com/anime/5000/attack-on-titan",
+    #[test]
+    fn a_link_is_read_with_its_query_and_checked_as_strictly_as_without() {
+        let found = |kind: &str, id| {
+            Some(ParsedLocation::Found(RedirectTarget {
+                kind: kind.into(),
+                id,
+            }))
+        };
+        for (link, expected) in [
+            (fixture::link("anime/37089/cowboy-bebop"), found("anime", 37089)),
+            (fixture::link("movies/42"), found("movie", 42)),
+            (fixture::link("tv/7/show"), found("tv", 7)),
+            (fixture::link(""), Some(ParsedLocation::Unknown)),
+            (
+                fixture::link("anime/5000/show").replace("simkl.com", "www.simkl.com"),
+                found("anime", 5000),
+            ),
+            ("https://simkl.com/anime/5000/show".into(), found("anime", 5000)),
+            (fixture::link("anime/5000/show") + "#top", None),
+            (fixture::link("anime/5000/show").replace("https:", "http:"), None),
+            (
+                fixture::link("anime/5000/show").replace("simkl.com", "simkl.com:8443"),
+                None,
+            ),
+            (
+                fixture::link("anime/5000/show").replace("simkl.com", "simkl.com.evil.example"),
+                None,
+            ),
+            (
+                "https://evil.example/anime/5000/show?next=https://simkl.com/anime/5000".into(),
+                None,
+            ),
+            (fixture::link("anime/5000/show/episodes"), None),
+            (fixture::link("anime"), None),
+            (fixture::link("anime/0/show"), None),
+            (fixture::link("tv/not-a-number"), None),
+            (fixture::link("users/5000/name"), None),
         ] {
+            assert_eq!(parse_location(&link), expected, "{link}");
+        }
+    }
+
+    fn stored_rows(db: &Arc<Mutex<Connection>>) -> Vec<String> {
+        let db = db.lock().unwrap();
+        let mut query = db
+            .prepare("SELECT namespace||' '||value||' '||COALESCE(kind,'-')||' '||COALESCE(simkl_id,0)||' '||unknown FROM simkl_redirects ORDER BY 1")
+            .unwrap();
+        let rows = query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_answer_is_logged_once_per_fault_and_not_asked_again() {
+        use std::sync::atomic::Ordering;
+        use tracing::instrument::WithSubscriber;
+        let moved = StatusCode::MOVED_PERMANENTLY;
+        for (status, location, fault) in [
+            (moved, Some(fixture::link("anime/5000/show") + "#top"), "unknown_link"),
+            (moved, Some(fixture::link("tv/not-a-number")), "unknown_link"),
+            (moved, None, "no_link"),
+            (StatusCode::FOUND, Some(fixture::link("anime/5000/show")), "unexpected_status"),
+            (StatusCode::OK, None, "unexpected_status"),
+        ] {
+            let case = format!("{status} {location:?}");
             let db = test_db();
             let calls = Arc::new(AtomicUsize::new(0));
-            let (base, task) =
-                redirect_server(StatusCode::MOVED_PERMANENTLY, location, calls.clone()).await;
+            let (base, task) = redirect_server(status, location, calls.clone()).await;
             let service = Service::fixture_public(&base);
-            assert_eq!(
-                service
-                    .redirect_target(&db, "mal", "100001", RedirectPurpose::General)
-                    .await,
-                Err(RedirectMiss::Invalid),
-                "{location}"
-            );
-            assert_eq!(
-                service
-                    .redirect_target(&db, "mal", "100001", RedirectPurpose::General)
-                    .await,
-                Err(RedirectMiss::Invalid),
-                "{location}"
-            );
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "{location}");
-            let stored: i64 = db
-                .lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM simkl_redirects", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(stored, 0, "{location}");
+            let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+            async {
+                for value in ["100001", "100001", "100002", "100001", "100002"] {
+                    assert_eq!(
+                        service
+                            .redirect_target(&db, "mal", value, RedirectPurpose::General)
+                            .await,
+                        Err(RedirectMiss::Unreadable),
+                        "{case}"
+                    );
+                }
+            }
+            .with_subscriber(subscriber)
+            .await;
+            task.abort();
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "each id is asked once: {case}");
+            assert_eq!(stored_rows(&db), Vec::<String>::new(), "{case}");
+            let logs = captured.text();
+            assert_eq!(logs.matches("the server can't read").count(), 1, "{case}: {logs}");
+            assert!(logs.contains(fault), "{case}: {logs}");
+            assert!(!logs.contains(client::FIXTURE_CLIENT_ID), "{case}: {logs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_fault_is_logged_and_an_outage_is_asked_again() {
+        use std::sync::atomic::Ordering;
+        use tracing::instrument::WithSubscriber;
+        let db = test_db();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (unreadable, first) =
+            redirect_server(StatusCode::MOVED_PERMANENTLY, None, calls.clone()).await;
+        let (changed, second) =
+            redirect_server(StatusCode::FOUND, fixture::link("tv/7/show"), calls.clone()).await;
+        let (down, third) =
+            redirect_server(StatusCode::SERVICE_UNAVAILABLE, None, calls.clone()).await;
+        let mut service = Service::fixture_public(&unreadable);
+        let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::WARN);
+        async {
+            for (base, value, expected) in [
+                (&unreadable, "1", RedirectMiss::Unreadable),
+                (&changed, "2", RedirectMiss::Unreadable),
+                (&down, "3", RedirectMiss::Failed),
+                (&down, "3", RedirectMiss::Failed),
+            ] {
+                service.base = base.clone();
+                assert_eq!(
+                    service
+                        .redirect_target(&db, "mal", value, RedirectPurpose::General)
+                        .await,
+                    Err(expected),
+                    "{value}"
+                );
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+        for task in [first, second, third] {
             task.abort();
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let logs = captured.text();
+        assert_eq!(logs.matches("the server can't read").count(), 2, "{logs}");
+        assert!(logs.contains("no_link") && logs.contains("unexpected_status"), "{logs}");
+    }
+
+    #[test]
+    fn an_unreadable_answer_is_asked_again_after_the_pause() {
+        let mut held = Unreadable::default();
+        let start = tokio::time::Instant::now();
+        held.pause("mal", "1", start);
+        assert!(held.paused("mal", "1", start + UNREADABLE_PAUSE - Duration::from_secs(1)));
+        assert!(!held.paused("mal", "1", start + UNREADABLE_PAUSE));
+        assert!(!held.paused("kitsu", "1", start));
+        held.pause("mal", "2", start + UNREADABLE_PAUSE);
+        assert_eq!(held.paused_until.len(), 1, "a lookup past its pause is forgotten");
+    }
+
+    #[tokio::test]
+    async fn the_client_id_in_a_link_is_neither_logged_nor_stored() {
+        use tracing::instrument::WithSubscriber;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("simkl.sqlite");
+        let db = file_db(&path);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (base, task) = redirect_server(
+            StatusCode::MOVED_PERMANENTLY,
+            fixture::link("anime/5000/attack-on-titan"),
+            calls,
+        )
+        .await;
+        let service = Service::fixture_public(&base);
+        let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+        let target = service
+            .redirect_target(&db, "kitsu", "11", RedirectPurpose::General)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        task.abort();
+        assert_eq!(target.id, 5000);
+        assert_eq!(stored_rows(&db), vec!["kitsu 11 anime 5000 0"]);
+        drop(db);
+        let needle = client::FIXTURE_CLIENT_ID.as_bytes();
+        let held = std::fs::read(&path).unwrap();
+        assert!(!held.windows(needle.len()).any(|window| window == needle));
+        assert!(!captured.text().contains(client::FIXTURE_CLIENT_ID));
+    }
+
+    #[tokio::test]
+    async fn a_lookup_cut_short_still_stores_its_answer() {
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (held, count) = (answers.clone(), calls.clone());
+        let server = Router::new()
+            .route(
+                "/redirect",
+                get(move || {
+                    let (held, count) = (held.clone(), count.clone());
+                    async move {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        held.acquire().await.unwrap().forget();
+                        fixture::answer("anime/5000/show")
+                    }
+                }),
+            )
+            .route(
+                "/anime/5000",
+                get(|| async { axum::Json(json!({"title":"Show","ids":{"simkl":5000,"mal":"1"}})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = crate::test_support::spawn(async move {
+            axum::serve(listener, server).await.unwrap()
+        });
+        let mut app = crate::test_support::app();
+        app.simkl = Arc::new(Service::fixture_public(&base));
+        let lookup = |wait| verified_within(&app, "mal", "1", RedirectPurpose::General, wait);
+        let cut = lookup(Duration::from_millis(1)).await;
+        assert_eq!(cut.map(|record| record.id), Err(VerifiedMiss::Unavailable));
+        answers.add_permits(1);
+        crate::test_support::eventually("the lookup stores its answer", async || {
+            (stored_rows(&app.db) == ["mal 1 anime 5000 0"]).then_some(())
+        })
+        .await;
+        let found = lookup(Duration::from_secs(60)).await;
+        assert_eq!(found.map(|record| record.id), Ok(5000));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        task.abort();
     }
 
     #[tokio::test]
@@ -701,7 +994,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let (base, task) = redirect_server(
             StatusCode::MOVED_PERMANENTLY,
-            "https://simkl.com/anime/5000/attack-on-titan",
+            fixture::link("anime/5000/attack-on-titan"),
             calls.clone(),
         )
         .await;
@@ -870,7 +1163,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let (base, task) = redirect_server(
             StatusCode::MOVED_PERMANENTLY,
-            "https://simkl.com/anime/5000/attack-on-titan",
+            fixture::link("anime/5000/attack-on-titan"),
             calls.clone(),
         )
         .await;

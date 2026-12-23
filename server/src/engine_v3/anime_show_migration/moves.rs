@@ -78,8 +78,19 @@ impl Row {
         }))
     }
 
+    pub(super) fn follow(&mut self, moved: &BTreeMap<String, String>) {
+        let next = self.context["stremio_continuation"]["id"].as_str().and_then(|id| moved.get(id));
+        if let Some(next) = next.cloned() {
+            self.context["stremio_continuation"]["id"] = json!(next);
+        }
+    }
+
     fn is_correction(&self) -> bool {
         self.corrected_at.is_some_and(|at| at >= self.saved.updated)
+    }
+
+    fn marked_by_import(&self) -> bool {
+        self.context["stremio_import_watched"] == true && self.context["progress_corrected"] != true
     }
 
     fn written_at(&self) -> u64 {
@@ -166,6 +177,13 @@ pub(super) fn episode(
             db.execute(
                 "UPDATE progress SET context=json_set(context,'$.progress_corrected_at',?3) WHERE profile_id=?1 AND type='series' AND id=?2 AND COALESCE(json_extract(context,'$.progress_corrected_at'),0)<?3",
                 params![profile, to, corrected],
+            )
+            .map_err(db_error)?;
+        }
+        if lost.marked_by_import() && !rewatch::corrected_since(db, profile, "series", to, lost.written_at())? {
+            db.execute(
+                "UPDATE progress SET context=json_set(context,'$.stremio_import_watched',json('true')) WHERE profile_id=?1 AND type='series' AND id=?2 AND COALESCE(json_extract(context,'$.watched_override'),1)=1",
+                params![profile, to],
             )
             .map_err(db_error)?;
         }

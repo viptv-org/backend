@@ -195,6 +195,13 @@ fn unite(
             rows.push((row, episode, episode_target(show, &episode.stored, tvdb), tvdb));
         }
     }
+    let moved: BTreeMap<String, String> = rows
+        .iter()
+        .map(|(_, episode, target, _)| (episode.id.clone(), target.id.clone()))
+        .collect();
+    for (row, ..) in &mut rows {
+        row.follow(&moved);
+    }
     rows.sort_by_key(|(row, ..)| row.turn());
     for (row, episode, target, tvdb) in &rows {
         moves::episode(tx, profile, episode.store, &episode.key, row, target, *tvdb)?;

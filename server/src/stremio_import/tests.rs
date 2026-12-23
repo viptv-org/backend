@@ -231,6 +231,7 @@ async fn old_receipt_repairs_completion_without_touching_active_resume_or_manual
             context: json!({"series_id":title,
             "stremio_import_watched":true,"stremio_completion_only":true,"stremio_watch_date_unknown":true,"watched_override":true}),
         }),
+        season_ids: Default::default(),
     };
     let first = merge(
         &db,
@@ -3196,7 +3197,7 @@ fn anime_item(id: &str, watched: &str, resume: Option<u64>) -> Value {
     }
     item
 }
-async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_second: bool) -> Value {
+async fn remap_fixture(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_second: bool) -> (Fixture, tokio::task::JoinHandle<()>) {
     use axum::extract::{Path, Query};
     let mut f = fixture(items, login()).await;
     f.app.addons.allow_test_loopback = true;
@@ -3205,13 +3206,12 @@ async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_
     let upstream = crate::test_support::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/redirect", get(|Query(q): Query<HashMap<String, String>>| async move {
-                let location = match q.get("kitsu").map(String::as_str) {
-                    Some("41982") => "https://simkl.com/anime/931899/show",
-                    Some("7442") => "https://simkl.com/anime/39687/show",
-                    Some("999") => "https://simkl.com/anime/1999/show",
-                    _ => "https://simkl.com/",
-                };
-                (StatusCode::MOVED_PERMANENTLY, [(axum::http::header::LOCATION, location)]).into_response()
+                crate::simkl::redirect::fixture::answer(match q.get("kitsu").map(String::as_str) {
+                    Some("41982") => "anime/931899/show",
+                    Some("7442") => "anime/39687/show",
+                    Some("999") => "anime/1999/show",
+                    _ => "",
+                })
             }))
             .route("/anime/:id", get(|Path(id): Path<String>| async move {
                 match id.as_str() {
@@ -3238,11 +3238,46 @@ async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_
     f.app.simkl = Arc::new(crate::simkl::Service::fixture_public(&base));
     let service = Arc::get_mut(&mut f.app.stremio_import).unwrap();
     service.public_metadata_endpoint = Some(base.clone());
+    (f, upstream)
+}
+async fn remap_review(items: Vec<Value>, s3_episodes: i64, overview: usize, bad_second: bool) -> Value {
+    let (f, upstream) = remap_fixture(items, s3_episodes, overview, bad_second).await;
     let preview = staged_preview(&f.app).await;
     let (status, reviewed) = review_selection(&f.app, &preview, json!([])).await;
     assert_eq!(status, StatusCode::OK, "{reviewed}");
     upstream.abort();
     reviewed
+}
+async fn import_anime(app: &App) -> Value {
+    let preview = staged_preview(app).await;
+    let (status, reviewed) = review_selection(app, &preview, json!([])).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed}");
+    let (status, applied) = request(app, "member-token-1", "POST", &import_path(&preview, "apply"),
+        json!({"confirm":true,"review_revision":reviewed["review_revision"]})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    reviewed["summary"].clone()
+}
+fn receipt(app: &App, id: &str, favorite: bool, timestamp: i64, version: i64) {
+    app.db.lock().unwrap().execute(
+        "INSERT INTO stremio_import_receipts(profile_id,source_account,type,id,favorite,progress_timestamp,completion_version) VALUES(1,?1,'series',?2,?3,?4,?5)",
+        params![format!("{:x}", Sha256::digest(b"synthetic-source-account")), id, favorite, timestamp, version]).unwrap();
+}
+fn favorite_ids(app: &App) -> Vec<String> {
+    let db = app.db.lock().unwrap();
+    let mut query = db.prepare("SELECT id FROM favorites ORDER BY id").unwrap();
+    let ids = query.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    ids
+}
+fn stored_episodes(app: &App) -> Vec<(String, f64, i64, bool)> {
+    let db = app.db.lock().unwrap();
+    let mut query = db.prepare("SELECT id,position,duration,updated_at,context FROM progress ORDER BY id").unwrap();
+    let rows = query.query_map([], |r| {
+        let (position, duration): (f64, f64) = (r.get(1)?, r.get(2)?);
+        let context: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap();
+        let watched = crate::library::watched(&json!({"position":position,"duration":duration}), &context);
+        Ok((r.get(0)?, position, r.get(3)?, watched))
+    }).unwrap().collect::<Result<_, _>>().unwrap();
+    rows
 }
 fn episode_rows(reviewed: &Value) -> Vec<(i64, i64, bool)> {
     let mut rows: Vec<_> = reviewed["review_items"].as_array().unwrap().iter()
@@ -3274,6 +3309,51 @@ async fn anime_seasons_and_the_imdb_entry_merge_into_one_show() {
     assert_eq!(episode_rows(&reviewed), vec![(1, 1, false), (1, 2, false), (3, 13, false), (3, 14, false)]);
     assert_eq!(reviewed["summary"]["favorites_to_add"], 1, "one show, not three: {reviewed}");
     assert_eq!(reviewed["summary"]["needs_review"], 0, "{reviewed}");
+}
+
+#[tokio::test]
+async fn anime_imported_once_under_its_own_id_stays_removed_when_it_maps_to_its_show() {
+    let first = || anime_item("kitsu:7442", "kitsu:7442:2:2:eJxjBgAABAAE", Some(3));
+    let (f, upstream) = remap_fixture(vec![first()], 22, 0, false).await;
+    receipt(&f.app, "kitsu:7442", true, 0, 0);
+    receipt(&f.app, "kitsu:7442:1", false, 0, 1);
+    receipt(&f.app, "kitsu:7442:2", false, 0, 1);
+    receipt(&f.app, "kitsu:7442:3", false, TIME, 0);
+    let summary = import_anime(&f.app).await;
+    assert_eq!(summary["already_imported"], 4, "{summary}");
+    assert_eq!(favorite_ids(&f.app), Vec::<String>::new());
+    assert_eq!(stored_episodes(&f.app), Vec::new());
+    upstream.abort();
+
+    let (f, upstream) = remap_fixture(vec![first(), anime_item("kitsu:41982", "", None)], 22, 0, false).await;
+    receipt(&f.app, "kitsu:7442", true, 0, 0);
+    import_anime(&f.app).await;
+    assert_eq!(favorite_ids(&f.app), [AOT], "a season saved since then brings its show");
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn an_import_goes_on_writing_the_rows_of_a_season_that_is_not_placed_yet() {
+    let (f, upstream) = remap_fixture(vec![anime_item("kitsu:41982", "kitsu:41982:2:2:eJxjBgAABAAE", Some(3))], 22, 0, false).await;
+    {
+        let db = f.app.db.lock().unwrap();
+        db.execute("INSERT INTO favorites(profile_id,type,id,name) VALUES(1,'series','kitsu:41982','Season')", []).unwrap();
+        for (episode, position, at) in [(1, 700.0, TIME + 3600), (3, 100.0, TIME - 3600)] {
+            db.execute("INSERT INTO progress(profile_id,type,id,name,position,duration,updated_at,context,title_id) VALUES(1,'series',?1,'Season',?2,1400,?3,?4,'kitsu:41982')",
+                params![format!("kitsu:41982:{episode}"), position, at, json!({"series_id":"kitsu:41982","season":1,"episode":episode}).to_string()]).unwrap();
+        }
+    }
+    let expected: Vec<(String, f64, i64, bool)> = vec![
+        ("kitsu:41982:1".into(), 700.0, TIME + 3600, true),
+        ("kitsu:41982:3".into(), 5.0, TIME, false),
+        (format!("{AOT}:3:14"), 0.0, 0, true),
+    ];
+    for _ in 0..2 {
+        import_anime(&f.app).await;
+        assert_eq!(stored_episodes(&f.app), expected);
+        assert_eq!(favorite_ids(&f.app), ["kitsu:41982"]);
+    }
+    upstream.abort();
 }
 
 #[tokio::test]
@@ -3316,7 +3396,7 @@ async fn counted_remap_fixture(delay: Duration) -> (Fixture, Arc<AtomicUsize>, A
                 async move {
                     tokio::time::sleep(delay).await;
                     if down { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-                    (StatusCode::MOVED_PERMANENTLY, [(axum::http::header::LOCATION, "https://simkl.com/anime/931899/show")]).into_response()
+                    crate::simkl::redirect::fixture::answer("anime/931899/show")
                 }
             }))
             .route("/anime/:id", get(|| async { Json(json!({"anime_type":"tv","ids":{"simkl":931899,"kitsu":"41982","imdb":AOT}})) }))
@@ -4128,6 +4208,7 @@ fn finished_movie(timestamp: i64) -> [mapper::Candidate; 1] {
             timestamp,
             context: json!({"stremio_import_watched":true,"watched_override":true}),
         }),
+        season_ids: Default::default(),
     }]
 }
 

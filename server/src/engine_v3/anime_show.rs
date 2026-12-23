@@ -11,6 +11,7 @@ const ANIME_SOURCES: [&str; 4] = ["mal", "kitsu", "anilist", "anidb"];
 const SIMKL_ANIME: &str = "simkl:anime:";
 const MAX_EPISODES: u32 = 10_000;
 const MAX_ROWS: usize = 10_000;
+const SIMKL_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub(crate) struct AnimeShow {
@@ -1037,8 +1038,11 @@ async fn look_up(
             }
         }
     }
+    let mut simkl_wait = SIMKL_WAIT;
     if simkl.is_none() && simkl_identity.is_none() {
-        let found = simkl_lookup(app, &identity, unanswered).await;
+        let asked = tokio::time::Instant::now();
+        let found = simkl_lookup(app, &identity, simkl_wait, unanswered).await;
+        simkl_wait = simkl_wait.saturating_sub(asked.elapsed());
         if let Some((id, record)) = found {
             provider_identity::merge(&mut identity, &record);
             simkl = Some(id);
@@ -1064,22 +1068,27 @@ async fn look_up(
         }
     } else {
         let mut segments = match simkl {
-            Some(id) if !spans_seasons(&videos) => simkl_episodes(app, id, unanswered)
-                .await
-                .map(|rows| segments_from(aired_episodes(&rows)))
-                .unwrap_or_default(),
+            Some(id) if !spans_seasons(&videos) => {
+                match tokio::time::timeout(simkl_wait, simkl_episodes(app, id, unanswered)).await {
+                    Ok(rows) => rows.map(|rows| segments_from(aired_episodes(&rows))).unwrap_or_default(),
+                    Err(_) => {
+                        *unanswered = true;
+                        Vec::new()
+                    }
+                }
+            }
             _ => Vec::new(),
         };
-        if segments.is_empty() && simkl.is_none() {
+        if segments.is_empty() {
             segments = release_segments(&release.id, &videos, document.as_ref());
         }
         if segments.is_empty() && document.is_none() {
             *unanswered = true;
         }
-        if segments.is_empty() && simkl.is_none() && show_level_document(&identity, &videos) {
+        if segments.is_empty() && show_level_document(&identity, &videos) {
             Layout::Aired
         } else {
-            if segments.is_empty() && simkl.is_none() {
+            if segments.is_empty() {
                 tracing::warn!(
                     release = %release.id,
                     videos = videos.len(),
@@ -1286,19 +1295,22 @@ async fn show_document(app: &App, identity: &mut MediaIdentity) -> Option<Value>
 async fn simkl_lookup(
     app: &App,
     identity: &MediaIdentity,
+    wait: Duration,
     unanswered: &mut bool,
 ) -> Option<(u64, Arc<Value>)> {
-    use crate::simkl::redirect::{RedirectPurpose, VerifiedMiss};
+    use crate::simkl::redirect::{verified_within, RedirectPurpose, VerifiedMiss};
+    let deadline = tokio::time::Instant::now() + wait;
     let mut missed = false;
     for namespace in ANIME_SOURCES {
         let Some(value) = id_of(identity, namespace) else {
             continue;
         };
-        let record = match app
-            .simkl
-            .verified_redirect_record(&app.db, namespace, value, RedirectPurpose::General)
-            .await
-        {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            missed = true;
+            break;
+        }
+        let record = match verified_within(app, namespace, value, RedirectPurpose::General, left).await {
             Ok(record) => record,
             Err(miss) => {
                 missed |= app.simkl.public_configured() && !matches!(miss, VerifiedMiss::Unknown | VerifiedMiss::Invalid);

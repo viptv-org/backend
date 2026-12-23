@@ -369,22 +369,16 @@ mod tests {
 
     #[tokio::test]
     async fn client_id_alone_resolves_and_recommends_without_oauth() {
-        use axum::response::IntoResponse;
         use axum::{extract::Query, routing::get, Router};
         async fn redirect(Query(query): Query<HashMap<String, String>>) -> axum::response::Response {
-            let location = match (
+            crate::simkl::redirect::fixture::answer(match (
                 query.get("imdb").map(String::as_str),
                 query.get("simkl").map(String::as_str),
             ) {
-                (Some("tt1234567"), _) => "https://simkl.com/movies/42/inception",
-                (_, Some("8")) => "https://simkl.com/movies/8/offline",
-                _ => "https://simkl.com/",
-            };
-            (
-                StatusCode::MOVED_PERMANENTLY,
-                [(axum::http::header::LOCATION, location)],
-            )
-                .into_response()
+                (Some("tt1234567"), _) => "movies/42/inception",
+                (_, Some("8")) => "movies/8/offline",
+                _ => "",
+            })
         }
         let mock = Router::new()
             .route("/redirect", get(redirect))
@@ -587,7 +581,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_stored_redirect_refreshes_when_the_record_no_longer_matches() {
-        use axum::response::IntoResponse;
         use axum::routing::get;
         use axum::Router;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -595,11 +588,7 @@ mod tests {
             .route(
                 "/redirect",
                 get(|| async {
-                    (
-                        StatusCode::MOVED_PERMANENTLY,
-                        [(axum::http::header::LOCATION, "https://simkl.com/movies/42/old")],
-                    )
-                        .into_response()
+                    crate::simkl::redirect::fixture::answer("movies/42/old")
                 }),
             )
             .route(
@@ -617,11 +606,7 @@ mod tests {
                     let count = count.clone();
                     async move {
                         count.fetch_add(1, Ordering::SeqCst);
-                        (
-                            StatusCode::MOVED_PERMANENTLY,
-                            [(axum::http::header::LOCATION, "https://simkl.com/movies/43/new")],
-                        )
-                            .into_response()
+                        crate::simkl::redirect::fixture::answer("movies/43/new")
                     }
                 }),
             )
@@ -676,7 +661,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_fresh_redirect_that_never_verifies_is_asked_once_a_day() {
-        use axum::response::IntoResponse;
         use axum::routing::get;
         use axum::Router;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -691,11 +675,7 @@ mod tests {
                     let count = redirect_count.clone();
                     async move {
                         count.fetch_add(1, Ordering::SeqCst);
-                        (
-                            StatusCode::MOVED_PERMANENTLY,
-                            [(axum::http::header::LOCATION, "https://simkl.com/movies/42/other")],
-                        )
-                            .into_response()
+                        crate::simkl::redirect::fixture::answer("movies/42/other")
                     }
                 }),
             )
@@ -742,7 +722,6 @@ mod tests {
     #[tokio::test]
     async fn recommendations_without_imdb_ids_do_not_redirect() {
         use axum::extract::{Path, Query};
-        use axum::response::IntoResponse;
         use axum::routing::get;
         use axum::Router;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -757,11 +736,7 @@ mod tests {
                     let count = redirect_count.clone();
                     async move {
                         count.fetch_add(1, Ordering::SeqCst);
-                        (
-                            StatusCode::MOVED_PERMANENTLY,
-                            [(axum::http::header::LOCATION, "https://simkl.com/movies/42/parent")],
-                        )
-                            .into_response()
+                        crate::simkl::redirect::fixture::answer("movies/42/parent")
                     }
                 }),
             )
@@ -856,7 +831,6 @@ mod tests {
     #[tokio::test]
     async fn slow_recommendation_details_fill_progressively_within_the_deadline() {
         use axum::extract::{Path, Query};
-        use axum::response::IntoResponse;
         use axum::routing::get;
         use axum::Router;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -869,11 +843,7 @@ mod tests {
                     let count = redirect_count.clone();
                     async move {
                         count.fetch_add(1, Ordering::SeqCst);
-                        (
-                            StatusCode::MOVED_PERMANENTLY,
-                            [(axum::http::header::LOCATION, "https://simkl.com/movies/42/parent")],
-                        )
-                            .into_response()
+                        crate::simkl::redirect::fixture::answer("movies/42/parent")
                     }
                 }),
             )
