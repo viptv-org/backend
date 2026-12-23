@@ -66,6 +66,8 @@ pub(crate) fn snapshot(
         queue["items"].as_array().cloned().unwrap_or_default(),
     )?;
     let hidden = hidden_titles(&db, profile)?;
+    let facts = super::releases::Facts::read(&db, app, lease, profile)?;
+    let titles = super::super::scoped_library::titles_db(&db, app, profile)?;
     let mut entries = Vec::new();
     for item in items {
         let Some(rendered) = super::super::history::record(&item) else {
@@ -126,15 +128,23 @@ pub(crate) fn snapshot(
             record.identity
         });
         let mut order = record.updated_at_millis;
-        let found = match (&record.parent_identity, &status) {
-            (Some(series), status) if *status != ContinuationStatus::Resume => {
-                super::releases::up_next_db(&db, app, lease, profile, &series.id, &record, now)?
-                    .filter(|found| {
-                        kids::require_item(&db, &lease.principal, &found.card.identity.kind, &found.card.identity.id)
-                            .is_ok()
-                    })
+        let verdict = match &record.parent_identity {
+            Some(series) if status != ContinuationStatus::Resume => {
+                let watched = super::releases::watched_db(&db, profile, &series.id, &titles)?;
+                facts.verdict(&record, &watched, now)?
             }
             _ => None,
+        };
+        let allowed = |identity: &MediaIdentity| {
+            kids::require_item(&db, &lease.principal, &identity.kind, &identity.id).is_ok()
+        };
+        let (known, found, next_episode) = match verdict {
+            Some(verdict) => (
+                Some(verdict.status),
+                verdict.next.filter(|found| allowed(&found.card.identity)),
+                verdict.upcoming.filter(|next| allowed(&next.identity)),
+            ),
+            None => (None, None, None),
         };
         if let Some(hidden) = hidden_at {
             match found
@@ -154,6 +164,14 @@ pub(crate) fn snapshot(
             card = super::releases::present(found, &record, verified);
             previous_identity = Some(record.identity.clone());
             status = ContinuationStatus::Next;
+        } else if matches!(known, Some(ContinuationStatus::CaughtUp | ContinuationStatus::Upcoming)) {
+            if status == ContinuationStatus::Next {
+                card = record.card();
+                card.progress = None;
+                card.subtitle = None;
+                previous_identity = None;
+            }
+            status = known.unwrap_or(status);
         } else if status == ContinuationStatus::Next {
             if let Ok(prepared) =
                 serde_json::from_value::<Card>(item["engine_presentation"].clone())
@@ -166,17 +184,7 @@ pub(crate) fn snapshot(
                 }
             }
         }
-        let next_episode = match (&record.parent_identity, &found) {
-            (Some(series), None) if status != ContinuationStatus::Resume => {
-                super::releases::upcoming_db(&db, app, lease, profile, &series.id, &record, now)?
-                    .filter(|next| {
-                        let (kind, id) = (&next.identity.kind, &next.identity.id);
-                        kids::require_item(&db, &lease.principal, kind, id).is_ok()
-                    })
-            }
-            _ => None,
-        };
-        super::art::fill(&db, lease, profile, restricted, &mut card)?;
+        super::art::fill(&db, &facts, profile, restricted, &mut card)?;
         crate::simkl::imports::enrich(&db, profile, &mut card)?;
         super::super::source_integrations::merge_cached_with_db(
             app,
@@ -236,7 +244,9 @@ pub(crate) fn snapshot(
             Err(_) => unkeyed.push((order, entry)),
         }
     }
-    for (key, active, mut entry) in super::super::scoped_library::continuation_db(&db, app, profile)? {
+    for (key, active, mut entry) in
+        super::super::scoped_library::continuation_db(&db, app, profile, &titles, &facts, now)?
+    {
         attribute(&db, &serving, &mut entry.card)?;
         keep(&mut merged, key, active, entry);
     }

@@ -127,13 +127,15 @@ pub(super) async fn document(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let tx = db.transaction().map_err(db_error)?;
         lease.validate(&tx)?;
-        kids::scoped::observe_document(
-            &tx,
-            lease.principal.account_id().ok_or_else(auth::forbidden)?,
-            &detail.item,
-            &cards,
-            meta,
-        )?;
+        if !fresh || kids::restricted(&tx, &lease.principal)? {
+            kids::scoped::observe_document(
+                &tx,
+                lease.principal.account_id().ok_or_else(auth::forbidden)?,
+                &detail.item,
+                &cards,
+                meta,
+            )?;
+        }
         kids::scoped::require_card_db(&tx, &lease.principal, &detail.item)?;
         tx.commit().map_err(db_error)?;
     }

@@ -1,7 +1,7 @@
 use super::*;
 use axum::http::{HeaderMap, HeaderValue};
 use viptv_engine::{
-    continuation::ContinuationPage,
+    continuation::{ContinuationPage, ContinuationStatus},
     origin::MetadataOrigin,
     presentation::{Card, HomeRow},
 };
@@ -1290,7 +1290,8 @@ pub(crate) async fn sync(
                     &entry.card,
                     &mut origins,
                     CardProjection::for_home_row("continue", client),
-                    Some("play"),
+                    matches!(entry.status, ContinuationStatus::Resume | ContinuationStatus::Next)
+                        .then_some("play"),
                     pos,
                     next_ep.as_ref(),
                 )

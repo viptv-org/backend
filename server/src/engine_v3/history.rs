@@ -61,7 +61,7 @@ pub(crate) fn restore(item: &mut Value, context: &Value) {
     }
 }
 
-pub(super) fn record(item: &Value) -> Option<PlaybackRecord> {
+pub(crate) fn record(item: &Value) -> Option<PlaybackRecord> {
     let projected = super::projection::card(item, "library")?;
     let identity = serde_json::from_value::<MediaIdentity>(item["engine_identity"].clone())
         .ok()
@@ -316,7 +316,7 @@ pub(crate) async fn clear(
         transaction.execute("DELETE FROM progress WHERE profile_id=?1",[profile]).map_err(db_error)?;
         transaction.execute("DELETE FROM continuation_cache WHERE profile_id=?1",[profile]).map_err(db_error)?;
         transaction.execute("DELETE FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback'",[profile]).map_err(db_error)?;
-        transaction.execute("DELETE FROM engine_scoped_next WHERE profile_id=?1",[profile]).map_err(db_error)?;
+        transaction.execute("DELETE FROM continuation_releases WHERE profile_id=?1",[profile]).map_err(db_error)?;
         transaction.commit().map_err(db_error)?;
         Ok(axum::Json(json!({"ok":true})))
     }).await.map_err(|_|ApiError::from("History unavailable"))?

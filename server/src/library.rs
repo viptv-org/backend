@@ -450,7 +450,9 @@ pub async fn correct(
     use rusqlite::OptionalExtension;
     let app = app.with_lease(lease);
     if item.get("episodes").is_some_and(|v| !v.is_null()) {
-        return correct_episodes_batch(app, profile, item).await;
+        let corrected = correct_episodes_batch(app.clone(), profile, item).await?;
+        engine_v3::continuation::releases::schedule(&app, &app.request_lease(), profile);
+        return Ok(corrected);
     }
     let item=match engine_v3::anime_show::canonical_progress(&app,&item).await{Some(value)=>value,None=>item};
     let tracking_app = app.clone();
@@ -503,6 +505,9 @@ pub async fn correct(
         add_watch_fields(&mut response, &merged);
         Ok((axum::Json(response), library_event))
     }).await?;
+    if tracking_item["type"] == "series" {
+        engine_v3::continuation::releases::schedule(&tracking_app, &tracking_app.request_lease(), profile);
+    }
     if let Some((identity, action, videos)) = library_event {
         crate::addon::tracking::enqueue_library_event(
             &tracking_app,

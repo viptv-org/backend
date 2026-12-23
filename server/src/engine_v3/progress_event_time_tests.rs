@@ -91,9 +91,11 @@ async fn a_replayed_stale_snapshot_never_reopens_a_finished_episode() {
     assert_eq!(record, finished);
     assert_eq!(record["position_millis"], 1_427_772);
     assert_eq!(record["completed_at_millis"], start + HOUR);
+    crate::engine_v3::continuation::releases::wait(&app, 1).await;
     let entry = continuation(&app).await;
     assert_eq!(number(&entry["record"]), 20, "{entry}");
-    assert_eq!(entry["status"], "Pending", "{entry}");
+    assert_eq!(entry["status"], "Next", "{entry}");
+    assert_eq!(number(&entry["card"]), 21, "{entry}");
     let next = next_up(&app, &entry["record"]).await;
     assert_eq!(next["status"], "Next", "{next}");
     assert_eq!(number(&next["item"]), 21, "{next}");

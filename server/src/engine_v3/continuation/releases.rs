@@ -1,7 +1,9 @@
 use super::*;
 use serde::Serialize;
-use viptv_engine::origin::MetadataOrigin;
+use viptv_engine::origin::{metadata_assertions_match, MetadataOrigin};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use viptv_engine::playback::PlaybackRecord;
 
 const STORED_EPISODES: usize = 10000;
@@ -12,6 +14,7 @@ const DORMANT_SECS: i64 = 7 * 24 * 3600;
 const DORMANT_AFTER_SECS: i64 = 180 * 24 * 3600;
 const RETRY_SECS: i64 = 3600;
 const CLAIM_SECS: i64 = 15 * 60;
+const PLAYING_MILLIS: u64 = 15 * 60 * 1000;
 const BATCH: usize = 24;
 const CONCURRENCY: usize = 3;
 const SERVER_LOOKUPS: usize = 4;
@@ -27,6 +30,8 @@ struct Stored {
     #[serde(default)]
     released_at_date: Option<String>,
     aired: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     #[serde(default)]
     card: Option<Card>,
 }
@@ -43,86 +48,147 @@ struct Document {
     origin: Option<MetadataOrigin>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn store_db(
+pub(crate) fn series_key(series: &str, order: &str, special: bool) -> String {
+    let mut key = crate::simkl::key::media("series", series).into_owned();
+    if order != "aired" {
+        key.push('|');
+        key.push_str(order);
+    }
+    if special {
+        key.push_str("|specials");
+    }
+    key
+}
+
+pub(super) fn row_key(
+    origin: Option<&MetadataOrigin>,
+    series: &MediaIdentity,
+    episode: &MediaIdentity,
+) -> Result<Option<String>, ApiError> {
+    let Some(at) = &episode.episode else {
+        return Ok(None);
+    };
+    let mut title = bare(series.clone(), None, None);
+    title.metadata_origin = origin.cloned();
+    let scope = super::super::scoped_library::raw_key(&title)?.0;
+    let key = series_key(&series.id, &at.order, at.season_number() == 0);
+    Ok(Some(if matches!(scope.as_str(), "shared" | "legacy") {
+        key
+    } else {
+        format!("{scope}|{key}")
+    }))
+}
+
+fn anchor_key(anchor: &PlaybackRecord) -> Result<Option<String>, ApiError> {
+    match &anchor.parent_identity {
+        Some(series) => row_key(anchor.metadata_origin.as_ref(), series, &anchor.identity),
+        None => Ok(None),
+    }
+}
+
+pub(super) struct Learned<'a> {
+    pub anchor: &'a MediaIdentity,
+    pub parent: &'a Card,
+    pub episodes: &'a [EpisodeAvailability],
+    pub origin: Option<&'a MetadataOrigin>,
+    pub configuration_revision: u64,
+    pub addon_revision: &'a str,
+}
+
+pub(super) fn learn_db(
+    db: &Connection,
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    key: &str,
+    learned: &Learned,
+) -> Result<(), ApiError> {
+    let before = Facts::read(db, app, lease, profile)?.told(key, None)?;
+    store_db(db, lease, profile, key, learned)?;
+    let now = util::now_millis().max(0) as u64;
+    if Facts::read(db, app, lease, profile)?.told(key, Some(now))? != before {
+        db.execute("INSERT INTO engine_library_revisions VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
+    }
+    Ok(())
+}
+
+fn store_db(
     db: &Connection,
     lease: &ResourceLease,
     profile: i64,
-    series: &str,
-    anchor: &MediaIdentity,
-    episodes: &[EpisodeAvailability],
-    configuration_revision: u64,
-    addon_revision: &str,
-    landscape: Option<&str>,
-    origin: Option<&MetadataOrigin>,
+    key: &str,
+    learned: &Learned,
 ) -> Result<(), ApiError> {
     let account_id = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-    let at = episodes
-        .iter()
-        .find(|entry| {
-            entry.card.identity.id == anchor.id && entry.card.identity.kind == anchor.kind
-        })
-        .and_then(|entry| entry.card.identity.episode.clone());
-    let mut kept = episodes
-        .iter()
-        .filter(|entry| {
-            let Some(at) = at.as_ref() else {
-                return false;
-            };
-            entry.card.identity.id == anchor.id
-                || entry.card.identity.episode.as_ref().is_some_and(|c| {
-                    c.order == at.order
-                        && (c.season_number(), c.episode) > (at.season_number(), at.episode)
-                })
-        })
-        .collect::<Vec<_>>();
-    kept.sort_by_key(|entry| {
-        let c = entry.card.identity.episode.as_ref();
-        (
-            entry.card.identity.id != anchor.id,
-            c.map(|c| c.season_number()),
-            c.map(|c| c.episode),
+    let held: Option<(Option<String>, i64)> = db
+        .query_row(
+            "SELECT json_extract(document,'$.episodes[0].identity.id'),failures FROM continuation_releases WHERE profile_id=?1 AND series_id=?2",
+            params![profile, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-    });
+        .optional()
+        .map_err(db_error)?;
+    let now = util::now();
+    let mut kept = family(learned.anchor, learned.episodes);
+    let position = |id: &str| kept.iter().position(|entry| entry.card.identity.id == id);
+    let Some(anchor) = position(&learned.anchor.id) else {
+        let failures = held.map_or(0, |(_, failures)| failures) + 1;
+        db.execute("INSERT INTO continuation_releases(profile_id,series_id,from_id,checked_at,document,next_check_at,failures) VALUES(?1,?2,?3,?4,NULL,?5,?6) ON CONFLICT(profile_id,series_id) DO UPDATE SET from_id=excluded.from_id,checked_at=excluded.checked_at,next_check_at=excluded.next_check_at,failures=excluded.failures",params![profile,key,learned.anchor.id,now,now + retry_after(failures),failures]).map_err(db_error)?;
+        return Ok(());
+    };
+    let first = held
+        .and_then(|(first, _)| position(&first?))
+        .map_or(anchor, |first| first.min(anchor));
+    let anchor = anchor - first;
+    kept.drain(..first);
     kept.truncate(STORED_EPISODES);
     let document = Document {
         account_id,
-        configuration_revision,
-        addon_revision: addon_revision.to_owned(),
+        configuration_revision: learned.configuration_revision,
+        addon_revision: learned.addon_revision.to_owned(),
         episodes: kept
             .into_iter()
             .enumerate()
-            .map(|(index, entry)| Stored {
-                identity: entry.card.identity.clone(),
-                parent_identity: entry.card.parent_identity.clone(),
-                released_at_millis: entry.released_at_millis,
-                released_at_date: entry.released_at_date.clone(),
-                aired: entry.aired,
-                card: (index <= STORED_CARDS).then(|| entry.card.clone()),
+            .map(|(index, entry)| {
+                let full = index <= STORED_CARDS || (anchor..=anchor + STORED_CARDS).contains(&index);
+                Stored {
+                    identity: entry.card.identity.clone(),
+                    parent_identity: entry.card.parent_identity.clone(),
+                    released_at_millis: entry.released_at_millis,
+                    released_at_date: entry.released_at_date.clone(),
+                    aired: entry.aired,
+                    title: (!full).then(|| entry.card.title.clone()),
+                    card: full.then(|| entry.card.clone()),
+                }
             })
             .collect(),
-        landscape: landscape.map(str::to_owned),
-        origin: origin.cloned(),
+        landscape: learned.parent.landscape.clone(),
+        origin: learned.origin.cloned(),
     };
     let document = serde_json::to_string(&document)
         .map_err(|_| ApiError::from("Release facts unavailable"))?;
-    let now = util::now();
-    let (next_check_at, failures) = if at.is_some() {
-        (next_check(now, episodes), 0)
-    } else {
-        let failures: i64 = db
-            .query_row(
-                "SELECT failures FROM continuation_releases WHERE profile_id=?1 AND series_id=?2",
-                params![profile, series],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?
-            .unwrap_or(0);
-        (now + retry_after(failures + 1), failures + 1)
-    };
-    db.execute("INSERT INTO continuation_releases(profile_id,series_id,from_id,checked_at,document,next_check_at,failures) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(profile_id,series_id) DO UPDATE SET from_id=excluded.from_id,checked_at=excluded.checked_at,document=excluded.document,next_check_at=excluded.next_check_at,failures=excluded.failures",params![profile,series,anchor.id,now,document,next_check_at,failures]).map_err(db_error)?;
+    db.execute("INSERT INTO continuation_releases(profile_id,series_id,from_id,checked_at,document,next_check_at,failures) VALUES(?1,?2,?3,?4,?5,?6,0) ON CONFLICT(profile_id,series_id) DO UPDATE SET from_id=excluded.from_id,checked_at=excluded.checked_at,document=excluded.document,next_check_at=excluded.next_check_at,failures=0",params![profile,key,learned.anchor.id,now,document,next_check(now, learned.episodes)]).map_err(db_error)?;
     Ok(())
+}
+
+fn family<'a>(
+    anchor: &MediaIdentity,
+    episodes: &'a [EpisodeAvailability],
+) -> Vec<&'a EpisodeAvailability> {
+    let Some(at) = episodes
+        .iter()
+        .find(|entry| entry.card.identity.id == anchor.id && entry.card.identity.kind == anchor.kind)
+        .and_then(|entry| entry.card.identity.episode.as_ref())
+    else {
+        return vec![];
+    };
+    let mut kept = episodes
+        .iter()
+        .filter_map(|entry| Some((entry.card.identity.episode.as_ref()?, entry)))
+        .filter(|(c, _)| c.order == at.order && (c.season_number() == 0) == (at.season_number() == 0))
+        .collect::<Vec<_>>();
+    kept.sort_by_key(|(c, entry)| (c.season_number(), c.episode, entry.card.identity.id != anchor.id));
+    kept.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn next_check(now: i64, episodes: &[EpisodeAvailability]) -> i64 {
@@ -145,14 +211,33 @@ fn retry_after(failures: i64) -> i64 {
         .min(DORMANT_SECS)
 }
 
-struct Watched {
+#[derive(Default)]
+pub(crate) struct Watched {
     ids: HashSet<String>,
     coordinates: HashSet<(u32, u32)>,
 }
 impl Watched {
-    fn read(db: &Connection, profile: i64, series: &str) -> Result<Self, ApiError> {
+    pub(crate) fn read<'a>(
+        db: &Connection,
+        profile: i64,
+        series: Option<&str>,
+        scoped: impl IntoIterator<Item = &'a PlaybackRecord>,
+    ) -> Result<Self, ApiError> {
+        let mut watched = Watched::default();
+        for record in scoped {
+            if record.can_resume() || record.completed_at_millis.is_none() {
+                continue;
+            }
+            if let Some(at) = record.identity.episode.as_ref().filter(|at| at.order == "aired") {
+                watched.coordinates.insert((at.season_number(), at.episode));
+            }
+            watched.ids.insert(record.identity.id.clone());
+        }
+        let Some(series) = series else {
+            return Ok(watched);
+        };
         let mut query = db
-            .prepare("SELECT id,position,duration,context FROM progress WHERE profile_id=?1 AND type='series' AND title_id=?2")
+            .prepare_cached("SELECT id,position,duration,context FROM progress WHERE profile_id=?1 AND type='series' AND title_id=?2")
             .map_err(db_error)?;
         let rows = query
             .query_map(params![profile, series], |r| {
@@ -164,10 +249,6 @@ impl Watched {
                 ))
             })
             .map_err(db_error)?;
-        let mut watched = Watched {
-            ids: HashSet::new(),
-            coordinates: HashSet::new(),
-        };
         for row in rows {
             let (id, position, duration, context) = row.map_err(db_error)?;
             let context: Value = serde_json::from_str(&context).unwrap_or(Value::Null);
@@ -199,10 +280,10 @@ impl Watched {
     }
 }
 
-fn bare(identity: MediaIdentity, parent_identity: Option<MediaIdentity>) -> Card {
+fn bare(identity: MediaIdentity, parent_identity: Option<MediaIdentity>, title: Option<String>) -> Card {
     Card {
         direct_play: false,
-        title: identity.id.clone(),
+        title: title.unwrap_or_else(|| identity.id.clone()),
         identity,
         category: None,
         metadata: None,
@@ -228,154 +309,295 @@ pub(crate) struct UpNext {
     pub released_at_millis: Vec<u64>,
     pub new_release_at_millis: Option<u64>,
     pub origin: Option<MetadataOrigin>,
+    pub landscape: Option<String>,
 }
 
-fn pending_episodes(
-    anchor: &MediaIdentity,
-    episodes: &[EpisodeAvailability],
-    watched: impl Fn(&Card) -> bool,
-    now_millis: u64,
-) -> Option<NewEpisodes> {
-    viptv_engine::continuation::new_episodes(anchor, 0, episodes, watched, now_millis)
+pub(crate) struct Verdict {
+    pub status: ContinuationStatus,
+    pub next: Option<UpNext>,
+    pub upcoming: Option<NextEpisode>,
 }
 
-pub(crate) fn up_next_db(
-    db: &Connection,
-    app: &App,
-    lease: &ResourceLease,
-    profile: i64,
-    series: &str,
-    anchor: &PlaybackRecord,
-    now_millis: u64,
-) -> Result<Option<UpNext>, ApiError> {
-    let Some(facts) = facts_db(db, app, lease, profile, series, anchor)? else {
-        return Ok(None);
-    };
-    let watched = Watched::read(db, profile, series)?;
-    let Some(pending) = pending_episodes(
-        &facts.anchor,
-        &facts.episodes,
-        |card| watched.contains(card),
-        now_millis,
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some(UpNext {
-        card: pending.next,
-        count: pending.count,
-        released_at_millis: pending.released_at_millis,
-        new_release_at_millis: (pending.first_released_at_millis > anchor.updated_at_millis)
-            .then_some(pending.first_released_at_millis),
-        origin: facts.origin,
-    }))
-}
-
-pub(crate) fn upcoming_db(
-    db: &Connection,
-    app: &App,
-    lease: &ResourceLease,
-    profile: i64,
-    series: &str,
-    anchor: &PlaybackRecord,
-    now_millis: u64,
-) -> Result<Option<viptv_engine::continuation::NextEpisode>, ApiError> {
-    let Some(facts) = facts_db(db, app, lease, profile, series, anchor)? else {
-        return Ok(None);
-    };
-    Ok(viptv_engine::continuation::upcoming_episode(
-        &facts.anchor,
-        &facts.episodes,
-        now_millis,
-    ))
-}
-
-struct Facts {
-    anchor: MediaIdentity,
+struct Known {
+    account_id: i64,
+    configuration_revision: u64,
+    addon_revision: String,
     episodes: Vec<EpisodeAvailability>,
+    complete: Vec<bool>,
+    landscape: Option<String>,
     origin: Option<MetadataOrigin>,
 }
 
-fn facts_db(
-    db: &Connection,
-    app: &App,
-    lease: &ResourceLease,
-    profile: i64,
-    series: &str,
-    anchor: &PlaybackRecord,
-) -> Result<Option<Facts>, ApiError> {
-    let Some((from, document)) = document_db(db, profile, series)? else {
-        return Ok(None);
-    };
-    if from != anchor.identity.id {
-        return Ok(None);
+impl Known {
+    fn parse(raw: &str) -> Option<Self> {
+        let document = serde_json::from_str::<Document>(raw).ok()?;
+        let provider = document
+            .episodes
+            .iter()
+            .find_map(|stored| Some(stored.card.as_ref()?.provider_id.clone()));
+        let complete = document.episodes.iter().map(|stored| stored.card.is_some()).collect();
+        let origin = document.origin;
+        let episodes = document
+            .episodes
+            .into_iter()
+            .map(|stored| EpisodeAvailability {
+                card: stored.card.unwrap_or_else(|| {
+                    let mut card = bare(stored.identity, stored.parent_identity, stored.title);
+                    if let Some(provider) = &provider {
+                        card.provider_id = provider.clone();
+                    }
+                    card.metadata_origin = origin.clone();
+                    card
+                }),
+                released_at_millis: stored.released_at_millis,
+                released_at_date: stored.released_at_date,
+                aired: stored.aired,
+            })
+            .collect();
+        Some(Self {
+            account_id: document.account_id,
+            configuration_revision: document.configuration_revision,
+            addon_revision: document.addon_revision,
+            episodes,
+            complete,
+            landscape: document.landscape,
+            origin,
+        })
     }
-    if !current(db, app, lease, profile, &document)? {
-        return Ok(None);
+
+    fn answers(&self, anchor: &PlaybackRecord) -> bool {
+        match &anchor.metadata_origin {
+            Some(origin) => self.origin.as_ref() == Some(origin),
+            None => crate::continuation::same_origin(
+                &anchor.provider_id,
+                self.episodes.first().map(|entry| entry.card.provider_id.as_str()),
+            ),
+        }
     }
-    let Some(stored) = document.episodes.first() else {
-        return Ok(None);
-    };
-    if stored.identity.id != anchor.identity.id {
-        return Ok(None);
+
+    fn position(&self, anchor: &PlaybackRecord) -> Option<usize> {
+        if !self.answers(anchor) {
+            return None;
+        }
+        let at = self
+            .episodes
+            .iter()
+            .position(|entry| entry.card.identity.id == anchor.identity.id)?;
+        (anchor.metadata_origin.is_none()
+            || metadata_assertions_match(&anchor.card(), &self.episodes[at].card))
+        .then_some(at)
     }
-    let played_from = stored.card.as_ref().map(|card| card.provider_id.as_str());
-    if !crate::continuation::same_origin(&anchor.provider_id, played_from) {
-        return Ok(None);
+
+    fn ready(&self, anchor: &PlaybackRecord) -> bool {
+        self.position(anchor)
+            .is_some_and(|at| self.complete.get(at + 1).copied().unwrap_or(true))
     }
-    Ok(Some(Facts {
-        anchor: stored.identity.clone(),
-        episodes: availability(document.episodes),
-        origin: document.origin,
+}
+
+struct Row {
+    from: String,
+    checked_at: i64,
+    next_check_at: i64,
+    failures: i64,
+    known: Option<Known>,
+}
+
+fn row_db(db: &Connection, profile: i64, key: &str) -> Result<Option<Row>, ApiError> {
+    let row: Option<(String, i64, i64, i64, Option<String>)> = db
+        .prepare_cached("SELECT from_id,checked_at,next_check_at,failures,document FROM continuation_releases WHERE profile_id=?1 AND series_id=?2")
+        .and_then(|mut query| {
+            query
+                .query_row(params![profile, key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()
+        })
+        .map_err(db_error)?;
+    Ok(row.map(|(from, checked_at, next_check_at, failures, raw)| Row {
+        from,
+        checked_at,
+        next_check_at,
+        failures,
+        known: raw.as_deref().and_then(Known::parse),
     }))
 }
 
-fn document_db(
-    db: &Connection,
+type Told = Vec<(String, Option<u64>, Option<bool>, bool)>;
+
+pub(crate) struct Facts<'a> {
+    db: &'a Connection,
+    lease: &'a ResourceLease,
     profile: i64,
-    series: &str,
-) -> Result<Option<(String, Document)>, ApiError> {
-    let row: Option<(String, Option<String>)> = db
-        .query_row(
-            "SELECT from_id,document FROM continuation_releases WHERE profile_id=?1 AND series_id=?2",
-            params![profile, series],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(db_error)?;
-    Ok(row.and_then(|(from, raw)| Some((from, serde_json::from_str::<Document>(&raw?).ok()?))))
+    configuration_revision: u64,
+    addon_revision: String,
+    served: RefCell<HashMap<String, bool>>,
+    latest: RefCell<Option<(String, Option<Rc<Row>>)>>,
 }
 
-pub(crate) fn landscape_db(
-    db: &Connection,
-    lease: &ResourceLease,
-    profile: i64,
-    series: &str,
-    episode: &str,
-) -> Result<Option<String>, ApiError> {
-    let Some((_, document)) = document_db(db, profile, series)? else {
-        return Ok(None);
-    };
-    if lease.principal.account_id() != Some(document.account_id) {
-        return Ok(None);
+impl<'a> Facts<'a> {
+    pub(crate) fn read(
+        db: &'a Connection,
+        app: &App,
+        lease: &'a ResourceLease,
+        profile: i64,
+    ) -> Result<Self, ApiError> {
+        Ok(Self {
+            db,
+            lease,
+            profile,
+            configuration_revision: configuration_revision(db, profile)?,
+            addon_revision: app.addons.revision_db(db)?,
+            served: RefCell::default(),
+            latest: RefCell::default(),
+        })
     }
-    Ok(document
-        .episodes
-        .iter()
-        .find(|stored| stored.identity.id == episode)
-        .and_then(|stored| stored.card.as_ref()?.landscape.clone())
-        .or(document.landscape))
-}
 
-fn current(
-    db: &Connection,
-    app: &App,
-    lease: &ResourceLease,
-    profile: i64,
-    document: &Document,
-) -> Result<bool, ApiError> {
-    Ok(lease.principal.account_id() == Some(document.account_id)
-        && configuration_revision(db, profile)? == document.configuration_revision
-        && app.addons.revision_db(db)? == document.addon_revision)
+    fn row(&self, key: &str) -> Result<Option<Rc<Row>>, ApiError> {
+        if let Some((_, row)) = self.latest.borrow().as_ref().filter(|(held, _)| held == key) {
+            return Ok(row.clone());
+        }
+        let row = row_db(self.db, self.profile, key)?.map(Rc::new);
+        *self.latest.borrow_mut() = Some((key.to_owned(), row.clone()));
+        Ok(row)
+    }
+
+    fn current(&self, known: &Known) -> bool {
+        self.configuration_revision == known.configuration_revision
+            && self.addon_revision == known.addon_revision
+    }
+
+    fn usable(&self, known: &Known) -> bool {
+        if self.lease.principal.account_id() != Some(known.account_id) {
+            return false;
+        }
+        let Some(origin) = &known.origin else {
+            return self.current(known);
+        };
+        let Ok(key) = origin.key() else {
+            return false;
+        };
+        *self.served.borrow_mut().entry(key).or_insert_with(|| {
+            super::super::origins::validate_assignment_db(self.db, self.lease, origin).is_ok()
+        })
+    }
+
+    pub(crate) fn verdict(
+        &self,
+        anchor: &PlaybackRecord,
+        watched: &Watched,
+        now_millis: u64,
+    ) -> Result<Option<Verdict>, ApiError> {
+        let Some(key) = anchor_key(anchor)? else {
+            return Ok(None);
+        };
+        let row = self.row(&key)?;
+        let Some(known) = row
+            .as_ref()
+            .and_then(|row| row.known.as_ref())
+            .filter(|known| self.usable(known))
+        else {
+            return Ok(None);
+        };
+        let Some(at) = known.position(anchor) else {
+            return Ok(None);
+        };
+        let episodes = &known.episodes[at..];
+        let from = &episodes[0].card.identity;
+        let up_next = |card, count, released_at_millis, new_release_at_millis| Verdict {
+            status: ContinuationStatus::Next,
+            next: Some(UpNext {
+                card,
+                count,
+                released_at_millis,
+                new_release_at_millis,
+                origin: known.origin.clone(),
+                landscape: known.landscape.clone(),
+            }),
+            upcoming: None,
+        };
+        if let Some(found) = viptv_engine::continuation::new_episodes(
+            from,
+            0,
+            episodes,
+            |card| watched.contains(card),
+            now_millis,
+        ) {
+            let new = (found.first_released_at_millis > anchor.updated_at_millis)
+                .then_some(found.first_released_at_millis);
+            return Ok(Some(up_next(found.next, found.count, found.released_at_millis, new)));
+        }
+        let left = episodes
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| *index == 0 || !watched.contains(&entry.card))
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>();
+        let result = next_episode(from, &left, now_millis);
+        Ok(Some(match result.item {
+            Some(card) => up_next(card, 1, vec![], None),
+            None => Verdict {
+                status: result.status,
+                next: None,
+                upcoming: upcoming_episode(from, &left, now_millis),
+            },
+        }))
+    }
+
+    pub(super) fn landscape(&self, key: &str, episode: &str) -> Result<Option<String>, ApiError> {
+        let row = self.row(key)?;
+        let Some(known) = row
+            .as_ref()
+            .and_then(|row| row.known.as_ref())
+            .filter(|known| self.lease.principal.account_id() == Some(known.account_id))
+        else {
+            return Ok(None);
+        };
+        Ok(known
+            .episodes
+            .iter()
+            .find(|entry| entry.card.identity.id == episode)
+            .and_then(|entry| entry.card.landscape.clone())
+            .or_else(|| known.landscape.clone()))
+    }
+
+    fn told(&self, key: &str, at_millis: Option<u64>) -> Result<Option<Told>, ApiError> {
+        let Some(row) = self.row(key)? else {
+            return Ok(None);
+        };
+        let at = at_millis.unwrap_or((row.checked_at.max(0) as u64).saturating_mul(1000));
+        Ok(row.known.as_ref().filter(|known| self.usable(known)).map(|known| {
+            known
+                .episodes
+                .iter()
+                .map(|entry| {
+                    let released = entry.aired != Some(false)
+                        && entry
+                            .released_at_millis
+                            .map_or(entry.aired == Some(true), |date| date <= at);
+                    (
+                        entry.card.identity.id.clone(),
+                        entry.released_at_millis,
+                        entry.aired,
+                        released,
+                    )
+                })
+                .collect()
+        }))
+    }
+
+    fn due(&self, key: &str, anchor: &PlaybackRecord, now: i64) -> Result<bool, ApiError> {
+        let Some(row) = self.row(key)? else {
+            return Ok(true);
+        };
+        let known = row.known.as_ref();
+        Ok(row.next_check_at <= now
+            || row.failures == 0
+                && known.is_some_and(|known| {
+                    !self.current(known)
+                        || anchor.metadata_origin.is_some() && !known.answers(anchor)
+                })
+            || row.from != anchor.identity.id && !known.is_some_and(|known| known.ready(anchor)))
+    }
 }
 
 pub(crate) fn caption(
@@ -415,68 +637,44 @@ pub(crate) fn present(found: &UpNext, anchor: &PlaybackRecord, verified: Option<
         card.landscape = anchor.landscape.clone();
     }
     card.progress = None;
-    card.badges
-        .retain(|badge| !viptv_engine::continuation::is_new_episodes_badge(badge));
-    if found.new_release_at_millis.is_some() {
-        card.badges.insert(
-            0,
-            viptv_engine::continuation::new_episodes_badge(found.count),
-        );
-    }
+    mark_new(&mut card, found);
     card
 }
 
+pub(crate) fn present_scoped(found: &UpNext, anchor: &PlaybackRecord) -> Card {
+    let mut card = found.card.clone();
+    card.poster = card.poster.or_else(|| anchor.poster.clone());
+    card.landscape = card.landscape.or_else(|| found.landscape.clone());
+    mark_new(&mut card, found);
+    card
+}
+
+fn mark_new(card: &mut Card, found: &UpNext) {
+    card.badges.retain(|badge| !is_new_episodes_badge(badge));
+    if found.new_release_at_millis.is_some() {
+        card.badges.insert(0, new_episodes_badge(found.count));
+    }
+}
+
 struct Candidate {
-    series: String,
+    key: String,
     anchor: PlaybackRecord,
 }
 
-pub(crate) fn verdicts_db(
+pub(crate) fn standing_db(
     db: &Connection,
     profile: i64,
-) -> Result<HashMap<String, (String, &'static str)>, ApiError> {
+    key: &str,
+    from: &str,
+) -> Result<Option<ContinuationStatus>, ApiError> {
     let now = util::now_millis().max(0) as u64;
-    let mut query = db
-        .prepare("SELECT series_id,from_id,document FROM continuation_releases WHERE profile_id=?1 AND document IS NOT NULL")
-        .map_err(db_error)?;
-    let rows = query
-        .query_map([profile], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })
-        .map_err(db_error)?;
-    let mut verdicts = HashMap::new();
-    for row in rows {
-        let (series, from, raw) = row.map_err(db_error)?;
-        let status = match serde_json::from_str::<Document>(&raw) {
-            Ok(document) if document.episodes.first().is_some_and(|e| e.identity.id == from) => {
-                let anchor = document.episodes[0].identity.clone();
-                let episodes = availability(document.episodes);
-                match viptv_engine::continuation::next_episode(&anchor, &episodes, now).status {
-                    ContinuationStatus::Next => "next",
-                    ContinuationStatus::CaughtUp => "caught_up",
-                    ContinuationStatus::Upcoming => "upcoming",
-                    _ => "unavailable",
-                }
-            }
-            _ => "unavailable",
-        };
-        verdicts.insert(series, (from, status));
-    }
-    Ok(verdicts)
-}
-
-fn availability(stored: Vec<Stored>) -> Vec<EpisodeAvailability> {
-    stored
-        .into_iter()
-        .map(|stored| EpisodeAvailability {
-            card: stored
-                .card
-                .unwrap_or_else(|| bare(stored.identity, stored.parent_identity)),
-            released_at_millis: stored.released_at_millis,
-            released_at_date: stored.released_at_date,
-            aired: stored.aired,
-        })
-        .collect()
+    Ok(row_db(db, profile, key)?
+        .and_then(|row| row.known)
+        .and_then(|known| {
+            let at = known.episodes.iter().position(|entry| entry.card.identity.id == from)?;
+            let episodes = &known.episodes[at..];
+            Some(next_episode(&episodes[0].card.identity, episodes, now).status)
+        }))
 }
 
 fn runs() -> &'static std::sync::Mutex<HashMap<(usize, i64), bool>> {
@@ -517,6 +715,21 @@ fn lookups() -> &'static tokio::sync::Semaphore {
 }
 
 pub(crate) fn schedule(app: &App, lease: &ResourceLease, profile: i64) {
+    start(app, lease, profile, None);
+}
+
+pub(crate) fn schedule_played(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    played: PlaybackRecord,
+) {
+    if played.identity.episode.is_some() && played.parent_identity.is_some() {
+        start(app, lease, profile, Some(played));
+    }
+}
+
+fn start(app: &App, lease: &ResourceLease, profile: i64, played: Option<PlaybackRecord>) {
     let auth::Principal::Account {
         profile_id: Some(selected),
         ..
@@ -547,20 +760,28 @@ pub(crate) fn schedule(app: &App, lease: &ResourceLease, profile: i64) {
     let lease = lease.clone();
     tokio::spawn(async move {
         let running = &mut running;
+        let mut wanted = played.is_none_or(|played| {
+            unanswered(&app, &lease, profile, &played).unwrap_or(false)
+        });
         loop {
-            match claim(&app, &lease, profile) {
-                Ok(batch) if !batch.is_empty() => refresh(&app, &lease, profile, batch).await,
-                _ => {
-                    let mut runs = runs().lock().unwrap_or_else(|e| e.into_inner());
-                    if runs.get(&key) == Some(&true) {
-                        runs.insert(key, false);
-                        continue;
-                    }
-                    runs.remove(&key);
-                    running.settled = true;
-                    return;
-                }
+            let batch = if wanted {
+                claim(&app, &lease, profile).unwrap_or_default()
+            } else {
+                vec![]
+            };
+            if !batch.is_empty() {
+                refresh(&app, &lease, profile, batch).await;
+                continue;
             }
+            let mut runs = runs().lock().unwrap_or_else(|e| e.into_inner());
+            if runs.get(&key) == Some(&true) {
+                runs.insert(key, false);
+                wanted = true;
+                continue;
+            }
+            runs.remove(&key);
+            running.settled = true;
+            return;
         }
     });
 }
@@ -583,6 +804,19 @@ impl Drop for Running {
     }
 }
 
+fn unanswered(
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+    played: &PlaybackRecord,
+) -> Result<bool, ApiError> {
+    let Some(key) = anchor_key(played)? else {
+        return Ok(false);
+    };
+    app.read_pool
+        .with(|db| Facts::read(db, app, lease, profile)?.due(&key, played, util::now()))?
+}
+
 fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate>, ApiError> {
     let db = app
         .db
@@ -590,22 +824,68 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
         .map_err(|_| ApiError::from("Database unavailable"))?;
     app.require_profile(&db, profile)?;
     lease.validate(&db)?;
-    if crate::kids::restricted(&db, &lease.principal)? {
-        return Ok(vec![]);
-    }
-    let queue = crate::continuation::queue_items(&db, profile, 0, 50000, true)?;
     let now = util::now();
+    let now_millis = (now.max(0) as u64).saturating_mul(1000);
+    let playing_since = now_millis.saturating_sub(PLAYING_MILLIS);
+    let facts = Facts::read(&db, app, lease, profile)?;
+    let titles = super::super::scoped_library::titles_db(&db, app, profile)?;
+    let mut anchors = super::super::scoped_library::anchors_db(&db, profile, &titles, playing_since)?;
+    if !kids::restricted(&db, &lease.principal)? {
+        anchors.extend(legacy_anchors(&db, profile, &titles, &facts, playing_since, now_millis)?);
+    }
+    let mut newest = HashMap::<String, PlaybackRecord>::new();
+    for anchor in anchors {
+        let Some(key) = anchor_key(&anchor)? else {
+            continue;
+        };
+        if newest
+            .get(&key)
+            .is_none_or(|held| held.updated_at_millis < anchor.updated_at_millis)
+        {
+            newest.insert(key, anchor);
+        }
+    }
+    let mut newest = newest.into_iter().collect::<Vec<_>>();
+    newest.sort_by(|(a_key, a), (b_key, b)| {
+        b.updated_at_millis
+            .cmp(&a.updated_at_millis)
+            .then_with(|| a_key.cmp(b_key))
+    });
     let mut candidates = Vec::new();
-    for item in queue["items"].as_array().into_iter().flatten() {
+    for (key, anchor) in newest {
         if candidates.len() >= BATCH {
             break;
         }
+        if !facts.due(&key, &anchor, now)? {
+            continue;
+        }
+        db.execute("INSERT INTO continuation_releases(profile_id,series_id,from_id,checked_at,document,next_check_at,failures) VALUES(?1,?2,?3,?4,NULL,?5,0) ON CONFLICT(profile_id,series_id) DO UPDATE SET failures=CASE WHEN continuation_releases.from_id=excluded.from_id THEN continuation_releases.failures ELSE 0 END,from_id=excluded.from_id,next_check_at=excluded.next_check_at",params![profile,key,anchor.identity.id,now,now+CLAIM_SECS]).map_err(db_error)?;
+        candidates.push(Candidate { key, anchor });
+    }
+    Ok(candidates)
+}
+
+fn legacy_anchors(
+    db: &Connection,
+    profile: i64,
+    titles: &super::super::scoped_library::Titles,
+    facts: &Facts,
+    playing_since: u64,
+    now_millis: u64,
+) -> Result<Vec<PlaybackRecord>, ApiError> {
+    let queue = crate::continuation::queue_items(db, profile, 0, 50000, true)?;
+    let mut anchors = Vec::new();
+    for item in queue["items"].as_array().into_iter().flatten() {
         if item["type"] != "series" {
             continue;
         }
-        match super::super::history::record(item) {
-            Some(rendered) if state(item, &rendered) != ContinuationStatus::Resume => {}
-            _ => continue,
+        let Some(rendered) = super::super::history::record(item) else {
+            continue;
+        };
+        if state(item, &rendered) == ContinuationStatus::Resume
+            && rendered.updated_at_millis < playing_since
+        {
+            continue;
         }
         let anchor = if item["previous_episode"].is_object() {
             &item["previous_episode"]
@@ -624,21 +904,16 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
             continue;
         };
         if let Some(hidden) = item["queue_hidden_at"].as_u64() {
-            let returned = up_next_db(
-                &db,
-                app,
-                lease,
-                profile,
-                &series,
-                &anchor,
-                (now as u64).saturating_mul(1000),
-            )?
-            .is_some_and(|found| {
-                found
-                    .released_at_millis
-                    .iter()
-                    .any(|at| *at > hidden.saturating_mul(1000))
-            });
+            let watched = watched_db(db, profile, &series, titles)?;
+            let returned = facts
+                .verdict(&anchor, &watched, now_millis)?
+                .and_then(|verdict| verdict.next)
+                .is_some_and(|found| {
+                    found
+                        .released_at_millis
+                        .iter()
+                        .any(|at| *at > hidden.saturating_mul(1000))
+                });
             if returned {
                 db.execute(
                     "DELETE FROM queue_hidden WHERE profile_id=?1 AND type='series' AND title_id=?2",
@@ -647,39 +922,28 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
                 .map_err(db_error)?;
             }
         }
-        let row: Option<(String, i64, Option<String>, i64)> = db
-            .query_row(
-                "SELECT from_id,next_check_at,document,failures FROM continuation_releases WHERE profile_id=?1 AND series_id=?2",
-                params![profile, series],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        let due = match &row {
-            None => true,
-            Some((from, next_check_at, raw, failures)) => {
-                *from != anchor.identity.id
-                    || *next_check_at <= now
-                    || *failures == 0 && raw
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<Document>(raw).ok())
-                        .map_or(Ok(false), |document| {
-                            current(&db, app, lease, profile, &document).map(|ok| !ok)
-                        })?
-            }
-        };
-        if !due {
-            continue;
-        }
-        db.execute("INSERT INTO continuation_releases(profile_id,series_id,from_id,checked_at,document,next_check_at,failures) VALUES(?1,?2,?3,?4,NULL,?5,0) ON CONFLICT(profile_id,series_id) DO UPDATE SET document=CASE WHEN continuation_releases.from_id=excluded.from_id THEN continuation_releases.document END,failures=CASE WHEN continuation_releases.from_id=excluded.from_id THEN continuation_releases.failures ELSE 0 END,from_id=excluded.from_id,next_check_at=excluded.next_check_at",params![profile,series,anchor.identity.id,now,now+CLAIM_SECS]).map_err(db_error)?;
-        candidates.push(Candidate { series, anchor });
+        anchors.push(anchor);
     }
-    Ok(candidates)
+    Ok(anchors)
+}
+
+pub(super) fn watched_db(
+    db: &Connection,
+    profile: i64,
+    series: &str,
+    titles: &super::super::scoped_library::Titles,
+) -> Result<Watched, ApiError> {
+    let key = super::super::scoped_library::Key("shared".into(), "series".into(), series.into());
+    let scoped = titles.get(&key).into_iter().flatten().map(|saved| &saved.value);
+    Watched::read(db, profile, Some(series), scoped)
 }
 
 async fn refresh(app: &App, lease: &ResourceLease, profile: i64, candidates: Vec<Candidate>) {
     use futures::StreamExt;
     let Ok((configuration, _)) = configuration::read(app, lease, profile) else {
+        for candidate in &candidates {
+            failed(app, profile, &candidate.key, &candidate.anchor.identity.id);
+        }
         return;
     };
     let revision = configuration.scope.revision;
@@ -689,10 +953,10 @@ async fn refresh(app: &App, lease: &ResourceLease, profile: i64, candidates: Vec
                 return;
             };
             tokio::time::sleep(LOOKUP_SPACING).await;
-            let series = candidate.series.clone();
+            let key = candidate.key.clone();
             let from = candidate.anchor.identity.id.clone();
             if refresh_one(app, lease, profile, revision, candidate).await.is_err() {
-                failed(app, profile, &series, &from);
+                failed(app, profile, &key, &from);
             }
         })
         .buffer_unordered(CONCURRENCY)
@@ -700,7 +964,7 @@ async fn refresh(app: &App, lease: &ResourceLease, profile: i64, candidates: Vec
         .await;
 }
 
-fn failed(app: &App, profile: i64, series: &str, from: &str) {
+fn failed(app: &App, profile: i64, key: &str, from: &str) {
     let Ok(db) = app.db.lock() else {
         return;
     };
@@ -708,14 +972,14 @@ fn failed(app: &App, profile: i64, series: &str, from: &str) {
     let failures: i64 = db
         .query_row(
             "SELECT failures FROM continuation_releases WHERE profile_id=?1 AND series_id=?2 AND from_id=?3",
-            params![profile, series, from],
+            params![profile, key, from],
             |r| r.get(0),
         )
         .unwrap_or(0)
         + 1;
     let _ = db.execute(
         "UPDATE continuation_releases SET failures=?4,next_check_at=?5 WHERE profile_id=?1 AND series_id=?2 AND from_id=?3",
-        params![profile, series, from, failures, now + retry_after(failures)],
+        params![profile, key, from, failures, now + retry_after(failures)],
     );
 }
 
@@ -732,16 +996,32 @@ async fn refresh_one(
         parent_identity: candidate.anchor.parent_identity.clone(),
     };
     validate(&input.identity, input.parent_identity.as_ref())?;
-    let (parent, episodes) = super::metadata::series_document(
-        app,
-        lease,
-        profile,
-        &input,
-        true,
-        LOOKUP_TIMEOUT,
-    )
-    .await?;
-    if parent.identity.id != candidate.series {
+    let origin = candidate.anchor.metadata_origin.as_ref();
+    let (parent, episodes) = if let Some(origin) = origin {
+        let (provider, addon) = super::super::origins::selectors(app, None, None, Some(origin))?;
+        let explicit = super::super::search::request_origin(app, provider.as_deref(), addon)?;
+        tokio::time::timeout(
+            LOOKUP_TIMEOUT,
+            super::metadata::document(
+                app,
+                lease,
+                profile,
+                &input,
+                explicit.as_ref(),
+                Some(origin),
+                true,
+            ),
+        )
+        .await
+        .map_err(|_| ApiError::from("Metadata unavailable"))??
+    } else {
+        super::metadata::series_document(app, lease, profile, &input, true, LOOKUP_TIMEOUT).await?
+    };
+    if input
+        .parent_identity
+        .as_ref()
+        .is_none_or(|expected| expected.id != parent.identity.id)
+    {
         return Err("Metadata returned a different parent".into());
     }
     let db = app
@@ -761,7 +1041,7 @@ async fn refresh_one(
     let from: Option<String> = db
         .query_row(
             "SELECT from_id FROM continuation_releases WHERE profile_id=?1 AND series_id=?2",
-            params![profile, candidate.series],
+            params![profile, candidate.key],
             |r| r.get(0),
         )
         .optional()
@@ -769,37 +1049,19 @@ async fn refresh_one(
     if from.as_deref() != Some(candidate.anchor.identity.id.as_str()) {
         return Ok(());
     }
-    let now = util::now_millis().max(0) as u64;
-    let visible = |db: &Connection| -> Result<_, ApiError> {
-        let found = up_next_db(db, app, lease, profile, &candidate.series, &candidate.anchor, now)?;
-        let verdict = verdicts_db(db, profile)?.remove(&candidate.series);
-        Ok((
-            found.map(|f| {
-                (
-                    f.count,
-                    f.card.identity.id,
-                    f.new_release_at_millis,
-                    f.released_at_millis,
-                )
-            }),
-            verdict,
-        ))
-    };
-    let before = visible(&db)?;
-    store_db(
+    learn_db(
         &db,
+        app,
         lease,
         profile,
-        &candidate.series,
-        &input.identity,
-        &episodes,
-        configuration,
-        &addon_revision,
-        parent.landscape.as_deref(),
-        parent.metadata_origin.as_ref(),
-    )?;
-    if visible(&db)? != before {
-        db.execute("INSERT INTO engine_library_revisions VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
-    }
-    Ok(())
+        &candidate.key,
+        &Learned {
+            anchor: &input.identity,
+            parent: &parent,
+            episodes: &episodes,
+            origin: origin.or(parent.metadata_origin.as_ref()),
+            configuration_revision: configuration,
+            addon_revision: &addon_revision,
+        },
+    )
 }

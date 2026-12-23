@@ -1,7 +1,8 @@
+use super::continuation::releases;
 use super::*;
 use std::collections::{BTreeMap, HashSet};
 use viptv_engine::{
-    continuation::{ContinuationEntry, ContinuationStatus, NextEpisodeResult},
+    continuation::{ContinuationEntry, ContinuationStatus},
     library::{Entry, LibraryMembershipSnapshot, LibraryStatistics},
     origin::{
         metadata_assertions_match, shared_identity, verified_storage_identity, ScopedMediaIdentity,
@@ -125,11 +126,9 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS engine_scoped_records(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,record_kind TEXT NOT NULL,identity_scope TEXT NOT NULL,kind TEXT NOT NULL,identity_id TEXT NOT NULL,lookup_origin TEXT NOT NULL,lookup_id TEXT NOT NULL,lookup_identity TEXT NOT NULL,value TEXT NOT NULL,added_at_millis INTEGER,updated_at_millis INTEGER NOT NULL,verified INTEGER NOT NULL,PRIMARY KEY(profile_id,record_kind,identity_scope,kind,identity_id));CREATE INDEX IF NOT EXISTS engine_scoped_lookup ON engine_scoped_records(profile_id,record_kind,kind,lookup_origin,lookup_id);
  CREATE INDEX IF NOT EXISTS engine_scoped_home_favorites ON engine_scoped_records(profile_id,added_at_millis DESC,json_extract(value,'$.title') COLLATE NOCASE,kind,identity_id) WHERE record_kind='favorite';
  CREATE TABLE IF NOT EXISTS engine_verified_lookup_bindings(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,lookup_origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,identity_scope TEXT NOT NULL,identity_id TEXT NOT NULL,lookup_identity TEXT NOT NULL,card TEXT NOT NULL,verified_at INTEGER NOT NULL,PRIMARY KEY(profile_id,lookup_origin,kind,lookup_id,identity_scope,identity_id));
- CREATE TABLE IF NOT EXISTS engine_scoped_queue_hidden(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,identity_scope TEXT NOT NULL,kind TEXT NOT NULL,identity_id TEXT NOT NULL,PRIMARY KEY(profile_id,identity_scope,kind,identity_id));
- CREATE TABLE IF NOT EXISTS engine_scoped_next(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,selector TEXT NOT NULL,configuration TEXT NOT NULL,result TEXT NOT NULL,updated_at_millis INTEGER NOT NULL,PRIMARY KEY(profile_id,selector));")?;
+ CREATE TABLE IF NOT EXISTS engine_scoped_queue_hidden(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,identity_scope TEXT NOT NULL,kind TEXT NOT NULL,identity_id TEXT NOT NULL,PRIMARY KEY(profile_id,identity_scope,kind,identity_id));")?;
     for table in [
         "engine_scoped_records",
-        "engine_scoped_next",
         "engine_scoped_queue_hidden",
     ] {
         for (op, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
@@ -397,7 +396,7 @@ fn lookup_for_write<T: Lookup>(
     }
     Ok(old)
 }
-fn validate_current(db: &Connection, app: &App, profile: i64, card: &Card) -> Result<(), ApiError> {
+pub(crate) fn validate_current(db: &Connection, app: &App, profile: i64, card: &Card) -> Result<(), ApiError> {
     app.require_profile(db, profile)?;
     let lease = app.request_lease();
     lease.validate(db)?;
@@ -1061,62 +1060,6 @@ pub(crate) fn continuation_key_db(
     };
     Ok(parent_key(&saved)?.unwrap_or(saved.key))
 }
-fn selector(card: &Card) -> Result<String, ApiError> {
-    encode(&(
-        card.metadata_origin.as_ref().ok_or_else(invalid)?,
-        &card.identity,
-        &card.parent_identity,
-    ))
-}
-fn config(db: &Connection, profile: i64) -> Result<u64, ApiError> {
-    db.query_row(
-        "SELECT revision FROM engine_profile_configuration WHERE profile_id=?1",
-        [profile],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(db_error)
-    .map(|n| n.unwrap_or(0))
-}
-fn cache_configuration(
-    db: &Connection,
-    app: &App,
-    profile: i64,
-    card: &Card,
-) -> Result<String, ApiError> {
-    let origin = card.metadata_origin.as_ref().ok_or_else(invalid)?;
-    origins::validate_assignment_db(db, &app.request_lease(), origin)?;
-    let source = origin
-        .connection_id
-        .as_deref()
-        .map(|id| crate::sources::source_configuration(db, id))
-        .transpose()?
-        .flatten();
-    encode(&(config(db, profile)?, origin, source))
-}
-pub(crate) fn cache_next_db(
-    db: &Connection,
-    app: &App,
-    profile: i64,
-    current: &Card,
-    result: &NextEpisodeResult,
-) -> Result<(), ApiError> {
-    validate_current(db, app, profile, current)?;
-    if let Some(c) = &result.item {
-        if c.metadata_origin != current.metadata_origin {
-            return Err(invalid());
-        }
-        kids::scoped::require_card_db(db, &app.identity(), c)?;
-    }
-    db.execute(
-        "DELETE FROM engine_scoped_next WHERE profile_id=?1 AND updated_at_millis<?2",
-        params![profile, now().saturating_sub(300000)],
-    )
-    .map_err(db_error)?;
-    db.execute("INSERT INTO engine_scoped_next VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,selector) DO UPDATE SET configuration=excluded.configuration,result=excluded.result,updated_at_millis=excluded.updated_at_millis",params![profile,selector(current)?,cache_configuration(db,app,profile,current)?,encode(result)?,now()]).map_err(db_error)?;
-    db.execute("DELETE FROM engine_scoped_next WHERE profile_id=?1 AND rowid NOT IN(SELECT rowid FROM engine_scoped_next WHERE profile_id=?1 ORDER BY updated_at_millis DESC,rowid DESC LIMIT 200)",[profile]).map_err(db_error)?;
-    Ok(())
-}
 fn hidden_keys(db: &Connection, profile: i64) -> Result<HashSet<Key>, ApiError> {
     let mut q = db
         .prepare(
@@ -1130,79 +1073,133 @@ fn hidden_keys(db: &Connection, profile: i64) -> Result<HashSet<Key>, ApiError> 
         .map_err(db_error)?;
     Ok(rows)
 }
+pub(crate) type Titles = BTreeMap<Key, Vec<Saved<PlaybackRecord>>>;
+
+pub(crate) fn titles_db(db: &Connection, app: &App, profile: i64) -> Result<Titles, ApiError> {
+    let mut titles = Titles::new();
+    for saved in playback_db(db, app, profile)? {
+        let key = parent_key(&saved)?.unwrap_or_else(|| saved.key.clone());
+        titles.entry(key).or_default().push(saved);
+    }
+    Ok(titles)
+}
+
+fn standing(record: &PlaybackRecord) -> Option<ContinuationStatus> {
+    if record.can_resume() {
+        return Some(ContinuationStatus::Resume);
+    }
+    record.identity.episode.as_ref()?;
+    Some(if record.completed_at_millis.is_some() || record.position_millis > 0 {
+        ContinuationStatus::Pending
+    } else {
+        ContinuationStatus::Resume
+    })
+}
+
+pub(crate) fn anchors_db(
+    db: &Connection,
+    profile: i64,
+    titles: &Titles,
+    playing_since: u64,
+) -> Result<Vec<PlaybackRecord>, ApiError> {
+    let hidden = hidden_keys(db, profile)?;
+    Ok(titles
+        .iter()
+        .filter(|(key, _)| !hidden.contains(key))
+        .filter_map(|(_, records)| series_point(records))
+        .filter(|saved| match standing(&saved.value) {
+            Some(ContinuationStatus::Resume) => saved.updated >= playing_since,
+            status => status.is_some(),
+        })
+        .map(|saved| saved.value.clone())
+        .collect())
+}
+
 pub(crate) fn continuation_db(
     db: &Connection,
     app: &App,
     profile: i64,
+    titles: &Titles,
+    facts: &releases::Facts,
+    now_millis: u64,
 ) -> Result<Vec<(Key, u64, ContinuationEntry)>, ApiError> {
-    let mut groups: BTreeMap<Key, Vec<Saved<PlaybackRecord>>> = BTreeMap::new();
-    for saved in playback_db(db, app, profile)? {
-        let key = parent_key(&saved)?.unwrap_or_else(|| saved.key.clone());
-        groups.entry(key).or_default().push(saved);
-    }
+    let principal = app.identity();
+    let restricted = kids::restricted(db, &principal)?;
     let hidden = hidden_keys(db, profile)?;
     let mut entries = Vec::new();
-    for (key, records) in groups {
-        if hidden.contains(&key) {
+    for (key, records) in titles {
+        if hidden.contains(key) {
             continue;
         }
-        let active = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
-        let Some(saved) = series_point(records) else {
+        let mut order = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
+        let Some(record) = series_point(records).map(|saved| saved.value.clone()) else {
             continue;
         };
-        let record = saved.value;
+        let Some(mut status) = standing(&record) else {
+            continue;
+        };
         let mut card = record.card();
-        let mut status = if record.can_resume() {
-            ContinuationStatus::Resume
-        } else if record.identity.episode.is_some()
-            && (record.completed_at_millis.is_some() || record.position_millis > 0)
-        {
-            ContinuationStatus::Pending
-        } else if record.identity.episode.is_some() {
-            ContinuationStatus::Resume
-        } else {
-            continue;
-        };
         let mut previous_identity = None;
+        let mut next_episode = None;
         if status == ContinuationStatus::Pending {
-            let configuration = cache_configuration(db, app, profile, &card).unwrap_or_default();
-            let cached:Option<String>=db.query_row("SELECT result FROM engine_scoped_next WHERE profile_id=?1 AND selector=?2 AND configuration=?3 AND updated_at_millis>=?4",params![profile,selector(&card)?,configuration,now().saturating_sub(300000)],|r|r.get(0)).optional().map_err(db_error)?;
-            if let Some(value) = cached {
-                let next: NextEpisodeResult = decode(&value)?;
-                status = next.status;
-                if let Some(next) = next.item {
-                    if next.metadata_origin == card.metadata_origin
-                        && kids::scoped::require_card_db(db, &app.identity(), &next).is_ok()
+            card.progress = None;
+            card.subtitle = None;
+            let watched = releases::Watched::read(
+                db,
+                profile,
+                (key.0 == "shared").then_some(key.2.as_str()),
+                records.iter().map(|saved| &saved.value),
+            )?;
+            if let Some(verdict) = facts.verdict(&record, &watched, now_millis)? {
+                status = verdict.status;
+                if let Some(found) = verdict.next {
+                    let next = releases::present_scoped(&found, &record);
+                    if next.metadata_origin == record.metadata_origin
+                        && kids::scoped::require_card(db, &principal, restricted, &next).is_ok()
                     {
-                        previous_identity = Some(card.identity.clone());
+                        previous_identity = Some(record.identity.clone());
                         card = next;
+                        order = order.max(found.new_release_at_millis.unwrap_or_default());
                     } else {
                         status = ContinuationStatus::Unavailable
                     }
                 }
+                next_episode = verdict.upcoming.filter(|next| {
+                    record.metadata_origin.as_ref().is_some_and(|origin| {
+                        kids::scoped::require_identity(
+                            db,
+                            &principal,
+                            restricted,
+                            origin,
+                            &next.identity,
+                            record.parent_identity.as_ref(),
+                        )
+                        .is_ok()
+                    })
+                });
             }
         }
         entries.push((
-            key,
-            active,
+            key.clone(),
+            order,
             ContinuationEntry {
                 card,
                 record,
                 status,
                 previous_identity,
-                next_episode: None,
+                next_episode,
             },
         ));
     }
     Ok(entries)
 }
 
-fn series_point(records: Vec<Saved<PlaybackRecord>>) -> Option<Saved<PlaybackRecord>> {
+fn series_point(records: &[Saved<PlaybackRecord>]) -> Option<&Saved<PlaybackRecord>> {
     let newest = records.iter().max_by_key(|saved| saved.updated)?;
     let order = (!newest.value.can_resume())
         .then(|| newest.value.identity.episode.as_ref().map(|e| e.order.clone()))
         .flatten();
-    records.into_iter().max_by_key(|saved| {
+    records.iter().max_by_key(|saved| {
         let episode = order.as_ref().and_then(|order| {
             saved.value.identity.episode.as_ref().filter(|e| &e.order == order)
         });
@@ -1213,6 +1210,53 @@ fn series_point(records: Vec<Saved<PlaybackRecord>>) -> Option<Saved<PlaybackRec
 #[cfg(test)]
 #[path = "scoped_library_tests.rs"]
 mod tests;
+
+fn played_title_db(
+    db: &Connection,
+    profile: i64,
+    card: &Card,
+) -> Result<Option<Saved<PlaybackRecord>>, ApiError> {
+    let (Some(origin), Some(parent)) = (&card.metadata_origin, &card.parent_identity) else {
+        return Ok(None);
+    };
+    let title = |parent: &viptv_engine::identity::MediaIdentity| {
+        let mut title = card.clone();
+        title.identity = parent.clone();
+        title.parent_identity = None;
+        title
+    };
+    let expected = title(parent);
+    let mut query = db.prepare("SELECT identity_scope,kind,identity_id FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND kind=?2 AND lookup_origin=?3 AND json_extract(value,'$.parent_identity.id')=?4 ORDER BY updated_at_millis DESC").map_err(db_error)?;
+    let keys = query
+        .query_map(
+            params![profile, parent.kind, origin.key().map_err(|_| invalid())?, parent.id],
+            |r| Ok(Key(r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    let mut found: Option<(Option<Key>, Saved<PlaybackRecord>)> = None;
+    for key in keys {
+        let Some(saved) = by_key::<PlaybackRecord>(db, profile, "playback", &key)? else {
+            continue;
+        };
+        if saved
+            .value
+            .parent_identity
+            .as_ref()
+            .is_none_or(|known| !metadata_assertions_match(&expected, &title(known)))
+        {
+            continue;
+        }
+        let key = parent_key(&saved)?;
+        match &found {
+            Some((held, _)) if *held != key => return Err(conflict()),
+            Some(_) => {}
+            None => found = Some((key, saved)),
+        }
+    }
+    Ok(found.map(|(_, saved)| saved))
+}
 
 pub(crate) fn visibility_db(
     db: &Connection,
@@ -1244,45 +1288,7 @@ pub(crate) fn visibility_db(
         }
     }
     if saved.is_none() {
-        let mut q=db.prepare("SELECT selector,result FROM engine_scoped_next WHERE profile_id=?1 AND configuration=?2 AND updated_at_millis>=?3 ORDER BY updated_at_millis DESC LIMIT 201").map_err(db_error)?;
-        for row in q
-            .query_map(
-                params![
-                    profile,
-                    cache_configuration(db, app, profile, card)?,
-                    now().saturating_sub(300000)
-                ],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .map_err(db_error)?
-        {
-            let (raw, result) = row.map_err(db_error)?;
-            let result: NextEpisodeResult = decode(&result)?;
-            if result
-                .item
-                .as_ref()
-                .is_some_and(|actual| metadata_assertions_match(card, actual))
-            {
-                let (origin, identity, parent): (
-                    viptv_engine::origin::MetadataOrigin,
-                    viptv_engine::identity::MediaIdentity,
-                    Option<viptv_engine::identity::MediaIdentity>,
-                ) = decode(&raw)?;
-                let mut current = card.clone();
-                current.metadata_origin = Some(origin);
-                current.identity = identity;
-                current.parent_identity = parent;
-                if let Some(found) = lookup::<PlaybackRecord>(db, profile, "playback", &current)? {
-                    if saved
-                        .as_ref()
-                        .is_some_and(|old: &Saved<PlaybackRecord>| old.key != found.key)
-                    {
-                        return Err(conflict());
-                    }
-                    saved = Some(found)
-                }
-            }
-        }
+        saved = played_title_db(db, profile, card)?;
     }
     let saved = saved.ok_or_else(|| {
         ApiError(
