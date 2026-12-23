@@ -626,6 +626,7 @@ pub(crate) fn remove_db(
 pub(crate) enum Recorded {
     Title,
     StandIn,
+    ShortOpen,
 }
 pub(crate) fn record_db(
     db: &Connection,
@@ -678,19 +679,33 @@ pub(crate) fn record_db(
         crate::gateway::diagnostics::stand_in("progress_write", duration, &clip);
         return Ok(Recorded::StandIn);
     }
+    let held = prior.as_ref().map_or(&key, |prior| &prior.key);
+    if !ended && super::rewatch::short_open(db, profile, Some(&held.0), &held.1, &held.2, position, duration)? {
+        return Ok(Recorded::ShortOpen);
+    }
     let prior_completed: Option<bool> = if let Some(prior) = &prior {
         db.query_row("SELECT json_extract(value,'$._current_completed') FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope=?2 AND kind=?3 AND identity_id=?4",params![profile,prior.key.0,prior.key.1,prior.key.2],|r|r.get(0)).optional().map_err(db_error)?.flatten()
     } else {
         None
     };
     let at = event_time(record.updated_at_millis);
-    if let Some(prior) = prior.as_ref().filter(|prior| at < prior.updated) {
+    let completed = ended || viptv_engine::playback::reached_completion(position, duration);
+    let legacy = if completed { legacy_playback_key(db, profile, &key)? } else { None };
+    let outlasts = completed
+        && [&prior, &legacy]
+            .into_iter()
+            .flatten()
+            .filter(|saved| at < saved.updated)
+            .all(|newer| super::rewatch::finish_outlasts(&newer.value, at));
+    if let Some(prior) = prior.as_ref().filter(|prior| at < prior.updated && !outlasts) {
         if ended && prior.value.completed_at_millis.is_none() {
             db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1,'$.times_watched',CASE WHEN json_type(value,'$.times_watched')='integer' THEN json_extract(value,'$.times_watched')+1 ELSE json_extract(value,'$.times_watched') END) WHERE profile_id=?2 AND record_kind='playback' AND identity_scope=?3 AND kind=?4 AND identity_id=?5",params![at,profile,prior.key.0,prior.key.1,prior.key.2]).map_err(db_error)?;
         }
         return Ok(Recorded::Title);
     }
-    let completed = ended || viptv_engine::playback::reached_completion(position, duration);
+    let updated = legacy
+        .filter(|legacy| outlasts && at < legacy.updated)
+        .map_or(at, |legacy| legacy.updated + 1);
     let mut c = clean(card.clone());
     if !verified {
         if let Some(old) = &old {
@@ -725,7 +740,7 @@ pub(crate) fn record_db(
         presentation: Some(c.clone()),
         position_millis: position,
         duration_millis: duration,
-        updated_at_millis: at,
+        updated_at_millis: updated,
         completed_at_millis: if completed {
             Some(at)
         } else {
@@ -752,7 +767,7 @@ pub(crate) fn record_db(
         &c,
         &stored,
         None,
-        at,
+        updated,
         verified || old.is_some_and(|o| o.verified),
     )?;
     Ok(Recorded::Title)

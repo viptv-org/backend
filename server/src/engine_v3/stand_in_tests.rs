@@ -121,10 +121,10 @@ async fn a_finished_episode_is_not_counted_again_by_a_clip() {
     let (app, task, episodes) = stack().await;
     let card = episode(&episodes, 1, 1);
     write(&app, &card, 1_420_400, 1_420_400, true).await;
-    write(&app, &card, 60_000, 1_420_400, false).await;
+    write(&app, &card, 120_000, 1_420_400, false).await;
     write(&app, &card, 30_000, 30_000, true).await;
     let record = scoped(&app, &card).unwrap();
-    assert_eq!((&record["times_watched"], &record["position_millis"]), (&json!(1), &json!(60_000)));
+    assert_eq!((&record["times_watched"], &record["position_millis"]), (&json!(1), &json!(120_000)));
     task.abort();
 }
 

@@ -397,6 +397,31 @@ async fn player_events_dispatch_expected_paths_ids_and_only_get() {
 }
 
 #[tokio::test]
+async fn a_short_open_of_a_finished_title_is_not_reported_as_a_start() {
+    let addon = fake_addon(player_manifest("org.example.tracker", "Example tracker", &["movie", "series"], &["tt"])).await;
+    let app = app();
+    let (status, installed) = install(&app, "member-token-1", &addon.url, json!({"allow_tracking":true})).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let film = media_identity("tt1234567", "movie", None);
+    let (status, saved) = request(
+        &app,
+        "member-token-1",
+        "PUT",
+        "/api/profiles/1/progress",
+        json!({"ended":true,"record":{"identity":film,"provider_id":"stremio","title":"Film","poster":null,"landscape":null,"position_millis":100_000,"duration_millis":100_000,"updated_at_millis":0,"completed_at_millis":null}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    for (sequence, event, position) in [(1, "start", 0), (2, "pause", 4_999), (3, "start", 4_999), (4, "pause", 25_000)] {
+        let (status, answer) = playback(&app, "member-token-1", 1, play_body("again", sequence, event, film.clone(), None, position, 100_000)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let calls = wait_calls(&addon.calls, 1).await;
+    assert_eq!(calls[0].uri, "/player/movie/tt1234567/action=pause&currentTime=25000&duration=100000.json", "{calls:?}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+}
+
+#[tokio::test]
 async fn resource_type_and_prefix_filtering_and_addon_episode_id_survive() {
     let addon = fake_addon(player_manifest(
         "org.example.kitsu",
