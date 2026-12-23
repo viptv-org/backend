@@ -1,8 +1,8 @@
 use super::continuation::releases;
 use super::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use viptv_engine::{
-    continuation::{ContinuationEntry, ContinuationStatus},
+    continuation::{ContinuationEntry, ContinuationStatus, NextEpisode},
     library::{Entry, LibraryMembershipSnapshot, LibraryStatistics},
     origin::{
         metadata_assertions_match, shared_identity, verified_storage_identity, ScopedMediaIdentity,
@@ -136,10 +136,15 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS engine_scoped_records(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,record_kind TEXT NOT NULL,identity_scope TEXT NOT NULL,kind TEXT NOT NULL,identity_id TEXT NOT NULL,lookup_origin TEXT NOT NULL,lookup_id TEXT NOT NULL,lookup_identity TEXT NOT NULL,value TEXT NOT NULL,added_at_millis INTEGER,updated_at_millis INTEGER NOT NULL,verified INTEGER NOT NULL,PRIMARY KEY(profile_id,record_kind,identity_scope,kind,identity_id));CREATE INDEX IF NOT EXISTS engine_scoped_lookup ON engine_scoped_records(profile_id,record_kind,kind,lookup_origin,lookup_id);
  CREATE INDEX IF NOT EXISTS engine_scoped_home_favorites ON engine_scoped_records(profile_id,added_at_millis DESC,json_extract(value,'$.title') COLLATE NOCASE,kind,identity_id) WHERE record_kind='favorite';
  CREATE TABLE IF NOT EXISTS engine_verified_lookup_bindings(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,lookup_origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,identity_scope TEXT NOT NULL,identity_id TEXT NOT NULL,lookup_identity TEXT NOT NULL,card TEXT NOT NULL,verified_at INTEGER NOT NULL,PRIMARY KEY(profile_id,lookup_origin,kind,lookup_id,identity_scope,identity_id));
- CREATE TABLE IF NOT EXISTS engine_scoped_queue_hidden(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,identity_scope TEXT NOT NULL,kind TEXT NOT NULL,identity_id TEXT NOT NULL,PRIMARY KEY(profile_id,identity_scope,kind,identity_id));")?;
+ CREATE TABLE IF NOT EXISTS engine_scoped_queue_hidden(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,identity_scope TEXT NOT NULL,kind TEXT NOT NULL,identity_id TEXT NOT NULL,PRIMARY KEY(profile_id,identity_scope,kind,identity_id));
+ CREATE TABLE IF NOT EXISTS engine_scoped_queue_hidden_times(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,identity_scope TEXT NOT NULL,kind TEXT NOT NULL,identity_id TEXT NOT NULL,removed_at_millis INTEGER NOT NULL,PRIMARY KEY(profile_id,identity_scope,kind,identity_id));
+ INSERT OR IGNORE INTO engine_scoped_queue_hidden_times(profile_id,identity_scope,kind,identity_id,removed_at_millis) SELECT h.profile_id,h.identity_scope,h.kind,h.identity_id,1000*COALESCE((SELECT t.hidden_at FROM queue_hidden_times t WHERE h.identity_scope='shared' AND t.profile_id=h.profile_id AND t.type=h.kind AND t.title_id=h.identity_id),strftime('%s','now')) FROM engine_scoped_queue_hidden h;
+ CREATE TRIGGER IF NOT EXISTS engine_scoped_queue_hidden_times_insert AFTER INSERT ON engine_scoped_queue_hidden BEGIN INSERT OR REPLACE INTO engine_scoped_queue_hidden_times(profile_id,identity_scope,kind,identity_id,removed_at_millis) VALUES(NEW.profile_id,NEW.identity_scope,NEW.kind,NEW.identity_id,1000*strftime('%s','now')); END;
+ CREATE TRIGGER IF NOT EXISTS engine_scoped_queue_hidden_times_delete AFTER DELETE ON engine_scoped_queue_hidden BEGIN DELETE FROM engine_scoped_queue_hidden_times WHERE profile_id=OLD.profile_id AND identity_scope=OLD.identity_scope AND kind=OLD.kind AND identity_id=OLD.identity_id; END;")?;
     for table in [
         "engine_scoped_records",
         "engine_scoped_queue_hidden",
+        "engine_scoped_queue_hidden_times",
     ] {
         for (op, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
             db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS engine_library_{table}_{op} AFTER {op} ON {table} BEGIN INSERT INTO engine_library_revisions(profile_id,revision) SELECT {row}.profile_id,1 WHERE EXISTS(SELECT 1 FROM profiles WHERE id={row}.profile_id) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1; END;"))?;
@@ -1091,16 +1096,21 @@ pub(crate) fn continuation_key_db(
     };
     Ok(parent_key(&saved)?.unwrap_or(saved.key))
 }
-fn hidden_keys(db: &Connection, profile: i64) -> Result<HashSet<Key>, ApiError> {
+fn removed_db(db: &Connection, profile: i64) -> Result<HashMap<Key, releases::Removed>, ApiError> {
     let mut q = db
         .prepare(
-            "SELECT identity_scope,kind,identity_id FROM engine_scoped_queue_hidden WHERE profile_id=?1",
+            "SELECT t.identity_scope,t.kind,t.identity_id,t.removed_at_millis,EXISTS(SELECT 1 FROM engine_scoped_queue_hidden h WHERE h.profile_id=t.profile_id AND h.identity_scope=t.identity_scope AND h.kind=t.kind AND h.identity_id=t.identity_id) FROM engine_scoped_queue_hidden_times t WHERE t.profile_id=?1",
         )
         .map_err(db_error)?;
     let rows = q
-        .query_map([profile], |r| Ok(Key(r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_map([profile], |r| {
+            Ok((
+                Key(r.get(0)?, r.get(1)?, r.get(2)?),
+                releases::Removed { at_millis: r.get(3)?, hidden: r.get(4)? },
+            ))
+        })
         .map_err(db_error)?
-        .collect::<Result<HashSet<_>, _>>()
+        .collect::<Result<HashMap<_, _>, _>>()
         .map_err(db_error)?;
     Ok(rows)
 }
@@ -1127,23 +1137,122 @@ fn standing(record: &PlaybackRecord) -> Option<ContinuationStatus> {
     })
 }
 
-pub(crate) fn anchors_db(
-    db: &Connection,
-    profile: i64,
-    titles: &Titles,
-    playing_since: u64,
-) -> Result<Vec<PlaybackRecord>, ApiError> {
-    let hidden = hidden_keys(db, profile)?;
-    Ok(titles
-        .iter()
-        .filter(|(key, _)| !hidden.contains(key))
-        .filter_map(|(_, records)| series_point(records))
+pub(crate) fn anchors(titles: &Titles, playing_since: u64) -> Vec<PlaybackRecord> {
+    titles
+        .values()
+        .filter_map(|records| series_point(records))
         .filter(|saved| match standing(&saved.value) {
             Some(ContinuationStatus::Resume) => saved.updated >= playing_since,
             status => status.is_some(),
         })
         .map(|saved| saved.value.clone())
-        .collect())
+        .collect()
+}
+
+struct Onward {
+    status: ContinuationStatus,
+    next: Option<(Card, releases::UpNext)>,
+    upcoming: Option<NextEpisode>,
+}
+
+struct Outlook<'a> {
+    db: &'a Connection,
+    principal: auth::Principal,
+    restricted: bool,
+    profile: i64,
+    facts: &'a releases::Facts<'a>,
+    now_millis: u64,
+}
+
+impl<'a> Outlook<'a> {
+    fn read(
+        db: &'a Connection,
+        app: &App,
+        profile: i64,
+        facts: &'a releases::Facts<'a>,
+        now_millis: u64,
+    ) -> Result<Self, ApiError> {
+        let principal = app.identity();
+        let restricted = kids::restricted(db, &principal)?;
+        Ok(Self { db, principal, restricted, profile, facts, now_millis })
+    }
+
+    fn onward(
+        &self,
+        key: &Key,
+        records: &[Saved<PlaybackRecord>],
+        record: &PlaybackRecord,
+    ) -> Result<Option<Onward>, ApiError> {
+        let watched = releases::Watched::read(
+            self.db,
+            self.profile,
+            (key.0 == "shared").then_some(key.2.as_str()),
+            records.iter().map(|saved| &saved.value),
+        )?;
+        let Some(verdict) = self.facts.verdict(record, &watched, self.now_millis)? else {
+            return Ok(None);
+        };
+        let mut status = verdict.status;
+        let next = verdict.next.and_then(|found| {
+            let next = releases::present_scoped(&found, record);
+            let allowed = next.metadata_origin == record.metadata_origin
+                && kids::scoped::require_card(self.db, &self.principal, self.restricted, &next).is_ok();
+            if !allowed {
+                status = ContinuationStatus::Unavailable;
+            }
+            allowed.then_some((next, found))
+        });
+        let upcoming = verdict.upcoming.filter(|next| {
+            record.metadata_origin.as_ref().is_some_and(|origin| {
+                kids::scoped::require_identity(
+                    self.db,
+                    &self.principal,
+                    self.restricted,
+                    origin,
+                    &next.identity,
+                    record.parent_identity.as_ref(),
+                )
+                .is_ok()
+            })
+        });
+        Ok(Some(Onward { status, next, upcoming }))
+    }
+}
+
+pub(crate) fn bring_back_db(
+    db: &Connection,
+    app: &App,
+    profile: i64,
+    titles: &Titles,
+    facts: &releases::Facts,
+    now_millis: u64,
+) -> Result<(), ApiError> {
+    let outlook = Outlook::read(db, app, profile, facts, now_millis)?;
+    for (key, removed) in removed_db(db, profile)?.iter().filter(|(_, removed)| removed.hidden) {
+        let Some((records, record)) = titles.get(key).and_then(|records| {
+            let record = &series_point(records)?.value;
+            (standing(record) == Some(ContinuationStatus::Pending)).then_some((records, record))
+        }) else {
+            continue;
+        };
+        let returned = outlook
+            .onward(key, records, record)?
+            .and_then(|onward| onward.next)
+            .is_some_and(|(_, found)| removed.returned_at(&found).is_some());
+        if !returned {
+            continue;
+        }
+        if key.0 == "shared" {
+            crate::continuation::bring_back(db, profile, &key.1, &key.2, (removed.at_millis / 1000) as i64)
+        } else {
+            db.unchecked_transaction().and_then(|tx| {
+                unhide_db(&tx, profile, key)?;
+                tx.commit()
+            })
+        }
+        .map_err(db_error)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn continuation_db(
@@ -1154,15 +1263,11 @@ pub(crate) fn continuation_db(
     facts: &releases::Facts,
     now_millis: u64,
 ) -> Result<Vec<(Key, u64, ContinuationEntry)>, ApiError> {
-    let principal = app.identity();
-    let restricted = kids::restricted(db, &principal)?;
-    let hidden = hidden_keys(db, profile)?;
+    let outlook = Outlook::read(db, app, profile, facts, now_millis)?;
+    let removed = removed_db(db, profile)?;
     let mut entries = Vec::new();
     for (key, records) in titles {
-        if hidden.contains(key) {
-            continue;
-        }
-        let mut order = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
+        let played_at = records.iter().map(|saved| saved.updated).max().unwrap_or_default();
         let Some(record) = series_point(records).map(|saved| saved.value.clone()) else {
             continue;
         };
@@ -1172,44 +1277,23 @@ pub(crate) fn continuation_db(
         let mut card = record.card();
         let mut previous_identity = None;
         let mut next_episode = None;
+        let mut found = None;
         if status == ContinuationStatus::Pending {
             card.progress = None;
             card.subtitle = None;
-            let watched = releases::Watched::read(
-                db,
-                profile,
-                (key.0 == "shared").then_some(key.2.as_str()),
-                records.iter().map(|saved| &saved.value),
-            )?;
-            if let Some(verdict) = facts.verdict(&record, &watched, now_millis)? {
-                status = verdict.status;
-                if let Some(found) = verdict.next {
-                    let next = releases::present_scoped(&found, &record);
-                    if next.metadata_origin == record.metadata_origin
-                        && kids::scoped::require_card(db, &principal, restricted, &next).is_ok()
-                    {
-                        previous_identity = Some(record.identity.clone());
-                        card = next;
-                        order = order.max(found.new_release_at_millis.unwrap_or_default());
-                    } else {
-                        status = ContinuationStatus::Unavailable
-                    }
+            if let Some(onward) = outlook.onward(key, records, &record)? {
+                status = onward.status;
+                next_episode = onward.upcoming;
+                if let Some((next, up_next)) = onward.next {
+                    previous_identity = Some(record.identity.clone());
+                    card = next;
+                    found = Some(up_next);
                 }
-                next_episode = verdict.upcoming.filter(|next| {
-                    record.metadata_origin.as_ref().is_some_and(|origin| {
-                        kids::scoped::require_identity(
-                            db,
-                            &principal,
-                            restricted,
-                            origin,
-                            &next.identity,
-                            record.parent_identity.as_ref(),
-                        )
-                        .is_ok()
-                    })
-                });
             }
         }
+        let Some(order) = releases::place(removed.get(key), found.as_ref(), played_at) else {
+            continue;
+        };
         entries.push((
             key.clone(),
             order,
@@ -1354,7 +1438,7 @@ pub(crate) fn queued_identity_db(
     if hidden {
         return Ok(None);
     }
-    let mut query = db.prepare("SELECT identity_scope,kind,identity_id FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND kind=?2 ORDER BY rowid DESC").map_err(db_error)?;
+    let mut query = db.prepare("SELECT h.identity_scope,h.kind,h.identity_id FROM engine_scoped_queue_hidden h JOIN engine_scoped_queue_hidden_times t USING(profile_id,identity_scope,kind,identity_id) WHERE h.profile_id=?1 AND h.kind=?2 ORDER BY t.removed_at_millis DESC,h.rowid DESC").map_err(db_error)?;
     let keys = query
         .query_map(params![profile, kind], |r| Ok(Key(r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(db_error)?
@@ -1369,13 +1453,38 @@ pub(crate) fn set_hidden_db(
     key: &Key,
     hidden: bool,
 ) -> rusqlite::Result<()> {
-    let sql = if hidden {
-        "INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)"
-    } else {
-        "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4"
-    };
-    db.execute(sql, params![profile, key.0, key.1, key.2])?;
+    if !hidden {
+        db.execute(
+            "DELETE FROM engine_scoped_queue_hidden WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4",
+            params![profile, key.0, key.1, key.2],
+        )?;
+        return Ok(());
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO engine_scoped_queue_hidden VALUES(?1,?2,?3,?4)",
+        params![profile, key.0, key.1, key.2],
+    )?;
+    set_removed_at_db(db, profile, key, now())
+}
+
+fn set_removed_at_db(db: &Connection, profile: i64, key: &Key, at_millis: u64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO engine_scoped_queue_hidden_times(profile_id,identity_scope,kind,identity_id,removed_at_millis) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(profile_id,identity_scope,kind,identity_id) DO UPDATE SET removed_at_millis=excluded.removed_at_millis",
+        params![profile, key.0, key.1, key.2, at_millis],
+    )?;
     Ok(())
+}
+
+pub(crate) fn unhide_db(db: &Connection, profile: i64, key: &Key) -> rusqlite::Result<()> {
+    let removed_at: Option<u64> = db
+        .query_row(
+            "SELECT removed_at_millis FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND identity_scope=?2 AND kind=?3 AND identity_id=?4",
+            params![profile, key.0, key.1, key.2],
+            |r| r.get(0),
+        )
+        .optional()?;
+    set_hidden_db(db, profile, key, false)?;
+    removed_at.map_or(Ok(()), |at| set_removed_at_db(db, profile, key, at))
 }
 
 pub(crate) fn resume_db(

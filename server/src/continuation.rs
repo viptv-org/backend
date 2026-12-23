@@ -127,7 +127,9 @@ pub(crate) fn bring_back(db: &Connection, profile: i64, kind: &str, title: &str,
         "INSERT OR REPLACE INTO queue_hidden_times(profile_id,type,title_id,hidden_at) VALUES(?1,?2,?3,?4)",
         params![profile, kind, title, hidden_at],
     )?;
-    set_shared_hidden(&tx, profile, kind, title, false)?;
+    if let Some(key) = engine_v3::scoped_library::shared_title(kind, title) {
+        engine_v3::scoped_library::unhide_db(&tx, profile, &key)?;
+    }
     tx.commit()
 }
 

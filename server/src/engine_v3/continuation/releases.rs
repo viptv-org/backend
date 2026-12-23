@@ -312,6 +312,27 @@ pub(crate) struct UpNext {
     pub landscape: Option<String>,
 }
 
+pub(crate) struct Removed {
+    pub at_millis: u64,
+    pub hidden: bool,
+}
+
+impl Removed {
+    pub(crate) fn returned_at(&self, found: &UpNext) -> Option<u64> {
+        found.released_at_millis.iter().copied().find(|at| *at > self.at_millis)
+    }
+}
+
+pub(crate) fn place(removed: Option<&Removed>, found: Option<&UpNext>, played_at: u64) -> Option<u64> {
+    let returned_at = removed.zip(found).and_then(|(removed, found)| removed.returned_at(found));
+    if removed.is_some_and(|removed| removed.hidden) && returned_at.is_none() {
+        return None;
+    }
+    let returned_at = returned_at.filter(|_| removed.is_some_and(|removed| removed.at_millis >= played_at));
+    let new_release_at = found.and_then(|found| found.new_release_at_millis);
+    Some(played_at.max(returned_at.max(new_release_at).unwrap_or_default()))
+}
+
 pub(crate) struct Verdict {
     pub status: ContinuationStatus,
     pub next: Option<UpNext>,
@@ -829,7 +850,8 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
     let playing_since = now_millis.saturating_sub(PLAYING_MILLIS);
     let facts = Facts::read(&db, app, lease, profile)?;
     let titles = super::super::scoped_library::titles_db(&db, app, profile)?;
-    let mut anchors = super::super::scoped_library::anchors_db(&db, profile, &titles, playing_since)?;
+    super::super::scoped_library::bring_back_db(&db, app, profile, &titles, &facts, now_millis)?;
+    let mut anchors = super::super::scoped_library::anchors(&titles, playing_since);
     if !kids::restricted(&db, &lease.principal)? {
         anchors.extend(legacy_anchors(&db, profile, &titles, &facts, playing_since, now_millis)?);
     }
@@ -904,16 +926,12 @@ fn legacy_anchors(
             continue;
         };
         if let Some(hidden) = item["queue_hidden_at"].as_u64() {
+            let removed = Removed { at_millis: hidden.saturating_mul(1000), hidden: true };
             let watched = watched_db(db, profile, &series, titles)?;
             let returned = facts
                 .verdict(&anchor, &watched, now_millis)?
                 .and_then(|verdict| verdict.next)
-                .is_some_and(|found| {
-                    found
-                        .released_at_millis
-                        .iter()
-                        .any(|at| *at > hidden.saturating_mul(1000))
-                });
+                .is_some_and(|found| removed.returned_at(&found).is_some());
             if returned {
                 crate::continuation::bring_back(
                     db,
