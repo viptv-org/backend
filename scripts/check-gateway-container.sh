@@ -19,14 +19,16 @@ fixture_parent="${parent_repo}:${gateway_image_id#sha256:}"
 fixture_image="${fixture_repo}:${backend_revision:0:12}-${gateway_image_id:7:12}"
 
 fixture_lock=${VIPTV_FIXTURE_LOCK:-/tmp/viptv-backend-gateway-fixture.lock}
-lock_umask=$(umask)
-umask 000
-: >> "$fixture_lock"
-umask "$lock_umask"
-exec 8>>"$fixture_lock"
-if ! flock -n 8; then
+if [[ ! -e "$fixture_lock" ]]; then
+  lock_umask=$(umask)
+  umask 000
+  : >> "$fixture_lock" 2>/dev/null || true
+  umask "$lock_umask"
+fi
+exec {lock_fd}<"$fixture_lock"
+if ! flock -n "$lock_fd"; then
   echo 'Waiting for another gateway fixture check to release its images.' >&2
-  flock 8
+  flock "$lock_fd"
 fi
 
 list_fixture_tags() {

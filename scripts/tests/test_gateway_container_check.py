@@ -344,6 +344,17 @@ def container_rm(args):
 
 args = sys.argv[1:]
 entry = {'args': args, 'run': os.environ.get('FAKE_RUN', '')}
+inherited_fd = os.environ.get('FAKE_INHERITED_FD')
+if inherited_fd:
+    try:
+        target = os.readlink('/proc/self/fd/8')
+    except OSError:
+        print('fake docker: inherited fd 8 is closed', file=sys.stderr)
+        sys.exit(98)
+    if os.path.realpath(target) != os.path.realpath(inherited_fd):
+        print(f'fake docker: inherited fd 8 points at {target}, expected {inherited_fd}', file=sys.stderr)
+        sys.exit(98)
+
 
 def log_only(state):
     state['calls'].append(entry)
@@ -673,6 +684,28 @@ class GatewayContainerCleanupTests(unittest.TestCase):
         short_stale = [img_id[7:19] for img_id in stale_ids]
         positions = [removed_ids.index(img_id) for img_id in reversed(short_stale)]
         self.assertEqual(positions, sorted(positions))
+
+    def test_starts_with_an_existing_read_only_lock(self):
+        if os.geteuid() == 0:
+            self.skipTest('root can write the lock file')
+        lock = self.root / 'read-only.lock'
+        lock.write_text('')
+        lock.chmod(0o444)
+        result = self.run_check(VIPTV_FIXTURE_LOCK=str(lock))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_keeps_an_inherited_fd8_lock(self):
+        caller_lock = self.root / 'caller-fd8.lock'
+        caller_lock.write_text('')
+        command = [
+            BASH, '-c',
+            'exec 8<"$1"; flock -n 8 || exit 90; export FAKE_INHERITED_FD="$1"; shift; exec "$@"',
+            'lock-wrapper', str(caller_lock),
+            BASH, str(self.repo / 'scripts' / 'check-gateway-container.sh'), 'viptv/playback-gateway:test',
+        ]
+        result = subprocess.run(command, env=self.environment(), text=True,
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_two_runs_do_not_remove_each_others_image(self):
         other_repo = self.make_repo('repo-b', 'b')
