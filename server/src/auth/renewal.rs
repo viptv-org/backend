@@ -1,5 +1,6 @@
 use super::*;
 use crate::db_pool::CachedSession;
+use axum::http::HeaderMap;
 
 pub(crate) struct Unused {
     pub(crate) exchanged: String,
