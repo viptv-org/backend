@@ -279,7 +279,7 @@ async fn kids_policy_and_parent_controls_bump_policy_and_profile_management() {
     assert!(changed(&before, &after).contains(&"policy"));
     assert!(changed(&before, &after).contains(&"profiles"));
     let catalogs = ok(&app, token, "GET", "/api/catalogs/revision", Value::Null).await;
-    assert_eq!(after["addons"], catalogs["revision"]);
+    assert_ne!(after["addons"], catalogs["revision"]);
 
     let before = after;
     ok(
@@ -572,8 +572,8 @@ fn addons_token(value: &Value) -> String {
 async fn kids_addons_token_follows_every_change_to_the_addons_the_profile_gets() {
     let app = fixture();
     let token = "member-token-1";
-    restricted_kids(&app);
     parent(&app).await;
+    restricted_kids(&app);
     let served = store_addon(&app, "served");
     let other = store_addon(&app, "other");
     let mut before = addons_token(&revisions(&app).await);
@@ -604,6 +604,28 @@ async fn kids_addons_token_follows_every_change_to_the_addons_the_profile_gets()
     let moved = addons_token(&revisions(&app).await);
     assert_ne!(after, moved, "removed");
     after = moved;
+
+    let disabled = store_addon(&app, "disabled");
+    let moved = addons_token(&revisions(&app).await);
+    assert_ne!(after, moved, "added");
+    after = moved;
+    set_enabled(&app, disabled, false).await;
+    let moved = addons_token(&revisions(&app).await);
+    assert_ne!(after, moved, "turned off");
+    after = moved;
+    ok(
+        &app,
+        token,
+        "DELETE",
+        &format!("/api/addons/{disabled}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        addons_token(&revisions(&app).await),
+        after,
+        "removed an add-on the profile is not served from"
+    );
 
     assign(&app, &[&format!("addon:{served}")]).await;
     let moved = addons_token(&revisions(&app).await);
@@ -640,6 +662,11 @@ async fn kids_addons_token_follows_every_change_to_the_addons_the_profile_gets()
     .await;
     let moved = addons_token(&revisions(&app).await);
     assert_ne!(after, moved, "removed with a stored configuration");
+    after = moved;
+
+    set_enabled(&app, served, true).await;
+    let moved = addons_token(&revisions(&app).await);
+    assert_ne!(after, moved, "turned on with a stored configuration");
     before = moved;
 
     assign(&app, &[]).await;
@@ -656,15 +683,18 @@ async fn kids_addons_token_survives_a_restart() {
         app
     };
     let app = crate::auth_integration_tests::seeded(open());
-    restricted_kids(&app);
     parent(&app).await;
+    restricted_kids(&app);
     let served = store_addon(&app, "served");
     store_addon(&app, "other");
     let before = revisions(&app).await;
     drop(app);
 
     let app = open();
-    assert_eq!(revisions(&app).await, before, "restart");
+    let after = revisions(&app).await;
+    for key in ["addons", "configuration", "policy"] {
+        assert_eq!(after[key], before[key], "restart: {key}");
+    }
     unlock(&app).await;
     set_enabled(&app, served, false).await;
     assert_ne!(

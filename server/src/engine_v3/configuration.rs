@@ -185,6 +185,41 @@ fn read_inner(
     Ok((configuration, connections))
 }
 
+pub(crate) fn addon_digest(db: &Connection, account: i64, profile: i64) -> Result<String, ApiError> {
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT value FROM engine_profile_configuration WHERE profile_id=?1 AND account_id=?2",
+            params![profile, account],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let assignments: Option<Vec<ProfileAssignment>> = stored
+        .map(|value| serde_json::from_str::<ProfileConfiguration>(&value).map(|c| c.assignments))
+        .transpose()
+        .map_err(|_| ApiError::from("Profile configuration unavailable"))?;
+    let rows = db
+        .prepare_cached("SELECT id,enabled FROM addons WHERE enabled=1 AND account_id=?1 ORDER BY id")
+        .and_then(|mut q| {
+            q.query_map([account], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        })
+        .map_err(db_error)?;
+    let listed = rows
+        .into_iter()
+        .filter(|(id, _)| {
+            assignments.as_ref().is_none_or(|assignments| {
+                assignments
+                    .iter()
+                    .any(|a| a.connection_id == format!("addon:{id}") && !a.enabled.is_empty())
+            })
+        })
+        .map(|(id, enabled)| format!("{id}:{}\n", u8::from(enabled)))
+        .collect::<String>();
+    let digest = Sha256::digest(listed.as_bytes());
+    Ok(digest[..16].iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn listed_by_this_server(connection: &str, simkl_listed: bool) -> bool {
     match connection.split_once(':').map(|(kind, _)| kind) {
         Some("simkl") => simkl_listed,

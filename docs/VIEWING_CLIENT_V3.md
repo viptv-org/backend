@@ -20,7 +20,7 @@ After authentication/profile selection, **one** `GET /api/bootstrap` supplies id
 |---|---|
 | `library` | progress, favorites/library, hidden queue, history clear, Simkl/Stremio imports for this profile |
 | `configuration` | this profile's integration configuration |
-| `addons` | the account's add-ons (same value as `GET /api/catalogs/revision`; the fixed kids value for a restricted profile) |
+| `addons` | the account's add-ons (same value as `GET /api/catalogs/revision`); for a restricted profile, a digest of the ids and `enabled` flags of the add-ons that profile is served from |
 | `policy` | this profile's kids setting or title approvals |
 | `preferences` | this profile's preferences |
 | `profiles` | any profile of the account is created, deleted, renamed or has presentation/avatar changes, a kids `enabled`/`max_age`/rating/`allow_unrated` or blocked-title change, the account parent PIN is set/changed/removed, or this session's parent unlock changes |
