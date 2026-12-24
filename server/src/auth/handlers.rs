@@ -34,6 +34,14 @@ pub(crate) async fn status(
 ) -> Result<Json<Value>, ApiError> {
     crate::blocking(move || {
         let db = app.db.lock().map_err(|_| unauthorized())?;
+        super::renewal::browser_answer_arrived(&db, &headers)?;
+        let refresh = match cookie(&headers, "viptv_refresh").map(hash) {
+            Some(presented) => {
+                let unused = super::renewal::unused_successor(&db, &presented)?;
+                Some(unused.map_or(presented, |unused| unused.successor))
+            }
+            None => None,
+        };
         let access_valid = cookie(&headers, "viptv_session").is_some_and(|access| {
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.access_hash=?1 AND s.access_expires>?2 AND s.kind='browser' AND a.disabled=0)",
@@ -41,10 +49,10 @@ pub(crate) async fn status(
                 |r| r.get::<_, bool>(0),
             ).unwrap_or(false)
         });
-        let refresh_valid = cookie(&headers, "viptv_refresh").is_some_and(|refresh| {
+        let refresh_valid = refresh.as_ref().is_some_and(|refresh| {
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.refresh_hash=?1 AND s.refresh_expires>?2 AND s.kind='browser' AND a.disabled=0)",
-                params![hash(refresh), now()],
+                params![refresh, now()],
                 |r| r.get::<_, bool>(0),
             ).unwrap_or(false)
         });
@@ -55,9 +63,9 @@ pub(crate) async fn status(
                 [hash(access)], |row| row.get::<_,String>(0),
             ).optional().ok().flatten())
         } else if refresh_valid {
-            cookie(&headers, "viptv_refresh").and_then(|refresh| db.query_row(
+            refresh.and_then(|refresh| db.query_row(
                 "SELECT id FROM auth_sessions WHERE refresh_hash=?1 AND kind='browser'",
-                [hash(refresh)], |row| row.get::<_,String>(0),
+                [refresh], |row| row.get::<_,String>(0),
             ).optional().ok().flatten())
         } else { None };
         let csrf_token = if let Some(session_id) = session_id {
