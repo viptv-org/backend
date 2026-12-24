@@ -651,6 +651,10 @@ pub(crate) async fn boot(
                     Ok(s)
                 })
                 .await?;
+            if let Some(used) = loaded.clone().filter(|s| s.unused_successor.is_some()) {
+                let app = app.clone();
+                crate::blocking(move || auth::successor_used(&app, &used)).await?;
+            }
             if let (true, Some(ref s)) = (app.read_pool.is_pooled(), &loaded) {
                 app.caches.put_session(token_hash, s.clone());
             }

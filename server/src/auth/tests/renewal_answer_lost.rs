@@ -137,6 +137,20 @@ async fn requests_at_the_same_moment_leave_one_living_answer() {
 }
 
 #[tokio::test]
+async fn a_request_with_an_answer_that_was_just_replaced_is_refused() {
+    let app = crate::auth_integration_tests::fixture();
+    let tv = device(&app, "TV");
+    let lost = renewed(&app, REFRESH_PATH, &tv["refresh_token"]).await;
+    let read = {
+        let db = app.db.lock().unwrap();
+        crate::db_pool::lookup_session_and_lease(&db, &hash(access(&lost))).unwrap().unwrap()
+    };
+    let arrived = renewed(&app, REFRESH_PATH, &tv["refresh_token"]).await;
+    assert_eq!(successor_used(&app, &read).unwrap_err().0, StatusCode::UNAUTHORIZED);
+    renewed(&app, REFRESH_PATH, &arrived["refresh_token"]).await;
+}
+
+#[tokio::test]
 async fn the_old_token_keeps_its_own_expiry() {
     for path in RENEWALS {
         let app = crate::auth_integration_tests::fixture();

@@ -45,7 +45,7 @@ Compare values only for equality; never parse them or compare them by order. A m
 | 401 | the token is unknown, expired or already renewed; read the saved token again and retry once before treating the device as signed out |
 | 404 | the server doesn't have this request; leave the row as it is |
 
-The request leaves the session, its token and its last activity as they are, so an already renewed token does not end the sign-in here. It has the limits of `/api/auth/device/refresh` in a count of its own. New episodes are looked up when Home loads, not by this request.
+The request leaves the session, its token and its last activity as they are, so an already renewed token does not end the sign-in here. Asking with a renewed token counts as its first use ([device renewal](../server/AUTH.md#device-pairing)). It has the limits of `/api/auth/device/refresh` in a count of its own. New episodes are looked up when Home loads, not by this request.
 
 Bootstrap includes the same object as top-level `revisions` (null when no profile is selected). The server reads it **before** building Home, so a write that commits during the build is observed as a change on the next check, not lost. A client stores the bootstrap tokens and refreshes only the areas whose token changed.
 

@@ -38,6 +38,7 @@ fn answer(app: App, question: &Question) -> Result<Value, ApiError> {
         .read_pool
         .with(|db| crate::db_pool::lookup_device_by_refresh(db, &token))??
         .ok_or_else(auth::unauthorized)?;
+    auth::successor_used(&app, &session)?;
     let shown = session.profile_presentation_complete && !session.restricted;
     let selected = session.principal.profile_id().filter(|id| id.to_string() == question.profile);
     let Some(profile) = selected.filter(|_| shown) else {

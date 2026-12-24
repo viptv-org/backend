@@ -1635,6 +1635,7 @@ async fn set_password_login(
                 [account_id],
             )
             .map_err(crate::db_error)?;
+            super::renewal::forget_exchanged(&tx, account_id)?;
             event(&tx, "password_login_disabled", Some(account_id))?;
             tx.commit().map_err(crate::db_error)?;
             Ok(json!({
@@ -1726,6 +1727,7 @@ async fn set_password_login(
             params![password_hash, account_id],
         )
         .map_err(crate::db_error)?;
+        super::renewal::forget_exchanged(&tx, account_id)?;
         event(&tx, "password_login_enabled", Some(account_id))?;
         tx.commit().map_err(crate::db_error)?;
         Ok(json!({
