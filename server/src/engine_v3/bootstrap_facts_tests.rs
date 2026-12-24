@@ -187,3 +187,25 @@ async fn restricted_navigation_keeps_approved_library_browse_and_omits_live_with
     let nav=super::bootstrap_facts::navigation(&app,&lease,Some(1)).unwrap();
     assert!(nav.as_array().unwrap().iter().any(|item|item["id"]=="live"));
 }
+
+#[tokio::test]
+async fn bootstrap_names_the_server_with_an_id_that_stays_the_same() {
+    async fn server_id(app: &App, token: &str) -> String {
+        let (status, body) = request(app, token, "GET", "/api/bootstrap", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["server_id"].as_str().unwrap_or_default().to_owned()
+    }
+    let app = fixture();
+    let first = server_id(&app, "member-token-1").await;
+    assert_eq!(first.len(), 36, "{first}");
+    assert_eq!(server_id(&app, "member-token-2").await, first, "every account sees the same server");
+
+    auth::init(&app.db.lock().unwrap()).unwrap();
+    assert_eq!(server_id(&app, "member-token-1").await, first, "a restart keeps the id");
+
+    assert_ne!(server_id(&fixture(), "member-token-1").await, first, "another database is another server");
+
+    let (status, _) = request(&app, "member-token-1", "PATCH", "/api/auth/admin/settings", json!({"server_id":"mine"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(server_id(&app, "member-token-1").await, first, "the id can't be edited");
+}
