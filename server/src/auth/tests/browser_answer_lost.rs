@@ -1,3 +1,4 @@
+use super::boot_renewal_limits::full;
 use super::renewal_refusal::sessions;
 use super::*;
 use axum::{
@@ -308,4 +309,34 @@ async fn a_pooled_server_notices_the_first_use_of_a_browser_answer() {
         assert_eq!(me(&app, &arrived).await, StatusCode::OK);
     }
     assert!(csrf(&app, &old).await.is_none());
+}
+
+#[tokio::test]
+async fn a_browser_has_only_its_own_limit() {
+    for path in RENEWALS {
+        let app = crate::auth_integration_tests::fixture();
+        let ((id, mut cookies), (_, other)) = (browser(&app), browser(&app));
+        for _ in 0..30 {
+            cookies = renewed(&app, path, &cookies).await;
+        }
+        let token = csrf(&app, &cookies).await.unwrap();
+        assert_eq!(renew(&app, path, &cookies.refresh, &token).await.0, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(sessions(&app).contains(&id), "{path}");
+        renewed(&app, path, &other).await;
+    }
+}
+
+#[tokio::test]
+async fn every_cookie_that_may_renew_has_the_limit_of_its_browser() {
+    for (path, bucket) in [(RENEW, "/auth/refresh"), (BOOT, "/v4/boot")] {
+        let app = crate::auth_integration_tests::fixture();
+        let (_, old) = browser(&app);
+        full(&app, bucket);
+        assert_eq!(renew(&app, path, "unknown", "unknown").await.0, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        let replaced = renewed(&app, path, &old).await;
+        renewed(&app, path, &old).await;
+        let current = renewed(&app, path, &replaced).await;
+        renewed(&app, path, &current).await;
+        assert_eq!(renew(&app, path, &old.refresh, "unknown").await.0, StatusCode::TOO_MANY_REQUESTS, "{path}");
+    }
 }

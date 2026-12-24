@@ -37,7 +37,7 @@ pub(crate) async fn status(
         super::renewal::browser_answer_arrived(&db, &headers)?;
         let refresh = match cookie(&headers, "viptv_refresh").map(hash) {
             Some(presented) => {
-                let unused = super::renewal::unused_successor(&db, &presented, "browser")?;
+                let unused = super::renewal::unused_successor(&db, &presented)?;
                 Some(unused.map_or(presented, |unused| unused.successor))
             }
             None => None,
