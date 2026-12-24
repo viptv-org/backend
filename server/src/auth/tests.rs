@@ -1813,6 +1813,7 @@ mod installations;
 mod packaged_client;
 mod pairing_origin;
 mod renewal_answer_lost;
+mod renewal_limits;
 mod renewal_refusal;
 mod session_cap;
 mod stale_authority;

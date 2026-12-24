@@ -937,7 +937,11 @@ async fn rate_limited_device_poll_endpoints_return_429() {
     )
     .await;
     assert_ne!(seed.status, StatusCode::TOO_MANY_REQUESTS);
-    exhaust_subject_bucket(&app, "/auth/device/refresh");
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE auth_limits SET count=1200 WHERE bucket='auth:global:/auth/device/refresh'", [])
+        .unwrap();
     let limited = post_with_headers(
         &router,
         "/api/device/refresh",

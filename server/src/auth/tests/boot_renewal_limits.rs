@@ -6,17 +6,22 @@ use axum::{
 };
 use tower::ServiceExt;
 
-const BOOT: &str = "/api/v4/boot";
-const REFRESH_PATH: &str = "/api/auth/device/refresh";
-const ROW: &str = "/api/v4/home-screen";
-const HOST: (&str, &str) = ("host", "tv.example");
+pub(super) const BOOT: &str = "/api/v4/boot";
+pub(super) const REFRESH_PATH: &str = "/api/auth/device/refresh";
+pub(super) const ROW: &str = "/api/v4/home-screen";
+pub(super) const HOST: (&str, &str) = ("host", "tv.example");
 const SERVER: (&str, &str) = ("origin", "https://tv.example");
 const ELSEWHERE: (&str, &str) = ("origin", "https://other.example");
 const PACKAGED: (&str, &str) = ("sec-fetch-site", "cross-site");
 const SAME_SITE: (&str, &str) = ("sec-fetch-site", "same-origin");
 const EXPIRED: (&str, &str) = ("authorization", "Bearer expired-access");
 
-async fn post(app: &App, path: &str, headers: &[(&str, &str)], body: Value) -> (StatusCode, HeaderMap, Value) {
+pub(super) async fn post(
+    app: &App,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> (StatusCode, HeaderMap, Value) {
     let mut request = Request::builder().method("POST").uri(path).header(header::CONTENT_TYPE, "application/json");
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -28,7 +33,7 @@ async fn post(app: &App, path: &str, headers: &[(&str, &str)], body: Value) -> (
     (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-fn holding(token: &Value) -> Value {
+pub(super) fn holding(token: &Value) -> Value {
     json!({"client": "tv", "refresh_token": token})
 }
 
@@ -38,7 +43,7 @@ fn browser(app: &App) -> (String, String, String) {
     (id, format!("viptv_refresh={}", cookies.unwrap().1), out["csrf_token"].as_str().unwrap().to_owned())
 }
 
-fn full(app: &App, bucket: &str) {
+pub(super) fn full(app: &App, bucket: &str) {
     let db = app.db.lock().unwrap();
     db.execute(
         "INSERT OR REPLACE INTO auth_limits(bucket,count,expires) VALUES(?1,1200,?2)",
@@ -127,28 +132,49 @@ async fn too_many_boot_renewals_are_refused_and_never_end_the_sign_in() {
 #[tokio::test]
 async fn too_many_boot_renewals_never_end_a_browser_sign_in() {
     let app = crate::auth_integration_tests::fixture();
-    let (id, cookie, csrf) = browser(&app);
-    let headers = [HOST, SERVER, SAME_SITE, ("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+    let (id, mut cookie, csrf) = browser(&app);
     full(&app, "/v4/boot");
-    assert_eq!(post(&app, BOOT, &headers, json!({"client": "web"})).await.0, StatusCode::TOO_MANY_REQUESTS);
+    for renewal in 1..=31 {
+        let headers = [HOST, SERVER, SAME_SITE, ("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+        let (status, answer, body) = post(&app, BOOT, &headers, json!({"client": "web"})).await;
+        if renewal > 30 {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+            break;
+        }
+        assert_eq!(status, StatusCode::OK, "{renewal}: {body}");
+        let mut cookies = answer.get_all(header::SET_COOKIE).iter().map(|value| value.to_str().unwrap());
+        let renewed = cookies.find(|value| value.starts_with("viptv_refresh=")).unwrap();
+        cookie = renewed.split(';').next().unwrap().to_owned();
+    }
     assert!(sessions(&app).contains(&id));
+    let headers = [HOST, SERVER, SAME_SITE, ("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
     assert_eq!(post(&app, "/api/auth/refresh", &headers, json!({})).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn boot_renewals_have_a_count_of_their_own() {
     let app = crate::auth_integration_tests::fixture();
-    let (tv, other) = (device(&app, "TV"), device(&app, "Other"));
+    let asking = |token: &Value| json!({"refresh_token": token, "profile": "1"});
+    let unknown = json!("unknown");
     full(&app, "/auth/device/refresh");
     full(&app, "/v4/home-screen");
-    assert_eq!(post(&app, BOOT, &[HOST], holding(&tv["refresh_token"])).await.0, StatusCode::OK);
+    assert_eq!(post(&app, BOOT, &[HOST], holding(&unknown)).await.0, StatusCode::UNAUTHORIZED);
 
     app.db.lock().unwrap().execute("DELETE FROM auth_limits", []).unwrap();
     full(&app, "/v4/boot");
-    assert_eq!(post(&app, BOOT, &[HOST], holding(&other["refresh_token"])).await.0, StatusCode::TOO_MANY_REQUESTS);
-    let question = json!({"refresh_token": other["refresh_token"], "profile": "1"});
-    assert_eq!(post(&app, ROW, &[HOST], question).await.0, StatusCode::OK);
-    assert_eq!(post(&app, REFRESH_PATH, &[HOST], holding(&other["refresh_token"])).await.0, StatusCode::OK);
+    assert_eq!(post(&app, BOOT, &[HOST], holding(&unknown)).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(post(&app, ROW, &[HOST], asking(&unknown)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&app, REFRESH_PATH, &[HOST], holding(&unknown)).await.0, StatusCode::UNAUTHORIZED);
+
+    app.db.lock().unwrap().execute("DELETE FROM auth_limits", []).unwrap();
+    let tv = device(&app, "TV");
+    for _ in 0..30 {
+        assert_eq!(post(&app, BOOT, &[HOST], holding(&tv["refresh_token"])).await.0, StatusCode::OK);
+    }
+    assert_eq!(post(&app, BOOT, &[HOST], holding(&tv["refresh_token"])).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(post(&app, REFRESH_PATH, &[HOST], holding(&tv["refresh_token"])).await.0, StatusCode::OK);
+    let other = device(&app, "Other");
+    assert_eq!(post(&app, ROW, &[HOST], asking(&other["refresh_token"])).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
