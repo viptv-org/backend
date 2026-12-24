@@ -659,7 +659,7 @@ async fn a_request_refused_for_too_many_tries_is_in_the_security_log() {
         let body = json!({"challenge_token": "challenge", "code": "123456"});
         let (status, _, out) = call(&app, method, path, Some(&token), body).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{bucket}: {out}");
-        assert_eq!(out, json!({"error": "Try again later", "error_code": "rate_limited"}), "{bucket}");
+        assert_eq!(out, json!({"error": "Try again later", "error_code": "rate_limited", "code": "rate_limited"}), "{bucket}");
         assert_eq!(count(&app, "SELECT count(*) FROM auth_events WHERE kind='rate_limited'"), 1, "{bucket}");
     }
 }
