@@ -5,9 +5,9 @@ use axum::{
 };
 use tower::ServiceExt;
 
-const RENEWALS: [&str; 2] = ["/api/auth/device/refresh", "/api/v4/boot"];
+pub(super) const RENEWALS: [&str; 2] = ["/api/auth/device/refresh", "/api/v4/boot"];
 
-async fn renew(app: &App, path: &str, token: &Value) -> (StatusCode, Value) {
+pub(super) async fn renew(app: &App, path: &str, token: &Value) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
         .uri(path)
@@ -20,7 +20,7 @@ async fn renew(app: &App, path: &str, token: &Value) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-fn device(app: &App, name: &str) -> Value {
+pub(super) fn device(app: &App, name: &str) -> Value {
     session(&app.db.lock().unwrap(), 1, Some(1), "device", name).unwrap().0
 }
 
@@ -37,7 +37,7 @@ fn stored(app: &App) -> (Vec<(String, String)>, Vec<(String, String)>) {
     )
 }
 
-fn sessions(app: &App) -> Vec<String> {
+pub(super) fn sessions(app: &App) -> Vec<String> {
     stored(app).0.into_iter().map(|(id, _)| id).collect()
 }
 
@@ -47,8 +47,11 @@ async fn a_refused_renewal_is_committed_on_both_paths() {
         let app = crate::auth_integration_tests::fixture();
         let (tv, other) = (device(&app, "TV"), device(&app, "Other"));
         let before = sessions(&app);
-        assert_eq!(renew(&app, path, &tv["refresh_token"]).await.0, StatusCode::OK, "{path}");
+        let (status, renewed) = renew(&app, path, &tv["refresh_token"]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
         assert_eq!(sessions(&app), before, "{path}");
+        let next = renewed["refresh_token"].as_str().or(renewed["tokens"]["refresh_token"].as_str());
+        assert_eq!(renew(&app, path, &json!(next)).await.0, StatusCode::OK, "{path}");
 
         assert_eq!(renew(&app, path, &tv["refresh_token"]).await.0, StatusCode::UNAUTHORIZED, "{path}");
         let left: Vec<_> = before.into_iter().filter(|id| tv["session_id"] != json!(id)).collect();

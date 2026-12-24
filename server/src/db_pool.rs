@@ -217,6 +217,7 @@ pub(crate) struct CachedSession {
     pub(crate) policy_revision: i64,
     pub(crate) restricted: bool,
     pub(crate) profile_presentation_complete: bool,
+    pub(crate) unused_successor: Option<String>,
     pub(crate) cached_at: Instant,
 }
 
@@ -592,7 +593,8 @@ fn lookup_session(
                             WHERE o.account_id = a.id AND o.profile_id = s.profile_id
                               AND p.presentation_complete = 1
                         )
-                    END
+                    END,
+                    CASE WHEN s.successor_hash = s.refresh_hash THEN s.refresh_hash END
              FROM auth_sessions s
              JOIN auth_accounts a ON a.id = s.account_id
              WHERE {held_by} AND s.refresh_expires > ?2
@@ -629,6 +631,7 @@ fn lookup_session(
                 policy_revision,
                 restricted: restricted_flag != 0,
                 profile_presentation_complete: profile_complete != 0,
+                unused_successor: r.get(12)?,
                 cached_at: Instant::now(),
             })
         })
