@@ -59,8 +59,9 @@ fn observe(
     let stored = serde_json::to_string(card).map_err(|_| ApiError::from("Invalid metadata"))?;
     db.prepare_cached("UPDATE kids_origin_media SET current=0 WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key<>?5").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy])).map_err(db_error)?;
     let prior_parent:Option<String>=db.prepare_cached("SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5").and_then(|mut q|q.query_row(params![account,origin,card.identity.kind,card.identity.id,policy],|r|r.get(0)).optional()).map_err(db_error)?;
+    let mut hidden = false;
     if prior_parent.is_some_and(|prior| prior != parent_key) {
-        db.prepare_cached("INSERT OR IGNORE INTO kids_origin_ambiguous(account_id,origin,kind,lookup_id)VALUES(?1,?2,?3,?4)").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id])).map_err(db_error)?;
+        hidden = db.prepare_cached("INSERT OR IGNORE INTO kids_origin_ambiguous(account_id,origin,kind,lookup_id)VALUES(?1,?2,?3,?4)").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id])).map_err(db_error)? > 0;
     }
     let (mut age, mut conflict) = metadata::assessment(meta);
     if inherited {
@@ -73,11 +74,11 @@ fn observe(
         let disagrees:bool=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND age IS NOT NULL AND age<>?3)").and_then(|mut q|q.query_row(params![account,policy,age],|r|r.get(0))).map_err(db_error)?;
         conflict |= disagrees;
         if disagrees {
-            db.prepare_cached(
-                "UPDATE kids_origin_media SET conflict=1 WHERE account_id=?1 AND policy_key=?2",
+            hidden |= db.prepare_cached(
+                "UPDATE kids_origin_media SET conflict=1 WHERE account_id=?1 AND policy_key=?2 AND conflict=0",
             )
             .and_then(|mut q| q.execute(params![account, policy]))
-            .map_err(db_error)?;
+            .map_err(db_error)? > 0;
         }
     }
     let conflict = conflict
@@ -88,7 +89,7 @@ fn observe(
     let changed = old.as_ref().is_some_and(|(prior_age, prior_conflict)| {
         *prior_age != age || !*prior_conflict && conflict
     });
-    if changed {
+    if changed || hidden {
         db.prepare_cached("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)").and_then(|mut q|q.execute([account])).map_err(db_error)?;
     }
     db.prepare_cached("INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(account_id,origin,kind,lookup_id,policy_key)DO UPDATE SET current=1,parent_key=excluded.parent_key,card=excluded.card,age=excluded.age,conflict=excluded.conflict,updated_at=excluded.updated_at").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy,parent_key,stored,age,conflict,util::now()])).map_err(db_error)?;

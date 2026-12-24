@@ -1082,3 +1082,154 @@ async fn a_scoped_rating_drop_moves_the_kids_policy_revision_only_when_the_store
     observe(None);
     assert_eq!(revision(), latched, "still no rating");
 }
+
+fn kids_policy_revision(db: &rusqlite::Connection) -> i64 {
+    db.query_row(
+        "SELECT revision FROM kids_profiles WHERE profile_id=1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn restricted_movie_kids(db: &rusqlite::Connection) {
+    db.execute(
+        "INSERT INTO kids_profiles(profile_id,enabled,max_age) VALUES(1,1,12)",
+        [],
+    )
+    .unwrap();
+}
+
+fn kids_viewer() -> auth::Principal {
+    auth::Principal::Account {
+        account_id: 1,
+        role: "owner".into(),
+        profile_id: Some(1),
+        session_id: None,
+    }
+}
+
+fn origin_of(connection: &str) -> Value {
+    json!({"provider_id":"stremio","connection_id":connection,"incarnation":"0".repeat(32)})
+}
+
+fn movie_card(connection: &str, id: &str, ids: Value) -> viptv_engine::presentation::Card {
+    serde_json::from_value(json!({
+        "identity":{"id":id,"kind":"movie","ids":ids,"episode":null,"edition":null},
+        "metadata_origin":origin_of(connection),"provider_id":"stremio","title":id,"badges":[]
+    }))
+    .unwrap()
+}
+
+fn movie_meta(id: &str, certification: &str) -> Value {
+    json!({"id":id,"type":"movie","name":id,"certification":certification})
+}
+
+#[tokio::test]
+async fn a_disagreeing_second_addon_hides_the_title_and_moves_the_kids_policy_revision() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    let viewer = kids_viewer();
+    let first = movie_card("addon:1", "tt1234567", json!([]));
+    let second = movie_card("addon:2", "tt1234567", json!([]));
+    let sees = || scoped::require_card(&db, &viewer, true, &first).is_ok();
+    scoped::observe_document(&db, 1, &first, &[], &movie_meta("tt1234567", "PG")).unwrap();
+    let reported = kids_policy_revision(&db);
+    assert!(sees(), "the kids profile sees the PG title");
+    scoped::observe_document(&db, 1, &second, &[], &movie_meta("tt1234567", "R")).unwrap();
+    assert!(!sees(), "the disagreeing rating hides the title");
+    let hidden = kids_policy_revision(&db);
+    assert_eq!(hidden, reported + 1, "hiding the title moves the policy revision");
+    scoped::observe_document(&db, 1, &second, &[], &movie_meta("tt1234567", "R")).unwrap();
+    assert_eq!(
+        kids_policy_revision(&db),
+        hidden,
+        "the same disagreement again"
+    );
+    scoped::observe_document(&db, 1, &first, &[], &movie_meta("tt1234567", "PG")).unwrap();
+    assert_eq!(kids_policy_revision(&db), hidden, "the first add-on again");
+}
+
+#[tokio::test]
+async fn an_episode_that_moves_to_another_series_moves_the_kids_policy_revision() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    let viewer = kids_viewer();
+    let parent = |id: &str| -> viptv_engine::presentation::Card {
+        serde_json::from_value(json!({
+            "identity":{"id":id,"kind":"series","ids":[],"episode":null,"edition":null},
+            "metadata_origin":origin_of("addon:1"),"provider_id":"stremio","title":id,"badges":[]
+        }))
+        .unwrap()
+    };
+    let episode = |parent: &viptv_engine::presentation::Card| -> viptv_engine::presentation::Card {
+        serde_json::from_value(json!({
+            "identity":{"id":"tt7654321:1:2","kind":"series","ids":[],
+                "episode":{"order":"aired","season":1,"episode":2},"edition":null},
+            "parent_identity":parent.identity,
+            "metadata_origin":origin_of("addon:1"),"provider_id":"stremio","title":"Two","badges":[]
+        }))
+        .unwrap()
+    };
+    let meta = |series: &str| {
+        json!({"id":series,"type":"series","name":series,"contentRating":"TV-Y",
+            "videos":[{"id":"tt7654321:1:2","season":1,"episode":2,"title":"Two","contentRating":"TV-Y"}]})
+    };
+    let (one, two) = (parent("tt7654321"), parent("tt9999999"));
+    let child = episode(&one);
+    let sees = || scoped::require_card(&db, &viewer, true, &child).is_ok();
+    scoped::observe_document(&db, 1, &one, &[child.clone()], &meta("tt7654321")).unwrap();
+    let reported = kids_policy_revision(&db);
+    assert!(sees(), "the kids profile sees the episode");
+    scoped::observe_document(&db, 1, &two, &[episode(&two)], &meta("tt9999999")).unwrap();
+    assert!(!sees(), "the quarantined episode is hidden");
+    let hidden = kids_policy_revision(&db);
+    assert_eq!(hidden, reported + 1, "quarantining moves the policy revision");
+    scoped::observe_document(&db, 1, &two, &[episode(&two)], &meta("tt9999999")).unwrap();
+    assert_eq!(kids_policy_revision(&db), hidden, "the same series again");
+}
+
+#[tokio::test]
+async fn alternating_policy_versions_with_the_same_rating_do_not_move_the_kids_policy_revision() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    let viewer = kids_viewer();
+    let shared = movie_card("addon:1", "opaque", json!([{"namespace":"imdb","value":"tt1234567"}]));
+    let private = movie_card(
+        "addon:1",
+        "opaque",
+        json!([
+            {"namespace":"imdb","value":"tt1234567"},
+            {"namespace":"imdb","value":"tt7654321"}
+        ]),
+    );
+    let observe = |card: &viptv_engine::presentation::Card| {
+        scoped::observe_document(&db, 1, card, &[], &movie_meta("opaque", "PG")).unwrap();
+    };
+    observe(&shared);
+    let reported = kids_policy_revision(&db);
+    assert!(
+        scoped::require_card(&db, &viewer, true, &shared).is_ok(),
+        "the kids profile sees the shared version"
+    );
+    for _ in 0..2 {
+        observe(&private);
+        assert!(
+            scoped::require_card(&db, &viewer, true, &private).is_ok(),
+            "the private version is served"
+        );
+        observe(&shared);
+        assert!(
+            scoped::require_card(&db, &viewer, true, &shared).is_ok(),
+            "the shared version is served"
+        );
+    }
+    assert_eq!(
+        kids_policy_revision(&db),
+        reported,
+        "alternating versions with the same rating"
+    );
+}
