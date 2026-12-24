@@ -145,6 +145,9 @@ pub(crate) async fn action(
             {
                 super::lockout::check(&db, &bucket)?;
             }
+            if path == "/auth/refresh" {
+                super::renewal::browser_answer_arrived(&db, &h).map_err(|e| (e, None))?;
+            }
             login_snapshot(&db, &path, &v, p.as_ref().and_then(|value| value.0.account_id()))
                 .map_err(|e| (e, None))?
         };
@@ -532,8 +535,9 @@ pub(crate) fn dispatch_prepared(
                 cookie(h, "viptv_refresh").ok_or_else(unauthorized)?
             };
             let supplied = hash(supplied);
-            let unused = if device { super::renewal::unused_successor(db, &supplied)? } else { None };
-            let used=db.query_row("SELECT family,csrf_hash FROM auth_refresh_used WHERE hash=?1 AND kind=?2 AND expires>?3",params![supplied,if device{"device"}else{"browser"},now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(crate::db_error)?;
+            let kind = if device { "device" } else { "browser" };
+            let unused = super::renewal::unused_successor(db, &supplied, kind)?;
+            let used=db.query_row("SELECT family,csrf_hash FROM auth_refresh_used WHERE hash=?1 AND kind=?2 AND expires>?3",params![supplied,kind,now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(crate::db_error)?;
             if let Some((family, c)) = used.filter(|_| unused.is_none()) {
                 if !device {
                     csrf_for_session(db, h, &family, &c)?;
@@ -548,20 +552,22 @@ pub(crate) fn dispatch_prepared(
             }
             db.execute("DELETE FROM auth_refresh_used WHERE expires<=?1", [now()])
                 .map_err(crate::db_error)?;
-            let row=db.query_row("SELECT s.id,s.account_id,s.profile_id,s.csrf_hash,s.device_name,s.origin FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.refresh_hash=?1 AND s.refresh_expires>?2 AND s.kind=?3 AND a.disabled=0",params![unused.as_ref().unwrap_or(&supplied),now(),if device{"device"}else{"browser"}],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?))).optional().map_err(crate::db_error)?.ok_or_else(unauthorized)?;
+            let row=db.query_row("SELECT s.id,s.account_id,s.profile_id,s.csrf_hash,s.device_name,s.origin FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.refresh_hash=?1 AND s.refresh_expires>?2 AND s.kind=?3 AND a.disabled=0",params![unused.as_ref().map_or(&supplied,|unused|&unused.successor),now(),kind],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?))).optional().map_err(crate::db_error)?.ok_or_else(unauthorized)?;
             if !device {
                 csrf_for_session(db, h, &row.0, &row.3)?;
             }
-            for retired in unused.iter().chain([&supplied]) {
+            let exchanged = unused.as_ref().map_or(&supplied, |unused| &unused.exchanged);
+            for retired in unused.iter().map(|unused| &unused.successor).chain([&supplied]) {
                 db.execute(
-                    "INSERT OR REPLACE INTO auth_refresh_used(hash,family,account_id,csrf_hash,kind,expires) VALUES(?1,?2,?3,?4,?5,?6)",
+                    "INSERT OR REPLACE INTO auth_refresh_used(hash,family,account_id,csrf_hash,kind,expires,answer_to) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                     params![
                         retired,
                         row.0,
                         row.1,
                         row.3,
-                        if device { "device" } else { "browser" },
-                        now() + REFRESH
+                        kind,
+                        now() + REFRESH,
+                        (!device && retired != exchanged).then_some(exchanged)
                     ],
                 )
                 .map_err(crate::db_error)?;
@@ -590,14 +596,8 @@ pub(crate) fn dispatch_prepared(
             }
             let access = token();
             let refresh = token();
-            let refresh_expires = refresh_expiry(
-                if device { "device" } else { "browser" },
-                row.5.as_deref(),
-                now(),
-            );
-            if device {
-                super::renewal::remember_exchanged(db, &row.0, &supplied, &hash(&refresh))?;
-            }
+            let refresh_expires = refresh_expiry(kind, row.5.as_deref(), now());
+            super::renewal::remember_exchanged(db, &row.0, exchanged, &hash(&refresh))?;
             db.execute(
                 "UPDATE auth_sessions SET access_hash=?1,refresh_hash=?2,access_expires=?3,refresh_expires=?4 WHERE id=?5",
                 params![hash(&access),hash(&refresh),now()+ACCESS,refresh_expires,row.0],
@@ -635,6 +635,9 @@ pub(crate) fn refresh_for_boot(
         Some(rt) => json!({ "refresh_token": rt }),
         None => json!({}),
     };
+    if !device {
+        super::renewal::browser_answer_arrived(db, h)?;
+    }
     let tx = db.transaction().map_err(crate::db_error)?;
     let prepared = PreparedAuth::default();
     let result = dispatch_prepared(&tx, path, None, h, &body, &prepared);
