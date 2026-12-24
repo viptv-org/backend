@@ -193,6 +193,9 @@ async fn bootstrap_names_the_server_with_an_id_that_stays_the_same() {
     async fn server_id(app: &App, token: &str) -> String {
         let (status, body) = request(app, token, "GET", "/api/bootstrap", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, boot) = request(app, token, "POST", "/api/v4/boot", json!({"client":"tv"})).await;
+        assert_eq!(status, StatusCode::OK, "{boot}");
+        assert_eq!(boot["server_id"], body["server_id"], "both start answers name the same server");
         body["server_id"].as_str().unwrap_or_default().to_owned()
     }
     let app = fixture();
