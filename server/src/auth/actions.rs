@@ -5,29 +5,6 @@ use axum::{
     Json,
 };
 
-async fn enforce_rate_limit(
-    app: App,
-    bucket: String,
-    limit: i64,
-) -> Result<(), (ApiError, Option<i64>)> {
-    match tokio::task::spawn_blocking(move || {
-        let db = app.db.lock().map_err(|_| (unauthorized(), None))?;
-        rate(&db, &bucket, limit).map_err(|error| (error, Some(retry_after(&db, &bucket))))
-    })
-    .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(pair)) => Err(pair),
-        Err(_) => Err((
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Authentication admission worker failed".into(),
-            ),
-            None,
-        )),
-    }
-}
-
 pub(crate) async fn action(
     State(app): State<App>,
     OriginalUri(uri): OriginalUri,
@@ -69,13 +46,6 @@ pub(crate) async fn action(
     } {
         return auth_error(error);
     }
-    let global_bucket = format!("auth:global:{path}");
-    let global_limit = endpoint_global_limit(&path);
-    if let Err((error, retry_seconds)) =
-        enforce_rate_limit(app.clone(), global_bucket, global_limit).await
-    {
-        return auth_error_with_retry(error, retry_seconds);
-    }
     let subject = if matches!(
         path.as_str(),
         "/auth/login"
@@ -91,11 +61,6 @@ pub(crate) async fn action(
             .and_then(Value::as_str)
             .unwrap_or("invalid-device")
             .into()
-    } else if path.contains("device/refresh") {
-        v.get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("invalid-refresh")
-            .into()
     } else if path.contains("device/code") {
         v.get("device_name")
             .and_then(Value::as_str)
@@ -106,7 +71,6 @@ pub(crate) async fn action(
     } else {
         "anonymous".into()
     };
-    let bucket = format!("auth:subject:{}:{}", path, hash(&subject));
     let subject_limit = if registers(&path) {
         5
     } else if path.contains("lookup") || path.contains("token") {
@@ -114,8 +78,14 @@ pub(crate) async fn action(
     } else {
         30
     };
-    if let Err((error, retry_seconds)) = enforce_rate_limit(app.clone(), bucket, subject_limit).await {
-        return auth_error_with_retry(error, retry_seconds);
+    let limited = if path == "/auth/device/refresh" {
+        let token = v.get("refresh_token").and_then(Value::as_str).unwrap_or_default();
+        super::limit_renewals(&app, &path, token).await
+    } else {
+        super::passkeys::enforce_limits(&app, &path, &subject, endpoint_global_limit(&path), subject_limit).await
+    };
+    if let Err(refusal) = limited {
+        return refusal;
     }
     if path == "/auth/account" {
         return super::delete_account(app, p, v).await;

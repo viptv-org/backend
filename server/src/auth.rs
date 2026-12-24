@@ -61,7 +61,7 @@ pub(crate) use middleware::{
 pub(crate) use profiles_actions::{
     create_profile, dispatch_profiles, list_profiles, update_profile,
 };
-pub(crate) use renewal::successor_used;
+pub(crate) use renewal::{limit_renewals, successor_used};
 pub(crate) use schema::{
     hash, now, token, ACCESS, DEVICE_EXPIRY, MAX_APPROVED_PAIRINGS_PER_ACCOUNT,
     MAX_AUTH_BUCKETS, MAX_MEMBER_SESSIONS, MAX_PAIRINGS, MAX_PENDING_PAIRINGS, MAX_PROFILES,

@@ -1,6 +1,49 @@
 use super::*;
 use crate::db_pool::CachedSession;
 
+const PER_SIGN_IN: i64 = 30;
+
+pub(crate) async fn limit_renewals(
+    app: &App,
+    path: &str,
+    token: &str,
+) -> Result<(), axum::response::Response> {
+    let (worker, path, token) = (app.clone(), path.to_owned(), hash(token));
+    let counted = crate::blocking(move || {
+        let db = worker.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
+        let (bucket, limit) = match living_sign_in(&db, &token)? {
+            Some(session) => (format!("auth:subject:{path}:{}", hash(&session)), PER_SIGN_IN),
+            None => (format!("auth:global:{path}"), endpoint_global_limit("/auth/device/refresh")),
+        };
+        Ok(rate(&db, &bucket, limit).map_err(|error| (error, retry_after(&db, &bucket))))
+    })
+    .await;
+    match counted {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err((error, wait))) => Err(auth_error_with_retry(error, Some(wait))),
+        Err(error) => Err(auth_error(error)),
+    }
+}
+
+fn living_sign_in(db: &Connection, presented: &str) -> Result<Option<String>, ApiError> {
+    let holder = |token: &str| {
+        db.query_row(
+            "SELECT s.id FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.refresh_hash=?1 AND s.refresh_expires>?2 AND a.disabled=0",
+            params![token, now()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(crate::db_error)
+    };
+    if let Some(session) = holder(presented)? {
+        return Ok(Some(session));
+    }
+    match unused_successor(db, presented)? {
+        Some(successor) => holder(&successor),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn unused_successor(db: &Connection, exchanged: &str) -> Result<Option<String>, ApiError> {
     db.query_row(
         "SELECT s.refresh_hash FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.exchanged_hash=?1 AND s.exchanged_expires>?2 AND s.successor_hash=s.refresh_hash AND s.refresh_expires>?2 AND s.kind='device' AND a.disabled=0",
