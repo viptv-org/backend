@@ -49,7 +49,7 @@ fn rfc6238_sha1_vectors_skew_and_replay() {
     assert_eq!(accepted_step(b"another-secret-value", &current, at, 0), None);
 }
 
-fn fixture() -> App {
+pub(super) fn fixture() -> App {
     let mut app = app();
     configure_vault(&mut app);
     app
@@ -62,7 +62,7 @@ fn argon_hash(value: &str) -> String {
         .to_string()
 }
 
-fn account(app: &App, id: i64, username: &str) -> String {
+pub(super) fn account(app: &App, id: i64, username: &str) -> String {
     let db = app.db.lock().unwrap();
     db.execute(
         "INSERT INTO auth_accounts(id,username,name,password_hash,role,recovery_hash,created_at) VALUES(?1,?2,?2,?3,?4,?5,0)",
@@ -130,7 +130,7 @@ fn decode_base32(text: &str) -> Vec<u8> {
     out
 }
 
-fn current_code(secret: &[u8]) -> String {
+pub(super) fn current_code(secret: &[u8]) -> String {
     code_at(secret, now() / 30)
 }
 
@@ -140,7 +140,7 @@ fn wrong_code(secret: &[u8]) -> String {
     (0..).map(|n| format!("{n:06}")).find(|c| !valid.contains(c)).unwrap()
 }
 
-fn new_window(app: &App, account: i64) {
+pub(super) fn new_window(app: &App, account: i64) {
     app.db
         .lock()
         .unwrap()
@@ -165,7 +165,7 @@ async fn step_up(app: &App, token: &str, code: Option<String>) -> (StatusCode, V
     (status, out)
 }
 
-async fn enroll(app: &App, token: &str) -> Vec<u8> {
+pub(super) async fn enroll(app: &App, token: &str) -> Vec<u8> {
     assert_eq!(step_up(app, token, None).await.0, StatusCode::OK);
     let (status, _, setup) = call(app, "POST", "/auth/totp/setup", Some(token), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{setup}");
@@ -182,7 +182,7 @@ async fn enroll(app: &App, token: &str) -> Vec<u8> {
     secret
 }
 
-async fn password_login(app: &App, path: &str, username: &str) -> (StatusCode, HeaderMap, Value) {
+pub(super) async fn password_login(app: &App, path: &str, username: &str) -> (StatusCode, HeaderMap, Value) {
     call(
         app,
         "POST",

@@ -8,7 +8,7 @@ use ring::{
 };
 use tower::ServiceExt;
 
-struct TestAuthenticator {
+pub(super) struct TestAuthenticator {
     key_pair: EcdsaKeyPair,
     pub_x: [u8; 32],
     pub_y: [u8; 32],
@@ -24,7 +24,7 @@ struct TestAuthenticator {
 }
 
 impl TestAuthenticator {
-    fn new(origin: &str, rp_id: &str) -> Self {
+    pub(super) fn new(origin: &str, rp_id: &str) -> Self {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
         let key_pair =
@@ -143,7 +143,7 @@ impl TestAuthenticator {
         })
     }
 
-    fn authenticate(&mut self, public_key: &Value) -> Value {
+    pub(super) fn authenticate(&mut self, public_key: &Value) -> Value {
         self.sign_count += 1;
         self.authenticate_with_counter(public_key, self.sign_count)
     }
@@ -181,7 +181,7 @@ impl TestAuthenticator {
     }
 }
 
-struct SessionCreds {
+pub(super) struct SessionCreds {
     access_cookie: String,
     csrf: String,
     recovery_code: String,
@@ -245,7 +245,7 @@ async fn send_json(
     (status, headers, json)
 }
 
-async fn register_account(
+pub(super) async fn register_account(
     router: &Router,
     username: &str,
     password: &str,
@@ -271,7 +271,7 @@ async fn register_account(
     }
 }
 
-async fn step_up_with_password(router: &Router, creds: &SessionCreds, password: &str) {
+pub(super) async fn step_up_with_password(router: &Router, creds: &SessionCreds, password: &str) {
     let (status, _, body) = send_json(
         router,
         "POST",
@@ -322,7 +322,7 @@ async fn step_up_with_passkey(
     (status, body)
 }
 
-async fn enroll_passkey(
+pub(super) async fn enroll_passkey(
     router: &Router,
     creds: &SessionCreds,
     auth: &mut TestAuthenticator,
