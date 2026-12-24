@@ -1,6 +1,5 @@
 use super::*;
 
-const KIDS_ADDON_REVISION: &str = "00000000000000000000000000000000";
 // Clients keep Home while this matches: raise it when the shape of a Home row changes.
 const HOME_REVISION: &str = "1";
 
@@ -144,7 +143,7 @@ pub(crate) fn read(db: &Connection, app: &App, profile: i64) -> Result<Value, Ap
         [account],
     )?;
     let addons = if kids::restricted(db, &principal)? {
-        KIDS_ADDON_REVISION.to_owned()
+        configuration::addon_digest(db, account, profile)?
     } else {
         app.addons.revision_db(db)?
     };

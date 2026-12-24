@@ -137,6 +137,7 @@ pub(crate) fn event(db: &Connection, kind: &str, id: Option<i64>) -> Result<(), 
     Ok(())
 }
 pub(crate) fn rate(db: &Connection, bucket: &str, limit: i64) -> Result<(), ApiError> {
+    debug_assert!(db.is_autocommit(), "a rollback would undo the count and the log entry of a refusal");
     db.execute("DELETE FROM auth_limits WHERE expires<=?1", [now()])
         .map_err(crate::db_error)?;
     let known: bool = db

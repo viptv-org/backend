@@ -310,6 +310,7 @@ pub(crate) fn public(path: &str, method: &Method) -> bool {
                     | "/auth/passkeys/login/start"
                     | "/auth/passkeys/login/finish"
                     | "/v4/boot"
+                    | "/v4/home-screen"
             ))
 }
 #[derive(Clone)]
@@ -400,6 +401,7 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
                     Ok(s)
                 })
                 .map_err(|_| unauthorized())??;
+            successor_used(&app, &session)?;
             if app.read_pool.is_pooled() {
                 app.caches.put_session(token_hash, session.clone());
             }

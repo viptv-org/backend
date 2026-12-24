@@ -635,3 +635,44 @@ async fn recovery_turns_two_factor_off_and_signs_in_without_a_code() {
     assert_eq!(status, StatusCode::OK, "{out}");
     assert!(out.get("challenge_token").is_none());
 }
+
+#[tokio::test]
+async fn a_request_refused_for_too_many_tries_is_in_the_security_log() {
+    let subject = hash("account-1");
+    for (method, path, bucket, limit) in [
+        ("POST", "/auth/totp/setup", "auth:global:/auth/totp/setup".to_owned(), 600),
+        ("POST", "/auth/totp/setup", format!("auth:subject:/auth/totp/setup:{subject}"), 30),
+        ("POST", "/auth/totp/verify", "auth:global:/auth/totp/verify".to_owned(), 600),
+        ("POST", "/auth/totp/verify", format!("auth:subject:/auth/totp/verify:{subject}"), 30),
+        ("DELETE", "/auth/totp", "auth:global:/auth/totp".to_owned(), 600),
+        ("DELETE", "/auth/totp", format!("auth:subject:/auth/totp:{subject}"), 30),
+        ("POST", "/auth/login/totp", "auth:global:/auth/login/totp".to_owned(), 600),
+        ("POST", "/auth/login/totp", format!("auth:subject:/auth/login/totp:{}", hash("challenge")), 30),
+    ] {
+        let app = fixture();
+        let token = account(&app, 1, "ana");
+        app.db
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO auth_limits(bucket,count,expires) VALUES(?1,?2,?3)", params![bucket, limit, now() + 3600])
+            .unwrap();
+        let body = json!({"challenge_token": "challenge", "code": "123456"});
+        let (status, _, out) = call(&app, method, path, Some(&token), body).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{bucket}: {out}");
+        assert_eq!(out, json!({"error": "Try again later", "error_code": "rate_limited", "code": "rate_limited"}), "{bucket}");
+        assert_eq!(count(&app, "SELECT count(*) FROM auth_events WHERE kind='rate_limited'"), 1, "{bucket}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_refused_for_another_reason_counts_as_a_try() {
+    let app = fixture();
+    let token = account(&app, 1, "ana");
+    for _ in 0..30 {
+        let (status, _, out) = call(&app, "POST", "/auth/totp/setup", Some(&token), json!({})).await;
+        assert_eq!((status, out["error_code"].clone()), (StatusCode::FORBIDDEN, json!("step_up_required")));
+    }
+    let (status, _, out) = call(&app, "POST", "/auth/totp/setup", Some(&token), json!({})).await;
+    assert_eq!((status, out["error_code"].clone()), (StatusCode::TOO_MANY_REQUESTS, json!("rate_limited")));
+    assert_eq!(count(&app, "SELECT count(*) FROM auth_totp"), 0);
+}

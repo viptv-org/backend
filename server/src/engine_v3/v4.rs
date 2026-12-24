@@ -651,6 +651,10 @@ pub(crate) async fn boot(
                     Ok(s)
                 })
                 .await?;
+            if let Some(used) = loaded.clone().filter(|s| s.unused_successor.is_some()) {
+                let app = app.clone();
+                crate::blocking(move || auth::successor_used(&app, &used)).await?;
+            }
             if let (true, Some(ref s)) = (app.read_pool.is_pooled(), &loaded) {
                 app.caches.put_session(token_hash, s.clone());
             }
@@ -1371,6 +1375,11 @@ pub(crate) async fn sync(
                 )
             })
             .collect();
+        let next_row_offset = if rows.len() < non_empty.len() {
+            json!(rows.len())
+        } else {
+            Value::Null
+        };
         out.insert(
             "home_shell".into(),
             json!({
@@ -1379,6 +1388,7 @@ pub(crate) async fn sync(
                 "complete": presented.snapshot.complete,
                 "featured": featured,
                 "rows": rows,
+                "next_row_offset": next_row_offset,
             }),
         );
         out.insert("continue_has_more".into(), json!(has_more));

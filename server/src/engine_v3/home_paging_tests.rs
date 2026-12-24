@@ -381,3 +381,31 @@ async fn a_client_that_kept_an_older_home_gets_it_again_once() {
     assert!(unchanged["home_shell"].is_null(), "{unchanged}");
     task.abort();
 }
+
+#[tokio::test]
+async fn a_synced_home_names_the_first_row_it_left_out() {
+    let lists = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
+    let row_ids = |home: &Value| {
+        let rows = home["rows"].as_array().unwrap();
+        rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    for (count, left_out) in [(4, Value::Null), (5, json!(6)), (8, json!(6))] {
+        let catalogs = lists[..count]
+            .iter()
+            .map(|id| Catalog { id, paging: Paging::WholeList, metas: titles(3) })
+            .collect();
+        let Stack { app, task, .. } = stack(catalogs).await;
+        let whole = row_ids(&home_rows(&app, 12).await);
+        assert_eq!(whole[..2], ["continue", "favorites"]);
+        assert_eq!(whole.len(), count + 2);
+        let synced = ok(&app, "GET", "/api/v4/profiles/1/sync", Value::Null).await["home_shell"].take();
+        assert_eq!(synced["next_row_offset"], left_out, "{count} catalogs");
+        let mut read = row_ids(&synced);
+        if let Some(offset) = synced["next_row_offset"].as_u64() {
+            let path = format!("/api/v4/profiles/1/home/rows?offset={offset}");
+            read.extend(row_ids(&ok(&app, "GET", &path, Value::Null).await));
+        }
+        assert_eq!(read, whole, "{count} catalogs");
+        task.abort();
+    }
+}

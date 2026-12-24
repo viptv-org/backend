@@ -9,7 +9,9 @@ use tower::ServiceExt;
 use crate::test_support::request;
 
 pub(crate) fn fixture() -> App {
-    let mut a = crate::test_support::app();
+    seeded(crate::test_support::app())
+}
+pub(crate) fn seeded(mut a: App) -> App {
     crate::test_support::configure_vault(&mut a);
     {
         let db = a.db.lock().unwrap();
