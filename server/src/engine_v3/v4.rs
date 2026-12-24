@@ -863,11 +863,11 @@ async fn assemble_v4_boot_payload(
             let mut val = serde_json::from_slice::<Value>(&bytes)
                 .map_err(|_| ApiError::from("Identity unavailable"))?;
             let pool = app.read_pool.clone();
-            let caps = pool
-                .read(move |db| Ok(auth::account_capabilities(db, &principal)))
+            let (caps, server_id) = pool
+                .read(move |db| Ok((auth::account_capabilities(db, &principal), auth::server_id(db)?)))
                 .await?;
             val["account_capabilities"] = caps;
-            Ok::<Value, ApiError>(val)
+            Ok::<_, ApiError>((val, server_id))
         }
     };
 
@@ -968,7 +968,7 @@ async fn assemble_v4_boot_payload(
             discovery_fut,
         );
 
-    let identity = identity?;
+    let (identity, server_id) = identity?;
     let presented_home = presented_home?;
     let membership = membership?;
     let prefs = prefs?;
@@ -1057,6 +1057,7 @@ async fn assemble_v4_boot_payload(
 
     let mut payload = json!({
         "contract_version": 4,
+        "server_id": server_id,
         "identity": identity,
         "revisions": revisions_val,
         "navigation": navigation,

@@ -1,6 +1,20 @@
 use super::*;
 
 const REGISTRATION_ENABLED: &str = "registration_enabled";
+const SERVER_ID: &str = "server_id";
+
+pub(super) fn init_server_id(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO server_settings(key,value) VALUES(?1,?2)",
+        params![SERVER_ID, Uuid::new_v4().to_string()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn server_id(db: &Connection) -> Result<String, ApiError> {
+    db.query_row("SELECT value FROM server_settings WHERE key=?1", [SERVER_ID], |row| row.get(0))
+        .map_err(crate::db_error)
+}
 
 pub(crate) fn registration_enabled(db: &Connection) -> Result<bool, ApiError> {
     Ok(db
