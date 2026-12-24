@@ -710,7 +710,7 @@ pub(crate) async fn boot(
             .await
             .map_err(|_| ApiError::from("Auth worker failed"))??;
             if let Some((a, r)) = cookies_pair {
-                extra_cookies = auth::boot_cookie_headers(&a, &r)?;
+                extra_cookies = auth::session_cookies(&a, &r).into();
             }
             refreshed_tokens = Some(rotated);
             session = Some(new_session);

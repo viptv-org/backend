@@ -3,7 +3,6 @@ use argon2::{
     password_hash::{PasswordHash, PasswordVerifier},
     Argon2,
 };
-use axum::http::HeaderValue;
 
 struct Snapshot {
     account: i64,
@@ -86,14 +85,8 @@ fn worker_failed() -> ApiError {
 
 fn cleared_session() -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
-    for name in ["viptv_session", "viptv_refresh"] {
-        response.headers_mut().append(
-            header::SET_COOKIE,
-            HeaderValue::from_str(&format!(
-                "{name}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0"
-            ))
-            .unwrap(),
-        );
+    for cookie in super::session_cookies("", "") {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
     }
     response
 }
