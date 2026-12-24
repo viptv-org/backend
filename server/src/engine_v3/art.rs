@@ -80,6 +80,11 @@ pub(crate) fn fill(card: &mut Card) -> bool {
     )
 }
 
+pub(crate) fn show_background(card: &Card) -> Option<String> {
+    card.identity.episode.as_ref()?;
+    title_identity(&card.identity, card.parent_identity.as_ref()).and_then(background_url)
+}
+
 pub(crate) fn identity_poster(identity: &MediaIdentity) -> Option<String> {
     title_identity(identity, None).and_then(poster_url)
 }
