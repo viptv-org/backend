@@ -31,4 +31,5 @@ jobs:
       - run: python3 -m unittest discover -s scripts/tests -p test_sync_native_contracts.py -v
       - run: python3 -m unittest discover -s scripts/tests -p test_gateway_container_check.py -v
       - run: python3 scripts/sync-engine.py check
+      - run: bash scripts/sync-provider.sh verify
       - run: python3 scripts/sync-native-contracts.py check

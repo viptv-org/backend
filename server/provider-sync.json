@@ -1,13 +1,13 @@
 {
   "source": "viptv-org/core",
-  "revision": "ec800694e3083a5eb3ae07beafe3ae666f7d01ad",
+  "revision": "36aa76ebee5f60cbad7e6e860ffde2e835e1119f",
   "files": {
     "Cargo.toml": "9948397f580c7b5e17c31ab2a93d1fb18efde52838374ff0d0ad55b36bc70786",
-    "src/candidate.rs": "44c308ed1f54f08dcfe3f8c23c2c92e0e1d1c97d8d42ad5480dc2bc434566d9a",
+    "src/candidate.rs": "91745c590accdd65e4eb77bb3136c7db77fec69e50cb9507c95ba12769971e51",
     "src/discover.rs": "f01627ffdd4816f67d9eae4d3659bd5ce9d7aa6c5113375aeac656e939e037d1",
     "src/discovery_values.rs": "04970a1b85d7e284af857361a7a4472aa4562518439314102ecf5b20353b81b9",
     "src/extras.rs": "4f8ad0ffc5f345912900e7fe81bdf7d2e9ed417e902c98f73677f3d5c1f10e7a",
     "src/lib.rs": "1613eb47ba2a7ceee822ab479ef94d414c5f460c8a94c186a13605ca58984a23",
-    "src/normalize.rs": "d697b4f01d26dacf808767dbb23ca706ea582c7260f45f69fff49b5511902a12"
+    "src/normalize.rs": "6e16f7325679e4d6e6f50ca87ec0394a9ce492b74d0f61c5451522eb6fed704b"
   }
 }
