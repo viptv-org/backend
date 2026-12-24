@@ -45,6 +45,28 @@ fn origin_key(origin: &MetadataOrigin) -> Result<String, ApiError> {
         .key()
         .map_err(|_| ApiError::from("Invalid metadata origin"))
 }
+type Verdict = (Option<i64>, bool);
+fn stricter(one: Verdict, other: Verdict) -> Verdict {
+    (one.0.max(other.0), one.1 || other.1)
+}
+fn strictest(
+    db: &Connection,
+    account: Option<i64>,
+    origin: &str,
+    kind: &str,
+    lookup: &str,
+) -> Result<Option<Verdict>, ApiError> {
+    db.prepare_cached("SELECT age,conflict FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4")
+        .and_then(|mut q| {
+            q.query_map(params![account, origin, kind, lookup], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<Verdict>, _>>()
+        })
+        .map(|versions| versions.into_iter().reduce(stricter))
+        .map_err(db_error)
+}
+fn is_adult(verdict: Option<Verdict>) -> bool {
+    verdict.is_some_and(|(age, _)| age >= Some(metadata::RESTRICTED_AGE))
+}
 fn observe(
     db: &Connection,
     account: i64,
@@ -52,11 +74,12 @@ fn observe(
     card: &Card,
     parent_key: Option<&str>,
     meta: &Value,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let policy = key(card)?;
     let inherited = parent_key.is_some();
     let parent_key = parent_key.unwrap_or(&policy);
     let stored = serde_json::to_string(card).map_err(|_| ApiError::from("Invalid metadata"))?;
+    let held = strictest(db, Some(account), origin, &card.identity.kind, &card.identity.id)?;
     db.prepare_cached("UPDATE kids_origin_media SET current=0 WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key<>?5").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy])).map_err(db_error)?;
     let prior_parent:Option<String>=db.prepare_cached("SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5").and_then(|mut q|q.query_row(params![account,origin,card.identity.kind,card.identity.id,policy],|r|r.get(0)).optional()).map_err(db_error)?;
     let mut hidden = false;
@@ -88,12 +111,57 @@ fn observe(
     let age = age.into_iter().chain(old.and_then(|(age, _)| age)).max();
     let changed = old.as_ref().is_some_and(|(prior_age, prior_conflict)| {
         *prior_age != age || !*prior_conflict && conflict
-    });
-    if changed || hidden {
-        db.prepare_cached("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)").and_then(|mut q|q.execute([account])).map_err(db_error)?;
-    }
+    }) || held.is_some_and(|held| held != stricter(held, (age, conflict)));
     db.prepare_cached("INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(account_id,origin,kind,lookup_id,policy_key)DO UPDATE SET current=1,parent_key=excluded.parent_key,card=excluded.card,age=excluded.age,conflict=excluded.conflict,updated_at=excluded.updated_at").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy,parent_key,stored,age,conflict,util::now()])).map_err(db_error)?;
-    Ok(())
+    Ok(changed || hidden)
+}
+fn approved(
+    db: &Connection,
+    p: &auth::Principal,
+    profile: i64,
+    origin: &str,
+    kind: &str,
+    lookup: &str,
+    current: &str,
+) -> Result<bool, ApiError> {
+    let versions: Vec<(String, Card)> = db
+        .prepare_cached("SELECT policy_key,card FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4")
+        .and_then(|mut q| {
+            q.query_map(params![p.account_id(), origin, kind, lookup], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<(String, String)>, _>>()
+        })
+        .map_err(db_error)?
+        .into_iter()
+        .filter_map(|(policy, card)| Some((policy, serde_json::from_str(&card).ok()?)))
+        .collect();
+    let Some((_, shown)) = versions.iter().find(|(policy, _)| policy == current) else {
+        return Ok(false);
+    };
+    let mut approved = false;
+    for (policy, card) in versions.iter().filter(|(_, card)| !another_title(card, shown)) {
+        if super::blocked::card_blocked(db, p, card)? {
+            return Ok(false);
+        }
+        let title = verified_storage_identity(card);
+        let (own, shared): (bool, bool) = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals WHERE profile_id=?1 AND policy_key=?2),EXISTS(SELECT 1 FROM kids_approvals WHERE profile_id=?1 AND kind=?3 AND id=?4)").and_then(|mut q|q.query_row(params![profile,policy,title.kind,title.id],|r|Ok((r.get(0)?,r.get(1)?)))).map_err(db_error)?;
+        approved |= own
+            || shared && shared_identity(&title) && policy::allow_item(db, p, &title.kind, &title.id)?;
+    }
+    Ok(approved)
+}
+fn another_title(one: &Card, other: &Card) -> bool {
+    let imdb = |card: &Card| -> HashSet<String> {
+        card.identity
+            .ids
+            .iter()
+            .filter(|id| id.namespace == "imdb")
+            .map(|id| id.value.clone())
+            .collect()
+    };
+    let (one, other) = (imdb(one), imdb(other));
+    !one.is_empty() && !other.is_empty() && one.is_disjoint(&other)
 }
 fn permitted(
     db: &Connection,
@@ -119,26 +187,54 @@ fn permitted(
     if super::blocked::card_blocked(db, p, card)? {
         return Ok(false);
     }
-    let ambiguous:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_ambiguous WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4)",params![p.account_id(),origin_key(origin)?,card.identity.kind,card.identity.id],|r|r.get(0)).map_err(db_error)?;
+    let account = p.account_id();
+    let origin = origin_key(origin)?;
+    let (kind, lookup) = (&card.identity.kind, &card.identity.id);
+    let ambiguous:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_ambiguous WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4)",params![account,origin,kind,lookup],|r|r.get(0)).map_err(db_error)?;
     if ambiguous {
         return Ok(false);
     }
-    let adult:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media m WHERE m.account_id=?1 AND m.policy_key IN(SELECT ?2 UNION ALL SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2) AND m.age>=18)",params![p.account_id(),policy],|r|r.get(0)).map_err(db_error)?;
-    if adult {
+    let version:Option<(bool,String,Option<String>)>=db.query_row("SELECT current,parent_key,json_extract(card,'$.parent_identity.id') FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin,kind,lookup,policy],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
+    let title = strictest(db, account, &origin, kind, lookup)?;
+    let parent = version.as_ref().and_then(|(_, _, parent)| parent.as_deref());
+    let series = match parent {
+        Some(parent) => strictest(db, account, &origin, kind, parent)?,
+        None => None,
+    };
+    let adult:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media m WHERE m.account_id=?1 AND m.policy_key IN(SELECT ?2 UNION ALL SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2) AND m.age>=18)",params![account,policy],|r|r.get(0)).map_err(db_error)?;
+    if adult || is_adult(title) || is_adult(series) {
         return Ok(false);
     }
-    let stale:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5 AND current=0)",params![p.account_id(),origin_key(origin)?,card.identity.kind,card.identity.id,policy],|r|r.get(0)).map_err(db_error)?;
-    if stale {
+    if version.as_ref().is_some_and(|(current, _, _)| !current) {
         return Ok(false);
     }
     let canonical = verified_storage_identity(card);
     if shared_identity(&canonical) && policy::allow_item(db, p, &canonical.kind, &canonical.id)? {
         return Ok(true);
     }
+    let (Some((_, parent_key, _)), Some(title)) = (&version, title) else {
+        return Ok(false);
+    };
+    let roots = db
+        .prepare_cached("SELECT age,conflict FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND parent_key=policy_key AND current=1")
+        .and_then(|mut q| {
+            q.query_map(params![account, parent_key], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<Verdict>, _>>()
+        })
+        .map_err(db_error)?;
+    let Some(root) = roots.into_iter().reduce(stricter) else {
+        return Ok(false);
+    };
+    let root = match series {
+        Some(series) => stricter(root, series),
+        None if *parent_key == policy => title,
+        None => root,
+    };
     let ceiling = super::limits::ceiling("m.kind");
     let unrated = super::limits::unrated_sql();
     let age = super::limits::age_sql(&ceiling);
-    db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM kids_origin_media m JOIN kids_profiles k ON k.profile_id=?1 JOIN kids_origin_media root ON root.account_id=m.account_id AND root.policy_key=m.parent_key AND root.policy_key=root.parent_key WHERE m.current=1 AND root.current=1 AND m.account_id=?2 AND m.origin=?3 AND m.kind=?4 AND m.lookup_id=?5 AND m.policy_key=?6 AND COALESCE(m.age,0)<18 AND COALESCE(root.age,0)<18 AND NOT EXISTS(SELECT 1 FROM kids_origin_media adult WHERE adult.account_id=m.account_id AND adult.policy_key IN(m.policy_key,m.parent_key) AND adult.age>=18) AND (EXISTS(SELECT 1 FROM kids_origin_approvals a WHERE a.profile_id=?1 AND a.policy_key=m.parent_key) OR ({unrated} AND {age})))"),params![profile,p.account_id(),origin_key(origin)?,card.identity.kind,card.identity.id,policy],|r|r.get(0)).map_err(db_error)
+    let allowed:bool=db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM kids_profiles k,(SELECT ?2 AS kind,?3 AS age,?4 AS conflict) m,(SELECT ?5 AS age,?6 AS conflict) root WHERE k.profile_id=?1 AND (EXISTS(SELECT 1 FROM kids_origin_approvals a WHERE a.profile_id=?1 AND a.policy_key=?7) OR ({unrated} AND {age})))"),params![profile,kind,title.0,title.1,root.0,root.1,parent_key],|r|r.get(0)).map_err(db_error)?;
+    Ok(allowed || approved(db, p, *profile, &origin, kind, parent.unwrap_or(lookup), parent_key)?)
 }
 pub(crate) fn require_card_db(
     db: &Connection,
@@ -228,7 +324,15 @@ pub(crate) fn approve_db(
     let policy = key(card)?;
     if approved {
         let adult:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND age>=18)",params![app.identity().account_id(),policy],|r|r.get(0)).map_err(db_error)?;
-        if adult {
+        let origin = card.metadata_origin.as_ref().ok_or("Metadata origin is required")?;
+        let latched = strictest(
+            db,
+            app.identity().account_id(),
+            &origin_key(origin)?,
+            &card.identity.kind,
+            &card.identity.id,
+        )?;
+        if adult || is_adult(latched) {
             return Err("Adult titles cannot be approved for kids profiles".into());
         }
         let count:i64=db.query_row("SELECT(SELECT count(*)FROM kids_origin_approvals WHERE profile_id=?1)+(SELECT count(*)FROM kids_approvals WHERE profile_id=?1)",[profile],|r|r.get(0)).map_err(db_error)?;
@@ -288,7 +392,7 @@ pub(crate) fn observe_document(
             .ok_or("Metadata origin is required")?,
     )?;
     let parent_key = key(parent)?;
-    observe(db, account, &origin, parent, None, meta)?;
+    let mut changed = observe(db, account, &origin, parent, None, meta)?;
     db.execute("UPDATE kids_origin_media SET current=0 WHERE account_id=?1 AND origin=?2 AND parent_key=?3 AND policy_key<>parent_key",params![account,origin,parent_key]).map_err(db_error)?;
     let mut rows = std::collections::HashMap::new();
     for raw in meta["videos"].as_array().into_iter().flatten() {
@@ -309,7 +413,10 @@ pub(crate) fn observe_document(
         } else {
             origin_key(own)?
         };
-        observe(db, account, &own, episode, Some(&parent_key), raw)?;
+        changed |= observe(db, account, &own, episode, Some(&parent_key), raw)?;
+    }
+    if changed {
+        db.execute("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)",[account]).map_err(db_error)?;
     }
     db.execute("DELETE FROM kids_origin_media WHERE account_id=?1 AND rowid NOT IN(SELECT rowid FROM kids_origin_media WHERE account_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 10000) AND NOT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key IN(kids_origin_media.policy_key,kids_origin_media.parent_key) AND (kids_origin_media.current=1 OR kids_origin_media.policy_key=kids_origin_media.parent_key))",[account]).map_err(db_error)?;
     Ok(())

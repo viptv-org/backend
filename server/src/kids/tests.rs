@@ -1288,7 +1288,21 @@ async fn a_policy_version_with_a_lower_rating_never_shows_a_title_the_higher_one
     let [lower, higher] = opaque_versions();
     assert_eq!(
         alternate(&db, &[higher, lower]),
-        vec![(false, 0), (false, 1), (false, 1), (false, 1)],
+        vec![(false, 0); 4],
+        "allowed, and how far the policy revision moved"
+    );
+}
+
+#[tokio::test]
+async fn policy_versions_within_the_limit_keep_the_title_when_their_ratings_differ() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    db.execute("UPDATE kids_profiles SET max_age=13", []).unwrap();
+    let [(shared, _), (private, _)] = opaque_versions();
+    assert_eq!(
+        alternate(&db, &[(shared, "PG"), (private, "PG-13")]),
+        vec![(true, 0), (true, 1), (true, 1), (true, 1)],
         "allowed, and how far the policy revision moved"
     );
 }
@@ -1317,6 +1331,7 @@ async fn an_approval_covers_every_policy_version_of_the_same_title() {
         let app = crate::auth_integration_tests::fixture();
         let db = app.db.lock().unwrap();
         restricted_movie_kids(&db);
+        crate::kids::observe(&db, 1, "movie", &movie_meta("tt1234567", "R"), true).unwrap();
         let versions = opaque_versions();
         alternate(&db, &versions);
         assert_eq!(db.execute(approval, []).unwrap(), 1, "{approval}");
