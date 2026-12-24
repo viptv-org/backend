@@ -173,26 +173,15 @@ pub(crate) async fn action(
                     let account = result.0["account_id"].as_i64().ok_or_else(unauthorized)?;
                     seed_cinemeta(&tx, app.secret_vault.as_deref(), account)?;
                 }
+                if let Some(bucket) = &lock_bucket {
+                    super::lockout::clear(&tx, bucket)?;
+                }
                 Ok(result)
             });
-        match result {
-            Ok(result) => {
-                if let Some(bucket) = &lock_bucket {
-                    super::lockout::clear(&tx, bucket).map_err(|e| (e, None))?;
-                }
-                tx.commit().map_err(|e| (crate::db_error(e), None))?;
-                Ok(result)
-            }
-            Err(e) if super::totp::is_challenge(&e) => {
-                tx.commit().map_err(|e| (crate::db_error(e), None))?;
-                Err((e, None))
-            }
+        match finish(tx, result) {
+            Ok(result) => Ok(result),
+            Err(e) if super::totp::is_challenge(&e) => Err((e, None)),
             Err(e) => {
-                if e.1 == "Refresh token reuse detected" {
-                    tx.commit().map_err(|e| (crate::db_error(e), None))?;
-                } else {
-                    drop(tx);
-                }
                 event(&db, "auth_rejected", None).map_err(|e| (e, None))?;
                 if let Some(bucket) = lock_bucket.filter(|_| wrong_secret(&path, &e)) {
                     if let Some(retry) =
@@ -224,6 +213,17 @@ pub(crate) async fn action(
         )
         .into_response(),
     }
+}
+
+fn finish<T>(tx: rusqlite::Transaction<'_>, result: Result<T, ApiError>) -> Result<T, ApiError> {
+    let kept = match &result {
+        Ok(_) => true,
+        Err(e) => super::totp::is_challenge(e) || e.1 == "Refresh token reuse detected",
+    };
+    if kept {
+        tx.commit().map_err(crate::db_error)?;
+    }
+    result
 }
 
 fn failure_bucket(
@@ -629,9 +629,8 @@ pub(crate) fn refresh_for_boot(
     };
     let tx = db.transaction().map_err(crate::db_error)?;
     let prepared = PreparedAuth::default();
-    let result = dispatch_prepared(&tx, path, None, h, &body, &prepared)?;
-    tx.commit().map_err(crate::db_error)?;
-    Ok(result)
+    let result = dispatch_prepared(&tx, path, None, h, &body, &prepared);
+    finish(tx, result)
 }
 
 pub(crate) fn boot_cookie_headers(access: &str, refresh: &str) -> Result<Vec<axum::http::HeaderValue>, ApiError> {

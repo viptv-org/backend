@@ -1795,5 +1795,6 @@ mod device_token_errors;
 mod installations;
 mod packaged_client;
 mod pairing_origin;
+mod renewal_refusal;
 mod session_cap;
 mod stale_authority;
