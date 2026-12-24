@@ -80,6 +80,7 @@ pub(crate) async fn action(
     };
     let renewing = match path.as_str() {
         "/auth/device/refresh" => v.get("refresh_token").and_then(Value::as_str).or(Some("")),
+        "/auth/refresh" => cookie(&h, "viptv_refresh").or(Some("")),
         _ => None,
     };
     let limited = match renewing {
