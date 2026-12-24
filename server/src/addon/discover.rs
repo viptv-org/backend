@@ -4,6 +4,18 @@ pub(super) use viptv_provider::discover::{enrich_episode_art, episode_art_url};
 
 pub(super) const PAGE_DEADLINE: Duration = Duration::from_secs(6);
 
+pub(crate) struct CatalogRow {
+    pub(crate) entries: Vec<(usize, Value)>,
+    pub(crate) next_skip: Option<usize>,
+}
+
+fn positions<'a>(raw: &'a [Value], metas: &'a [Value]) -> impl Iterator<Item = usize> + 'a {
+    let mut raw = raw.iter().enumerate();
+    metas
+        .iter()
+        .filter_map(move |meta| raw.find(|(_, entry)| *entry == meta).map(|(index, _)| index))
+}
+
 pub(crate) struct AddonFailure {
     addon_id: i64,
     addon_name: String,
@@ -136,7 +148,38 @@ impl Addons {
         &self,
         request: DiscoverOptions,
     ) -> Result<(Value, Option<i64>), String> {
+        self.discover_responses(request)
+            .await
+            .map(|(value, owner, _)| (value, owner))
+    }
+    pub(crate) async fn discover_row(&self, request: DiscoverOptions) -> Result<CatalogRow, String> {
+        let (value, _, responses) = self.discover_responses(request).await?;
+        let metas = value["metas"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let raw = responses
+            .first()
+            .and_then(|response| response["metas"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        Ok(CatalogRow {
+            entries: positions(raw, metas).zip(metas.iter().cloned()).collect(),
+            next_skip: value["next_skip"].as_u64().map(|next| next as usize),
+        })
+    }
+    async fn discover_responses(
+        &self,
+        mut request: DiscoverOptions,
+    ) -> Result<(Value, Option<i64>, Vec<Value>), String> {
         let entries = self.async_entries().await?;
+        let mut whole_list_skip = 0;
+        if request.skip > 0 {
+            let first = viptv_provider::discover::plan_discovery(
+                &entries,
+                &DiscoverOptions { skip: 0, ..request.clone() },
+            )?;
+            if first.single_catalog && !first.pageable {
+                whole_list_skip = std::mem::take(&mut request.skip);
+            }
+        }
         let plan = viptv_provider::discover::plan_discovery(&entries, &request)?;
         let owners = entries
             .iter()
@@ -216,15 +259,21 @@ impl Addons {
             }
         }
         responses.sort_by_key(|(index, _)| *index);
-        let results = responses
+        let mut results = responses
             .into_iter()
             .map(|(_, value)| value)
             .collect::<Vec<_>>();
+        for metas in results
+            .iter_mut()
+            .filter_map(|value| value.get_mut("metas")?.as_array_mut())
+        {
+            metas.drain(..whole_list_skip.min(metas.len()));
+        }
         let mut value = viptv_provider::discover::aggregate_discovery(&results, &plan, request.skip)?;
         if !failures.is_empty() {
             value["failures"] = addon_failures_value(&failures);
         }
-        Ok((value, owner))
+        Ok((value, owner, results))
     }
     pub(crate) async fn search_results(
         &self,

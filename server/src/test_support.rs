@@ -171,6 +171,14 @@ pub(crate) fn request<'a>(
     })
 }
 
+pub(crate) fn sync_path(profile: i64, revisions: &Value) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in revisions.as_object().unwrap() {
+        query.append_pair(key, value.as_str().unwrap());
+    }
+    format!("/api/v4/profiles/{profile}/sync?{}", query.finish())
+}
+
 pub(crate) fn is_port_probe(method: &Method, path: &str) -> bool {
     // The host probes every new loopback listener with safe requests to /.
     path == "/" && method.is_safe()

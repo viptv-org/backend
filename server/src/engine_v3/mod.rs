@@ -397,4 +397,7 @@ pub(crate) mod stand_in;
 mod stand_in_tests;
 
 #[cfg(test)]
+mod home_paging_tests;
+
+#[cfg(test)]
 mod discovery_choice_tests;
