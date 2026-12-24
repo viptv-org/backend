@@ -211,14 +211,15 @@ async fn it_has_the_limits_of_a_renewal_and_a_count_of_its_own() {
 
     let other = tv(&app, 1);
     limit("/v4/home-screen", 1_199);
+    refused(&app, "unknown").await;
+    assert_eq!(post(&app, ROW, question("unknown", "1", &json!({}))).await.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(ask(&app, &other, "1", &json!({})).await["row"], "titles");
-    assert_eq!(post(&app, ROW, question(&other, "1", &json!({}))).await.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(renew(&app, &token).await.0, StatusCode::OK);
 
     limit("/v4/home-screen", 0);
     limit("/auth/device/refresh", 1_200);
-    assert_eq!(ask(&app, &other, "1", &json!({})).await["row"], "titles");
-    assert_eq!(renew(&app, &other).await.0, StatusCode::TOO_MANY_REQUESTS);
+    refused(&app, "unknown").await;
+    assert_eq!(renew(&app, "unknown").await.0, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]

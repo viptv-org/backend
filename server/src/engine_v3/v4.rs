@@ -681,6 +681,14 @@ pub(crate) async fn boot(
         let has_browser_refresh = auth::cookie(&headers, "viptv_refresh").is_some();
         if has_native_refresh || has_browser_refresh {
             let device = has_native_refresh;
+            let allowed = if device { auth::device_origin(&headers) } else { auth::origin(&headers) };
+            if let Err(error) = allowed {
+                return Ok(auth::auth_error(error));
+            }
+            let supplied = if device { req.refresh_token.as_deref() } else { auth::cookie(&headers, "viptv_refresh") };
+            if let Err(refusal) = auth::limit_renewals(&app, "/v4/boot", supplied.unwrap_or_default()).await {
+                return Ok(refusal);
+            }
             let rt = req.refresh_token.clone();
             let h_clone = headers.clone();
             let db_arc = app.db.clone();
