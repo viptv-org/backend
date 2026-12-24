@@ -1765,7 +1765,9 @@ fn isolated_public_fixture_address() {
         Ok("container")
     );
     assert!(
-        std::path::Path::new("/.dockerenv").exists(),
+        ["/.dockerenv", "/run/.containerenv"]
+            .iter()
+            .any(|marker| std::path::Path::new(marker).exists()),
         "never configure a host network for this fixture"
     );
     let interfaces = std::fs::read_dir("/sys/class/net")
@@ -1775,7 +1777,7 @@ fn isolated_public_fixture_address() {
     assert_eq!(
         interfaces,
         vec![std::ffi::OsString::from("lo")],
-        "run with Docker --network none"
+        "run with --network none"
     );
     unsafe {
         let raw = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
