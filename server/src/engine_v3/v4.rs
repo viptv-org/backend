@@ -1371,6 +1371,11 @@ pub(crate) async fn sync(
                 )
             })
             .collect();
+        let next_row_offset = if rows.len() < non_empty.len() {
+            json!(rows.len())
+        } else {
+            Value::Null
+        };
         out.insert(
             "home_shell".into(),
             json!({
@@ -1379,6 +1384,7 @@ pub(crate) async fn sync(
                 "complete": presented.snapshot.complete,
                 "featured": featured,
                 "rows": rows,
+                "next_row_offset": next_row_offset,
             }),
         );
         out.insert("continue_has_more".into(), json!(has_more));
