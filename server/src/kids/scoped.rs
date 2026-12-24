@@ -68,6 +68,7 @@ fn observe(
         age = age.into_iter().chain(parent_age).max();
         conflict |= parent_conflict;
     }
+    let old:Option<(Option<i64>,bool)>=db.prepare_cached("SELECT age,conflict FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5").and_then(|mut q|q.query_row(params![account,origin,card.identity.kind,card.identity.id,policy],|r|Ok((r.get(0)?,r.get(1)?))).optional()).map_err(db_error)?;
     if let Some(age) = age {
         let disagrees:bool=db.prepare_cached("SELECT EXISTS(SELECT 1 FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND age IS NOT NULL AND age<>?3)").and_then(|mut q|q.query_row(params![account,policy,age],|r|r.get(0))).map_err(db_error)?;
         conflict |= disagrees;
@@ -79,15 +80,14 @@ fn observe(
             .map_err(db_error)?;
         }
     }
-    let old:Option<(Option<i64>,bool)>=db.prepare_cached("SELECT age,conflict FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5").and_then(|mut q|q.query_row(params![account,origin,card.identity.kind,card.identity.id,policy],|r|Ok((r.get(0)?,r.get(1)?))).optional()).map_err(db_error)?;
     let conflict = conflict
         || old.as_ref().is_some_and(|(previous, bad)| {
             *bad || previous.is_some() && age.is_some() && *previous != age
         });
+    let age = age.into_iter().chain(old.and_then(|(age, _)| age)).max();
     let changed = old.as_ref().is_some_and(|(prior_age, prior_conflict)| {
         *prior_age != age || !*prior_conflict && conflict
     });
-    let age = age.into_iter().chain(old.and_then(|(age, _)| age)).max();
     if changed {
         db.prepare_cached("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)").and_then(|mut q|q.execute([account])).map_err(db_error)?;
     }

@@ -952,3 +952,133 @@ async fn observing_a_large_series_scales_linearly_with_its_episodes() {
         large.check_steps
     );
 }
+
+#[tokio::test]
+async fn a_movie_rating_drop_moves_the_kids_policy_revision_only_when_the_stored_result_changes() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO kids_profiles(profile_id,enabled,max_age) VALUES(1,1,12)",
+        [],
+    )
+    .unwrap();
+    let revision = || -> i64 {
+        db.query_row(
+            "SELECT revision FROM kids_profiles WHERE profile_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let observe = |certification: Option<&str>| {
+        let mut meta = json!({"id":"rated-movie","type":"movie","name":"Rated"});
+        if let Some(value) = certification {
+            meta["certification"] = json!(value);
+        }
+        metadata::observe(&db, 1, "movie", &meta, true).unwrap();
+    };
+    observe(Some("R"));
+    let first = revision();
+    observe(Some("R"));
+    assert_eq!(revision(), first, "the same higher rating");
+    observe(Some("PG"));
+    let latched = revision();
+    assert_eq!(latched, first + 1, "the stored rating conflicts with the lower one");
+    observe(Some("PG"));
+    assert_eq!(revision(), latched, "the same lower rating");
+    observe(None);
+    assert_eq!(revision(), latched, "no rating");
+    observe(None);
+    assert_eq!(revision(), latched, "still no rating");
+}
+
+#[tokio::test]
+async fn an_episode_rating_drop_moves_the_kids_policy_revision_only_when_the_stored_result_changes() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO kids_profiles(profile_id,enabled,max_age) VALUES(1,1,12)",
+        [],
+    )
+    .unwrap();
+    let revision = || -> i64 {
+        db.query_row(
+            "SELECT revision FROM kids_profiles WHERE profile_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let observe = |series: &str, certification: Option<&str>| {
+        let video = |certification: Option<&str>| {
+            let mut video = json!({"id":"rated-episode","season":1,"episode":1,"title":"One"});
+            if let Some(value) = certification {
+                video["certification"] = json!(value);
+            }
+            video
+        };
+        let mut meta = json!({"id":series,"type":"series","name":"Rated","certification":"PG"});
+        meta["videos"] = json!([video(certification)]);
+        metadata::observe(&db, 1, "series", &meta, true).unwrap();
+    };
+    observe("parent-one", Some("R"));
+    let first = revision();
+    observe("parent-one", Some("R"));
+    assert_eq!(revision(), first, "the same higher rating");
+    observe("parent-one", Some("TV-Y"));
+    let dropped = revision();
+    assert_eq!(dropped, first + 1, "the stored episode rating drops");
+    observe("parent-one", Some("TV-Y"));
+    assert_eq!(revision(), dropped, "the same lower rating");
+    observe("parent-one", None);
+    assert_eq!(revision(), dropped, "no rating");
+    observe("parent-two", None);
+    assert_eq!(revision(), dropped + 1, "the episode now belongs to another series");
+    observe("parent-two", None);
+    assert_eq!(revision(), dropped + 1, "the same series again");
+}
+
+#[tokio::test]
+async fn a_scoped_rating_drop_moves_the_kids_policy_revision_only_when_the_stored_result_changes() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO kids_profiles(profile_id,enabled,max_age) VALUES(1,1,12)",
+        [],
+    )
+    .unwrap();
+    let revision = || -> i64 {
+        db.query_row(
+            "SELECT revision FROM kids_profiles WHERE profile_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let origin = json!({"provider_id":"stremio","connection_id":"addon:1","incarnation":"0".repeat(32)});
+    let card: viptv_engine::presentation::Card = serde_json::from_value(json!({
+        "identity":{"id":"observed","kind":"movie","ids":[],"episode":null,"edition":null},
+        "metadata_origin":origin,"provider_id":"stremio","title":"Observed","badges":[]
+    }))
+    .unwrap();
+    let observe = |certification: Option<&str>| {
+        let mut meta = json!({"id":"observed","type":"movie","name":"Observed"});
+        if let Some(value) = certification {
+            meta["certification"] = json!(value);
+        }
+        scoped::observe_document(&db, 1, &card, &[], &meta).unwrap();
+    };
+    observe(Some("R"));
+    let first = revision();
+    observe(Some("R"));
+    assert_eq!(revision(), first, "the same higher rating");
+    observe(Some("PG"));
+    let latched = revision();
+    assert_eq!(latched, first + 1, "the stored rating conflicts with the lower one");
+    observe(Some("PG"));
+    assert_eq!(revision(), latched, "the same lower rating");
+    observe(None);
+    assert_eq!(revision(), latched, "no rating");
+    observe(None);
+    assert_eq!(revision(), latched, "still no rating");
+}
