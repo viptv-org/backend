@@ -234,9 +234,9 @@ pub(crate) fn clear(db: &Connection, account: i64) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn own_write(db: &Connection, p: &Principal, endpoint: &str) -> Result<i64, ApiError> {
+fn own_write(db: &Connection, p: Principal, endpoint: &str) -> Result<(i64, Principal), ApiError> {
     p.validate_scope(db)?;
-    crate::kids::require_parent(db, p)?;
+    crate::kids::require_parent(db, &p)?;
     let account = p.account_id().ok_or_else(unauthorized)?;
     rate(db, &format!("auth:global:{endpoint}"), 600)?;
     rate(
@@ -244,13 +244,15 @@ fn own_write(db: &Connection, p: &Principal, endpoint: &str) -> Result<i64, ApiE
         &format!("auth:subject:{endpoint}:{}", hash(&format!("account-{account}"))),
         30,
     )?;
-    Ok(account)
+    Ok((account, p))
 }
 
 pub(crate) async fn status(State(app): State<App>, Extension(p): Extension<Principal>) -> Response {
-    transact(app, move |db, _| {
+    let admit = move |db: &Connection| {
         p.validate_scope(db)?;
-        let account = p.account_id().ok_or_else(unauthorized)?;
+        p.account_id().ok_or_else(unauthorized)
+    };
+    transact(app, admit, |db, _, account| {
         let enabled_at: Option<i64> = db
             .query_row(
                 "SELECT enabled_at FROM auth_totp WHERE account_id=?1 AND secret IS NOT NULL",
@@ -276,8 +278,8 @@ pub(crate) async fn setup(
     if let Err(error) = origin(&h) {
         return auth_error(error);
     }
-    transact(app, move |db, app| {
-        let account = own_write(db, &p, "/auth/totp/setup")?;
+    let admit = move |db: &Connection| own_write(db, p, "/auth/totp/setup");
+    transact(app, admit, |db, app, (account, p)| {
         require_step_up(db, p.session_id().ok_or_else(unauthorized)?)?;
         if enabled(db, account)? {
             return Ok(Reply::fail(
@@ -335,8 +337,8 @@ pub(crate) async fn verify(
     if let Err(error) = origin(&h) {
         return auth_error(error);
     }
-    transact(app, move |db, app| {
-        let account = own_write(db, &p, "/auth/totp/verify")?;
+    let admit = move |db: &Connection| own_write(db, p, "/auth/totp/verify");
+    transact(app, admit, move |db, app, (account, _)| {
         let code = field(&v, "code", 32)?;
         if enabled(db, account)? {
             return Ok(Reply::fail(
@@ -408,8 +410,8 @@ pub(crate) async fn disable(
     if let Err(error) = origin(&h) {
         return auth_error(error);
     }
-    transact(app, move |db, _| {
-        let account = own_write(db, &p, "/auth/totp")?;
+    let admit = move |db: &Connection| own_write(db, p, "/auth/totp");
+    transact(app, admit, |db, _, (account, p)| {
         require_step_up(db, p.session_id().ok_or_else(unauthorized)?)?;
         clear(db, account)?;
         Ok(Reply::ok(json!({"enabled": false})))
@@ -424,12 +426,14 @@ pub(crate) async fn login(State(app): State<App>, h: HeaderMap, Json(v): Json<Va
     if let Err(error) = device_origin(&h) {
         return auth_error(error);
     }
-    transact(app, move |db, app| {
+    let admit = move |db: &Connection| {
         rate(db, "auth:global:/auth/login/totp", 600)?;
-        let raw = field(&v, "challenge_token", 256)?;
-        let code = field(&v, "code", 32)?;
-        let token_hash = hash(raw);
+        let token_hash = hash(field(&v, "challenge_token", 256)?);
+        let code = field(&v, "code", 32)?.to_owned();
         rate(db, &format!("auth:subject:/auth/login/totp:{token_hash}"), 30)?;
+        Ok::<_, ApiError>((token_hash, code))
+    };
+    transact(app, admit, move |db, app, (token_hash, code)| {
         let row: Option<(i64, String, String, String, i64, i64, Option<String>)> = db
             .query_row(
                 "SELECT account_id,password_digest,kind,device_name,failures,expires,client_device_id FROM auth_totp_challenges WHERE token_hash=?1",
@@ -472,7 +476,7 @@ pub(crate) async fn login(State(app): State<App>, h: HeaderMap, Json(v): Json<Va
         if let Err((_, retry)) = super::lockout::check(db, &account_bucket(account)) {
             return Ok(Reply::locked(retry.unwrap_or(super::lockout::FAIL_WINDOW_SECS)));
         }
-        match check_active(db, app, account, &totp, code)? {
+        match check_active(db, app, account, &totp, &code)? {
             Check::Unavailable(reply) => Ok(reply),
             Check::Rejected => {
                 record_failure(db, &account_bucket(account))?;
