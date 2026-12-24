@@ -1,6 +1,8 @@
 use super::*;
 
 const KIDS_ADDON_REVISION: &str = "00000000000000000000000000000000";
+// Clients keep Home while this matches: raise it when the shape of a Home row changes.
+const HOME_REVISION: &str = "1";
 
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS engine_account_profile_revisions(account_id INTEGER PRIMARY KEY REFERENCES auth_accounts(id) ON DELETE CASCADE,revision INTEGER NOT NULL);")?;
@@ -154,6 +156,7 @@ pub(crate) fn read(db: &Connection, app: &App, profile: i64) -> Result<Value, Ap
         "policy": policy.to_string(),
         "preferences": preferences,
         "profiles": format!("{profiles}.{unlocked}"),
+        "home": HOME_REVISION,
     }))
 }
 

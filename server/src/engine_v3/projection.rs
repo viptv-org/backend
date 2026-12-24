@@ -1,7 +1,12 @@
 use crate::*;
 use viptv_engine::{identity::EpisodeCoordinates, presentation::Card, stremio};
 
+pub(super) const CARD_PAGE: usize = 24;
+
 pub(super) fn card(item: &Value, provider: &str) -> Option<Card> {
+    if !item.is_object() {
+        return None;
+    }
     let mut normalized = item.clone();
     if normalized["type"].is_null() {
         normalized["type"] = json!("movie");
@@ -37,6 +42,17 @@ pub(super) fn card(item: &Value, provider: &str) -> Option<Card> {
 }
 
 pub(super) fn cards(app: &App, items: Vec<Value>, provider: &str) -> Result<Vec<Card>, ApiError> {
+    Ok(indexed_cards(app, &items, provider)?
+        .into_iter()
+        .map(|(_, card)| card)
+        .collect())
+}
+
+pub(super) fn indexed_cards(
+    app: &App,
+    items: &[Value],
+    provider: &str,
+) -> Result<Vec<(usize, Card)>, ApiError> {
     let db = app
         .db
         .lock()
@@ -50,12 +66,12 @@ pub(super) fn cards(app: &App, items: Vec<Value>, provider: &str) -> Result<Vec<
     let restricted = kids::restricted(&db, &app.identity())?;
     if !restricted {
         let mut cards = Vec::new();
-        for item in items.iter().take(24) {
+        for (index, item) in items.iter().take(CARD_PAGE).enumerate() {
             let Some(mut projected) = card(item, provider) else {
                 continue;
             };
             projected.metadata_origin = origin.clone();
-            cards.push(projected);
+            cards.push((index, projected));
         }
         return Ok(cards);
     }
@@ -64,7 +80,7 @@ pub(super) fn cards(app: &App, items: Vec<Value>, provider: &str) -> Result<Vec<
         Pending(Value),
     }
     let mut slots = Vec::new();
-    for item in items.iter().take(24) {
+    for (index, item) in items.iter().take(CARD_PAGE).enumerate() {
         let Some(mut projected) = card(item, provider) else {
             continue;
         };
@@ -83,7 +99,7 @@ pub(super) fn cards(app: &App, items: Vec<Value>, provider: &str) -> Result<Vec<
                 &projected.identity.id,
                 Some(&projected),
             ) {
-                slots.push(Slot::Stored(stored));
+                slots.push((index, Slot::Stored(stored)));
                 continue;
             }
             if !kids::titles::canonical(
@@ -94,26 +110,31 @@ pub(super) fn cards(app: &App, items: Vec<Value>, provider: &str) -> Result<Vec<
                 continue;
             }
         }
-        slots.push(Slot::Pending(item.clone()));
+        slots.push((index, Slot::Pending(item.clone())));
     }
     let pending: Vec<Value> = slots
         .iter()
-        .filter_map(|slot| match slot {
+        .filter_map(|(_, slot)| match slot {
             Slot::Pending(item) => Some(item.clone()),
             Slot::Stored(_) => None,
         })
         .collect();
-    let mut safe = kids::filter_items(&db, &app.identity(), pending)?.into_iter();
+    let mut safe = kids::filter_items(&db, &app.identity(), pending)?
+        .into_iter()
+        .peekable();
     let mut cards = Vec::new();
-    for slot in slots {
+    for (index, slot) in slots {
         match slot {
-            Slot::Stored(stored) => cards.push(stored),
-            Slot::Pending(_) => {
-                if let Some(item) = safe.next() {
-                    if let Some(mut projected) = card(&item, provider) {
-                        projected.metadata_origin = origin.clone();
-                        cards.push(projected);
-                    }
+            Slot::Stored(stored) => cards.push((index, stored)),
+            Slot::Pending(item) => {
+                let Some(item) =
+                    safe.next_if(|safe| safe["type"] == item["type"] && safe["id"] == item["id"])
+                else {
+                    continue;
+                };
+                if let Some(mut projected) = card(&item, provider) {
+                    projected.metadata_origin = origin.clone();
+                    cards.push((index, projected));
                 }
             }
         }

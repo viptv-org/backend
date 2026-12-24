@@ -4,11 +4,17 @@ use viptv_engine::{
     presentation::HomeSnapshot,
 };
 
+type RowCursors = Vec<Option<usize>>;
+
 pub(super) struct PresentedHome {
     pub snapshot: HomeSnapshot,
     pub(super) previews: Vec<Vec<Value>>,
+    cursors: Vec<RowCursors>,
 }
 impl PresentedHome {
+    pub(super) fn next_cursor(&self, row: usize, sent: usize) -> Option<String> {
+        cursor_after(self.cursors.get(row)?, sent)
+    }
     pub fn attach(&self, value: &mut Value) {
         for (row, previews) in self.previews.iter().enumerate() {
             for (column, preview) in previews.iter().enumerate() {
@@ -17,6 +23,30 @@ impl PresentedHome {
         }
     }
 }
+fn cursor_after(cursors: &[Option<usize>], sent: usize) -> Option<String> {
+    let last = sent.min(cursors.len()).checked_sub(1)?;
+    cursors[last].map(|skip| skip.to_string())
+}
+
+fn row_cursors(
+    row: &crate::addon::CatalogRow,
+    cards: &[(usize, viptv_engine::presentation::Card)],
+) -> RowCursors {
+    let page_read = row.entries.len() <= projection::CARD_PAGE;
+    cards
+        .iter()
+        .enumerate()
+        .map(|(column, (entry, _))| {
+            // Add-ons that round skip down to a page would repeat this page for any skip inside it.
+            if page_read && column + 1 == cards.len() {
+                row.next_skip
+            } else {
+                Some(row.entries[*entry].0 + 1)
+            }
+        })
+        .collect()
+}
+
 fn preview_key(card: &viptv_engine::presentation::Card) -> String {
     let identity = card.parent_identity.as_ref().unwrap_or(&card.identity);
     serde_json::to_string(&(&identity.kind, &identity.id, &card.metadata_origin,
@@ -79,6 +109,7 @@ pub(super) async fn load_with_continuation(
             viptv_engine::home_browse::HomeBrowseAction::library(),
         ),
     ]);
+    let loaded_cursors = Arc::new(Mutex::new(HashMap::<String, RowCursors>::new()));
     let mut requests = vec![
         RowRequest {
             id: "continue".into(),
@@ -137,14 +168,16 @@ pub(super) async fn load_with_continuation(
                 });
         }
         browse_actions.insert(row_id.clone(), browse);
+        let loaded_cursors = loaded_cursors.clone();
+        let cursor_key = row_id.clone();
         requests.push(RowRequest {
             id: row_id,
             title,
             provider_id: provider.clone(),
             load: Box::pin(async move {
-                let result = task_app
+                let row = task_app
                     .addons
-                    .discover_with_options(crate::addon::DiscoverOptions {
+                    .discover_row(crate::addon::DiscoverOptions {
                         kind,
                         catalog: Some(catalog),
                         addon: Some(addon),
@@ -155,12 +188,19 @@ pub(super) async fn load_with_continuation(
                         values: selections,
                     })
                     .await?;
-                projection::cards(
-                    &task_app,
-                    result["metas"].as_array().cloned().unwrap_or_default(),
-                    &provider,
-                )
-                .map_err(|_| "Row unavailable".into())
+                let metas = row
+                    .entries
+                    .iter()
+                    .take(projection::CARD_PAGE)
+                    .map(|(_, meta)| meta.clone())
+                    .collect::<Vec<_>>();
+                let cards = projection::indexed_cards(&task_app, &metas, &provider)
+                    .map_err(|_| "Row unavailable")?;
+                loaded_cursors
+                    .lock()
+                    .map_err(|_| "Row unavailable")?
+                    .insert(cursor_key, row_cursors(&row, &cards));
+                Ok(cards.into_iter().map(|(_, card)| card).collect())
             }),
         });
     }
@@ -178,8 +218,18 @@ pub(super) async fn load_with_continuation(
     ) {
         enrich_bounded(&metadata_app, profile, revision, &mut snapshot).await;
     }
+    let mut loaded_cursors = std::mem::take(
+        &mut *loaded_cursors
+            .lock()
+            .map_err(|_| ApiError::from("Home unavailable"))?,
+    );
+    let mut cursors = Vec::with_capacity(snapshot.rows.len());
     for row in &mut snapshot.rows {
         row.browse = browse_actions.remove(&row.id);
+        let mut after = loaded_cursors.remove(&row.id).unwrap_or_default();
+        after.truncate(row.cards.len());
+        row.next_cursor = cursor_after(&after, row.cards.len());
+        cursors.push(after);
         super::source_integrations::merge_cached_revision(
             &app,
             &lease,
@@ -258,7 +308,7 @@ pub(super) async fn load_with_continuation(
             json!({"background":background,"caption":caption,"progress":progress,"action":action,"resume_position_millis":position})
         }).collect()
     }).collect();
-    Ok(PresentedHome { snapshot, previews })
+    Ok(PresentedHome { snapshot, previews, cursors })
 }
 
 async fn enrich_bounded(app: &App, profile: i64, revision: u64, snapshot: &mut HomeSnapshot) {

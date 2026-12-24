@@ -72,8 +72,8 @@ async fn revisions_are_opaque_stable_strings_and_private() {
     let app = fixture();
     let first = revisions(&app).await;
     let object = first.as_object().unwrap();
-    assert_eq!(object.len(), KEYS.len(), "{first}");
-    for key in KEYS {
+    assert_eq!(object.len(), KEYS.len() + 1, "{first}");
+    for key in KEYS.into_iter().chain(["home"]) {
         assert!(first[key].is_string(), "{key}: {first}");
     }
     assert_eq!(first["library"], "0");

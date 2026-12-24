@@ -118,10 +118,13 @@ async fn catalog_cache_and_protocol_without_skip() {
         assert_eq!(response["metas"][0]["id"], "tt42");
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert!(addons
+    let past_the_end = addons
         .discover("movie".into(), None, Some(saved), 100, None, None)
         .await
-        .is_err());
+        .unwrap();
+    assert_eq!(past_the_end["metas"], json!([]));
+    assert_eq!(past_the_end["has_more"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
     task.abort();
 }
 fn test_addons() -> Addons {

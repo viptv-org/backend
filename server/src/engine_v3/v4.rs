@@ -291,13 +291,15 @@ fn compact_card_value(
 }
 
 fn compact_row(
-    row: &HomeRow,
-    previews: Option<&[Value]>,
+    home: &home::PresentedHome,
+    index: usize,
     continuation: Option<&ContinuationPage>,
     origins: &mut OriginTable,
     client: &str,
     card_limit: usize,
 ) -> Value {
+    let row = &home.snapshot.rows[index];
+    let previews = home.previews.get(index);
     let proj = CardProjection::for_home_row(&row.id, client);
     let is_continue = row.id == "continue";
     let cards: Vec<Value> = row
@@ -342,7 +344,7 @@ fn compact_row(
     obj.insert("provider_id".into(), json!(row.provider_id));
     obj.insert("state".into(), json!(row.state));
     obj.insert("cards".into(), Value::Array(cards));
-    if let Some(cursor) = row.next_cursor.as_deref() {
+    if let Some(cursor) = home.next_cursor(index, card_limit) {
         obj.insert("next_cursor".into(), json!(cursor));
     }
     if let Some(msg) = row.message.as_deref() {
@@ -735,7 +737,8 @@ pub(crate) async fn boot(
             || rev_changed("configuration")
             || rev_changed("addons")
             || rev_changed("policy")
-            || rev_changed("preferences"));
+            || rev_changed("preferences")
+            || rev_changed("home"));
     let need_prefs = profile_id.is_some() && rev_changed("preferences");
     let need_profiles = rev_changed("profiles");
     let need_saved = profile_id.is_some() && rev_changed("library");
@@ -994,15 +997,14 @@ async fn assemble_v4_boot_payload(
                 if !is_core {
                     addon_seen += 1;
                 }
-                let previews = h.previews.get(orig_idx).map(Vec::as_slice);
                 let row_limit = if row.id == "favorites" {
                     24.min(cards_per_row.max(12))
                 } else {
                     cards_per_row
                 };
                 shell_rows.push(compact_row(
-                    row,
-                    previews,
+                    h,
+                    orig_idx,
                     continuation.as_ref(),
                     &mut origins,
                     &client,
@@ -1121,7 +1123,8 @@ pub(crate) async fn home_rows(
     let cards_per_row = q.cards_per_row.unwrap_or(12).clamp(4, 30);
     let client = q.client.as_deref().unwrap_or("tv").to_owned();
     let etag = weak_etag(&format!(
-        "v4rows:{profile}:{}:{}:{}:{}:{}:{}:{}:{}:{client}",
+        "v4rows:{profile}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{client}",
+        rev["home"],
         rev["library"],
         rev["configuration"],
         rev["addons"],
@@ -1157,11 +1160,10 @@ pub(crate) async fn home_rows(
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|(orig_idx, row)| {
-                let previews = presented.previews.get(orig_idx).map(Vec::as_slice);
+            .map(|(orig_idx, _)| {
                 compact_row(
-                    row,
-                    previews,
+                    &presented,
+                    orig_idx,
                     Some(&continuation),
                     &mut origins,
                     &client,
@@ -1216,6 +1218,8 @@ pub(crate) struct SyncQuery {
     #[serde(default)]
     profiles: Option<String>,
     #[serde(default)]
+    home: Option<String>,
+    #[serde(default)]
     client: Option<String>,
 }
 
@@ -1239,6 +1243,7 @@ pub(crate) async fn sync(
     let policy_changed = diff(&q.policy, "policy");
     let prefs_changed = diff(&q.preferences, "preferences");
     let profiles_changed = diff(&q.profiles, "profiles");
+    let home_changed = diff(&q.home, "home");
 
     if !lib_changed
         && !cfg_changed
@@ -1246,6 +1251,7 @@ pub(crate) async fn sync(
         && !policy_changed
         && !prefs_changed
         && !profiles_changed
+        && !home_changed
     {
         let total_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut resp = StatusCode::NO_CONTENT.into_response();
@@ -1263,7 +1269,8 @@ pub(crate) async fn sync(
     let mut out = serde_json::Map::new();
     out.insert("revisions".into(), rev);
 
-    if lib_changed && !(cfg_changed || addons_changed || policy_changed) {
+    let shell_changed = cfg_changed || addons_changed || policy_changed || home_changed;
+    if lib_changed && !shell_changed {
         // Fast library-only delta: return updated continue row, favorites row, and saved_ids WITHOUT reloading addons!
         let (cont, favs, membership) = blocking({
             let a = scoped.clone();
@@ -1318,7 +1325,7 @@ pub(crate) async fn sync(
         out.insert("continue_has_more".into(), json!(has_more));
         out.insert("favorites_cards".into(), Value::Array(fav_cards));
         out.insert("saved_ids".into(), json!(membership_to_saved_ids(&membership)));
-    } else if cfg_changed || addons_changed || policy_changed {
+    } else if shell_changed {
         // Full home shell + discovery summary changed
         let cont = blocking({
             let a = scoped.clone();
@@ -1352,10 +1359,10 @@ pub(crate) async fn sync(
         let rows: Vec<Value> = non_empty
             .iter()
             .take(6)
-            .map(|(idx, row)| {
+            .map(|(idx, _)| {
                 compact_row(
-                    row,
-                    presented.previews.get(*idx).map(Vec::as_slice),
+                    &presented,
+                    *idx,
                     Some(&cont),
                     &mut origins,
                     client,
@@ -2469,13 +2476,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let r = &boot["revisions"];
         let sync_url = format!(
-            "/api/v4/profiles/1/sync?library={}&configuration={}&addons={}&policy={}&preferences={}&profiles={}",
+            "/api/v4/profiles/1/sync?library={}&configuration={}&addons={}&policy={}&preferences={}&profiles={}&home={}",
             r["library"].as_str().unwrap(),
             r["configuration"].as_str().unwrap(),
             r["addons"].as_str().unwrap(),
             r["policy"].as_str().unwrap(),
             r["preferences"].as_str().unwrap(),
             r["profiles"].as_str().unwrap(),
+            r["home"].as_str().unwrap(),
         );
         let (sync_status, _, _) = req_with_headers(
             &app,
