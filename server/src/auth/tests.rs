@@ -1805,6 +1805,7 @@ fn profile_rows_outside_the_world_size_project_no_choice_and_still_rename() {
     assert_eq!(picked["avatar_choice"], 10, "{picked}");
 }
 
+mod browser_answer_lost;
 mod device_code_invalidates;
 mod device_deny;
 mod device_token_errors;
