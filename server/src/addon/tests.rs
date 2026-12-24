@@ -691,7 +691,8 @@ async fn bounded_search_and_raw_count_before_truncation() {
         .await
         .unwrap();
     assert_eq!(page["metas"].as_array().unwrap().len(), 200);
-    assert_eq!(page["next_skip"], 250);
+    assert_eq!(page["next_skip"], 200);
+    assert_eq!(page["has_more"], true);
     assert!(addons
         .discover("movie".into(), None, None, 10001, None, None)
         .await
