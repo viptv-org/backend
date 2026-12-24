@@ -8,6 +8,8 @@ Reuse the existing browser cookie session or paired-device bearer session. Cooki
 
 After authentication/profile selection, **one** `GET /api/bootstrap` supplies identity, the account `capabilities` object that `/api/auth/me` reports, profile management, Home, first Library page, complete lightweight `library_membership`, preferences, `library_import` and the first twelve typed continuation entries. An unselected session has nullable profile content. Do not immediately refetch Home, every Library page, every row, or every card's metadata. Library membership is for toggle state; it is not a requirement to hydrate all saved cards. Profile/connection replacement retires cached results and outstanding operations.
 
+`server_id` in bootstrap and in the `/v4/boot` answer names the server: a random id created once per database, the same for every account and address, kept across restarts, updates and a restored backup. It isn't secret and grants nothing. File what a device keeps per server under it. A server that doesn't send it is known by its address.
+
 ### Change signals
 
 `GET /api/profiles/:id/revisions` is the cheap freshness check for a visible screen (for example every 15 s while Home is in the foreground). It only reads a few SQLite rows; it never runs add-on, Simkl, metadata or Home work. It returns opaque strings:

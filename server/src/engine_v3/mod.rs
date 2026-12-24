@@ -281,7 +281,10 @@ async fn compute_bootstrap(app: App, lease: ResourceLease) -> Result<Value, ApiE
     let bootstrap_preferences = bootstrap_preferences?;
     let management = management?;
     let authorize = Instant::now();
-    app.read_pool.with(|db| lease.validate(db))??;
+    let server_id = app.read_pool.with(|db| {
+        lease.validate(db)?;
+        auth::server_id(db)
+    })??;
     tracing::debug!(phase = "authorize", elapsed_ms = authorize.elapsed().as_millis() as u64);
     let mut integrations: Vec<_> = builtins()
         .into_iter()
@@ -317,6 +320,7 @@ async fn compute_bootstrap(app: App, lease: ResourceLease) -> Result<Value, ApiE
     value["clearlogo_image_supported"] = json!(true);
     value["cast"] = crate::gateway::playback::cast::bootstrap();
     value["navigation"] = navigation;
+    value["server_id"] = json!(server_id);
     if let Some(membership)=membership.as_ref(){
         let show_ratings = bootstrap_preferences
             .as_ref()

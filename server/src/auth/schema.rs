@@ -202,6 +202,7 @@ CREATE INDEX IF NOT EXISTS auth_totp_challenges_account ON auth_totp_challenges(
         [now()],
     )?;
     super::passkeys::init_schema(db)?;
+    super::server_settings::init_server_id(db)?;
     Ok(())
 }
 pub(crate) fn now() -> i64 {
