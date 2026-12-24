@@ -1,12 +1,5 @@
 use super::{scoped_library::Saved, *};
-use viptv_engine::playback::PlaybackRecord;
-
-const BEGINS_AT_PERCENT: u64 = 5;
-
-pub(crate) fn begun(position_millis: u64, duration_millis: u64) -> bool {
-    duration_millis > 0
-        && position_millis.saturating_mul(100) >= duration_millis.saturating_mul(BEGINS_AT_PERCENT)
-}
+use viptv_engine::playback::{reached_rewatch, PlaybackRecord};
 
 pub(crate) fn short_open(
     db: &Connection,
@@ -17,7 +10,7 @@ pub(crate) fn short_open(
     position_millis: u64,
     duration_millis: u64,
 ) -> Result<bool, ApiError> {
-    Ok(!begun(position_millis, duration_millis)
+    Ok(!reached_rewatch(position_millis, duration_millis)
         && crate::library::was_item_watched(db, profile, scope, kind, id)?)
 }
 
@@ -56,28 +49,6 @@ pub(crate) fn settles_at(
 
 fn finish_outlasts(newer: &PlaybackRecord, finished_at: u64) -> bool {
     newer.position_millis > 0
-        && !begun(newer.position_millis, newer.duration_millis)
+        && !reached_rewatch(newer.position_millis, newer.duration_millis)
         && newer.completed_at_millis.is_none_or(|completed| completed < finished_at)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_rewatch_begins_at_five_percent_of_a_known_length() {
-        for (position, duration, expected) in [
-            (0, 100_000, false),
-            (4_999, 100_000, false),
-            (5_000, 100_000, true),
-            (71_049, 1_421_000, false),
-            (71_050, 1_421_000, true),
-            (1, 1, true),
-            (0, 0, false),
-            (3_000_000, 0, false),
-            (u64::MAX, u64::MAX, true),
-        ] {
-            assert_eq!(begun(position, duration), expected, "{position} of {duration}");
-        }
-    }
 }
