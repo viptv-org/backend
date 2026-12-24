@@ -190,6 +190,11 @@ pub(crate) fn compact_card(
     if proj.include_landscape {
         if let Some(land) = card.landscape.as_deref().filter(|s| !s.is_empty()) {
             obj.insert("landscape".into(), json!(land));
+            if !proj.omit_parent_identity {
+                if let Some(background) = art::show_background(card).filter(|b| b != land) {
+                    obj.insert("background".into(), json!(background));
+                }
+            }
         }
     }
     if proj.include_logo {
@@ -323,19 +328,26 @@ fn compact_row(
             };
             // On continue rows, prefer verified parent background from preview if card.landscape is empty.
             let mut card_ref = card.clone();
+            let preview_background = preview.and_then(|p| p["background"].as_str());
             if proj.include_landscape && card_ref.landscape.is_none() {
-                if let Some(bg) = preview.and_then(|p| p["background"].as_str()) {
-                    card_ref.landscape = Some(bg.to_owned());
-                }
+                card_ref.landscape = preview_background.map(str::to_owned);
             }
-            compact_card(
+            let mut compact = compact_card(
                 &card_ref,
                 origins,
                 proj,
                 action,
                 resume_ms,
                 next_ep.as_ref(),
-            )
+            );
+            if proj.include_landscape && card_ref.identity.episode.is_some() {
+                if let Some(background) = preview_background
+                    .filter(|b| !b.is_empty() && card_ref.landscape.as_deref() != Some(*b))
+                {
+                    compact["background"] = json!(background);
+                }
+            }
+            compact
         })
         .collect();
     let mut obj = serde_json::Map::new();
@@ -2623,5 +2635,152 @@ mod tests {
         assert_eq!(value["episode"]["order"], "special");
         assert_eq!(value["episode"]["season"], 3);
         assert_eq!(value["episode"]["episode"], 9);
+    }
+
+    const STILL: &str = "https://images.example/still.jpg";
+    const SHOW_BACKGROUND: &str = "https://images.metahub.space/background/medium/tt9900001/img";
+
+    fn identity(id: &str, kind: &str, episode: bool) -> Value {
+        json!({"id": id, "kind": kind, "ids": [], "edition": null,
+            "episode": episode.then(|| json!({"order": "aired", "season": 1, "episode": 2}))})
+    }
+
+    fn card(identity: Value, parent: Value, landscape: &str) -> viptv_engine::presentation::Card {
+        serde_json::from_value(json!({
+            "identity": identity, "parent_identity": parent, "provider_id": "stremio",
+            "title": "Harbour Lights", "subtitle": null, "description": null,
+            "poster": "https://images.example/poster.jpg", "landscape": landscape,
+            "logo": null, "progress": null, "badges": []
+        }))
+        .unwrap()
+    }
+
+    fn compact(card: &viptv_engine::presentation::Card, proj: super::CardProjection) -> Value {
+        super::compact_card(card, &mut super::OriginTable::default(), proj, None, None, None)
+    }
+
+    #[test]
+    fn an_episode_card_names_its_shows_background_beside_the_still() {
+        let episode = card(
+            identity("tt9900001:1:2", "series", true),
+            identity("tt9900001", "series", false),
+            STILL,
+        );
+        for proj in [
+            super::CardProjection::for_home_row("continue", "phone"),
+            super::CardProjection::for_home_row("continue", "tv"),
+            super::CardProjection::hero(),
+        ] {
+            let value = compact(&episode, proj);
+            assert_eq!(value["landscape"], STILL);
+            assert_eq!(value["background"], SHOW_BACKGROUND);
+        }
+        for proj in [super::CardProjection::episode(), super::CardProjection::grid()] {
+            assert!(compact(&episode, proj).get("background").is_none());
+        }
+    }
+
+    #[test]
+    fn a_background_is_left_out_when_it_adds_nothing() {
+        let proj = super::CardProjection::for_home_row("continue", "tv");
+        let already_shown = card(
+            identity("tt9900001:1:2", "series", true),
+            identity("tt9900001", "series", false),
+            SHOW_BACKGROUND,
+        );
+        let unknown_show = card(
+            identity("opaque-episode", "series", true),
+            identity("opaque-show", "series", false),
+            STILL,
+        );
+        let film = card(identity("tt9900002", "movie", false), Value::Null, STILL);
+        for card in [already_shown, unknown_show, film] {
+            assert!(compact(&card, proj).get("background").is_none(), "{card:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn home_answers_carry_the_shows_background_for_an_episode_in_progress() {
+        let app = fixture();
+        let bearer = [("authorization", "Bearer member-token-1")];
+        let (_, _, before) =
+            req_with_headers(&app, "POST", "/api/v4/boot", &bearer, json!({"client": "tv"})).await;
+        let record = |id: &str, show: &str| {
+            json!({"record": {
+                "identity": identity(id, "series", true),
+                "parent_identity": identity(show, "series", false),
+                "provider_id": "stremio", "title": "Harbour Lights",
+                "poster": "https://images.example/poster.jpg", "landscape": STILL,
+                "position_millis": 30_000, "duration_millis": 100_000,
+                "updated_at_millis": 1, "completed_at_millis": null
+            }})
+        };
+        for (id, show) in [("tt9900001:1:2", "tt9900001"), ("opaque-episode", "opaque-show")] {
+            let (status, body) = request(
+                &app,
+                "member-token-1",
+                "PUT",
+                "/api/profiles/1/progress",
+                record(id, show),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let own_background = "https://images.example/show-background.jpg";
+        crate::engine_v3::source_integrations::cache_card(
+            &app,
+            &crate::ResourceLease {
+                policy_revision: 0,
+                principal: crate::auth::Principal::Account {
+                    account_id: 1,
+                    profile_id: Some(1),
+                    role: "owner".into(),
+                    session_id: Some("s1".into()),
+                },
+                session_id: Some("s1".into()),
+            },
+            0,
+            card(identity("opaque-show", "series", false), Value::Null, own_background),
+        );
+        let find = |cards: &Value, id: &str| {
+            cards
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["identity"]["id"] == id)
+                .unwrap_or_else(|| panic!("{id} missing from {cards}"))
+                .clone()
+        };
+
+        let (status, _, sync) = req_with_headers(
+            &app,
+            "GET",
+            &sync_path(1, &before["revisions"]),
+            &bearer,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sync}");
+        let synced = find(&sync["continue_cards"], "tt9900001:1:2");
+        assert_eq!(synced["landscape"], STILL);
+        assert_eq!(synced["background"], SHOW_BACKGROUND);
+
+        let (status, _, boot) =
+            req_with_headers(&app, "POST", "/api/v4/boot", &bearer, json!({"client": "tv"})).await;
+        assert_eq!(status, StatusCode::OK, "{boot}");
+        let row = boot["home_shell"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "continue")
+            .unwrap();
+        for (id, background) in [
+            ("tt9900001:1:2", SHOW_BACKGROUND),
+            ("opaque-episode", own_background),
+        ] {
+            let shown = find(&row["cards"], id);
+            assert_eq!(shown["landscape"], STILL);
+            assert_eq!(shown["background"], background);
+        }
     }
 }
