@@ -1192,7 +1192,7 @@ async fn an_episode_that_moves_to_another_series_moves_the_kids_policy_revision(
 }
 
 #[tokio::test]
-async fn a_title_whose_policy_version_goes_stale_moves_the_kids_policy_revision() {
+async fn alternating_policy_versions_with_the_same_rating_do_not_move_the_kids_policy_revision() {
     let app = crate::auth_integration_tests::fixture();
     let db = app.db.lock().unwrap();
     restricted_movie_kids(&db);
@@ -1206,14 +1206,30 @@ async fn a_title_whose_policy_version_goes_stale_moves_the_kids_policy_revision(
             {"namespace":"imdb","value":"tt7654321"}
         ]),
     );
-    let sees = || scoped::require_card(&db, &viewer, true, &shared).is_ok();
-    scoped::observe_document(&db, 1, &shared, &[], &movie_meta("opaque", "PG")).unwrap();
+    let observe = |card: &viptv_engine::presentation::Card| {
+        scoped::observe_document(&db, 1, card, &[], &movie_meta("opaque", "PG")).unwrap();
+    };
+    observe(&shared);
     let reported = kids_policy_revision(&db);
-    assert!(sees(), "the kids profile sees the shared identity");
-    scoped::observe_document(&db, 1, &private, &[], &movie_meta("opaque", "PG")).unwrap();
-    assert!(!sees(), "the stale version is hidden");
-    let hidden = kids_policy_revision(&db);
-    assert_eq!(hidden, reported + 1, "a stale version moves the policy revision");
-    scoped::observe_document(&db, 1, &private, &[], &movie_meta("opaque", "PG")).unwrap();
-    assert_eq!(kids_policy_revision(&db), hidden, "the same version again");
+    assert!(
+        scoped::require_card(&db, &viewer, true, &shared).is_ok(),
+        "the kids profile sees the shared version"
+    );
+    for _ in 0..2 {
+        observe(&private);
+        assert!(
+            scoped::require_card(&db, &viewer, true, &private).is_ok(),
+            "the private version is served"
+        );
+        observe(&shared);
+        assert!(
+            scoped::require_card(&db, &viewer, true, &shared).is_ok(),
+            "the shared version is served"
+        );
+    }
+    assert_eq!(
+        kids_policy_revision(&db),
+        reported,
+        "alternating versions with the same rating"
+    );
 }
