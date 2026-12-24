@@ -75,6 +75,9 @@ mod art_tests;
 pub(crate) mod continuation;
 pub(crate) mod history;
 mod home;
+pub(crate) mod home_screen;
+#[cfg(test)]
+mod home_screen_tests;
 mod home_catalogs;
 mod home_titles;
 pub(crate) mod library;

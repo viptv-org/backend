@@ -562,9 +562,24 @@ pub(crate) fn lookup_session_and_lease(
     db: &Connection,
     access_hash: &str,
 ) -> Result<Option<CachedSession>, ApiError> {
+    lookup_session(db, "s.access_hash = ?1 AND s.access_expires > ?2", access_hash)
+}
+
+pub(crate) fn lookup_device_by_refresh(
+    db: &Connection,
+    refresh_hash: &str,
+) -> Result<Option<CachedSession>, ApiError> {
+    lookup_session(db, "s.refresh_hash = ?1 AND s.kind = 'device'", refresh_hash)
+}
+
+fn lookup_session(
+    db: &Connection,
+    held_by: &str,
+    token_hash: &str,
+) -> Result<Option<CachedSession>, ApiError> {
     let now = util::now();
     let mut stmt = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT a.id, a.role, s.profile_id, s.csrf_hash, s.kind, s.id, s.device_name,
                     s.access_expires, s.refresh_expires,
                     COALESCE((SELECT revision FROM kids_profiles WHERE profile_id = s.profile_id), 0),
@@ -580,12 +595,12 @@ pub(crate) fn lookup_session_and_lease(
                     END
              FROM auth_sessions s
              JOIN auth_accounts a ON a.id = s.account_id
-             WHERE s.access_hash = ?1 AND s.access_expires > ?2 AND s.refresh_expires > ?2
+             WHERE {held_by} AND s.refresh_expires > ?2
                AND a.disabled = 0",
-        )
+        ))
         .map_err(db_error)?;
     let row = stmt
-        .query_row(params![access_hash, now], |r| {
+        .query_row(params![token_hash, now], |r| {
             let account_id: i64 = r.get(0)?;
             let role: String = r.get(1)?;
             let profile_id: Option<i64> = r.get(2)?;
