@@ -1,6 +1,15 @@
 use super::*;
 use crate::db_pool::CachedSession;
 
+pub(crate) async fn limit_renewals(
+    app: &App,
+    path: &str,
+    token: &str,
+) -> Result<(), axum::response::Response> {
+    let renewals = endpoint_global_limit("/auth/device/refresh");
+    super::passkeys::enforce_limits(app, path, token, renewals, 30).await
+}
+
 pub(crate) fn unused_successor(db: &Connection, exchanged: &str) -> Result<Option<String>, ApiError> {
     db.query_row(
         "SELECT s.refresh_hash FROM auth_sessions s JOIN auth_accounts a ON a.id=s.account_id WHERE s.exchanged_hash=?1 AND s.exchanged_expires>?2 AND s.successor_hash=s.refresh_hash AND s.refresh_expires>?2 AND s.kind='device' AND a.disabled=0",

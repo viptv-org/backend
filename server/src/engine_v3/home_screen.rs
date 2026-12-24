@@ -20,10 +20,7 @@ pub(crate) async fn ask(
     if let Err(error) = auth::device_origin(&headers) {
         return auth::auth_error(error);
     }
-    let renewals = auth::endpoint_global_limit("/auth/device/refresh");
-    if let Err(refusal) =
-        auth::passkeys::enforce_limits(&app, "/v4/home-screen", &question.refresh_token, renewals, 30).await
-    {
+    if let Err(refusal) = auth::limit_renewals(&app, "/v4/home-screen", &question.refresh_token).await {
         return refusal;
     }
     match blocking(move || answer(app, &question)).await {
