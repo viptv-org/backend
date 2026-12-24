@@ -9,6 +9,8 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+mod release_ratings;
+
 async fn fixture() -> (App, tokio::task::JoinHandle<()>) {
     let mut a = crate::auth_integration_tests::fixture();
     a.addons.allow_test_loopback = true;
@@ -1232,4 +1234,107 @@ async fn alternating_policy_versions_with_the_same_rating_do_not_move_the_kids_p
         reported,
         "alternating versions with the same rating"
     );
+}
+
+fn opaque_versions() -> [(viptv_engine::presentation::Card, &'static str); 2] {
+    let imdb = |values: &[&str]| -> Value {
+        values
+            .iter()
+            .map(|value| json!({"namespace":"imdb","value":value}))
+            .collect()
+    };
+    [
+        (movie_card("addon:1", "opaque", imdb(&["tt1234567"])), "PG"),
+        (movie_card("addon:1", "opaque", imdb(&["tt1234567", "tt7654321"])), "R"),
+    ]
+}
+
+fn alternate(
+    db: &rusqlite::Connection,
+    versions: &[(viptv_engine::presentation::Card, &str)],
+) -> Vec<(bool, i64)> {
+    let viewer = kids_viewer();
+    let start = kids_policy_revision(db);
+    let mut history = Vec::new();
+    for _ in 0..2 {
+        for (card, rating) in versions {
+            scoped::observe_document(db, 1, card, &[], &movie_meta("opaque", rating)).unwrap();
+            history.push((
+                scoped::require_card(db, &viewer, true, card).is_ok(),
+                kids_policy_revision(db) - start,
+            ));
+        }
+    }
+    history
+}
+
+#[tokio::test]
+async fn alternating_policy_versions_with_different_ratings_hide_the_title_and_move_the_revision_once() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    assert_eq!(
+        alternate(&db, &opaque_versions()),
+        vec![(true, 0), (false, 1), (false, 1), (false, 1)],
+        "allowed, and how far the policy revision moved"
+    );
+}
+
+#[tokio::test]
+async fn a_policy_version_with_a_lower_rating_never_shows_a_title_the_higher_one_hides() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    let [lower, higher] = opaque_versions();
+    assert_eq!(
+        alternate(&db, &[higher, lower]),
+        vec![(false, 0), (false, 1), (false, 1), (false, 1)],
+        "allowed, and how far the policy revision moved"
+    );
+}
+
+#[tokio::test]
+async fn an_unrated_policy_version_keeps_the_rating_of_the_other_one() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    let [(shared, _), (private, _)] = opaque_versions();
+    assert_eq!(
+        alternate(&db, &[(shared, "PG"), (private, "")]),
+        vec![(true, 0); 4],
+        "allowed, and how far the policy revision moved"
+    );
+}
+
+#[tokio::test]
+async fn an_approval_covers_every_policy_version_of_the_same_title() {
+    let approvals = [
+        "INSERT INTO kids_origin_approvals(profile_id,policy_key,card) SELECT 1,policy_key,card FROM kids_origin_media WHERE json_extract(policy_key,'$[0]')='shared'",
+        "INSERT INTO kids_origin_approvals(profile_id,policy_key,card) SELECT 1,policy_key,card FROM kids_origin_media WHERE json_extract(policy_key,'$[0]')<>'shared'",
+        "INSERT INTO kids_approvals(profile_id,kind,id) VALUES(1,'movie','tt1234567')",
+    ];
+    for approval in approvals {
+        let app = crate::auth_integration_tests::fixture();
+        let db = app.db.lock().unwrap();
+        restricted_movie_kids(&db);
+        let versions = opaque_versions();
+        alternate(&db, &versions);
+        assert_eq!(db.execute(approval, []).unwrap(), 1, "{approval}");
+        let allowed: Vec<bool> = alternate(&db, &versions).into_iter().map(|(allowed, _)| allowed).collect();
+        assert_eq!(allowed, vec![true; 4], "{approval}");
+        let other = movie_card("addon:1", "opaque", json!([{"namespace":"imdb","value":"tt9999999"}]));
+        assert!(
+            !alternate(&db, &[(other, "R")])[0].0,
+            "the approval doesn't cover another title under the same id: {approval}"
+        );
+        alternate(&db, &versions);
+        let (shared, _) = &versions[0];
+        alternate(&db, &[(shared.clone(), "NC-17")]);
+        for (card, rating) in &versions {
+            assert!(
+                !alternate(&db, &[(card.clone(), rating)])[0].0,
+                "an adult rating outranks the approval: {approval}"
+            );
+        }
+    }
 }
