@@ -67,8 +67,7 @@ impl Reply {
     }
 }
 
-/// Runs `admit` before the transaction, so the limits it charges and the refusals it logs stay.
-/// `work` commits every `Reply`, failures included, so attempt counters persist; an `Err` rolls back.
+/// `admit` runs before the transaction, so its limits and log entries stay; `work` commits every `Reply`, failures included, and an `Err` rolls it back.
 pub(crate) async fn transact<A>(
     app: App,
     admit: impl FnOnce(&Connection) -> Result<A, ApiError> + Send + 'static,
