@@ -320,20 +320,22 @@ pub(crate) fn session_from(
         Ok((v, Some((a, r))))
     }
 }
+pub(crate) fn session_cookies(access: &str, refresh: &str) -> [HeaderValue; 2] {
+    [("viptv_session", access, ACCESS), ("viptv_refresh", refresh, REFRESH)].map(|(name, value, age)| {
+        let age = if value.is_empty() { 0 } else { age };
+        HeaderValue::from_str(&format!(
+            "{name}={value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={age}"
+        ))
+        .unwrap()
+    })
+}
 pub(crate) fn response(v: Value, cookies: Option<(String, String)>) -> Response {
     let mut r = Json(v).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Some((a, b)) = cookies {
-        for (name, value, age) in [("viptv_session", a, ACCESS), ("viptv_refresh", b, REFRESH)] {
-            let age = if value.is_empty() { 0 } else { age };
-            r.headers_mut().append(
-                header::SET_COOKIE,
-                HeaderValue::from_str(&format!(
-                    "{name}={value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={age}"
-                ))
-                .unwrap(),
-            );
+    if let Some((access, refresh)) = cookies {
+        for cookie in session_cookies(&access, &refresh) {
+            r.headers_mut().append(header::SET_COOKIE, cookie);
         }
     }
     r

@@ -618,18 +618,3 @@ pub(crate) fn refresh_for_boot(
     let result = dispatch_prepared(&tx, path, None, h, &body, &prepared);
     finish(tx, result)
 }
-
-pub(crate) fn boot_cookie_headers(access: &str, refresh: &str) -> Result<Vec<axum::http::HeaderValue>, ApiError> {
-    let cookies = [
-        format!(
-            "viptv_session={access}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={ACCESS}"
-        ),
-        format!(
-            "viptv_refresh={refresh}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={REFRESH}"
-        ),
-    ];
-    cookies
-        .into_iter()
-        .map(|c| axum::http::HeaderValue::from_str(&c).map_err(|_| ApiError::from("Invalid cookie")))
-        .collect()
-}

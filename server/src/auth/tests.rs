@@ -1824,4 +1824,5 @@ mod renewal_answer_lost;
 mod renewal_limits;
 mod renewal_refusal;
 mod session_cap;
+mod session_cookies;
 mod stale_authority;

@@ -43,7 +43,7 @@ pub(crate) use session_activity::record_session_request;
 pub use tokens::create_owner_offline;
 
 pub(crate) use account_actions::delete_account;
-pub(crate) use actions::{action, boot_cookie_headers, dispatch_prepared, refresh_for_boot};
+pub(crate) use actions::{action, dispatch_prepared, refresh_for_boot};
 pub(crate) use avatars::{
     avatar_catalog_json, avatar_choice, avatar_image, avatar_style, primary_profile, profile_json,
     selected_avatar_seed, validate_profile_payload,
@@ -71,7 +71,7 @@ pub(crate) use schema::{
 pub(crate) use tokens::{
     acquire_auth_cpu, canonical, endpoint_global_limit, event, field, hash_password, identifier,
     login_snapshot, pairing_code, prepare_auth, rate, refresh_expiry, response, retry_after,
-    seed_cinemeta, session_from, username, PreparedAuth, auth_cpu_gate,
+    seed_cinemeta, session_cookies, session_from, username, PreparedAuth, auth_cpu_gate,
 };
 
 #[cfg(test)]
