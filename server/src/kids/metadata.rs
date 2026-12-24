@@ -284,7 +284,11 @@ pub(crate) fn observe(
                 .filter_map(|v| v["id"].as_str())
                 .collect::<HashSet<_>>()
         });
-        if old_age != age || (!old_conflict && conflict) || old_ids != new_ids {
+        let kept_age = old_age.into_iter().chain(age).max();
+        let kept_conflict = old_conflict
+            || conflict
+            || old_age.is_some() && age.is_some() && old_age != age;
+        if old_age != kept_age || old_conflict != kept_conflict || old_ids != new_ids {
             db.execute("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)",[account]).map_err(db_error)?;
         }
     }
