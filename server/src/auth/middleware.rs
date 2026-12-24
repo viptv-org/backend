@@ -310,6 +310,7 @@ pub(crate) fn public(path: &str, method: &Method) -> bool {
                     | "/auth/passkeys/login/start"
                     | "/auth/passkeys/login/finish"
                     | "/v4/boot"
+                    | "/v4/home-screen"
             ))
 }
 #[derive(Clone)]

@@ -449,6 +449,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             authorize_resources,
         ))
         .route("/v4/boot", post(engine_v3::v4::boot))
+        .route("/v4/home-screen", post(engine_v3::home_screen::ask))
         .merge(auth::router())
         .route_layer(middleware::from_fn_with_state(
             app.clone(),

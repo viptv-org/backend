@@ -29,6 +29,24 @@ After authentication/profile selection, **one** `GET /api/bootstrap` supplies id
 
 Compare values only for equality; never parse them or compare them by order. A missing row reads as a stable default. Authorization matches the other selected-profile routes: 401 without a session, 403 when no profile is selected or `:id` is not the session's selected profile (including another account's profile), 400 for a non-numeric id. Restricted kids sessions may poll without a parent grant. Responses are `Cache-Control: no-store`.
 
+### Home screen row of a closed app
+
+`POST /api/v4/home-screen` tells a device whether the Continue Watching row it shows on the TV's home screen is still right, without renewing its sign-in. It takes no `Authorization`; the device token goes in the body and nowhere else:
+
+```json
+{"refresh_token":"…","profile":"1","known_revisions":{"library":"12","configuration":"3","addons":"9f…","policy":"0"}}
+```
+
+| Answer | Meaning |
+|---|---|
+| `{"row":"unchanged"}` | the four known revisions are current |
+| `{"row":"titles","revisions":{…},"continuation":{…}}` | the first 24 entries of `GET /api/profiles/:id/continue` and the revisions to send next time |
+| `{"row":"clear"}` | remove the row: the profile is a kids profile, or is not the one this device is on (deleted, switched, another account's) |
+| 401 | the token is unknown, expired or already renewed; read the saved token again and retry once before treating the device as signed out |
+| 404 | the server doesn't have this request; leave the row as it is |
+
+The request leaves the session, its token and its last activity as they are, so an already renewed token does not end the sign-in here. It has the limits of `/api/auth/device/refresh` in a count of its own. New episodes are looked up when Home loads, not by this request.
+
 Bootstrap includes the same object as top-level `revisions` (null when no profile is selected). The server reads it **before** building Home, so a write that commits during the build is observed as a change on the next check, not lost. A client stores the bootstrap tokens and refreshes only the areas whose token changed.
 
 `HomeRow.title` is display-ready; clients render it as is. An add-on catalog row says its type ("Popular Movies", "Popular Series") unless the catalog name already does ("Top Movies"), and when two add-on rows would still share a title each gets ` · <add-on>` with the add-on's manifest name ("Popular Movies · Cinemeta"). The host decides this over all add-on rows before they load, so titles don't change with load order or failed rows. Continue Watching, My List and the Simkl rows keep their fixed titles.

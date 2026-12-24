@@ -222,7 +222,7 @@ fn check_public_origin(headers: &HeaderMap, device_session: bool) -> Result<(), 
     }
 }
 
-async fn enforce_limits(
+pub(crate) async fn enforce_limits(
     app: &App,
     path: &str,
     subject: &str,
