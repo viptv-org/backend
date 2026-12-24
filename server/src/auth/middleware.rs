@@ -387,7 +387,7 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
                 .or_else(|| cookie(&headers, "viptv_session"))
                 .ok_or_else(unauthorized)?;
             let token_hash = hash(t);
-            let session = app
+            let (session, csrf) = app
                 .read_pool
                 .with(|db| {
                     let s = crate::db_pool::lookup_session_and_lease(db, &token_hash)?
@@ -395,13 +395,17 @@ pub async fn authenticate(State(app): State<App>, mut req: Request, next: Next) 
                     if from_cookie && s.kind != "browser" {
                         return Err(unauthorized());
                     }
-                    if from_cookie && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
-                        csrf_for_session(db, &headers, &s.session_id, &s.csrf_hash)?;
-                    }
-                    Ok(s)
+                    let writes = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+                    let csrf = if from_cookie && writes {
+                        csrf_for_session(db, &headers, &s.session_id, &s.csrf_hash)
+                    } else {
+                        Ok(())
+                    };
+                    Ok((s, csrf))
                 })
                 .map_err(|_| unauthorized())??;
             successor_used(&app, &session)?;
+            csrf?;
             if app.read_pool.is_pooled() {
                 app.caches.put_session(token_hash, session.clone());
             }

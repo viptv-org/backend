@@ -216,7 +216,7 @@ fn seed(app: &App, account: i64) {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO auth_refresh_used VALUES(?1,?2,?3,'csrf','browser',?4)",
+        "INSERT INTO auth_refresh_used(hash,family,account_id,csrf_hash,kind,expires) VALUES(?1,?2,?3,'csrf','browser',?4)",
         params![format!("refresh-{account}"), format!("session-{account}"), account, now() + 60],
     )
     .unwrap();

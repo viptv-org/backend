@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS auth_events(id INTEGER PRIMARY KEY,kind TEXT NOT NULL
     if !refresh_columns.iter().any(|column| column == "account_id") {
         db.execute_batch("ALTER TABLE auth_refresh_used ADD COLUMN account_id INTEGER;")?;
     }
+    if !refresh_columns.iter().any(|column| column == "answer_to") {
+        db.execute_batch("ALTER TABLE auth_refresh_used ADD COLUMN answer_to TEXT;")?;
+    }
     db.execute_batch("CREATE INDEX IF NOT EXISTS auth_refresh_used_family_expiry ON auth_refresh_used(family,expires);CREATE INDEX IF NOT EXISTS auth_refresh_used_account_expiry ON auth_refresh_used(account_id,expires);")?;
     let pairing_columns = db
         .prepare("PRAGMA table_info(auth_pairings)")?
