@@ -689,6 +689,13 @@ impl Store {
         let previous = self
             .playback_key(scope, &key)?
             .or_else(|| old.as_ref().map(|saved| saved.value.clone()));
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.completed_at_millis.is_some() && !old.can_resume())
+            && !crate::playback::reached_rewatch(position, duration)
+        {
+            return Ok(());
+        }
         let stored = previous
             .as_ref()
             .map(|old| old.updated_at_millis)
@@ -1238,6 +1245,129 @@ mod tests {
                 .identities
                 .is_empty()
         );
+    }
+    fn record_scoped(
+        store: &mut Store,
+        scope: &Scope,
+        card: &Card,
+        verified: bool,
+        position: u64,
+        duration: u64,
+        at: u64,
+    ) -> Result<(), Error> {
+        if verified {
+            store.record_playback_verified(scope, card, position, duration, at)
+        } else {
+            store.record_playback(scope, card, position, duration, at)
+        }
+    }
+    fn episode_card(origin: Option<&MetadataOrigin>, id: &str) -> Card {
+        let mut c = card(origin, id, "Episode", None);
+        c.identity.kind = "series".into();
+        c.identity.episode = Some(crate::identity::EpisodeCoordinates {
+            order: "aired".into(),
+            season: Some(1),
+            episode: 1,
+        });
+        c.parent_identity = Some(crate::identity::MediaIdentity {
+            id: format!("{id}-series"),
+            kind: "series".into(),
+            ids: vec![],
+            episode: None,
+            edition: None,
+        });
+        c
+    }
+    #[test]
+    fn short_open_keeps_a_finished_scoped_title_until_five_percent_begins_a_rewatch() {
+        for verified in [false, true] {
+            for episode in [false, true] {
+                let (mut store, scope, a, _) = setup();
+                let c = if episode {
+                    episode_card(Some(&a), "episode-1")
+                } else {
+                    card(Some(&a), "film-1", "Film", None)
+                };
+                let read = |store: &Store| {
+                    store.playback_for_origin(&scope, &c).unwrap().unwrap()
+                };
+                record_scoped(&mut store, &scope, &c, verified, 95_000, 100_000, 1_000).unwrap();
+                let finished = read(&store);
+                assert_eq!(finished.position_millis, 95_000, "verified={verified}, episode={episode}");
+                assert_eq!(finished.completed_at_millis, Some(1_000), "verified={verified}, episode={episode}");
+                assert_eq!(finished.times_watched, Some(1), "verified={verified}, episode={episode}");
+                assert!(!finished.can_resume(), "verified={verified}, episode={episode}");
+                for (position, duration, at) in [
+                    (4_999, 100_000, 2_000),
+                    (1, 100_000, 500),
+                    (50_000, 0, 3_000),
+                    (3_000, 100_000, 2_500),
+                ] {
+                    record_scoped(&mut store, &scope, &c, verified, position, duration, at).unwrap();
+                    let unchanged = read(&store);
+                    let context = format!("verified={verified}, episode={episode}, {position} of {duration}");
+                    assert_eq!(unchanged.position_millis, finished.position_millis, "{context}");
+                    assert_eq!(unchanged.duration_millis, finished.duration_millis, "{context}");
+                    assert_eq!(unchanged.updated_at_millis, finished.updated_at_millis, "{context}");
+                    assert_eq!(unchanged.completed_at_millis, finished.completed_at_millis, "{context}");
+                    assert_eq!(unchanged.times_watched, finished.times_watched, "{context}");
+                    assert!(!unchanged.can_resume(), "{context}");
+                    assert_eq!(unchanged.card().subtitle.as_deref(), Some("Watched"), "{context}");
+                }
+                record_scoped(&mut store, &scope, &c, verified, 5_000, 100_000, 5_000).unwrap();
+                let rewatch = read(&store);
+                assert_eq!(rewatch.position_millis, 5_000, "verified={verified}, episode={episode}");
+                assert_eq!(rewatch.duration_millis, 100_000, "verified={verified}, episode={episode}");
+                assert_eq!(rewatch.updated_at_millis, 5_000, "verified={verified}, episode={episode}");
+                assert_eq!(rewatch.completed_at_millis, Some(1_000), "verified={verified}, episode={episode}");
+                assert_eq!(rewatch.times_watched, Some(1), "verified={verified}, episode={episode}");
+                assert!(rewatch.can_resume(), "verified={verified}, episode={episode}");
+                record_scoped(&mut store, &scope, &c, verified, 2_000, 100_000, 6_000).unwrap();
+                let back = read(&store);
+                assert_eq!(back.position_millis, 2_000, "verified={verified}, episode={episode}");
+                assert_eq!(back.updated_at_millis, 6_000, "verified={verified}, episode={episode}");
+                assert_eq!(back.times_watched, Some(1), "verified={verified}, episode={episode}");
+                assert!(back.can_resume(), "verified={verified}, episode={episode}");
+                record_scoped(&mut store, &scope, &c, verified, 95_000, 100_000, 7_000).unwrap();
+                let refinished = read(&store);
+                assert_eq!(refinished.times_watched, Some(2), "verified={verified}, episode={episode}");
+                assert_eq!(refinished.completed_at_millis, Some(7_000), "verified={verified}, episode={episode}");
+                assert!(!refinished.can_resume(), "verified={verified}, episode={episode}");
+                record_scoped(&mut store, &scope, &c, verified, 6_000, 100_000, 8_000).unwrap();
+                let again = read(&store);
+                assert_eq!(again.position_millis, 6_000, "verified={verified}, episode={episode}");
+                assert_eq!(again.times_watched, Some(2), "verified={verified}, episode={episode}");
+                assert!(again.can_resume(), "verified={verified}, episode={episode}");
+                record_scoped(&mut store, &scope, &c, verified, 95_000, 100_000, 9_000).unwrap();
+                store.clear_history(&scope).unwrap();
+                record_scoped(&mut store, &scope, &c, verified, 2_000, 100_000, 10_000).unwrap();
+                let unwatched = read(&store);
+                assert_eq!(unwatched.position_millis, 2_000, "verified={verified}, episode={episode}");
+                assert_eq!(unwatched.updated_at_millis, 10_000, "verified={verified}, episode={episode}");
+                assert_eq!(unwatched.completed_at_millis, None, "verified={verified}, episode={episode}");
+                assert_eq!(unwatched.times_watched, Some(0), "verified={verified}, episode={episode}");
+                assert!(unwatched.can_resume(), "verified={verified}, episode={episode}");
+            }
+        }
+    }
+    #[test]
+    fn a_never_finished_scoped_title_saves_a_short_open() {
+        for verified in [false, true] {
+            for episode in [false, true] {
+                let (mut store, scope, a, _) = setup();
+                let c = if episode {
+                    episode_card(Some(&a), "fresh-episode")
+                } else {
+                    card(Some(&a), "fresh-film", "Film", None)
+                };
+                record_scoped(&mut store, &scope, &c, verified, 2_000, 100_000, 1_000).unwrap();
+                let saved = store.playback_for_origin(&scope, &c).unwrap().unwrap();
+                assert_eq!(saved.position_millis, 2_000, "verified={verified}, episode={episode}");
+                assert_eq!(saved.completed_at_millis, None, "verified={verified}, episode={episode}");
+                assert_eq!(saved.times_watched, Some(0), "verified={verified}, episode={episode}");
+                assert!(saved.can_resume(), "verified={verified}, episode={episode}");
+            }
+        }
     }
     #[test]
     fn same_lookup_remapped_to_two_verified_titles_has_two_assertion_specific_memberships() {

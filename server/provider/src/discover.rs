@@ -159,46 +159,58 @@ pub fn plan_discovery(
     })
 }
 
-/// Combine already-fetched catalog responses (in plan order) into one page,
-/// keeping the backend's deduplication and 200-item cap semantics.
+const MAX_PAGE_ENTRIES: usize = 200;
+
+/// Combine already-fetched catalog responses (in plan order) into one page of
+/// distinct entries. Pass a catalog without `skip` support its whole list:
+/// `skip` is then a position in that list.
 pub fn aggregate_discovery(
     responses: &[Value],
     plan: &DiscoveryPlan,
     skip: usize,
 ) -> Result<Value, String> {
+    let whole_list = plan.single_catalog && !plan.pageable;
+    let page_start = if whole_list { skip } else { 0 };
     let mut metas = vec![];
     let mut seen = HashSet::new();
     let mut success = false;
-    let mut raw_count = 0;
-    for v in responses {
+    let mut read = 0;
+    let mut cut = false;
+    'responses: for v in responses {
         let Some(raw) = v["metas"].as_array() else {
             continue;
         };
         success = true;
-        raw_count += raw.len();
         for m in raw {
-            if metas.len() == 200 {
-                break;
-            }
             let key = format!("{}:{}", m["type"], m["id"]);
-            if seen.insert(key) {
-                metas.push(m.clone());
+            if m.is_object() && !seen.contains(&key) {
+                if read >= page_start {
+                    if metas.len() == MAX_PAGE_ENTRIES {
+                        cut = true;
+                        break 'responses;
+                    }
+                    metas.push(m.clone());
+                }
+                seen.insert(key);
             }
+            read += 1;
         }
     }
     if !success {
         return Err("No catalog source succeeded or matched this request".into());
     }
+    let next = if whole_list {
+        read
+    } else {
+        skip.saturating_add(read)
+    };
     // Stremio supplies no total/page-size contract: a nonempty raw page is
     // potentially followed by another page; an empty page terminates traversal.
-    let has_more = plan.single_catalog
-        && plan.pageable
-        && raw_count > 0
-        && skip.saturating_add(raw_count) <= 10000;
-    let next_skip = has_more.then(|| skip + raw_count);
+    let has_more = plan.single_catalog && (cut || plan.pageable && read > 0) && next <= 10000;
+    let next_skip = has_more.then_some(next);
     Ok(
         json!({"metas":metas,"has_more":has_more,"next_skip":next_skip,
-    "aggregated":plan.aggregated,"max_catalogs":if plan.aggregated {32} else {1},"max_results":200}),
+    "aggregated":plan.aggregated,"max_catalogs":if plan.aggregated {32} else {1},"max_results":MAX_PAGE_ENTRIES}),
     )
 }
 

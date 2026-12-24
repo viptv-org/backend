@@ -1,10 +1,10 @@
 {
   "source": "viptv-org/core",
-  "revision": "bd59c4ff6c78da7b16c089c32b436ee08a519db0",
+  "revision": "ec800694e3083a5eb3ae07beafe3ae666f7d01ad",
   "files": {
     "Cargo.toml": "9948397f580c7b5e17c31ab2a93d1fb18efde52838374ff0d0ad55b36bc70786",
     "src/candidate.rs": "44c308ed1f54f08dcfe3f8c23c2c92e0e1d1c97d8d42ad5480dc2bc434566d9a",
-    "src/discover.rs": "365a1b85455a6dd989f5a1b38383d9c2cf36d185bf4ebbb1f334da94c423674b",
+    "src/discover.rs": "f01627ffdd4816f67d9eae4d3659bd5ce9d7aa6c5113375aeac656e939e037d1",
     "src/discovery_values.rs": "04970a1b85d7e284af857361a7a4472aa4562518439314102ecf5b20353b81b9",
     "src/extras.rs": "4f8ad0ffc5f345912900e7fe81bdf7d2e9ed417e902c98f73677f3d5c1f10e7a",
     "src/lib.rs": "1613eb47ba2a7ceee822ab479ef94d414c5f460c8a94c186a13605ca58984a23",

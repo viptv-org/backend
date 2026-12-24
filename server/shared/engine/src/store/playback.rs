@@ -74,6 +74,13 @@ impl Store {
             return Ok(());
         }
         let old = self.playback(scope, &card.identity.kind, &card.identity.id)?;
+        if old
+            .as_ref()
+            .is_some_and(|old| old.completed_at_millis.is_some() && !old.can_resume())
+            && !crate::playback::reached_rewatch(position_millis, duration_millis)
+        {
+            return Ok(());
+        }
         let updated_at_millis =
             monotonic_timestamp(old.as_ref().map(|old| old.updated_at_millis), now_millis);
         let completed = crate::playback::reached_completion(position_millis, duration_millis);

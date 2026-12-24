@@ -12,6 +12,7 @@ const EXACT_PAGE: usize = 30;
 enum Paging {
     Exact,
     Aligned,
+    Rest,
     WholeList,
 }
 
@@ -93,6 +94,7 @@ async fn stack(catalogs: Vec<Catalog>) -> Stack {
             let (from, size) = match paging {
                 Paging::Exact => (skip, EXACT_PAGE),
                 Paging::Aligned => (skip / ALIGNED_PAGE * ALIGNED_PAGE, ALIGNED_PAGE),
+                Paging::Rest => (skip, usize::MAX),
                 Paging::WholeList => (0, usize::MAX),
             };
             let page = metas.iter().skip(from).take(size).cloned().collect::<Vec<_>>();
@@ -181,6 +183,22 @@ async fn walk_like_a_client(app: &App, row: &Value) -> Vec<String> {
     shown
 }
 
+async fn walk_keeping_repeats(app: &App, row: &Value, shown: &Value, cursor: &Value) -> Vec<String> {
+    let mut walked = card_ids(shown);
+    let mut cursor = cursor.as_str().map(str::to_owned);
+    while let Some(skip) = cursor {
+        let page = next_page(app, row, &skip).await;
+        walked.extend(card_ids(&page["cards"]));
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        assert_eq!(page["complete"], cursor.is_none(), "{skip}");
+        if let Some(next) = &cursor {
+            let (next, skip) = (next.parse::<usize>().unwrap(), skip.parse::<usize>().unwrap());
+            assert!(next > skip, "cursor {next} does not move past {skip}");
+        }
+    }
+    walked
+}
+
 async fn homes_without_parent_pin(app: &App) -> Vec<(String, usize, Value)> {
     let mut homes = Vec::new();
     for limit in [4, 12, 30] {
@@ -230,6 +248,46 @@ async fn duplicate_and_unreadable_entries_are_neither_skipped_nor_a_dead_end() {
             assert_eq!(walk_like_a_client(&app, row(&home, catalog)).await, ids_of(metas), "{name} {catalog}");
         }
     }
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_answer_longer_than_a_page_is_walked_once_in_order_to_its_end() {
+    let long = titles(450);
+    let mut untidy = titles(450);
+    for (at, entry) in [
+        (449, title(12)),
+        (430, json!(null)),
+        (330, title(329)),
+        (200, title(199)),
+        (199, json!("text")),
+        (90, title(3)),
+        (0, json!(null)),
+    ] {
+        untidy.insert(at, entry);
+    }
+    let Stack { app, task, reads } = stack(vec![
+        Catalog { id: "rest", paging: Paging::Rest, metas: long.clone() },
+        Catalog { id: "whole", paging: Paging::WholeList, metas: long.clone() },
+        Catalog { id: "untidy", paging: Paging::WholeList, metas: untidy },
+    ])
+    .await;
+    let homes = every_home(&app).await;
+    for catalog in ["rest", "whole", "untidy"] {
+        for (name, sent, home) in &homes {
+            let row = row(home, catalog);
+            assert_eq!(card_ids(&row["cards"]).len(), *sent, "{name} {catalog}");
+            let walked = walk_keeping_repeats(&app, row, &row["cards"], &row["next_cursor"]).await;
+            assert_eq!(walked, ids_of(&long), "{name} {catalog}");
+        }
+        let row = row(&homes[0].2, catalog);
+        let walked = walk_keeping_repeats(&app, row, &json!([]), &json!("0")).await;
+        assert_eq!(walked, ids_of(&long), "discover {catalog}");
+    }
+    let before = reads.load(Ordering::SeqCst);
+    let whole = row(&homes[0].2, "whole");
+    walk_keeping_repeats(&app, whole, &json!([]), &json!("0")).await;
+    assert_eq!(reads.load(Ordering::SeqCst), before, "a whole list is read once");
     task.abort();
 }
 

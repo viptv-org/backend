@@ -107,7 +107,7 @@ fn stand_in(app: &App, lease: &ResourceLease, profile: i64, q: &Playback) -> Res
 
 async fn short_open(app: &App, lease: &ResourceLease, profile: i64, q: &Playback) -> Result<bool, ApiError> {
     use crate::engine_v3::{anime_show::canonical_progress, rewatch};
-    if q.ended || rewatch::begun(q.position_millis, q.duration_millis) {
+    if q.ended || viptv_engine::playback::reached_rewatch(q.position_millis, q.duration_millis) {
         return Ok(false);
     }
     let Ok(value) = identity_value(&q.identity, q.parent_identity.as_ref()) else {

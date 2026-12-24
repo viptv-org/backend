@@ -170,14 +170,14 @@ impl Addons {
         mut request: DiscoverOptions,
     ) -> Result<(Value, Option<i64>, Vec<Value>), String> {
         let entries = self.async_entries().await?;
-        let mut whole_list_skip = 0;
-        if request.skip > 0 {
+        let skip = request.skip;
+        if skip > 0 {
             let first = viptv_provider::discover::plan_discovery(
                 &entries,
                 &DiscoverOptions { skip: 0, ..request.clone() },
             )?;
             if first.single_catalog && !first.pageable {
-                whole_list_skip = std::mem::take(&mut request.skip);
+                request.skip = 0;
             }
         }
         let plan = viptv_provider::discover::plan_discovery(&entries, &request)?;
@@ -259,17 +259,11 @@ impl Addons {
             }
         }
         responses.sort_by_key(|(index, _)| *index);
-        let mut results = responses
+        let results = responses
             .into_iter()
             .map(|(_, value)| value)
             .collect::<Vec<_>>();
-        for metas in results
-            .iter_mut()
-            .filter_map(|value| value.get_mut("metas")?.as_array_mut())
-        {
-            metas.drain(..whole_list_skip.min(metas.len()));
-        }
-        let mut value = viptv_provider::discover::aggregate_discovery(&results, &plan, request.skip)?;
+        let mut value = viptv_provider::discover::aggregate_discovery(&results, &plan, skip)?;
         if !failures.is_empty() {
             value["failures"] = addon_failures_value(&failures);
         }

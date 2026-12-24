@@ -4,11 +4,17 @@ use facet::Facet;
 use serde::{Deserialize, Serialize};
 
 pub const COMPLETION_PERCENT: u64 = 90;
+pub const REWATCH_PERCENT: u64 = 5;
 
 pub fn reached_completion(position_millis: u64, duration_millis: u64) -> bool {
     duration_millis > 0
         && position_millis > 0
         && position_millis.saturating_mul(100) >= duration_millis.saturating_mul(COMPLETION_PERCENT)
+}
+
+pub fn reached_rewatch(position_millis: u64, duration_millis: u64) -> bool {
+    duration_millis > 0
+        && position_millis.saturating_mul(100) >= duration_millis.saturating_mul(REWATCH_PERCENT)
 }
 
 pub fn reached_completion_seconds(position: f64, duration: f64) -> bool {
