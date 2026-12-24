@@ -193,7 +193,7 @@ async fn surfaces(app: &App) -> Vec<Surface> {
     let bootstrap = call(app, "GET", "/api/bootstrap", Value::Null).await;
     let rows = call(app, "GET", &format!("/api/v4/profiles/{profile}/home/rows?offset=0&limit=8"), Value::Null).await;
     let known = call(app, "GET", &format!("/api/profiles/{profile}/revisions"), Value::Null).await;
-    let known = ["configuration", "addons", "policy", "preferences", "profiles"]
+    let known = ["configuration", "addons", "policy", "preferences", "profiles", "home"]
         .map(|key| format!("{key}={}", known[key].as_str().unwrap_or_default()))
         .join("&");
     let delta = call(
