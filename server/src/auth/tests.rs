@@ -352,7 +352,14 @@ fn secrets_hashed_and_refresh_rotates() {
         HeaderValue::from_str(v["csrf_token"].as_str().unwrap()).unwrap(),
     );
     let rotated = dispatch(&db, "/auth/refresh", None, &h, &json!({}), SESSION_TOKEN).unwrap();
-    assert_ne!(rotated.1.unwrap().0, access);
+    let (renewed, _) = rotated.1.unwrap();
+    assert_ne!(renewed, access);
+    let mut arrived = HeaderMap::new();
+    arrived.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("viptv_session={renewed}")).unwrap(),
+    );
+    super::renewal::browser_answer_arrived(&db, &arrived).unwrap();
     assert!(dispatch(&db, "/auth/refresh", None, &h, &json!({}), SESSION_TOKEN).is_err());
 }
 #[test]
