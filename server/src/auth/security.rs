@@ -67,15 +67,18 @@ impl Reply {
     }
 }
 
-/// Commits every `Reply`, failures included, so attempt counters persist; an `Err` rolls back.
-pub(crate) async fn transact(
+/// Runs `admit` before the transaction, so the limits it charges and the refusals it logs stay.
+/// `work` commits every `Reply`, failures included, so attempt counters persist; an `Err` rolls back.
+pub(crate) async fn transact<A>(
     app: App,
-    work: impl FnOnce(&Connection, &App) -> Result<Reply, ApiError> + Send + 'static,
+    admit: impl FnOnce(&Connection) -> Result<A, ApiError> + Send + 'static,
+    work: impl FnOnce(&Connection, &App, A) -> Result<Reply, ApiError> + Send + 'static,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || {
         let mut db = app.db.lock().map_err(|_| unauthorized())?;
+        let admitted = admit(&db)?;
         let tx = db.transaction().map_err(crate::db_error)?;
-        let reply = work(&tx, &app)?;
+        let reply = work(&tx, &app, admitted)?;
         tx.commit().map_err(crate::db_error)?;
         Ok::<_, ApiError>(reply)
     })
