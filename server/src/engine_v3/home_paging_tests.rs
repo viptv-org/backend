@@ -1,4 +1,8 @@
-use crate::{auth_integration_tests::fixture, test_support::request, *};
+use crate::{
+    auth_integration_tests::fixture,
+    test_support::{request, sync_path},
+    *,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ALIGNED_PAGE: usize = 20;
@@ -307,18 +311,11 @@ async fn a_client_that_kept_an_older_home_gets_it_again_once() {
     let mut older = current.clone();
     older.as_object_mut().unwrap().remove("home");
     let known = |revisions: &Value| json!({"client":"tv","known_revisions":revisions});
-    let sync = |revisions: &Value| {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        for (key, value) in revisions.as_object().unwrap() {
-            query.append_pair(key, value.as_str().unwrap());
-        }
-        format!("/api/v4/profiles/1/sync?{}", query.finish())
-    };
 
     let refreshed = ok(&app, "POST", "/api/v4/boot", known(&older)).await;
     assert_eq!(row(&refreshed["home_shell"], "long")["next_cursor"], "12");
     assert_eq!(refreshed["revisions"], current);
-    let synced = ok(&app, "GET", &sync(&older), Value::Null).await;
+    let synced = ok(&app, "GET", &sync_path(1, &older), Value::Null).await;
     assert_eq!(row(&synced["home_shell"], "long")["next_cursor"], "12");
     assert_eq!(synced["revisions"], current);
 

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{auth_integration_tests::fixture, test_support::request};
+use crate::{
+    auth_integration_tests::fixture,
+    test_support::{request, sync_path},
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
@@ -192,17 +195,9 @@ async fn surfaces(app: &App) -> Vec<Surface> {
     let profile = viewer(app);
     let bootstrap = call(app, "GET", "/api/bootstrap", Value::Null).await;
     let rows = call(app, "GET", &format!("/api/v4/profiles/{profile}/home/rows?offset=0&limit=8"), Value::Null).await;
-    let known = call(app, "GET", &format!("/api/profiles/{profile}/revisions"), Value::Null).await;
-    let known = ["configuration", "addons", "policy", "preferences", "profiles", "home"]
-        .map(|key| format!("{key}={}", known[key].as_str().unwrap_or_default()))
-        .join("&");
-    let delta = call(
-        app,
-        "GET",
-        &format!("/api/v4/profiles/{profile}/sync?library=stale&{known}"),
-        Value::Null,
-    )
-    .await;
+    let mut known = call(app, "GET", &format!("/api/profiles/{profile}/revisions"), Value::Null).await;
+    known["library"] = json!("stale");
+    let delta = call(app, "GET", &sync_path(profile, &known), Value::Null).await;
     let mut surfaces = vec![
         v3("bootstrap", continue_row(&bootstrap["home"])),
         v4("home rows", continue_row(&rows)),

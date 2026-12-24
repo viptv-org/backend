@@ -2211,7 +2211,11 @@ pub(crate) async fn settings_summary(
 
 #[cfg(test)]
 mod tests {
-    use crate::{auth_integration_tests::fixture, router, test_support::request};
+    use crate::{
+        auth_integration_tests::fixture,
+        router,
+        test_support::{request, sync_path},
+    };
     use axum::{
         body::{to_bytes, Body},
         http::{header, Request, StatusCode},
@@ -2474,17 +2478,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let r = &boot["revisions"];
-        let sync_url = format!(
-            "/api/v4/profiles/1/sync?library={}&configuration={}&addons={}&policy={}&preferences={}&profiles={}&home={}",
-            r["library"].as_str().unwrap(),
-            r["configuration"].as_str().unwrap(),
-            r["addons"].as_str().unwrap(),
-            r["policy"].as_str().unwrap(),
-            r["preferences"].as_str().unwrap(),
-            r["profiles"].as_str().unwrap(),
-            r["home"].as_str().unwrap(),
-        );
+        let sync_url = sync_path(1, &boot["revisions"]);
         let (sync_status, _, _) = req_with_headers(
             &app,
             "GET",
