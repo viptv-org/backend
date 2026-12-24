@@ -743,6 +743,16 @@ fn refresh_replay_revokes_only_its_family_and_devices_are_not_admins() {
     .unwrap()
     .0;
     assert_eq!(first["session_id"], next["session_id"]);
+    let next = dispatch(
+        &db,
+        "/auth/device/refresh",
+        None,
+        &HeaderMap::new(),
+        &json!({"refresh_token":next["refresh_token"]}),
+        SESSION_TOKEN,
+    )
+    .unwrap()
+    .0;
     assert_eq!(
         dispatch(
             &db,
@@ -1795,6 +1805,7 @@ mod device_token_errors;
 mod installations;
 mod packaged_client;
 mod pairing_origin;
+mod renewal_answer_lost;
 mod renewal_refusal;
 mod session_cap;
 mod stale_authority;
