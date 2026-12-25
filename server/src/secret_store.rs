@@ -1,6 +1,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand_core::{OsRng, RngCore};
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::{
+    aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
+    hkdf, hmac,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 use zeroize::{Zeroize, Zeroizing};
@@ -36,6 +39,7 @@ impl fmt::Debug for Sealed {
 pub(crate) struct Vault {
     active: String,
     keys: BTreeMap<String, LessSafeKey>,
+    derivation: hkdf::Prk,
 }
 impl fmt::Debug for Vault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -93,6 +97,7 @@ impl Vault {
             return Err("invalid_secret_keyring");
         }
         let mut keys = BTreeMap::new();
+        let mut derivation = None;
         for (id, mut encoded) in config.keys {
             if id.is_empty()
                 || id.len() > 64
@@ -108,6 +113,9 @@ impl Vault {
                     .map_err(|_| "invalid_secret_keyring")?,
             );
             encoded.zeroize();
+            if id == config.active {
+                derivation = Some(hkdf::Salt::new(hkdf::HKDF_SHA256, b"viptv-derived-key").extract(&key));
+            }
             let key =
                 UnboundKey::new(&aead::AES_256_GCM, &key).map_err(|_| "invalid_secret_keyring")?;
             keys.insert(id, LessSafeKey::new(key));
@@ -115,7 +123,14 @@ impl Vault {
         Ok(Self {
             active: config.active,
             keys,
+            derivation: derivation.ok_or("invalid_secret_keyring")?,
         })
+    }
+    pub(crate) fn derived_key(&self, purpose: &str) -> hmac::Key {
+        self.derivation
+            .expand(&[purpose.as_bytes()], hmac::HMAC_SHA256)
+            .expect("the length of one digest")
+            .into()
     }
     fn context(account: i64, purpose: &str, record: &str, key: &str) -> Result<Vec<u8>> {
         if account <= 0
@@ -265,6 +280,15 @@ mod tests {
             keys["second"] = serde_json::json!(STANDARD.encode([value; 32]));
         }
         Vault::from_json(&serde_json::json!({"active":active,"keys":keys}).to_string()).unwrap()
+    }
+    #[test]
+    fn a_derived_key_belongs_to_its_purpose_and_to_the_active_secret() {
+        let signed = |key: hmac::Key| hmac::sign(&key, b"text").as_ref().to_vec();
+        let one = signed(keyring("first", 7, None).derived_key("one"));
+        assert_eq!(one, signed(keyring("first", 7, Some(9)).derived_key("one")));
+        assert_ne!(one, signed(keyring("first", 7, None).derived_key("two")));
+        assert_ne!(one, signed(keyring("second", 7, Some(9)).derived_key("one")));
+        assert_ne!(one, signed(hmac::Key::new(hmac::HMAC_SHA256, &[7; 32])));
     }
     #[test]
     fn ciphertext_is_randomized_authenticated_and_bound_to_account_purpose_record() {
