@@ -7,6 +7,8 @@ const SERIES: &str = "simkl:tv:43";
 const OTHER_FILM: &str = "simkl:movie:44";
 const OTHER_IMDB: &str = "tt0000044";
 const LISTS_SIMKL_IDS: i64 = 6;
+const PLAIN_SERIES: &str = "simkl:45";
+const PLAIN_FILM: &str = "simkl:46";
 const EVERYWHERE: [&str; 6] = ["saved", "library", "membership", "home", "opened", "played"];
 
 struct Document {
@@ -21,16 +23,18 @@ async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
     let document = Document { imdb: Named::default(), certification: Named::default(), address };
     *document.imdb.lock().unwrap() = Some(FILM_IMDB);
     let (imdb, certification) = (document.imdb.clone(), document.certification.clone());
-    let meta = get(move |AxumPath((addon, _, id)): AxumPath<(String, String, String)>| {
+    let meta = get(move |AxumPath((_, _, id)): AxumPath<(String, String, String)>| {
         let (imdb, certification) = (*imdb.lock().unwrap(), certification.lock().unwrap().unwrap_or("PG"));
-        let own = if addon == LISTS_SIMKL_IDS.to_string() { "R" } else { "PG" };
         async move {
             Json(match id.trim_end_matches(".json") {
-                FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":own}}),
+                FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":"PG"}}),
                 FILM_IMDB => json!({"meta":{"id":FILM_IMDB,"type":"movie","name":"Film","certification":certification}}),
                 other @ (OTHER_FILM | OTHER_IMDB) => json!({"meta":{"id":other,"type":"movie","name":"Other film","imdb_id":OTHER_IMDB,"certification":"PG"}}),
-                SERIES => json!({"meta":{"id":SERIES,"type":"series","name":"Show","imdb_id":SHOW,"certification":own,
+                SERIES => json!({"meta":{"id":SERIES,"type":"series","name":"Show","imdb_id":SHOW,"certification":"PG",
                     "videos":[{"id":"simkl:tv:43:1:1","season":1,"episode":1}]}}),
+                PLAIN_FILM => json!({"meta":{"id":PLAIN_FILM,"type":"movie","name":"Plain film"}}),
+                PLAIN_SERIES => json!({"meta":{"id":PLAIN_SERIES,"type":"series","name":"Plain show",
+                    "videos":[{"id":"simkl:45:1","season":1,"episode":1}]}}),
                 SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","certification":"PG",
                     "videos":[{"id":"tt0409591:1:1","season":1,"episode":1}]}}),
                 _ => json!({}),
@@ -39,8 +43,8 @@ async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
     });
     let metas = get(|AxumPath(path): AxumPath<Vec<(String, String)>>| async move {
         let (kind, ids) = match (path[0].1 == LISTS_SIMKL_IDS.to_string(), path[1].1 == "movie") {
-            (true, true) => ("movie", vec![FILM]),
-            (true, false) => ("series", vec![SERIES]),
+            (true, true) => ("movie", vec![FILM, PLAIN_FILM]),
+            (true, false) => ("series", vec![SERIES, PLAIN_SERIES]),
             (false, true) => ("movie", vec![FILM_IMDB, OTHER_IMDB]),
             (false, false) => ("series", vec![SHOW]),
         };
@@ -367,14 +371,13 @@ async fn a_title_an_addon_lists_under_a_simkl_id_works_without_limits_and_stays_
     let child = child_with_a_library(&a, &from_simkl).await;
     assert_eq!(leave(&a, None).await.0, StatusCode::OK);
     let mut listed = Vec::new();
-    for title in TITLES {
-        let card = card_of(&listed_under_simkl_ids(&a, title.kind).await, title.simkl);
+    for (kind, id) in [("movie", FILM), ("movie", PLAIN_FILM), ("series", SERIES), ("series", PLAIN_SERIES)] {
+        let card = card_of(&listed_under_simkl_ids(&a, kind).await, id);
         assert_eq!(card["metadata_origin"]["connection_id"], format!("addon:{LISTS_SIMKL_IDS}"));
         assert_eq!(
             answers(&a, "1", &card).await,
             [("opened", StatusCode::OK), ("played", StatusCode::ACCEPTED), ("saved", StatusCode::OK)],
-            "{} without limits",
-            title.simkl
+            "{id} without limits"
         );
         listed.push(card);
     }
