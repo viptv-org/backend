@@ -457,12 +457,13 @@ async fn a_title_an_addon_lists_under_a_simkl_id_is_answered_by_the_limits_of_th
     }
 }
 
-fn holds(page: &Value, card: &Value) -> bool {
+fn holds(origins: &Value, page: &Value, card: &Value) -> bool {
     match page {
-        Value::Array(values) => values.iter().any(|value| holds(value, card)),
+        Value::Array(values) => values.iter().any(|value| holds(origins, value, card)),
         Value::Object(fields) => {
-            page["identity"]["id"] == card["identity"]["id"] && page["metadata_origin"] == card["metadata_origin"]
-                || fields.values().any(|value| holds(value, card))
+            let origin = page["o"].as_u64().map_or(&page["metadata_origin"], |index| &origins[index as usize]);
+            page["identity"]["id"] == card["identity"]["id"] && *origin == card["metadata_origin"]
+                || fields.values().any(|value| holds(origins, value, card))
         }
         _ => false,
     }
@@ -475,15 +476,13 @@ async fn places(a: &App, profile: &str, card: &Value) -> Vec<&'static str> {
     for (place, path) in [
         ("catalog", format!("/api/discover?type={kind}&catalog={kind}&addon_id={addon}")),
         ("search", "/api/search?query=Listed".to_owned()),
-        ("library", format!("/api/profiles/{profile}/library")),
+        ("library", format!("/api/v4/profiles/{profile}/library")),
         ("membership", format!("/api/profiles/{profile}/library/membership")),
-        ("home", "/api/bootstrap".to_owned()),
+        ("home", format!("/api/v4/profiles/{profile}/home/rows")),
     ] {
-        let a = a.clone();
-        let asked = async move { request(&a, "member-token-1", "GET", &path, Value::Null).await };
-        let (status, page) = crate::test_support::spawn(asked).await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{place}: {page}");
-        if holds(&page, card) {
+        let (status, page) = request(a, "member-token-1", "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        if holds(&page["origins"], &page, card) {
             places.push(place);
         }
     }
@@ -563,51 +562,79 @@ async fn cards_of(a: &App, addon: i64) -> Vec<Value> {
     cards
 }
 
+struct Household {
+    a: App,
+    child: String,
+    listed: Vec<Value>,
+    elsewhere: Vec<Value>,
+    from_simkl: [Value; 2],
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn household(db: Connection) -> Household {
+    let app = crate::auth_integration_tests::seeded(crate::test_support::app_with_db(db));
+    let (a, document, task) = stack_on(app).await;
+    lists_simkl_ids(&a, &document);
+    lists(&a, &document, LISTS_THEM_TOO, &["simkl"]);
+    let from_simkl = [by_simkl("movie", FILM), by_simkl("series", SERIES)];
+    let child = child_with_a_library(&a, &from_simkl).await;
+    assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+    let (listed, elsewhere) = (cards_of(&a, LISTS_SIMKL_IDS).await, cards_of(&a, LISTS_THEM_TOO).await);
+    enter(&a, &child).await;
+    Household { a, child, listed, elsewhere, from_simkl, task }
+}
+
+async fn decide_all(home: &Household, approved: bool) {
+    unlock(&home.a).await;
+    for card in &home.listed {
+        let answer = decide(&home.a, &home.child, card, approved).await;
+        assert_eq!(answer, (StatusCode::OK, json!({"approved":approved})), "{}", id_of(card));
+    }
+}
+
+async fn only_approved_entries_are_open(home: &Household, step: &str, approved: bool) {
+    let (a, child) = (&home.a, &home.child);
+    let approvals = approvals(a, child).await;
+    assert_eq!(approvals.len(), if approved { home.listed.len() } else { 0 }, "{step}: {approvals:?}");
+    assert!(approvals.iter().all(|(_, addon)| *addon == format!("addon:{LISTS_SIMKL_IDS}")), "{step}: {approvals:?}");
+    for card in &home.listed {
+        let expected = if approved { available() } else { closed() };
+        assert_eq!(state(a, child, card).await, expected, "{}, {step}", id_of(card));
+    }
+    for card in &home.elsewhere {
+        assert_eq!(state(a, child, card).await, closed(), "{} of another add-on, {step}", id_of(card));
+    }
+    assert_eq!(served(a, child, &home.from_simkl).await, shown(&home.from_simkl, &[]), "rated by Simkl, {step}");
+    let unrated = detail(a, "movie", &by_simkl("movie", UNRATED_FILM)).await;
+    assert_eq!(unrated.0, StatusCode::FORBIDDEN, "not rated by Simkl, {step}");
+}
+
+async fn an_approval_opens_only_its_own_entry(db: Connection) {
+    let home = Box::pin(household(db)).await;
+    let supported = [PLAIN_SERIES, PLAIN_FILM, FILM, UNRATED_FILM, SERIES].map(|id| (id.to_owned(), true));
+    assert_eq!(offered(&home.a, &home.child).await, supported, "parent search");
+    Box::pin(only_approved_entries_are_open(&home, "not approved", false)).await;
+    for (step, approved) in [("approved", true), ("removed", false), ("approved again", true), ("removed again", false)] {
+        Box::pin(decide_all(&home, approved)).await;
+        Box::pin(only_approved_entries_are_open(&home, step, approved)).await;
+    }
+    assert_eq!(leave(&home.a, None).await.0, StatusCode::OK);
+    for card in home.listed.iter().chain(&home.elsewhere) {
+        assert_eq!(Box::pin(state(&home.a, "1", card)).await.0, available().0, "{} without limits", id_of(card));
+    }
+    home.task.abort();
+}
+
 #[tokio::test]
 async fn an_approval_opens_an_addons_title_under_a_simkl_id_and_nothing_else_until_it_is_removed() {
-    for keeps_answers in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = if keeps_answers { Connection::open(dir.path().join("viptv.sqlite")) } else { Connection::open_in_memory() };
-        let app = crate::auth_integration_tests::seeded(crate::test_support::app_with_db(db.unwrap()));
-        let (a, document, task) = stack_on(app).await;
-        lists_simkl_ids(&a, &document);
-        lists(&a, &document, LISTS_THEM_TOO, &["simkl"]);
-        let from_simkl = [by_simkl("movie", FILM), by_simkl("series", SERIES)];
-        let child = child_with_a_library(&a, &from_simkl).await;
-        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
-        let (listed, elsewhere) = (cards_of(&a, LISTS_SIMKL_IDS).await, cards_of(&a, LISTS_THEM_TOO).await);
-        enter(&a, &child).await;
-        let supported = [PLAIN_SERIES, PLAIN_FILM, FILM, UNRATED_FILM, SERIES].map(|id| (id.to_owned(), true));
-        assert_eq!(offered(&a, &child).await, supported, "parent search");
-        for step in ["not approved", "approved", "removed", "approved again", "removed again"] {
-            let approved = step.starts_with("approved");
-            unlock(&a).await;
-            if step != "not approved" {
-                for card in &listed {
-                    let answer = decide(&a, &child, card, approved).await;
-                    assert_eq!(answer, (StatusCode::OK, json!({"approved":approved})), "{} {step}", id_of(card));
-                }
-            }
-            let approvals = approvals(&a, &child).await;
-            assert_eq!(approvals.len(), if approved { listed.len() } else { 0 }, "{step}: {approvals:?}");
-            assert!(approvals.iter().all(|(_, addon)| *addon == format!("addon:{LISTS_SIMKL_IDS}")), "{step}: {approvals:?}");
-            for card in &listed {
-                let expected = if approved { available() } else { closed() };
-                assert_eq!(state(&a, &child, card).await, expected, "{} {step}, kept answers: {keeps_answers}", id_of(card));
-            }
-            for card in &elsewhere {
-                assert_eq!(state(&a, &child, card).await, closed(), "{} of another add-on, {step}", id_of(card));
-            }
-            assert_eq!(served(&a, &child, &from_simkl).await, shown(&from_simkl, &[]), "rated by Simkl, {step}");
-            let unrated = detail(&a, "movie", &by_simkl("movie", UNRATED_FILM)).await;
-            assert_eq!(unrated.0, StatusCode::FORBIDDEN, "not rated by Simkl, {step}");
-        }
-        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
-        for card in listed.iter().chain(&elsewhere) {
-            assert_eq!(state(&a, "1", card).await.0, available().0, "{} without limits", id_of(card));
-        }
-        task.abort();
-    }
+    Box::pin(an_approval_opens_only_its_own_entry(Connection::open_in_memory().unwrap())).await;
+}
+
+#[tokio::test]
+async fn an_approval_of_an_addons_title_under_a_simkl_id_and_its_removal_reach_kept_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("viptv.sqlite")).unwrap();
+    Box::pin(an_approval_opens_only_its_own_entry(db)).await;
 }
 
 #[tokio::test]
