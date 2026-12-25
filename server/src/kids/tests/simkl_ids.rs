@@ -40,7 +40,7 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
         let (imdb, certification) = (*imdb.lock().unwrap(), certification.lock().unwrap().unwrap_or("PG"));
         async move {
             Json(match id.trim_end_matches(".json") {
-                FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":rating}}),
+                FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":if own { rating } else { certification }}}),
                 UNRATED_FILM => json!({"meta":{"id":UNRATED_FILM,"type":"movie","name":"Unrated film","certification":own.then_some("G")}}),
                 FILM_IMDB => json!({"meta":{"id":FILM_IMDB,"type":"movie","name":"Film","certification":certification}}),
                 other @ (OTHER_FILM | OTHER_IMDB) => json!({"meta":{"id":other,"type":"movie","name":"Other film","imdb_id":OTHER_IMDB,"certification":"PG"}}),
@@ -721,6 +721,26 @@ async fn a_title_an_addon_rates_for_adults_under_a_simkl_id_is_never_opened_by_a
         assert_eq!(state(&a, &child, &card).await, closed(), "{} rated for adults after its approval", id_of(&card));
         assert_eq!(leave(&a, None).await.0, StatusCode::OK);
     }
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_approved_title_under_a_simkl_id_closes_when_simkl_rates_it_for_adults() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    let simkl = by_simkl("movie", FILM);
+    open(&a, &simkl).await;
+    let entry = card_of(&listed_under_simkl_ids(&a, "movie").await, FILM);
+    let child = create_kids(&a, json!({})).await;
+    enter(&a, &child).await;
+    approve(&a, &child, &entry).await;
+    assert_eq!(state(&a, &child, &entry).await, available());
+    assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+    *document.certification.lock().unwrap() = Some("NC-17");
+    forget(&a, &simkl).await;
+    open(&a, &simkl).await;
+    enter(&a, &child).await;
+    assert_eq!(state(&a, &child, &entry).await, closed());
     task.abort();
 }
 
