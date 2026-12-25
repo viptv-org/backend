@@ -1,6 +1,6 @@
 use super::blocked_versions::{enter, set_block};
 use super::release_ratings::{
-    approve, open, revision_of, second_kids, stack, stack_holding_the_film, stack_with_a_session_cache, HeldFilm,
+    approve, forget, open, revision_of, second_kids, stack, stack_holding_the_film, stack_with_a_session_cache, HeldFilm,
     FILM, SEASON,
 };
 use super::*;
@@ -100,16 +100,20 @@ async fn requests_after_a_moved_policy_are_answered_by_a_server_that_caches_sess
 async fn a_read_that_runs_while_the_policy_moves_is_checked_against_the_new_one() {
     let mut results = Vec::new();
     for blocked in [false, true] {
-        let held = Arc::new(HeldFilm { asked: Default::default(), answers: tokio::sync::Semaphore::new(0) });
+        let held = Arc::new(HeldFilm { holding: Default::default(), asked: Default::default(), answers: tokio::sync::Semaphore::new(0) });
         let (a, task) = stack_holding_the_film(held.clone()).await;
         let season = card_of(&catalog(&a, "series").await, SEASON);
         let film = card_of(&catalog(&a, "movie").await, FILM);
-        let child = create_kids(&a, json!({"max_age":17,"allow_unrated":true})).await;
+        open(&a, &film).await;
+        forget(&a, &film).await;
+        held.holding.store(true, Ordering::SeqCst);
+        let child = create_kids(&a, json!({"max_age":17})).await;
         let sibling = second_kids(&a).await;
         approve(&a, &sibling, &season).await;
         enter(&a, &child).await;
         let start = revision_of(&a, &child);
-        let ((status, body), moved) = tokio::join!(detail(&a, "movie", &film), async {
+        let film_read = detail(&a, "movie", &film);
+        let policy_move = async {
             held.asked.notified().await;
             if blocked {
                 set_block(&a, &child, ("movie", FILM, true)).await;
@@ -118,7 +122,10 @@ async fn a_read_that_runs_while_the_policy_moves_is_checked_against_the_new_one(
             }
             held.answers.add_permits(1);
             revision_of(&a, &child) - start
-        });
+        };
+        let both = async { tokio::join!(film_read, policy_move) };
+        let ((status, body), moved) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), both).await.expect("the film is asked for once the read runs");
         results.push((blocked, status.as_u16(), body["error_code"] == "profile_policy_changed", moved));
         task.abort();
     }

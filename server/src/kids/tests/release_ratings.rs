@@ -13,6 +13,7 @@ pub(super) const SHOW_ELSEWHERE: &str = "serie:5";
 pub(super) type Named = Arc<std::sync::Mutex<Option<&'static str>>>;
 
 pub(super) struct HeldFilm {
+    pub(super) holding: std::sync::atomic::AtomicBool,
     pub(super) asked: tokio::sync::Notify,
     pub(super) answers: tokio::sync::Semaphore,
 }
@@ -45,7 +46,7 @@ pub(super) async fn stack_with_a_session_cache(dir: &std::path::Path) -> (App, t
 async fn serve(mut a: App, named: Named, more: Vec<(i64, Value)>, held: Option<Arc<HeldFilm>>) -> (App, tokio::task::JoinHandle<()>) {
     let meta = get(move |AxumPath((_, _, id)): AxumPath<(String, String, String)>| {
         let imdb = *named.lock().unwrap();
-        let held = held.clone().filter(|_| id.trim_end_matches(".json") == FILM);
+        let held = held.clone().filter(|held| held.holding.load(Ordering::SeqCst) && id.trim_end_matches(".json") == FILM);
         async move {
         if let Some(held) = held {
             held.asked.notify_one();
