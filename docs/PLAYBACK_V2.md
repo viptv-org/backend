@@ -261,7 +261,8 @@ to time the next-episode panel. Segments come from four upstream sources,
 queried most-specific first and merged so the first confident answer per kind
 wins: AniSkip (MAL release number), Anime Skip (AniList id and release number),
 TheIntroDB (TVDB/TMDB/IMDb + season and episode) and SkipDB (IMDb + season and
-episode). Cached answers live 24 hours on a hit, one hour on no data and 60
+episode). Open-ended credits give way to a later source that knows their end.
+Cached answers live 24 hours on a hit, one hour on no data and 60
 seconds after a failure; each source spaces its upstream requests to a
 deployment-bound rate cap. Each source is off unless the operator sets
 `VIPTV_ANISKIP=1`, `VIPTV_ANIMESKIP=1`, `VIPTV_THEINTRODB=1` or

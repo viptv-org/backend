@@ -288,8 +288,10 @@ impl Service {
 
     fn merge(&self, merged: &mut Vec<Segment>, incoming: Vec<Segment>) {
         for segment in incoming {
-            if !merged.iter().any(|existing| existing.kind == segment.kind) {
-                merged.push(segment);
+            match merged.iter_mut().find(|existing| existing.kind == segment.kind) {
+                Some(existing) if existing.open_ended && !segment.open_ended => *existing = segment,
+                Some(_) => {}
+                None => merged.push(segment),
             }
         }
     }

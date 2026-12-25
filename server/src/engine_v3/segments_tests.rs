@@ -1155,6 +1155,23 @@ async fn a_source_without_an_outro_leaves_it_to_a_later_source() {
     assert_eq!(wire(service.lookup(&target).await), expected);
 }
 
+#[tokio::test]
+async fn an_outro_without_an_end_leaves_it_to_a_later_source_that_knows_the_end() {
+    let animeskip = animeskip_source(json!([
+        {"season":"1","number":"10","absoluteNumber":"10","deletedAt":null,"timestamps":[
+            {"at":1290.0,"type":{"name":"Credits"}}
+        ]}
+    ]))
+    .await;
+    let theintrodb = segments_fake("/media", json!({"credits":[{"start_ms":1291000,"end_ms":1381000}]})).await;
+    let service = Service::fixture(None, Some(&animeskip.base), Some(&theintrodb.base), None);
+    let target = Target { tvdb: Some(71663), ..animeskip_target() };
+    assert_eq!(
+        wire(service.lookup(&target).await),
+        json!([{"kind":"credits","start_ms":1291000,"end_ms":1381000}])
+    );
+}
+
 fn twin_cour_card(episode: u32) -> Card {
     show_episode_card(
         "tt5559900",
