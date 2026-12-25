@@ -1,7 +1,8 @@
-use crate::{auth, db_error, util, ApiError};
+use crate::{auth, db_error, secret_store::Vault, util, ApiError};
+use rand_core::{OsRng, RngCore};
+use ring::hmac;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{
@@ -159,11 +160,36 @@ pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> 
     )
 }
 
-fn stored_key(key: &str) -> String {
-    format!("sha256:{:x}", Sha256::digest(key.as_bytes()))
+#[derive(Clone)]
+pub(crate) struct StoredKeys {
+    form: String,
+    key: hmac::Key,
+}
+pub(crate) struct StoredKey(String);
+
+impl StoredKeys {
+    pub(crate) fn new(vault: Option<&Vault>) -> Self {
+        let key = match vault {
+            Some(vault) => vault.derived_key("stored-answers"),
+            None => {
+                let mut random = [0; 32];
+                OsRng.fill_bytes(&mut random);
+                hmac::Key::new(hmac::HMAC_SHA256, &random)
+            }
+        };
+        let form = format!("hmac-sha256:{}:", &digest(&key, "form")[..8]);
+        Self { form, key }
+    }
+    pub(crate) fn of(&self, request: &str) -> StoredKey {
+        StoredKey(format!("{}{}", self.form, digest(&self.key, request)))
+    }
 }
 
-pub(crate) fn init_stored_answers(db: &Connection) -> rusqlite::Result<()> {
+fn digest(key: &hmac::Key, text: &str) -> String {
+    hmac::sign(key, text.as_bytes()).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn init_stored_answers(db: &Connection, keys: &StoredKeys) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS api_swr_cache_v1 (
             cache_key TEXT PRIMARY KEY,
@@ -180,8 +206,8 @@ pub(crate) fn init_stored_answers(db: &Connection) -> rusqlite::Result<()> {
     // Small steps: an interrupted start keeps what it removed.
     loop {
         let step = db.execute(
-            "DELETE FROM api_swr_cache_v1 WHERE rowid IN(SELECT rowid FROM api_swr_cache_v1 WHERE cache_key NOT GLOB 'sha256:*' LIMIT 20)",
-            [],
+            "DELETE FROM api_swr_cache_v1 WHERE rowid IN(SELECT rowid FROM api_swr_cache_v1 WHERE cache_key NOT GLOB ?1 || '*' LIMIT 20)",
+            [&keys.form],
         )?;
         if step == 0 {
             break;
@@ -203,7 +229,7 @@ fn prune_stored_answers(db: &Connection) -> rusqlite::Result<()> {
 
 /// Lightweight persistent L2 cache (stored in `api_swr_cache_v1`) for recommendations
 /// and warm addon catalog snapshots across restarts.
-pub(crate) fn swr_read(db: &Connection, key: &str) -> Option<(Value, bool)> {
+pub(crate) fn swr_read(db: &Connection, key: &StoredKey) -> Option<(Value, bool)> {
     let now = util::now();
     let mut stmt = db
         .prepare_cached(
@@ -211,7 +237,7 @@ pub(crate) fn swr_read(db: &Connection, key: &str) -> Option<(Value, bool)> {
         )
         .ok()?;
     let (body, fresh_until): (String, i64) = stmt
-        .query_row(params![stored_key(key), now], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![key.0, now], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .ok()??;
     let value = serde_json::from_str(&body).ok()?;
@@ -220,7 +246,7 @@ pub(crate) fn swr_read(db: &Connection, key: &str) -> Option<(Value, bool)> {
 
 pub(crate) fn swr_write(
     db: &Connection,
-    key: &str,
+    key: &StoredKey,
     value: &Value,
     fresh_secs: i64,
     stale_secs: i64,
@@ -239,7 +265,7 @@ pub(crate) fn swr_write(
              VALUES(?1,?2,?3,?4,?5)",
         )
         .and_then(|mut s| {
-            s.execute(params![stored_key(key), body, now + fresh_secs, now + stale_secs, now])
+            s.execute(params![key.0, body, now + fresh_secs, now + stale_secs, now])
         });
 }
 
