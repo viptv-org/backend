@@ -775,7 +775,9 @@ async fn an_episode_of_an_approved_series_under_a_simkl_id_waits_for_a_new_read_
                 forget(&a, &entry).await;
                 assert_eq!(detail(&a, "series", &opened["item"]).await.0, StatusCode::CONFLICT);
             }
-            "read again" => open(&a, &entry).await,
+            "read again" => {
+                open(&a, &entry).await;
+            }
             _ => {}
         }
         enter(&a, &child).await;
