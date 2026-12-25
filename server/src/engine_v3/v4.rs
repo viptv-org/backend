@@ -375,6 +375,13 @@ fn weak_etag(seed: &str) -> String {
     format!("W/\"{:x}\"", digest)
 }
 
+fn asked_title(page: &catalog::DetailPage) -> String {
+    weak_etag(&format!(
+        "{:?}:{:?}:{:?}:{:?}",
+        page.provider_id, page.addon_id, page.metadata_origin, page.card
+    ))
+}
+
 fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
     headers
         .get(header::IF_NONE_MATCH)
@@ -1461,8 +1468,8 @@ pub(crate) async fn detail(
     let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let account_id = lease.principal.account_id().unwrap_or(0);
     let cache_key = format!(
-        "v4detail:a{account_id}:p{profile}:{kind}:{id}:{}:{:?}:{}:{}:{}:{}",
-        page.offset, page.limit, rev["library"], rev["configuration"], rev["addons"], rev["policy"]
+        "v4detail:a{account_id}:p{profile}:{kind}:{id}:{}:{}:{:?}:{}:{}:{}:{}",
+        asked_title(&page), page.offset, page.limit, rev["library"], rev["configuration"], rev["addons"], rev["policy"]
     );
     let build = move || async move {
         let initial_open = page.offset == 0;
@@ -1636,13 +1643,9 @@ pub(crate) async fn detail_recommendations(
     let scoped = app.clone().with_lease(lease.clone());
     let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let account_id = lease.principal.account_id().unwrap_or(0);
-    let source = weak_etag(&format!(
-        "{:?}:{:?}:{:?}:{:?}",
-        page.provider_id, page.addon_id, page.metadata_origin, page.card
-    ));
     let cache_key = format!(
-        "v4recs:a{account_id}:p{profile}:{kind}:{id}:{source}:{}:{}:{}",
-        rev["configuration"], rev["addons"], rev["policy"]
+        "v4recs:a{account_id}:p{profile}:{kind}:{id}:{}:{}:{}:{}",
+        asked_title(&page), rev["configuration"], rev["addons"], rev["policy"]
     );
     let pooled = app.read_pool.is_pooled();
     let kept = if pooled { app.caches.get_snapshot(&cache_key) } else { None };
@@ -1859,9 +1862,10 @@ pub(crate) async fn library_list(
     let scoped = app.clone().with_lease(lease.clone());
     let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let etag = weak_etag(&format!(
-        "v4lib:{profile}:{}:{}:{}:{}:{:?}:{:?}:{}:{}",
+        "v4lib:{profile}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}",
         rev["library"],
         rev["configuration"],
+        rev["policy"],
         page.sort,
         page.show,
         page.genre,
@@ -1985,18 +1989,15 @@ pub(crate) async fn history_list(
     let scoped = app.clone().with_lease(lease.clone());
     let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let etag = weak_etag(&format!(
-        "v4hist:{profile}:{}:{}:{}",
-        rev["library"], page.offset, page.limit
+        "v4hist:{profile}:{}:{}:{}:{}",
+        rev["library"], rev["policy"], page.offset, page.limit
     ));
     if matches_etag(&headers, &etag) {
         let total = started.elapsed().as_secs_f64() * 1000.0;
         return Ok(not_modified(&etag, format!("total;dur={total:.1}")));
     }
     let account_id = lease.principal.account_id().unwrap_or(0);
-    let cache_key = format!(
-        "v4hist:a{account_id}:p{profile}:{}:{}:{}",
-        rev["library"], page.offset, page.limit
-    );
+    let cache_key = format!("v4hist:a{account_id}:p{profile}:{etag}");
     let page_limit = page.limit as usize;
     let build = move || async move {
         let raw = history::list(State(app), Extension(lease), Path(profile), Query(page))
@@ -2258,6 +2259,57 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap_or(Value::Null)
         };
         (status, headers, json_val)
+    }
+
+    #[tokio::test]
+    async fn details_come_from_the_addon_the_title_is_opened_from() {
+        use axum::{extract::Path, routing::get, Json, Router};
+        let film = |addon: &str| json!({"id":"tt0000101","type":"movie","name":format!("Film of {addon}")});
+        let listed = get(move |Path((addon, _, _)): Path<(String, String, String)>| async move { Json(json!({"metas":[film(&addon)]})) });
+        let opened = get(move |Path((addon, _, _)): Path<(String, String, String)>| async move { Json(json!({"meta":film(&addon)})) });
+        let routes = Router::new().route("/:addon/catalog/:kind/:id", listed).route("/:addon/meta/:kind/:id", opened);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let addons = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("viptv.sqlite")).unwrap();
+        let mut app = crate::auth_integration_tests::seeded(crate::test_support::app_with_db(db));
+        app.addons.allow_test_loopback = true;
+        assert!(app.read_pool.is_pooled());
+        for id in [4, 6] {
+            let manifest = json!({"id":format!("films-{id}"),"name":"Films","resources":["meta","catalog"],"types":["movie"],"idPrefixes":["tt"],
+                "catalogs":[{"id":"top","type":"movie"}]});
+            app.db
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO addons(id,name,manifest_url,manifest,account_id)VALUES(?1,'Films',?2,?3,1)",
+                    rusqlite::params![id, format!("http://{address}/{id}/manifest.json"), manifest.to_string()],
+                )
+                .unwrap();
+        }
+        crate::test_support::encrypt_fixture_sources(&app);
+        let auth = [("authorization", "Bearer member-token-1")];
+        let mut paths = Vec::new();
+        for id in [4, 6] {
+            let path = format!("/api/discover?type=movie&catalog=top&addon_id={id}");
+            let (status, _, page) = req_with_headers(&app, "GET", &path, &auth, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let card = &page["cards"][0];
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("metadata_origin", &card["metadata_origin"].to_string())
+                .append_pair("card", &card.to_string())
+                .finish();
+            paths.push(format!("/api/v4/profiles/1/detail/movie/tt0000101?{query}"));
+        }
+        let mut titles = Vec::new();
+        for path in [&paths[0], &paths[1], &paths[0]] {
+            let (status, _, body) = req_with_headers(&app, "GET", path, &auth, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            titles.push(body["item"]["title"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(titles, ["Film of 4", "Film of 6", "Film of 4"]);
+        addons.abort();
     }
 
     #[tokio::test]
