@@ -1,13 +1,18 @@
 use super::*;
+use crate::engine_v3::anime_show::anime_season;
 use viptv_engine::{
     origin::{shared_identity, verified_storage_identity},
     presentation::Card,
 };
 
 pub(super) fn sql_blockable_ids(account: &str, kind: &str, title: &str, unnamed: &str) -> String {
+    let own = sql_title_ids(account, kind, title, unnamed);
+    format!("{own} UNION ALL SELECT json_extract(s.place,'$.identity.id') FROM anime_season_places s WHERE s.account_id={account} AND s.release={title}")
+}
+fn sql_title_ids(account: &str, kind: &str, title: &str, unnamed: &str) -> String {
     let shared = |version: &str| format!("{version}.policy_key LIKE '[\"shared\",%'");
     let (names, current_names) = (shared("v"), shared("c"));
-    format!("SELECT {title} UNION ALL SELECT json_extract(s.place,'$.identity.id') FROM anime_season_places s WHERE s.account_id={account} AND s.release={title} UNION ALL SELECT json_extract(v.policy_key,'$[2]') FROM kids_origin_media v WHERE {unnamed} AND v.account_id={account} AND v.kind={kind} AND v.lookup_id={title} AND {names} AND (v.current=1 OR NOT EXISTS(SELECT 1 FROM kids_origin_media c WHERE c.account_id=v.account_id AND c.origin=v.origin AND c.kind=v.kind AND c.lookup_id=v.lookup_id AND c.current=1 AND {current_names}))")
+    format!("SELECT {title} UNION ALL SELECT json_extract(v.policy_key,'$[2]') FROM kids_origin_media v WHERE {unnamed} AND v.account_id={account} AND v.kind={kind} AND v.lookup_id={title} AND {names} AND (v.current=1 OR NOT EXISTS(SELECT 1 FROM kids_origin_media c WHERE c.account_id=v.account_id AND c.origin=v.origin AND c.kind=v.kind AND c.lookup_id=v.lookup_id AND c.current=1 AND {current_names}))")
 }
 pub(super) fn card_blocked(
     db: &Connection,
@@ -165,16 +170,25 @@ pub(crate) async fn set(
             }
             tx.execute("INSERT INTO kids_blocked(profile_id,kind,id,name,poster,blocked_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(profile_id,kind,id) DO UPDATE SET name=excluded.name,poster=excluded.poster",params![profile,request.kind,request.id,name,poster,util::now()]).map_err(db_error)?;
         } else {
-            let ids = sql_blockable_ids("?4", "?2", "?3", "1");
+            let names_its_show = request.kind == "series" && anime_season(&request.id);
+            let ids = sql_title_ids("?4", "?2", "?3", "?5");
             tx.execute(
                 &format!("DELETE FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id IN({ids})"),
-                params![profile, request.kind, request.id, account],
+                params![profile, request.kind, request.id, account, !names_its_show],
             )
             .map_err(db_error)?;
         }
+        let ids = sql_blockable_ids("?4", "?2", "?3", "1");
+        let blocked: bool = tx
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id IN({ids}))"),
+                params![profile, request.kind, request.id, account],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
         tx.execute("INSERT INTO kids_profiles(profile_id,revision) VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
-        Ok(axum::Json(json!({"blocked":request.blocked})))
+        Ok(axum::Json(json!({"blocked":blocked})))
     })
     .await
 }
