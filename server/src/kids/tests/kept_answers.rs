@@ -54,7 +54,7 @@ fn pages(child: &str, film: &Value) -> Vec<Page> {
         page("home", "home/rows".into(), true, true, 200),
         page("saved list", "library".into(), true, true, 200),
         page("history", "history".into(), true, true, 200),
-        page("browse", "browse?type=movie".into(), false, false, 200),
+        page("browse", "browse?type=movie&catalog=films&addon_id=16".into(), false, false, 200),
         page("details", format!("detail/movie/{FILM}?{}", query.finish()), false, true, 403),
     ]
 }
