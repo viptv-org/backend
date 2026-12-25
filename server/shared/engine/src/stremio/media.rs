@@ -142,6 +142,89 @@ pub fn episode_cards(meta: &Value, provider: &str, item: &Card) -> Result<Vec<Ca
 fn field(v: &Value, key: &str, max: usize) -> Option<String> {
     bounded_exact_text(&v[key], max)
 }
+pub(super) fn card(v: &Value, provider: &str) -> Option<Card> {
+    let id = field(v, "id", 512)?;
+    let kind = field(v, "type", 64)?;
+    let title = field(v, "name", 512).unwrap_or_else(|| id.clone());
+    let ids = id
+        .strip_prefix("tt")
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .map(|_| {
+            vec![ExternalId {
+                namespace: "imdb".into(),
+                value: id.clone(),
+            }]
+        })
+        .unwrap_or_default();
+    Some(Card {
+        metadata_origin: None,
+        direct_play: false,
+        identity: MediaIdentity {
+            id,
+            kind: kind.clone(),
+            ids,
+            episode: None,
+            edition: None,
+        },
+        provider_id: provider.into(),
+        title,
+        subtitle: field(v, "releaseInfo", 256),
+        description: field(v, "description", 16_384)
+            .or_else(|| field(v, "overview", 16_384)),
+        poster: field(v, "poster", 4096),
+        landscape: field(v, "background", 4096),
+        logo: ["logo", "clearlogo", "clearLogo", "titleLogo", "title_logo"]
+            .into_iter()
+            .find_map(|key| field(v, key, 4096)),
+        progress: None,
+        badges: vec![],
+        parent_identity: None,
+        added_at_millis: None,
+        released_at_millis: None,
+        released_at_date: None,
+        category: Some(kind.clone()),
+        metadata: Some(crate::presentation::CardMetadata {
+            year: field(v, "releaseInfo", 256)
+                .and_then(|s| s.get(..4).and_then(|s| s.parse::<u32>().ok()))
+                .filter(|n| *n <= 9999),
+            runtime_minutes: crate::media_time::runtime_minutes(&v["runtime"]),
+            genres: v["genres"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .take(16)
+                .map(|s| s.chars().take(128).collect())
+                .collect(),
+            rating: v["imdbRating"]
+                .as_f64()
+                .or_else(|| v["imdbRating"].as_str().and_then(|s| s.parse().ok()))
+                .filter(|n| n.is_finite() && (0.0..=10.0).contains(n)),
+            // Preserve the provider's declared display certification.
+            // Hosts retain raw rating evidence for policy evaluation;
+            // this field does not infer an age or permission.
+            certification: ["contentRating", "certification", "ageRating", "mpaaRating"]
+                .into_iter().find_map(|key| field(v,key,128)),
+            cast: v["cast"]
+                .as_array()
+                .or_else(|| v["credits"]["cast"].as_array())
+                .or_else(|| v["credits"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    entry.as_str().map(str::to_owned).or_else(|| {
+                        entry["name"].as_str().map(str::to_owned)
+                    })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .take(3)
+                .map(|s| s.chars().take(256).collect())
+                .collect(),
+            original_language: super::original_language(v),
+            ..Default::default()
+        }),
+    })
+}
 pub fn cards(raw: &str, provider: &str) -> Result<Vec<Card>, Error> {
     if raw.len() > 2 * 1024 * 1024 {
         return Err(Error::InvalidQuery);
@@ -152,92 +235,8 @@ pub fn cards(raw: &str, provider: &str) -> Result<Vec<Card>, Error> {
     Ok(values
         .iter()
         .take(100)
-        .filter_map(|v| {
-            let id = field(v, "id", 512)?;
-            let kind = field(v, "type", 64)?;
-            if !seen.insert(format!("{kind}:{id}")) {
-                return None;
-            }
-            let title = field(v, "name", 512).unwrap_or_else(|| id.clone());
-            let ids = id
-                .strip_prefix("tt")
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                .map(|_| {
-                    vec![ExternalId {
-                        namespace: "imdb".into(),
-                        value: id.clone(),
-                    }]
-                })
-                .unwrap_or_default();
-            Some(Card {
-                metadata_origin: None,
-                direct_play: false,
-                identity: MediaIdentity {
-                    id,
-                    kind: kind.clone(),
-                    ids,
-                    episode: None,
-                    edition: None,
-                },
-                provider_id: provider.into(),
-                title,
-                subtitle: field(v, "releaseInfo", 256),
-                description: field(v, "description", 16_384)
-                    .or_else(|| field(v, "overview", 16_384)),
-                poster: field(v, "poster", 4096),
-                landscape: field(v, "background", 4096),
-                logo: ["logo", "clearlogo", "clearLogo", "titleLogo", "title_logo"]
-                    .into_iter()
-                    .find_map(|key| field(v, key, 4096)),
-                progress: None,
-                badges: vec![],
-                parent_identity: None,
-                added_at_millis: None,
-                released_at_millis: None,
-                released_at_date: None,
-                category: Some(kind.clone()),
-                metadata: Some(crate::presentation::CardMetadata {
-                    year: field(v, "releaseInfo", 256)
-                        .and_then(|s| s.get(..4).and_then(|s| s.parse::<u32>().ok()))
-                        .filter(|n| *n <= 9999),
-                    runtime_minutes: crate::media_time::runtime_minutes(&v["runtime"]),
-                    genres: v["genres"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str())
-                        .take(16)
-                        .map(|s| s.chars().take(128).collect())
-                        .collect(),
-                    rating: v["imdbRating"]
-                        .as_f64()
-                        .or_else(|| v["imdbRating"].as_str().and_then(|s| s.parse().ok()))
-                        .filter(|n| n.is_finite() && (0.0..=10.0).contains(n)),
-                    // Preserve the provider's declared display certification.
-                    // Hosts retain raw rating evidence for policy evaluation;
-                    // this field does not infer an age or permission.
-                    certification: ["contentRating", "certification", "ageRating", "mpaaRating"]
-                        .into_iter().find_map(|key| field(v,key,128)),
-                    cast: v["cast"]
-                        .as_array()
-                        .or_else(|| v["credits"]["cast"].as_array())
-                        .or_else(|| v["credits"].as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|entry| {
-                            entry.as_str().map(str::to_owned).or_else(|| {
-                                entry["name"].as_str().map(str::to_owned)
-                            })
-                        })
-                        .filter(|s| !s.trim().is_empty())
-                        .take(3)
-                        .map(|s| s.chars().take(256).collect())
-                        .collect(),
-                    original_language: super::original_language(v),
-                    ..Default::default()
-                }),
-            })
-        })
+        .filter_map(|v| card(v, provider))
+        .filter(|card| seen.insert((card.identity.kind.clone(), card.identity.id.clone())))
         .take(24)
         .collect())
 }

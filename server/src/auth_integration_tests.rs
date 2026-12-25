@@ -1471,6 +1471,50 @@ async fn skip_credits_defaults_on_saves_off_and_survives_clients_without_it() {
 }
 
 #[tokio::test]
+async fn subtitle_edge_and_lift_round_trip_and_survive_older_clients() {
+    let a = fixture();
+    let path = "/api/profiles/1/preferences";
+    let look = |body: &Value| {
+        let preferences = &body["preferences"];
+        (preferences["subtitle_edge_style"].clone(), preferences["subtitle_lift"].clone(), preferences["subtitle_background_color"].clone())
+    };
+    let (status, defaults) = request(&a, "member-token-1", "GET", path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((defaults["preferences"]["subtitle_edge_style"].clone(), defaults["preferences"]["subtitle_lift"].clone()), (json!("auto"), json!(0)));
+
+    let mut chosen = defaults["preferences"].clone();
+    chosen["subtitle_edge_style"] = json!("shadow");
+    chosen["subtitle_lift"] = json!(20);
+    chosen["subtitle_background_color"] = json!("#B3000000");
+    let (status, saved) = request(&a, "member-token-1", "PUT", path, json!({"revision":0,"preferences":chosen})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let expected = (json!("shadow"), json!(20), json!("#B3000000"));
+    assert_eq!(look(&saved), expected);
+    assert_eq!(look(&request(&a, "member-token-1", "GET", path, Value::Null).await.1), expected);
+
+    let mut older = saved["preferences"].clone();
+    older.as_object_mut().unwrap().remove("subtitle_edge_style");
+    older.as_object_mut().unwrap().remove("subtitle_lift");
+    older["subtitle_font_scale"] = json!(1.25);
+    let (status, kept) = request(&a, "member-token-1", "PUT", path, json!({"revision":1,"preferences":older})).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["preferences"]["subtitle_font_scale"], 1.25);
+    assert_eq!(look(&kept), expected);
+
+    for (key, value, refusal) in [
+        ("subtitle_edge_style", json!("glow"), StatusCode::UNPROCESSABLE_ENTITY),
+        ("subtitle_lift", json!(-1), StatusCode::UNPROCESSABLE_ENTITY),
+        ("subtitle_lift", json!(41), StatusCode::BAD_REQUEST),
+    ] {
+        let mut refused = kept["preferences"].clone();
+        refused[key] = value.clone();
+        let (status, body) = request(&a, "member-token-1", "PUT", path, json!({"revision":2,"preferences":refused})).await;
+        assert_eq!(status, refusal, "{key}={value}: {body}");
+    }
+    assert_eq!(look(&request(&a, "member-token-1", "GET", path, Value::Null).await.1), expected);
+}
+
+#[tokio::test]
 async fn kids_policy_requires_parent_pin_and_blocks_unknown_content_and_exit() {
     let a = fixture();
     let (_, child) = request(

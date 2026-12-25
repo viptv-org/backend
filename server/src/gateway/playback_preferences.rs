@@ -47,7 +47,7 @@ fn apply_v3(
         }
     }
     request.subtitle_appearance = Some(
-        json!({"font_scale":preferences.subtitle_font_scale,"text_color":preferences.subtitle_text_color,"background_color":preferences.subtitle_background_color}),
+        json!({"font_scale":preferences.subtitle_font_scale,"text_color":preferences.subtitle_text_color,"background_color":preferences.subtitle_background_color,"edge_style":preferences.subtitle_edge_style,"lift":preferences.subtitle_lift}),
     );
     Ok(())
 }
@@ -81,6 +81,30 @@ mod tests {
         prefs.subtitle_mode = viptv_engine::preferences::SubtitleMode::Foreign;
         assert!(apply_v3(&mut start, &prefs).is_ok());
         assert_eq!(start.subtitle_track, Some(3));
+    }
+    #[test]
+    fn subtitle_appearance_carries_the_whole_look() {
+        use viptv_engine::preferences::{ProfilePreferences, SubtitleEdge};
+        let mut start = request();
+        apply_v3(&mut start, &ProfilePreferences::default()).unwrap_or_else(|_| panic!("valid preferences"));
+        assert_eq!(
+            start.subtitle_appearance.unwrap(),
+            json!({"font_scale":1.0,"text_color":"#FFFFFF","background_color":"#00000000","edge_style":"auto","lift":0})
+        );
+        let prefs = ProfilePreferences {
+            subtitle_font_scale: 1.5,
+            subtitle_text_color: "#FFE16B".into(),
+            subtitle_background_color: "#B3000000".into(),
+            subtitle_edge_style: SubtitleEdge::Shadow,
+            subtitle_lift: 20,
+            ..ProfilePreferences::default()
+        };
+        let mut start = request();
+        apply_v3(&mut start, &prefs).unwrap_or_else(|_| panic!("valid preferences"));
+        assert_eq!(
+            start.subtitle_appearance.unwrap(),
+            json!({"font_scale":1.5,"text_color":"#FFE16B","background_color":"#B3000000","edge_style":"shadow","lift":20})
+        );
     }
     #[test]
     fn foreign_mode_is_admitted_and_left_to_direct_clients() {
