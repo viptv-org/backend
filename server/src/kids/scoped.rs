@@ -360,7 +360,7 @@ fn permitted(
         return Ok(false);
     }
     let policy = key(card)?;
-    let account = p.account_id();
+    let account = p.account_id().unwrap_or(0);
     let origin = origin_key(origin)?;
     let (kind, lookup) = (&card.identity.kind, &card.identity.id);
     let ambiguous:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_ambiguous WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4)",params![account,origin,kind,lookup],|r|r.get(0)).map_err(db_error)?;
