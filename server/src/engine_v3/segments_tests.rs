@@ -1229,6 +1229,7 @@ async fn an_id_mapping_that_does_not_place_one_cour_names_no_release_episode() {
         ("no season", json!([unlisted_cour(99011, json!({}))])),
         ("another season", json!([unlisted_cour(99011, json!({"season":{"tvdb":2}}))])),
         ("a later start", json!([unlisted_cour(99011, json!({"season":{"tvdb":1},"episode_offset":{"tvdb":12}}))])),
+        ("a start before the season", json!([unlisted_cour(99011, json!({"season":{"tvdb":1},"episode_offset":{"tvdb":-1}}))])),
         ("another show", json!([unlisted_cour(99011, json!({"season":{"tvdb":1},"imdb_id":["tt5559901"]}))])),
         ("two cours at one place", json!([
             unlisted_cour(99011, json!({"season":{"tvdb":1}})),
