@@ -178,15 +178,33 @@ fn shared_identities(card: &Card, versions: &[Version]) -> Vec<(String, String)>
     }
     identities
 }
+fn media_row(
+    db: &Connection,
+    account: i64,
+    kind: &str,
+    id: &str,
+) -> Result<Option<(String, Option<i64>, bool)>, ApiError> {
+    db.prepare_cached(
+        "SELECT parent_id,age,conflict FROM kids_media WHERE account_id=?1 AND kind=?2 AND id=?3",
+    )
+    .and_then(|mut q| {
+        q.query_row(params![account, kind, id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+    })
+    .map_err(db_error)
+}
 fn legacy_verdicts(
     db: &Connection,
     p: &auth::Principal,
     shared: &[(String, String)],
 ) -> Result<(Option<Verdict>, Option<Verdict>), ApiError> {
+    let account = p.account_id();
     let mut title: Option<Verdict> = None;
     let mut root: Option<Verdict> = None;
     for (kind, id) in shared {
-        let Some((_, parent, age, conflict)) = metadata::media(db, p, kind, id)? else {
+        let Some((parent, age, conflict)) = media_row(db, account, kind, id)? else {
             continue;
         };
         let row = age.map(|age| (Some(age), conflict));
@@ -196,8 +214,8 @@ fn legacy_verdicts(
         let root_row = if parent == *id {
             row
         } else {
-            metadata::media(db, p, kind, &parent)?
-                .and_then(|(_, _, age, conflict)| age.map(|age| (Some(age), conflict)))
+            media_row(db, account, kind, &parent)?
+                .and_then(|(_, age, conflict)| age.map(|age| (Some(age), conflict)))
         };
         if let Some(verdict) = root_row {
             root = Some(root.map_or(verdict, |held| stricter(held, verdict)));
@@ -207,14 +225,15 @@ fn legacy_verdicts(
 }
 fn shared_approved(
     db: &Connection,
+    account: i64,
     profile: i64,
     shared: &[(String, String)],
 ) -> Result<bool, ApiError> {
     for (kind, id) in shared {
         let approved: bool = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM kids_approvals WHERE profile_id=?1 AND kind=?2 AND id=?3)",
-                params![profile, kind, id],
+                "SELECT EXISTS(SELECT 1 FROM kids_approvals a WHERE a.profile_id=?1 AND a.kind=?2 AND (a.id=?3 OR a.id=(SELECT m.parent_id FROM kids_media m WHERE m.account_id=?4 AND m.kind=?2 AND m.id=?3)))",
+                params![profile, kind, id, account],
                 |r| r.get(0),
             )
             .map_err(db_error)?;
@@ -405,7 +424,7 @@ fn permitted(
     }
     let (Some((_, _, parent_key, _)), Some(title)) = (&version, title) else {
         let Some(title) = title else {
-            return shared_approved(db, *profile, &shared);
+            return shared_approved(db, account, *profile, &shared);
         };
         let root = match series {
             Some(series) => legacy_root.map_or(series, |legacy| stricter(legacy, series)),
@@ -415,7 +434,7 @@ fn permitted(
             return Ok(false);
         }
         let allowed = allowed_rating(db, *profile, kind, title, root, &policy, title.0.is_some())?;
-        return Ok(shared_approved(db, *profile, &shared)? || allowed);
+        return Ok(shared_approved(db, account, *profile, &shared)? || allowed);
     };
     let roots = db
         .prepare_cached("SELECT age,conflict,mismatched FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND parent_key=policy_key")
@@ -447,7 +466,7 @@ fn permitted(
     let allowed = allowed_rating(db, *profile, kind, title, root, parent_key, rated)?;
     let titles = if parent.is_some() { &parents } else { &versions };
     Ok(approved(db, p, *profile, titles, parent_key)?
-        || shared_approved(db, *profile, &shared)?
+        || shared_approved(db, account, *profile, &shared)?
         || allowed)
 }
 pub(crate) fn require_card_db(
