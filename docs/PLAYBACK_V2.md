@@ -224,8 +224,14 @@ and credits intervals in milliseconds on the original media timeline:
 }
 ```
 
-`kind` is `intro`, `recap` or `credits`; at most one of each is returned. The
-array is empty when no source knows the episode, when the item is not a series
+`kind` is `intro`, `recap` or `credits`; at most one of each is returned. Credits
+that a source gives no end run to the end of the episode and carry
+`"open_ended": true`, which is left out otherwise. Their `end_ms` is the playing
+file's length when the delivery names one after `start_ms`, else ten minutes
+after `start_ms`, which can lie past the end of the file. An intro or recap
+without an end is dropped.
+
+The array is empty when no source knows the episode, when the item is not a series
 episode, or when the lookup fails. An empty answer is normal and never blocks
 playback. The route reads the playback's own item and follows the existing
 playback authorization, lease and error contract; live playback answers with no
@@ -255,7 +261,8 @@ to time the next-episode panel. Segments come from four upstream sources,
 queried most-specific first and merged so the first confident answer per kind
 wins: AniSkip (MAL release number), Anime Skip (AniList id and release number),
 TheIntroDB (TVDB/TMDB/IMDb + season and episode) and SkipDB (IMDb + season and
-episode). Cached answers live 24 hours on a hit, one hour on no data and 60
+episode). Open-ended credits give way to a later source that knows their end.
+Cached answers live 24 hours on a hit, one hour on no data and 60
 seconds after a failure; each source spaces its upstream requests to a
 deployment-bound rate cap. Each source is off unless the operator sets
 `VIPTV_ANISKIP=1`, `VIPTV_ANIMESKIP=1`, `VIPTV_THEINTRODB=1` or
@@ -266,14 +273,16 @@ endpoint that only answers with an `X-Client-ID`; `VIPTV_ANIMESKIP_CLIENT_ID`
 sets it and defaults to the shared public client id the project publishes, which
 is limited to 60 requests per minute, so a deployment should register its own.
 Its timestamps mark only where a section starts, so an interval ends at the next
-timestamp, spans longer than ten minutes are dropped rather than guessed, and its
-mixed and preview markers contribute nothing. A
+timestamp, spans longer than ten minutes are dropped rather than guessed, credits
+with no later timestamp are open-ended, and its mixed and preview markers
+contribute nothing. A
 release that carries only a MAL, AniDB, AniList or Kitsu id is resolved to its
 TVDB, TMDB and IMDb ids through a pinned, daily-refreshed Fribb anime-lists
 mapping (`VIPTV_FRIBB_BASE` overrides the origin), so the TVDB- and IMDb-keyed
-sources can answer it. Episode numbering comes from the resolved release layout,
-so an episode whose mapping is missing or ambiguous answers with no segments
-instead of a guess.
+sources can answer it. Episode numbering comes from the resolved release layout.
+For a show opened without an anime id whose release has no episode list, it comes
+from the season and episode offset in that mapping. An episode whose mapping is
+missing or ambiguous has no release number, so AniSkip isn't asked.
 
 ## Evidence and limitations
 

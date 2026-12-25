@@ -177,19 +177,22 @@ fn skip_types_convert_to_milliseconds_prefer_pure_over_mixed_and_ignore_impossib
                 kind: "recap",
                 start_ms: 0,
                 end_ms: 30_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "intro",
                 start_ms: 310_571,
                 end_ms: 400_571,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 1_290_000,
                 end_ms: 1_380_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
         ]
     );
@@ -205,13 +208,15 @@ fn skip_types_convert_to_milliseconds_prefer_pure_over_mixed_and_ignore_impossib
                 kind: "intro",
                 start_ms: 80_000,
                 end_ms: 170_000,
-                mixed: true
+                mixed: true,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 1_300_500,
                 end_ms: 1_390_000,
-                mixed: true
+                mixed: true,
+                open_ended: false
             },
         ]
     );
@@ -310,6 +315,10 @@ async fn an_upstream_failure_reports_no_segments_and_backs_off() {
     task.abort();
 }
 
+fn wire(segments: impl serde::Serialize) -> Value {
+    serde_json::to_value(segments).unwrap()
+}
+
 #[test]
 fn theintrodb_groups_timestamps_mapping_nulls_to_media_bounds() {
     let document = json!({
@@ -319,13 +328,48 @@ fn theintrodb_groups_timestamps_mapping_nulls_to_media_bounds() {
         "recap":[{"start_ms":90000,"end_ms":80000}]
     });
     assert_eq!(
-        parse_theintrodb(&document),
-        vec![super::segments::Segment {
-            kind: "intro",
-            start_ms: 0,
-            end_ms: 24_716,
-            mixed: false
-        }]
+        wire(parse_theintrodb(&document)),
+        json!([
+            {"kind":"intro","start_ms":0,"end_ms":24716},
+            {"kind":"credits","start_ms":1320000,"end_ms":1920000,"open_ended":true}
+        ])
+    );
+}
+
+#[test]
+fn theintrodb_keeps_only_an_outro_without_an_end() {
+    for (name, document) in [
+        ("an intro", json!({"intro":[{"start_ms":90000,"end_ms":null}]})),
+        ("a recap", json!({"recap":[{"start_ms":5000,"end_ms":null}]})),
+        ("an empty pair", json!({"credits":[{"start_ms":0,"end_ms":0}]})),
+        ("an outro with no start", json!({"credits":[{"start_ms":null,"end_ms":null}]})),
+        ("an outro over the whole episode", json!({"credits":[{"start_ms":0,"end_ms":null}]})),
+        ("an unreadable end", json!({"credits":[{"start_ms":1320000,"end_ms":"later"}]})),
+    ] {
+        assert_eq!(wire(parse_theintrodb(&document)), json!([]), "{name}");
+    }
+    assert_eq!(
+        wire(parse_theintrodb(&json!({
+            "intro":[{"start_ms":90000,"end_ms":null},{"start_ms":95000,"end_ms":180000}],
+            "credits":[{"start_ms":0,"end_ms":0},{"start_ms":1320000,"end_ms":null}]
+        }))),
+        json!([
+            {"kind":"intro","start_ms":95000,"end_ms":180000},
+            {"kind":"credits","start_ms":1320000,"end_ms":1920000,"open_ended":true}
+        ])
+    );
+}
+
+#[test]
+fn skipdb_keeps_an_outro_without_an_end() {
+    let document = json!({"segments":{
+        "intro":{"start_ms":229500,"end_ms":null},
+        "recap":{"start_ms":0,"end_ms":null},
+        "outro":{"start_ms":3434000,"end_ms":null}
+    }});
+    assert_eq!(
+        wire(parse_skipdb(&document)),
+        json!([{"kind":"credits","start_ms":3434000,"end_ms":4034000,"open_ended":true}])
     );
 }
 
@@ -347,13 +391,15 @@ fn skipdb_maps_outro_to_credits_and_ignores_preview() {
                 kind: "intro",
                 start_ms: 229_500,
                 end_ms: 246_500,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 3_434_000,
                 end_ms: 3_500_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
         ]
     );
@@ -472,17 +518,17 @@ async fn an_anime_episode_asks_for_its_mal_release_episode_and_serves_both_segme
     assert_eq!(resolved.mal, Some(38524));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"intro","start_ms":310571,"end_ms":400571},
             {"kind":"credits","start_ms":1290000,"end_ms":1380000}
         ]})
     );
     assert_eq!(
-        answer(&app, &lease(), Some(&episode_card(3, 23))).await,
+        answer(&app, &lease(), Some(&episode_card(3, 23)), None).await,
         json!({"segments":[]})
     );
-    assert_eq!(answer(&app, &lease(), None).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), None, None).await, json!({"segments":[]}));
     stack_task.abort();
 }
 
@@ -503,7 +549,7 @@ async fn episode_zero_and_an_absent_season_still_name_a_target() {
     let resolved = target(&app, &lease(), &flat).await.unwrap();
     assert_eq!(resolved.season, Some(1));
     assert_eq!(resolved.episode, 23);
-    assert_eq!(answer(&app, &lease(), Some(&prologue)).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), Some(&prologue), None).await, json!({"segments":[]}));
     stack_task.abort();
 }
 
@@ -523,7 +569,7 @@ async fn an_episode_card_whose_own_ids_are_opaque_uses_its_parent_show() {
     assert_eq!(resolved.mal, Some(38524));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"intro","start_ms":310571,"end_ms":400571},
             {"kind":"credits","start_ms":1290000,"end_ms":1380000}
@@ -585,7 +631,7 @@ async fn a_show_episode_without_anime_ids_asks_aniskip_for_its_listed_release_ep
     assert_eq!((resolved.season, resolved.episode), (Some(4), 1));
     assert_eq!(resolved.tvdb, Some(79824));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[{"kind":"intro","start_ms":90000,"end_ms":180000}]})
     );
     assert_eq!(source.reads.load(Ordering::SeqCst), 1);
@@ -602,7 +648,7 @@ async fn a_show_episode_the_anime_episode_list_does_not_name_asks_for_no_release
     for card in [shippuden_card(4, 3), shippuden_card(1, 1), shippuden_card(0, 1)] {
         let resolved = target(&app, &lease(), &card).await.unwrap();
         assert_eq!(resolved.release_episode, None);
-        assert_eq!(answer(&app, &lease(), Some(&card)).await, json!({"segments":[]}));
+        assert_eq!(answer(&app, &lease(), Some(&card), None).await, json!({"segments":[]}));
     }
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     stack_task.abort();
@@ -630,7 +676,7 @@ async fn two_anime_entries_listing_the_same_show_episode_ask_for_no_release_epis
     );
     let resolved = target(&app, &lease(), &card).await.unwrap();
     assert_eq!(resolved.release_episode, None);
-    assert_eq!(answer(&app, &lease(), Some(&card)).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), Some(&card), None).await, json!({"segments":[]}));
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     stack_task.abort();
 }
@@ -662,7 +708,7 @@ async fn a_split_cour_show_episode_reaches_the_cour_whose_season_and_episode_lis
     assert_eq!(resolved.anilist, Some(104578));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"intro","start_ms":310571,"end_ms":400571},
             {"kind":"credits","start_ms":1290000,"end_ms":1380000}
@@ -804,7 +850,7 @@ async fn a_show_mapped_to_several_fribb_entries_asks_animeskip_for_no_mismatched
     let resolved = target(&app, &lease(), &card).await.unwrap();
     assert_eq!(resolved.mal, None);
     assert_eq!(resolved.anilist, None);
-    assert_eq!(answer(&app, &lease(), Some(&card)).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), Some(&card), None).await, json!({"segments":[]}));
     assert!(asked.lock().unwrap().is_empty());
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     stack_task.abort();
@@ -841,7 +887,7 @@ async fn a_show_mapped_to_one_fribb_entry_still_asks_animeskip_for_its_anime() {
     assert_eq!(resolved.anilist, Some(104578));
     assert_eq!(resolved.release_episode, None);
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[{"kind":"intro","start_ms":90000,"end_ms":180000}]})
     );
     assert_eq!(source.reads.load(Ordering::SeqCst), 2);
@@ -899,19 +945,22 @@ fn animeskip_timestamps_end_at_the_next_timestamp_and_ignore_unknown_types() {
                 kind: "recap",
                 start_ms: 0,
                 end_ms: 24_500,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "intro",
                 start_ms: 90_000,
                 end_ms: 180_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 1_290_000,
                 end_ms: 1_350_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
         ])
     );
@@ -933,6 +982,36 @@ fn animeskip_timestamps_end_at_the_next_timestamp_and_ignore_unknown_types() {
         ]}
     ]}});
     assert_eq!(animeskip_segments(&deleted, &animeskip_target()), None);
+}
+
+fn animeskip_document(timestamps: Value) -> Value {
+    json!({"data":{"findEpisodesByShowId":[
+        {"season":"1","number":"10","absoluteNumber":"10","deletedAt":null,"timestamps":timestamps}
+    ]}})
+}
+
+#[test]
+fn animeskip_keeps_an_outro_that_no_later_timestamp_ends() {
+    let document = animeskip_document(json!([
+        {"at":90.0,"type":{"name":"Intro"}},
+        {"at":180.0,"type":{"name":"Canon"}},
+        {"at":1330.03,"type":{"name":"Credits"}}
+    ]));
+    assert_eq!(
+        wire(animeskip_segments(&document, &animeskip_target())),
+        json!([
+            {"kind":"intro","start_ms":90000,"end_ms":180000},
+            {"kind":"credits","start_ms":1330030,"end_ms":1930030,"open_ended":true}
+        ])
+    );
+    for (name, timestamps) in [
+        ("an intro", json!([{"at":90.0,"type":{"name":"Intro"}}])),
+        ("a recap", json!([{"at":0.0,"type":{"name":"Recap"}}])),
+        ("an outro over the whole episode", json!([{"at":0.0,"type":{"name":"Credits"}}])),
+        ("an unknown type", json!([{"at":1330.0,"type":{"name":"Preview"}}])),
+    ] {
+        assert_eq!(animeskip_segments(&animeskip_document(timestamps), &animeskip_target()), None, "{name}");
+    }
 }
 
 #[test]
@@ -963,7 +1042,8 @@ fn animeskip_falls_back_to_the_season_coordinates_when_no_release_episode_is_kno
             kind: "intro",
             start_ms: 20_000,
             end_ms: 110_000,
-            mixed: false
+            mixed: false,
+            open_ended: false
         }])
     );
     let missing = Target {
@@ -1052,6 +1132,118 @@ async fn animeskip_merges_after_aniskip_and_fills_the_kinds_it_lacks() {
 }
 
 #[tokio::test]
+async fn a_source_without_an_outro_leaves_it_to_a_later_source() {
+    let aniskip = source(json!({"38524/10": [
+        {"interval":{"startTime":310.571,"endTime":400.571},"skipType":"op"}
+    ]}))
+    .await;
+    let animeskip = animeskip_source(json!([
+        {"season":"1","number":"10","absoluteNumber":"10","deletedAt":null,"timestamps":[
+            {"at":95.0,"type":{"name":"Intro"}},
+            {"at":185.0,"type":{"name":"Canon"}}
+        ]}
+    ]))
+    .await;
+    let theintrodb = segments_fake("/media", json!({"credits":[{"start_ms":1330030,"end_ms":null}]})).await;
+    let service = Service::fixture(Some(&aniskip.base), Some(&animeskip.base), Some(&theintrodb.base), None);
+    let target = Target { tvdb: Some(71663), ..animeskip_target() };
+    let expected = json!([
+        {"kind":"intro","start_ms":310571,"end_ms":400571},
+        {"kind":"credits","start_ms":1330030,"end_ms":1930030,"open_ended":true}
+    ]);
+    assert_eq!(wire(service.lookup(&target).await), expected);
+    assert_eq!(wire(service.lookup(&target).await), expected);
+}
+
+#[tokio::test]
+async fn an_outro_without_an_end_leaves_it_to_a_later_source_that_knows_the_end() {
+    let animeskip = animeskip_source(json!([
+        {"season":"1","number":"10","absoluteNumber":"10","deletedAt":null,"timestamps":[
+            {"at":1290.0,"type":{"name":"Credits"}}
+        ]}
+    ]))
+    .await;
+    let theintrodb = segments_fake("/media", json!({"credits":[{"start_ms":1291000,"end_ms":1381000}]})).await;
+    let service = Service::fixture(None, Some(&animeskip.base), Some(&theintrodb.base), None);
+    let target = Target { tvdb: Some(71663), ..animeskip_target() };
+    assert_eq!(
+        wire(service.lookup(&target).await),
+        json!([{"kind":"credits","start_ms":1291000,"end_ms":1381000}])
+    );
+}
+
+fn twin_cour_card(episode: u32) -> Card {
+    show_episode_card(
+        "tt5559900",
+        json!([
+            {"namespace":"imdb","value":"tt5559900"},
+            {"namespace":"tmdb","value":"7990"},
+            {"namespace":"tvdb","value":"79900"}
+        ]),
+        1,
+        episode,
+    )
+}
+
+fn unlisted_cour(mal: u64, place: Value) -> Value {
+    let mut entry = json!({"type":"TV","mal_id":mal,"anilist_id":mal,"tvdb_id":79900,"themoviedb_id":{"tv":7990},"imdb_id":["tt5559900"]});
+    for (key, value) in place.as_object().unwrap() {
+        entry[key] = value.clone();
+    }
+    entry
+}
+
+#[tokio::test]
+async fn a_cour_without_an_episode_list_is_counted_by_the_id_mapping() {
+    let (mut app, stack_task) = stack().await;
+    let source = source(json!({
+        "99011/1": [{"interval":{"startTime":1290.0,"endTime":1380.0},"skipType":"ed"}],
+        "99012/1": [{"interval":{"startTime":1300.0,"endTime":1390.0},"skipType":"ed"}]
+    }))
+    .await;
+    let fribb = fribb(json!([
+        unlisted_cour(99011, json!({"season":{"tvdb":1}})),
+        unlisted_cour(99012, json!({"season":{"tvdb":1},"episode_offset":{"tvdb":1}})),
+        unlisted_cour(99013, json!({"season":{"tvdb":2}}))
+    ]))
+    .await;
+    app.segments = Arc::new(Service::fixture(Some(&source.base), None, None, None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    for (episode, mal, start_ms) in [(1, 99011, 1290000), (2, 99012, 1300000)] {
+        let card = twin_cour_card(episode);
+        let resolved = target(&app, &lease(), &card).await.unwrap();
+        assert_eq!((resolved.mal, resolved.anilist, resolved.release_episode), (Some(mal), Some(mal), Some(1)));
+        assert_eq!(
+            answer(&app, &lease(), Some(&card), None).await,
+            json!({"segments":[{"kind":"credits","start_ms":start_ms,"end_ms":start_ms + 90000}]})
+        );
+    }
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn an_id_mapping_that_does_not_place_one_cour_names_no_release_episode() {
+    let (mut app, stack_task) = stack().await;
+    for (name, entries) in [
+        ("no season", json!([unlisted_cour(99011, json!({}))])),
+        ("another season", json!([unlisted_cour(99011, json!({"season":{"tvdb":2}}))])),
+        ("a later start", json!([unlisted_cour(99011, json!({"season":{"tvdb":1},"episode_offset":{"tvdb":12}}))])),
+        ("another show", json!([unlisted_cour(99011, json!({"season":{"tvdb":1},"imdb_id":["tt5559901"]}))])),
+        ("two cours at one place", json!([
+            unlisted_cour(99011, json!({"season":{"tvdb":1}})),
+            unlisted_cour(99012, json!({"season":{"tvdb":1}}))
+        ])),
+    ] {
+        let fribb = fribb(entries).await;
+        app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+        let resolved = target(&app, &lease(), &twin_cour_card(2)).await.unwrap();
+        assert_eq!(resolved.release_episode, None, "{name}");
+    }
+    stack_task.abort();
+}
+
+#[tokio::test]
 async fn an_anime_episode_asks_animeskip_with_its_anilist_show_and_release_episode() {
     let (mut app, stack_task) = stack().await;
     let source = animeskip_source(animeskip_episodes()).await;
@@ -1063,7 +1255,7 @@ async fn an_anime_episode_asks_animeskip_with_its_anilist_show_and_release_episo
     assert_eq!(resolved.anilist, Some(104578));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"recap","start_ms":0,"end_ms":24500},
             {"kind":"intro","start_ms":90000,"end_ms":180000},
@@ -1105,7 +1297,7 @@ async fn a_title_lookup_answers_what_the_playback_route_answers_for_the_same_car
     for card in [episode_card(3, 22), episode_card(3, 23)] {
         let (status, value) = by_title(&app, Some("member-token-1"), title_body(&card)).await;
         assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value, answer(&app, &lease(), Some(&card)).await);
+        assert_eq!(value, answer(&app, &lease(), Some(&card), None).await);
     }
     let (_, known) = by_title(&app, Some("member-token-1"), title_body(&episode_card(3, 22))).await;
     assert_eq!(

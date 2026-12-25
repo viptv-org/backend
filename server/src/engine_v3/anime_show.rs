@@ -195,6 +195,10 @@ impl AnimeShow {
         }
     }
 
+    pub(crate) fn lists_release_episodes(&self) -> bool {
+        matches!(&self.layout, Layout::Segments { segments, .. } if !segments.is_empty())
+    }
+
     fn details_document(&self, release: &Value) -> Value {
         if let Layout::Listed { episodes, segments } = &self.layout {
             return self.season_document(release, episodes, segments);
