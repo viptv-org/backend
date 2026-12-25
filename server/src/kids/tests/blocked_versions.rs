@@ -1,12 +1,10 @@
 use super::release_ratings::{
     approve, approve_named, forget, listed, named_stack, open, revision_of, second_kids, stack, Named, ANIME_FILM,
-    FILM, OTHER, SEASON, SHOW,
+    FILM, FILM_IMDB, OTHER, SEASON, SHOW,
 };
 use super::*;
 
-const FILM_IMDB: &str = "tt0371746";
-
-async fn set_block(a: &App, profile: &str, (kind, id, blocked): (&str, &str, bool)) -> bool {
+pub(super) async fn set_block(a: &App, profile: &str, (kind, id, blocked): (&str, &str, bool)) -> bool {
     let (status, body) = request(
         a,
         "member-token-1",
@@ -19,7 +17,7 @@ async fn set_block(a: &App, profile: &str, (kind, id, blocked): (&str, &str, boo
     body["blocked"].as_bool().unwrap()
 }
 
-async fn blocks(a: &App, profile: &str) -> Vec<String> {
+pub(super) async fn blocks(a: &App, profile: &str) -> Vec<String> {
     let (status, body) = request(
         a,
         "member-token-1",
@@ -35,7 +33,7 @@ async fn blocks(a: &App, profile: &str) -> Vec<String> {
     ids
 }
 
-async fn enter(a: &App, profile: &str) {
+pub(super) async fn enter(a: &App, profile: &str) {
     switch(a, profile).await;
     unlock(a).await;
 }
@@ -54,15 +52,16 @@ async fn searched(a: &App, id: &str) -> bool {
 
 async fn source(a: &App, episode: &Value) -> Result<String, StatusCode> {
     let coordinates = &episode["identity"]["episode"];
-    let (status, job) = request(
+    find_source(
         a,
-        "member-token-1",
-        "POST",
-        "/api/streams",
         json!({"type":"series","id":episode["identity"]["id"],"series_id":SEASON,"season":coordinates["season"],"episode":coordinates["episode"],
             "metadata_origin":episode["metadata_origin"],"card":episode,"only_addons":true}),
     )
-    .await;
+    .await
+}
+
+pub(super) async fn find_source(a: &App, wanted: Value) -> Result<String, StatusCode> {
+    let (status, job) = request(a, "member-token-1", "POST", "/api/streams", wanted).await;
     if status != StatusCode::OK {
         return Err(status);
     }
@@ -86,7 +85,7 @@ async fn source(a: &App, episode: &Value) -> Result<String, StatusCode> {
     Ok(id)
 }
 
-async fn play(a: &App, source: &str) -> StatusCode {
+pub(super) async fn play(a: &App, source: &str) -> StatusCode {
     let (status, playback) = request(
         a,
         "member-token-1",
@@ -235,7 +234,7 @@ async fn unblocking_a_season_leaves_the_block_of_its_show() {
     assert_eq!(results, expected, "blocked in the reply, blocks left, season listed, show opened");
 }
 
-async fn settled_detail(a: &App, card: &Value) -> (StatusCode, Value) {
+pub(super) async fn settled_detail(a: &App, card: &Value) -> (StatusCode, Value) {
     let read = detail(a, "series", card).await;
     if read.1["error_code"] == "profile_policy_changed" {
         return detail(a, "series", card).await;
@@ -243,7 +242,7 @@ async fn settled_detail(a: &App, card: &Value) -> (StatusCode, Value) {
     read
 }
 
-async fn show_card(a: &App) -> Value {
+pub(super) async fn show_card(a: &App) -> Value {
     let path = format!("/api/meta/series/{SHOW}?metadata_provider_id=stremio&metadata_addon_id=4");
     let (status, body) = request(a, "member-token-1", "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -431,7 +430,7 @@ async fn saved_and_unscoped_entries_of_a_season_follow_the_block_of_its_show() {
     task.abort();
 }
 
-async fn saved(a: &App, profile: &str) -> Vec<String> {
+pub(super) async fn saved(a: &App, profile: &str) -> Vec<String> {
     let (status, page) = request(
         a,
         "member-token-1",

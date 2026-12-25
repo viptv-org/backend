@@ -5,6 +5,10 @@ pub(super) const SHOW: &str = "tt0409591";
 pub(super) const OTHER: &str = "tt9999999";
 pub(super) const FILM: &str = "film:7";
 pub(super) const ANIME_FILM: &str = "kitsu:12";
+pub(super) const FILM_IMDB: &str = "tt0371746";
+pub(super) const FILM_ELSEWHERE: &str = "movie:9";
+pub(super) const OTHER_FILM: &str = "movie:8";
+pub(super) const SHOW_ELSEWHERE: &str = "serie:5";
 
 pub(super) type Named = Arc<std::sync::Mutex<Option<&'static str>>>;
 
@@ -13,22 +17,38 @@ pub(super) async fn stack() -> (App, tokio::task::JoinHandle<()>) {
 }
 
 pub(super) async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<()>) {
+    serve(named, Vec::new()).await
+}
+
+pub(super) async fn two_catalogs(named: Named) -> (App, tokio::task::JoinHandle<()>) {
+    let elsewhere = json!({"id":"elsewhere","name":"Elsewhere","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["tt","movie","serie"],
+        "catalogs":[{"id":"series","type":"series","extra":[{"name":"search"}]},{"id":"movies","type":"movie","extra":[{"name":"search"}]}]});
+    serve(named, vec![(17, elsewhere)]).await
+}
+
+async fn serve(named: Named, more: Vec<(i64, Value)>) -> (App, tokio::task::JoinHandle<()>) {
     let meta = get(move |AxumPath((_, _, id)): AxumPath<(String, String, String)>| {
         let imdb = *named.lock().unwrap();
         async move { Json(match id.trim_end_matches(".json") {
             SEASON => json!({"meta":{"id":SEASON,"type":"series","name":"Season","kitsu_id":"11","imdb_id":imdb,"certification":"PG",
                 "videos":[{"id":"kitsu:11:1","season":1,"episode":1},{"id":"kitsu:11:2","season":1,"episode":2}]}}),
             film @ (FILM | ANIME_FILM) => json!({"meta":{"id":film,"type":"movie","name":"Film","imdb_id":imdb,"certification":"PG"}}),
+            FILM_IMDB => json!({"meta":{"id":FILM_IMDB,"type":"movie","name":"Film","certification":"PG"}}),
+            FILM_ELSEWHERE => json!({"meta":{"id":FILM_ELSEWHERE,"type":"movie","name":"Film","imdb_id":FILM_IMDB,"certification":"PG"}}),
+            OTHER_FILM => json!({"meta":{"id":OTHER_FILM,"type":"movie","name":"Other film","imdb_id":OTHER,"certification":"PG"}}),
+            SHOW_ELSEWHERE => json!({"meta":{"id":SHOW_ELSEWHERE,"type":"series","name":"Show","imdb_id":SHOW,"certification":"R",
+                "videos":[{"id":"serie:5:1:1","season":1,"episode":1}]}}),
             SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","tvdb_id":"78857","certification":"R",
                 "videos":[{"id":"tt0409591:1:1","season":1,"episode":1},{"id":"tt0409591:1:2","season":1,"episode":2},{"id":"tt0409591:2:1","season":2,"episode":1}]}}),
             _ => json!({}),
         }) }
     });
     let metas = get(|AxumPath(path): AxumPath<Vec<(String, String)>>| async move {
-        Json(if path[1].1 == "movie" {
-            json!({"metas":[{"id":FILM,"type":"movie","name":"Film"}]})
-        } else {
-            json!({"metas":[{"id":SEASON,"type":"series","name":"Season"}]})
+        Json(match (path[0].1.as_str(), path[1].1.as_str()) {
+            ("17", "movie") => json!({"metas":[{"id":FILM_IMDB,"type":"movie","name":"Film"},{"id":FILM_ELSEWHERE,"type":"movie","name":"Film"},{"id":OTHER_FILM,"type":"movie","name":"Other film"}]}),
+            ("17", _) => json!({"metas":[{"id":SHOW_ELSEWHERE,"type":"series","name":"Show"}]}),
+            (_, "movie") => json!({"metas":[{"id":FILM,"type":"movie","name":"Film"}]}),
+            _ => json!({"metas":[{"id":SEASON,"type":"series","name":"Season"}]}),
         })
     });
     let routes = Router::new()
@@ -78,9 +98,12 @@ pub(super) async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<(
         ),
         (
             16i64,
-            json!({"id":"seasons","name":"Seasons","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["kitsu","film"],"catalogs":[{"id":"seasons","type":"series","extra":[{"name":"search"}]},{"id":"films","type":"movie"}]}),
+            json!({"id":"seasons","name":"Seasons","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["kitsu","film"],"catalogs":[{"id":"seasons","type":"series","extra":[{"name":"search"}]},{"id":"films","type":"movie","extra":[{"name":"search"}]}]}),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(more)
+    {
         a.db.lock()
             .unwrap()
             .execute(
