@@ -14,6 +14,7 @@ mod blocked_elsewhere;
 mod blocked_versions;
 mod kept_answers;
 mod later_rating;
+mod lower_rating;
 mod moved_policy;
 mod release_ratings;
 mod recommendations;
