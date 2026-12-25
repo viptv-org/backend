@@ -9,6 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use viptv_engine::presentation::Card;
 
 const READ_POOL_SIZE: usize = 12;
 
@@ -159,6 +160,7 @@ pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> 
          );
          CREATE INDEX IF NOT EXISTS idx_api_swr_cache_stale_until
             ON api_swr_cache_v1(stale_until);
+         DELETE FROM api_swr_cache_v1 WHERE cache_key GLOB 'v4_recs:*';
          PRAGMA optimize;",
     )
 }
@@ -302,8 +304,8 @@ pub(crate) struct ReadModelCaches {
     pub(crate) watched: RwLock<HashMap<(i64, u64, u64), Arc<crate::engine_v3::watched::Watched>>>,
     /// Cached `DiscoveryControls` JSON keyed by `(account_id, profile_id, config_rev, addon_rev, policy_rev, kind_key, genre_key)`.
     pub(crate) controls: RwLock<HashMap<(i64, i64, u64, u64, i64, String, String), Arc<Value>>>,
-    /// Cached recommendations JSON keyed by `(kind, canonical_id)` with timestamp.
-    pub(crate) recommendations: RwLock<HashMap<(String, String), (Instant, Arc<Value>)>>,
+    /// Simkl's public list for a title keyed like its stored entry; nothing of a profile goes in here.
+    pub(crate) recommendations: RwLock<HashMap<String, (Instant, Arc<Vec<Card>>)>>,
 }
 
 impl ReadModelCaches {
@@ -535,9 +537,9 @@ impl ReadModelCaches {
         }
     }
 
-    pub(crate) fn get_recs(&self, kind: &str, id: &str) -> Option<Arc<Value>> {
+    pub(crate) fn get_recs(&self, key: &str) -> Option<Arc<Vec<Card>>> {
         let guard = self.recommendations.read().ok()?;
-        let (ts, val) = guard.get(&(kind.to_owned(), id.to_owned()))?;
+        let (ts, val) = guard.get(key)?;
         if ts.elapsed() < Duration::from_secs(6 * 3600) {
             Some(val.clone())
         } else {
@@ -545,7 +547,7 @@ impl ReadModelCaches {
         }
     }
 
-    pub(crate) fn put_recs(&self, kind: String, id: String, value: Arc<Value>) {
+    pub(crate) fn put_recs(&self, key: String, value: Arc<Vec<Card>>) {
         if let Ok(mut guard) = self.recommendations.write() {
             if guard.len() >= 1024 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(6 * 3600));
@@ -553,7 +555,7 @@ impl ReadModelCaches {
                     guard.clear();
                 }
             }
-            guard.insert((kind, id), (Instant::now(), value));
+            guard.insert(key, (Instant::now(), value));
         }
     }
 }

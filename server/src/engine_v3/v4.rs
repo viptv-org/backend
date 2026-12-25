@@ -1633,79 +1633,50 @@ pub(crate) async fn detail_recommendations(
     if lease.principal.profile_id() != Some(profile) {
         return Err(auth::forbidden());
     }
-    let cache_id = format!("{}:{}", kind, id);
-    let etag = weak_etag(&format!("v4recs:{profile}:{cache_id}"));
-    if matches_etag(&headers, &etag) {
-        let total = started.elapsed().as_secs_f64() * 1000.0;
-        return Ok(not_modified(&etag, format!("total;dur={total:.1}")));
-    }
-
-    // L1 in-memory cache
-    if let Some(cached) = app.caches.get_recs(&kind, &id) {
-        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-        return Ok(json_with_headers(
-            (*cached).clone(),
-            Some(etag),
-            format!("cache;dur=0.1, total;dur={total_ms:.1}"),
-            vec![],
-        ));
-    }
-    // L2 persistent SQLite SWR cache (24h)
-    let swr_key = format!("v4_recs:{kind}:{id}");
-    if app.read_pool.is_pooled() {
-        let k = swr_key.clone();
-        if let Ok(Some((val, _))) = app
-            .read_pool
-            .read(move |db| Ok(crate::db_pool::swr_read(db, &k)))
-            .await
-        {
-            app.caches.put_recs(kind.clone(), id.clone(), Arc::new(val.clone()));
-            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-            return Ok(json_with_headers(
-                val,
-                Some(etag),
-                format!("l2;dur=0.5, total;dur={total_ms:.1}"),
-                vec![],
-            ));
+    let scoped = app.clone().with_lease(lease.clone());
+    let rev = revisions::snapshot_fast(&scoped, profile).await?;
+    let account_id = lease.principal.account_id().unwrap_or(0);
+    let source = weak_etag(&format!(
+        "{:?}:{:?}:{:?}:{:?}",
+        page.provider_id, page.addon_id, page.metadata_origin, page.card
+    ));
+    let cache_key = format!(
+        "v4recs:a{account_id}:p{profile}:{kind}:{id}:{source}:{}:{}:{}",
+        rev["configuration"], rev["addons"], rev["policy"]
+    );
+    let pooled = app.read_pool.is_pooled();
+    let kept = if pooled { app.caches.get_snapshot(&cache_key) } else { None };
+    let payload = match kept {
+        Some(payload) => payload,
+        None => {
+            let mut rec_page = page;
+            rec_page.limit = Some(1);
+            let raw = catalog::resolve_v4(app.clone(), lease, kind, id, rec_page, true).await?.0;
+            let mut origins = OriginTable::default();
+            let cards: Vec<Value> = raw["recommendations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| compact_card_value(r, &mut origins, CardProjection::grid()))
+                .collect();
+            let complete = !cards.is_empty();
+            let payload = Arc::new(json!({
+                "cards": cards,
+                "origins": origins.into_json(),
+            }));
+            if pooled && complete {
+                app.caches.put_snapshot(cache_key, payload.clone());
+            }
+            payload
         }
-    }
-
-    let mut rec_page = page;
-    rec_page.limit = Some(1);
-    let raw =
-        catalog::resolve_v4(app.clone(), lease.clone(), kind.clone(), id.clone(), rec_page, true)
-            .await?
-            .0;
-    let mut origins = OriginTable::default();
-    let cards: Vec<Value> = raw["recommendations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|r| compact_card_value(r, &mut origins, CardProjection::grid()))
-        .collect();
-    let payload = json!({
-        "cards": cards,
-        "origins": origins.into_json(),
-    });
-    if !payload["cards"].as_array().is_none_or(Vec::is_empty) {
-        app.caches
-            .put_recs(kind.clone(), id.clone(), Arc::new(payload.clone()));
-        if app.read_pool.is_pooled() {
-            let db_arc = app.db.clone();
-            let val_clone = payload.clone();
-            tokio::spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(db) = db_arc.lock() {
-                        crate::db_pool::swr_write(&db, &swr_key, &val_clone, 6 * 3600, 24 * 3600);
-                    }
-                })
-                .await;
-            });
-        }
-    }
+    };
+    let etag = weak_etag(&format!("v4recs:{profile}:{}:{payload}", rev["policy"]));
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if matches_etag(&headers, &etag) {
+        return Ok(not_modified(&etag, format!("total;dur={total_ms:.1}")));
+    }
     Ok(json_with_headers(
-        payload,
+        (*payload).clone(),
         Some(etag),
         format!("total;dur={total_ms:.1}"),
         vec![],
