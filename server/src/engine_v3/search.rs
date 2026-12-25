@@ -435,9 +435,7 @@ impl Search {
             let message = if !metadata_ready { Some("Metadata is not configured for this result.") } else if !supported { Some("This result does not have a supported metadata origin.") } else { None };
             let blocked = self.report_blocked.then(|| {
                 let (Some(db), Some(account)) = (db.as_deref(), account) else { return false };
-                let kind = card["identity"]["kind"].as_str().unwrap_or("");
-                let id = card["identity"]["id"].as_str().unwrap_or("");
-                crate::kids::blocked::title_blocked(db, account, scope.profile(), kind, id).unwrap_or(false)
+                crate::kids::scoped::listed_blocked(db, account, scope.profile(), card).unwrap_or(false)
             });
             match blocked {
                 Some(blocked) => json!({"card":card,"approval_supported":supported,"message":message,"blocked":blocked}),

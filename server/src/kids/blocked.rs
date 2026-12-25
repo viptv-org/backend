@@ -6,7 +6,7 @@ use viptv_engine::presentation::Card;
 pub(super) fn sql_blockable_ids(account: &str, kind: &str, title: &str) -> String {
     sql_in_every_addon(account, kind, &sql_covering_ids(account, kind, title, "1"))
 }
-pub(crate) fn title_blocked(
+pub(super) fn title_blocked(
     db: &Connection,
     account: i64,
     profile: i64,
@@ -44,18 +44,11 @@ fn sql_shared(version: &str) -> String {
 }
 pub(super) fn card_blocked(
     db: &Connection,
-    p: &auth::Principal,
+    account: Option<i64>,
+    profile: i64,
     card: &Card,
     stored_parent: Option<&str>,
 ) -> Result<bool, ApiError> {
-    let auth::Principal::Account {
-        account_id,
-        profile_id: Some(profile),
-        ..
-    } = p
-    else {
-        return Ok(false);
-    };
     let mut title = card.clone();
     if let Some(parent) = title.parent_identity.take() {
         title.identity = parent;
@@ -72,7 +65,7 @@ pub(super) fn card_blocked(
             q.query_row(
                 params![
                     profile,
-                    account_id,
+                    account,
                     title.identity.kind,
                     title.identity.id,
                     !names_title(&named),
