@@ -17,6 +17,7 @@ mod lower_rating;
 mod moved_policy;
 mod release_ratings;
 mod recommendations;
+mod saved_version;
 
 async fn fixture() -> (App, tokio::task::JoinHandle<()>) {
     let mut a = crate::auth_integration_tests::fixture();
