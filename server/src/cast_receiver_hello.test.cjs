@@ -109,6 +109,26 @@ listeners.playing();
 const [vod] = hello();
 assert.deepEqual({ ...vod }, { type: "state", playback_id: "lease-2", state: "playing", profile_id: 3, profile_name: "Sam", title: "The Last of Us" });
 
+const answered = (data) => {
+  loadInterceptor({ media: { contentUrl: "https://gateway.example/base/media/viewer_2/pgm_fixture/index.m3u8", customData: {
+    playback_id: "lease-app", cast_token: "token-app", card: { title: "Harbour Lights" }, ...data,
+  } } });
+  listeners.playing();
+  return JSON.parse(JSON.stringify(hello()[0]));
+};
+const fromApp = { type: "state", playback_id: "lease-app", state: "playing", profile_id: "1", profile_name: "Emma", title: "Harbour Lights" };
+const emma = { profile: { id: "1", name: "Emma" }, progress: { profile_id: "1", record: {} } };
+assert.deepEqual(answered(emma), fromApp);
+assert.deepEqual(answered({ ...emma, profile: { name: "Emma" } }), fromApp);
+assert.deepEqual(answered({ profile: { name: "Emma" } }), { ...fromApp, profile_id: null });
+for (const server of [{ address: "watch.example", id: "home-1" }, { address: "watch.example" }]) {
+  assert.deepEqual(answered({ ...emma, server }), { ...fromApp, server });
+}
+for (const server of [null, "watch.example", {}, { id: "home-1" }, { address: 7 }]) {
+  assert.deepEqual(answered({ ...emma, server }), fromApp, JSON.stringify(server));
+}
+assert.deepEqual(answered({ ...emma, server: { address: "watch.example", id: 7, token: "secret" } }), { ...fromApp, server: { address: "watch.example" } });
+
 listeners.finished({ endedReason: "end" });
 assert.deepEqual({ ...hello()[0] }, { type: "state", state: "idle" });
 

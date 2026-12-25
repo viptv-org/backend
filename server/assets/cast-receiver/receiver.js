@@ -26,6 +26,17 @@ function text(value, limit) {
   return typeof value === "string" ? value.trim().slice(0, limit || 160) : "";
 }
 
+function profileId(value) {
+  return Number.isSafeInteger(value) ? value : text(value, 64) || null;
+}
+
+function serverIdentity(value) {
+  const address = text(value && value.address, 255);
+  const id = text(value && value.id, 64);
+  if (!address) return null;
+  return id ? { address, id } : { address };
+}
+
 function readyLine(device) {
   return device ? `Ready to cast from ${device}` : "Ready to cast";
 }
@@ -316,6 +327,7 @@ function beginLease(media, data) {
     card: data.card || {},
     channel: data.channel || {},
     profile: data.profile || {},
+    server: serverIdentity(data.server),
     device: text(data.sender_name, 60) || receiver.device,
     subtitleAppearance: data.subtitle_appearance || null,
     timelineOffsetSeconds: Number(data.timeline_offset_seconds) || 0,
@@ -373,15 +385,16 @@ function leaseTitle(lease) {
 
 function playbackState(lease) {
   if (!lease) return { type: "state", state: "idle" };
-  const profileId = Number.isSafeInteger(lease.profile.id) ? lease.profile.id : lease.progress && lease.progress.profile_id;
-  return {
+  const state = {
     type: "state",
     playback_id: lease.id,
     state: lease.started ? "playing" : "opening",
-    profile_id: Number.isSafeInteger(profileId) ? profileId : null,
+    profile_id: profileId(lease.profile.id) || profileId(lease.progress && lease.progress.profile_id),
     profile_name: text(lease.profile.name, 40),
     title: leaseTitle(lease),
   };
+  if (lease.server) state.server = lease.server;
+  return state;
 }
 
 function finish(lease, ended) {
