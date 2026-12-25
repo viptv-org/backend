@@ -774,7 +774,7 @@ async fn simkl_recommendations(
         return cards.to_vec();
     }
     if app.read_pool.is_pooled() {
-        let stored_key = key.clone();
+        let stored_key = app.addons.stored_keys.of(&key);
         let stored: Option<Vec<Card>> = app
             .read_pool
             .read(move |db| Ok(crate::db_pool::swr_read(db, &stored_key)))
@@ -796,13 +796,14 @@ async fn simkl_recommendations(
     if cards.is_empty() {
         return cards;
     }
-    app.caches.put_recs(key.clone(), Arc::new(cards.clone()));
+    let stored_key = app.addons.stored_keys.of(&key);
+    app.caches.put_recs(key, Arc::new(cards.clone()));
     if app.read_pool.is_pooled() {
         let db = app.db.clone();
         let stored = json!(cards);
         tokio::task::spawn_blocking(move || {
             if let Ok(db) = db.lock() {
-                crate::db_pool::swr_write(&db, &key, &stored, 6 * 3600, 24 * 3600);
+                crate::db_pool::swr_write(&db, &stored_key, &stored, 6 * 3600, 24 * 3600);
             }
         });
     }
