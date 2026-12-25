@@ -14,7 +14,9 @@ struct Asked {
 
 async fn episode_of(card: &Value) -> Value {
     let (a, task) = stack().await;
-    let episode = open(&a, card).await["episodes"][0].clone();
+    let same = card_of(&catalog(&a, "series").await, SEASON);
+    let mut episode = open(&a, &same).await["episodes"][0].clone();
+    episode["metadata_origin"] = card["metadata_origin"].clone();
     task.abort();
     episode
 }
