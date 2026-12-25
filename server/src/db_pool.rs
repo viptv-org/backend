@@ -326,6 +326,9 @@ impl ReadModelCaches {
     }
 
     pub(crate) fn put_session(&self, access_hash: String, sess: CachedSession) {
+        if sess.policy_revision > 0 {
+            return;
+        }
         if let Ok(mut guard) = self.sessions.write() {
             if guard.len() >= 4096 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < Self::SESSION_TTL);
