@@ -6,6 +6,18 @@ use viptv_engine::presentation::Card;
 pub(super) fn sql_blockable_ids(account: &str, kind: &str, title: &str) -> String {
     sql_in_every_addon(account, kind, &sql_covering_ids(account, kind, title, "1"))
 }
+pub(crate) fn title_blocked(
+    db: &Connection,
+    account: i64,
+    profile: i64,
+    kind: &str,
+    id: &str,
+) -> Result<bool, ApiError> {
+    let ids = sql_blockable_ids("?2", "?3", "?4");
+    db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM kids_blocked WHERE profile_id=?1 AND kind=?3 AND id IN({ids}))"))
+        .and_then(|mut q| q.query_row(params![profile, account, kind, id], |r| r.get(0)))
+        .map_err(db_error)
+}
 pub(super) fn sql_blocked_policies(account: &str) -> String {
     let blocks = format!("FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id AND o.account_id={account}");
     format!("SELECT json_array('shared',b.kind,b.id) {blocks} UNION ALL SELECT v.title_key {blocks} JOIN kids_origin_media v ON v.account_id={account} AND v.kind=b.kind AND v.lookup_id=b.id WHERE {}", sql_shared("v"))
@@ -198,14 +210,7 @@ pub(crate) async fn set(
             )
             .map_err(db_error)?;
         }
-        let ids = sql_blockable_ids("?4", "?2", "?3");
-        let blocked: bool = tx
-            .query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id IN({ids}))"),
-                params![profile, request.kind, request.id, account],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
+        let blocked = title_blocked(&tx, account, profile, &request.kind, &request.id)?;
         tx.execute("INSERT INTO kids_profiles(profile_id,revision) VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         Ok(axum::Json(json!({"blocked":blocked})))

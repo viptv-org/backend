@@ -29,6 +29,8 @@ A title is covered by a block on its own id, on the IMDb id its current document
 
 Unblocking an id removes the block on that id, on the IMDb id its documents name for the same title and on every other id whose documents name that IMDb id. An anime season's documents name its show, which is another title, so unblocking the season keeps the show's block. `blocked` in the reply is `true` while any block still covers the title.
 
+`GET /api/parent/search?query=&profile_id=` returns each item with `blocked`, `true` when any block of that profile covers the title by the same rule. Without `profile_id` the item omits `blocked`. The profile must belong to the signed-in account.
+
 ## Per-profile leave PIN
 
 `GET /api/profiles/:id/pin` returns `{availability:"Available",message:null,configured}`, and `GET /api/profiles` advertises `capabilities.profile_pin.availability`. `PUT /api/profiles/:id/pin {pin?,current_pin?}` sets, rotates or removes the PIN that gates leaving this profile: rotating or removing needs `current_pin`, an empty `pin` removes it. Both need a browser account session, ownership of the profile, and a parent grant when the selected profile is restricted.
