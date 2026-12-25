@@ -13,9 +13,12 @@ mod simkl_ids;
 mod blocked_elsewhere;
 mod blocked_versions;
 mod kept_answers;
+mod later_rating;
+mod lower_rating;
 mod moved_policy;
 mod release_ratings;
 mod recommendations;
+mod saved_version;
 
 async fn fixture() -> (App, tokio::task::JoinHandle<()>) {
     let mut a = crate::auth_integration_tests::fixture();
