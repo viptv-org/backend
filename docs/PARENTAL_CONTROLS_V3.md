@@ -25,6 +25,8 @@ The response also carries `ratings`, the labels each kind accepts with the ages 
 
 `GET|POST /api/profiles/:id/blocked` is the deny list. `POST {type,id,blocked,name?,poster?}` blocks (`true`) or unblocks (`false`) one movie or series id, keeping the display name and poster the client showed for at most 500 entries per profile; more is 400. `GET` returns `{items:[{id,type,name,poster}]}`, oldest first, with `offset` paging. A blocked id hides that title and every episode of it from catalog, detail, saved library entries, continuation and source starts. A block outranks an approval: approving a blocked title does not serve it.
 
+A title is covered by a block on its own id, on the IMDb id its current document names and, for an anime season, on the show the server knows it belongs to. While the current document names no IMDb id, a block on one that an earlier document of the same id named covers it too. A block on a season covers neither its show nor the show's other seasons. Unblocking an id removes every block that covers the title stored under it.
+
 ## Per-profile leave PIN
 
 `GET /api/profiles/:id/pin` returns `{availability:"Available",message:null,configured}`, and `GET /api/profiles` advertises `capabilities.profile_pin.availability`. `PUT /api/profiles/:id/pin {pin?,current_pin?}` sets, rotates or removes the PIN that gates leaving this profile: rotating or removing needs `current_pin`, an empty `pin` removes it. Both need a browser account session, ownership of the profile, and a parent grant when the selected profile is restricted.

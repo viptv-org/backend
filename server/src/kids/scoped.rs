@@ -6,7 +6,7 @@ use viptv_engine::{
     presentation::Card,
 };
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_media(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,policy_key TEXT NOT NULL,parent_key TEXT NOT NULL,card TEXT NOT NULL,age INTEGER,conflict INTEGER NOT NULL,current INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id,policy_key));CREATE INDEX IF NOT EXISTS kids_origin_policy ON kids_origin_media(account_id,policy_key);CREATE TABLE IF NOT EXISTS kids_origin_approvals(profile_id INTEGER NOT NULL REFERENCES profiles(id)ON DELETE CASCADE,policy_key TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(profile_id,policy_key));")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_media(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,policy_key TEXT NOT NULL,parent_key TEXT NOT NULL,card TEXT NOT NULL,age INTEGER,conflict INTEGER NOT NULL,current INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id,policy_key));CREATE INDEX IF NOT EXISTS kids_origin_policy ON kids_origin_media(account_id,policy_key);CREATE INDEX IF NOT EXISTS kids_origin_lookup ON kids_origin_media(account_id,kind,lookup_id);CREATE TABLE IF NOT EXISTS kids_origin_approvals(profile_id INTEGER NOT NULL REFERENCES profiles(id)ON DELETE CASCADE,policy_key TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(profile_id,policy_key));")?;
     let has: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kids_origin_media')WHERE name='current')",
         [],
@@ -142,12 +142,14 @@ fn observe(
         && age.is_none()
         && held.is_some_and(|(age, _)| age.is_some())
         && !same_title(&versions, card).any(|(version, _)| version.age.is_some());
+    let newly_blocked =
+        old.is_none() && !inherited && super::blocked::names_blocked_title(db, account, card)?;
     let age = age.into_iter().chain(old.and_then(|(age, _)| age)).max();
     let changed = old.as_ref().is_some_and(|(prior_age, prior_conflict)| {
         *prior_age != age || !*prior_conflict && conflict
     }) || held.is_some_and(|held| held != stricter(held, (age, conflict)));
     db.prepare_cached("INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(account_id,origin,kind,lookup_id,policy_key)DO UPDATE SET current=1,parent_key=excluded.parent_key,card=excluded.card,age=excluded.age,conflict=excluded.conflict,updated_at=excluded.updated_at").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy,parent_key,stored,age,conflict,util::now()])).map_err(db_error)?;
-    Ok(changed || hidden || loses_rating)
+    Ok(changed || hidden || loses_rating || newly_blocked)
 }
 fn approved(
     db: &Connection,
@@ -161,9 +163,6 @@ fn approved(
     };
     let mut approved = false;
     for (version, card) in same_title(versions, &shown) {
-        if super::blocked::card_blocked(db, p, &card)? {
-            return Ok(false);
-        }
         let title = verified_storage_identity(&card);
         let (own, shared): (bool, bool) = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals WHERE profile_id=?1 AND policy_key=?2),EXISTS(SELECT 1 FROM kids_approvals WHERE profile_id=?1 AND kind=?3 AND id=?4)").and_then(|mut q|q.query_row(params![profile,version.policy,title.kind,title.id],|r|Ok((r.get(0)?,r.get(1)?)))).map_err(db_error)?;
         approved |= own
@@ -206,9 +205,6 @@ fn permitted(
         return Ok(false);
     }
     let policy = key(card)?;
-    if super::blocked::card_blocked(db, p, card)? {
-        return Ok(false);
-    }
     let account = p.account_id();
     let origin = origin_key(origin)?;
     let (kind, lookup) = (&card.identity.kind, &card.identity.id);
@@ -217,9 +213,12 @@ fn permitted(
         return Ok(false);
     }
     let version:Option<(bool,String,Option<String>)>=db.query_row("SELECT current,parent_key,json_extract(card,'$.parent_identity.id') FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin,kind,lookup,policy],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
+    let parent = version.as_ref().and_then(|(_, _, parent)| parent.as_deref());
+    if super::blocked::card_blocked(db, p, card, parent)? {
+        return Ok(false);
+    }
     let versions = stored_versions(db, account, &origin, kind, lookup)?;
     let title = strictest(&versions);
-    let parent = version.as_ref().and_then(|(_, _, parent)| parent.as_deref());
     let parents = match parent {
         Some(parent) => stored_versions(db, account, &origin, kind, parent)?,
         None => Vec::new(),
@@ -448,7 +447,7 @@ pub(crate) fn observe_document(
     if changed {
         db.execute("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)",[account]).map_err(db_error)?;
     }
-    db.execute("DELETE FROM kids_origin_media WHERE account_id=?1 AND rowid NOT IN(SELECT rowid FROM kids_origin_media WHERE account_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 10000) AND NOT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key IN(kids_origin_media.policy_key,kids_origin_media.parent_key) AND (kids_origin_media.current=1 OR kids_origin_media.policy_key=kids_origin_media.parent_key))",[account]).map_err(db_error)?;
+    db.execute("DELETE FROM kids_origin_media WHERE account_id=?1 AND rowid NOT IN(SELECT rowid FROM kids_origin_media WHERE account_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 10000) AND policy_key NOT IN(SELECT json_array('shared',b.kind,b.id) FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id WHERE o.account_id=?1) AND NOT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key IN(kids_origin_media.policy_key,kids_origin_media.parent_key) AND (kids_origin_media.current=1 OR kids_origin_media.policy_key=kids_origin_media.parent_key))",[account]).map_err(db_error)?;
     Ok(())
 }
 
