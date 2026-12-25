@@ -217,7 +217,7 @@ async fn unblocking_a_season_leaves_the_block_of_its_show() {
                 answered,
                 blocks(&a, &child).await,
                 catalog_ids(&a, "series").await == vec![SEASON],
-                detail(&a, "series", &show).await.0.as_u16(),
+                settled_detail(&a, &show).await.0.as_u16(),
             ));
             expected.push((
                 case,
@@ -228,14 +228,19 @@ async fn unblocking_a_season_leaves_the_block_of_its_show() {
             ));
         }
         assert_eq!(places(&a), i64::from(placed), "seasons the server has linked to their show");
-        let mut opened = detail(&a, "series", &card).await;
-        if opened.1["error_code"] == "profile_policy_changed" {
-            opened = detail(&a, "series", &card).await;
-        }
-        assert_eq!(opened.0, StatusCode::OK, "place known: {placed}, the season after both are unblocked: {}", opened.1);
+        let (status, body) = settled_detail(&a, &card).await;
+        assert_eq!(status, StatusCode::OK, "place known: {placed}, the season after both are unblocked: {body}");
         task.abort();
     }
     assert_eq!(results, expected, "blocked in the reply, blocks left, season listed, show opened");
+}
+
+async fn settled_detail(a: &App, card: &Value) -> (StatusCode, Value) {
+    let read = detail(a, "series", card).await;
+    if read.1["error_code"] == "profile_policy_changed" {
+        return detail(a, "series", card).await;
+    }
+    read
 }
 
 async fn show_card(a: &App) -> Value {
