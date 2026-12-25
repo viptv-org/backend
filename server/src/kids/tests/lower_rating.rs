@@ -299,3 +299,57 @@ async fn an_addon_title_whose_id_is_the_imdb_id_is_refused_when_its_own_rating_i
     assert_eq!(source.err(), Some(StatusCode::FORBIDDEN), "starting playback");
     task.abort();
 }
+
+
+#[tokio::test]
+async fn an_episode_of_an_approved_series_is_allowed_when_its_own_row_is_missing() {
+    let mut results = Vec::new();
+    let mut expected = Vec::new();
+    for (rating, approved, allowed) in [("R", true, true), ("NC-17", true, false), ("R", false, false)] {
+        let state = choices(None, "PG", "PG");
+        let (a, task) = stack(state).await;
+        let series = card_of(&catalog_kind_addon(&a, "series", ADDON_SERIES).await, SERIES);
+        let episode: viptv_engine::presentation::Card = serde_json::from_value(json!({
+            "identity":{"id":EPISODE,"kind":"series","ids":[],
+                "episode":{"order":"aired","season":1,"episode":2},"edition":null},
+            "metadata_origin":series["metadata_origin"],
+            "provider_id":"stremio",
+            "title":"Two",
+            "badges":[]
+        }))
+        .unwrap();
+        let child = create_kids(&a, json!({"max_age":12})).await;
+        let profile: i64 = child.parse().unwrap();
+        {
+            let db = a.db.lock().unwrap();
+            crate::kids::observe(
+                &db,
+                1,
+                "series",
+                &json!({"id":SERIES,"type":"series","name":"Show","certification":rating,
+                    "videos":[{"id":EPISODE,"season":1,"episode":2,"title":"Two"}]}),
+                true,
+            )
+            .unwrap();
+            if approved {
+                db.execute(
+                    "INSERT INTO kids_approvals(profile_id,kind,id)VALUES(?1,'series',?2)",
+                    params![profile, SERIES],
+                )
+                .unwrap();
+            }
+            let principal = auth::Principal::Account {
+                account_id: 1,
+                role: "owner".into(),
+                profile_id: Some(profile),
+                session_id: None,
+            };
+            let verdict = crate::kids::scoped::require_card(&db, &principal, true, &episode).is_ok();
+            assert_eq!(verdict, allowed, "rating {rating}, approved {approved}");
+            results.push((rating, approved, verdict));
+        }
+        expected.push((rating, approved, allowed));
+        task.abort();
+    }
+    assert_eq!(results, expected, "an approval of the series covers its episode below 18");
+}
