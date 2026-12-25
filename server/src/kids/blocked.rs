@@ -1,18 +1,36 @@
 use super::*;
-use crate::engine_v3::anime_show::anime_season;
+use crate::engine_v3::anime_show::{anime_season, sql_anime_season};
 use viptv_engine::{
     origin::{shared_identity, verified_storage_identity},
     presentation::Card,
 };
 
-pub(super) fn sql_blockable_ids(account: &str, kind: &str, title: &str, unnamed: &str) -> String {
+pub(super) fn sql_blockable_ids(account: &str, kind: &str, title: &str) -> String {
+    sql_in_every_addon(account, kind, &sql_covering_ids(account, kind, title, "1"))
+}
+pub(super) fn sql_blocked_policies(account: &str) -> String {
+    let blocks = format!("FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id AND o.account_id={account}");
+    format!("SELECT json_array('shared',b.kind,b.id) {blocks} UNION ALL SELECT v.policy_key {blocks} JOIN kids_origin_media v ON v.account_id={account} AND v.kind=b.kind AND v.lookup_id=b.id WHERE {}", sql_shared("v"))
+}
+fn sql_covering_ids(account: &str, kind: &str, title: &str, unnamed: &str) -> String {
     let own = sql_title_ids(account, kind, title, unnamed);
     format!("{own} UNION ALL SELECT json_extract(s.place,'$.identity.id') FROM anime_season_places s WHERE s.account_id={account} AND s.release={title}")
 }
 fn sql_title_ids(account: &str, kind: &str, title: &str, unnamed: &str) -> String {
-    let shared = |version: &str| format!("{version}.policy_key LIKE '[\"shared\",%'");
-    let (names, current_names) = (shared("v"), shared("c"));
-    format!("SELECT {title} UNION ALL SELECT json_extract(v.policy_key,'$[2]') FROM kids_origin_media v WHERE {unnamed} AND v.account_id={account} AND v.kind={kind} AND v.lookup_id={title} AND {names} AND (v.current=1 OR NOT EXISTS(SELECT 1 FROM kids_origin_media c WHERE c.account_id=v.account_id AND c.origin=v.origin AND c.kind=v.kind AND c.lookup_id=v.lookup_id AND c.current=1 AND {current_names}))")
+    let names = sql_names_title("v");
+    format!("SELECT {title} UNION ALL SELECT json_extract(v.policy_key,'$[2]') FROM kids_origin_media v WHERE {unnamed} AND v.account_id={account} AND v.kind={kind} AND v.lookup_id={title} AND {names}")
+}
+// CROSS JOIN keeps the index on policy_key in use; a plain JOIN reads every stored document per title.
+fn sql_in_every_addon(account: &str, kind: &str, ids: &str) -> String {
+    let (names, names_its_show) = (sql_names_title("w"), sql_anime_season("w.lookup_id"));
+    format!("WITH t(id) AS ({ids}) SELECT id FROM t UNION ALL SELECT w.lookup_id FROM t CROSS JOIN kids_origin_media w ON w.account_id={account} AND w.policy_key=json_array('shared',{kind},t.id) WHERE NOT({kind}='series' AND {names_its_show}) AND {names}")
+}
+fn sql_names_title(version: &str) -> String {
+    let (names, current_names) = (sql_shared(version), sql_shared("c"));
+    format!("{names} AND ({version}.current=1 OR NOT EXISTS(SELECT 1 FROM kids_origin_media c WHERE c.account_id={version}.account_id AND c.origin={version}.origin AND c.kind={version}.kind AND c.lookup_id={version}.lookup_id AND c.current=1 AND {current_names}))")
+}
+fn sql_shared(version: &str) -> String {
+    format!("{version}.policy_key LIKE '[\"shared\",%'")
 }
 pub(super) fn card_blocked(
     db: &Connection,
@@ -37,8 +55,9 @@ pub(super) fn card_blocked(
         title.identity.episode = None;
     }
     let named = verified_storage_identity(&title);
-    let ids = sql_blockable_ids("?2", "?3", "?4", "?5");
-    db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM kids_blocked b WHERE b.profile_id=?1 AND b.kind=?3 AND b.id IN(SELECT ?6 UNION ALL SELECT ?7 UNION ALL SELECT ?8 UNION ALL {ids}))"))
+    let covering = sql_covering_ids("?2", "?3", "?4", "?5");
+    let ids = sql_in_every_addon("?2", "?3", &format!("SELECT ?6 UNION ALL SELECT ?7 UNION ALL SELECT ?8 UNION ALL {covering}"));
+    db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM kids_blocked b WHERE b.profile_id=?1 AND b.kind=?3 AND b.id IN({ids}))"))
         .and_then(|mut q| {
             q.query_row(
                 params![
@@ -65,12 +84,16 @@ pub(super) fn names_blocked_title(
     if named.id == card.identity.id {
         return Ok(false);
     }
+    let ids = sql_in_every_addon("?1", "?2", "SELECT ?3");
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id WHERE o.account_id=?1 AND b.kind=?2 AND b.id=?3)",
-        params![account, named.kind, named.id],
+        &format!("SELECT EXISTS(SELECT 1 FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id WHERE o.account_id=?1 AND b.kind=?2 AND b.id IN({ids} UNION ALL SELECT ?4 WHERE ?5))"),
+        params![account, named.kind, named.id, card.identity.id, !names_its_show(&named.kind, &card.identity.id)],
         |r| r.get(0),
     )
     .map_err(db_error)
+}
+fn names_its_show(kind: &str, id: &str) -> bool {
+    kind == "series" && anime_season(id)
 }
 fn text(value: Option<&String>, limit: usize) -> Option<String> {
     value
@@ -170,15 +193,14 @@ pub(crate) async fn set(
             }
             tx.execute("INSERT INTO kids_blocked(profile_id,kind,id,name,poster,blocked_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(profile_id,kind,id) DO UPDATE SET name=excluded.name,poster=excluded.poster",params![profile,request.kind,request.id,name,poster,util::now()]).map_err(db_error)?;
         } else {
-            let names_its_show = request.kind == "series" && anime_season(&request.id);
-            let ids = sql_title_ids("?4", "?2", "?3", "?5");
+            let ids = sql_in_every_addon("?4", "?2", &sql_title_ids("?4", "?2", "?3", "?5"));
             tx.execute(
                 &format!("DELETE FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id IN({ids})"),
-                params![profile, request.kind, request.id, account, !names_its_show],
+                params![profile, request.kind, request.id, account, !names_its_show(&request.kind, &request.id)],
             )
             .map_err(db_error)?;
         }
-        let ids = sql_blockable_ids("?4", "?2", "?3", "1");
+        let ids = sql_blockable_ids("?4", "?2", "?3");
         let blocked: bool = tx
             .query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id IN({ids}))"),

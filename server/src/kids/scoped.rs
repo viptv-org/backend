@@ -447,7 +447,8 @@ pub(crate) fn observe_document(
     if changed {
         db.execute("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)",[account]).map_err(db_error)?;
     }
-    db.execute("DELETE FROM kids_origin_media WHERE account_id=?1 AND rowid NOT IN(SELECT rowid FROM kids_origin_media WHERE account_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 10000) AND policy_key NOT IN(SELECT json_array('shared',b.kind,b.id) FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id WHERE o.account_id=?1) AND NOT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key IN(kids_origin_media.policy_key,kids_origin_media.parent_key) AND (kids_origin_media.current=1 OR kids_origin_media.policy_key=kids_origin_media.parent_key))",[account]).map_err(db_error)?;
+    let blocked = super::blocked::sql_blocked_policies("?1");
+    db.execute(&format!("DELETE FROM kids_origin_media WHERE account_id=?1 AND rowid NOT IN(SELECT rowid FROM kids_origin_media WHERE account_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 10000) AND policy_key NOT IN({blocked}) AND NOT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key IN(kids_origin_media.policy_key,kids_origin_media.parent_key) AND (kids_origin_media.current=1 OR kids_origin_media.policy_key=kids_origin_media.parent_key))"),[account]).map_err(db_error)?;
     Ok(())
 }
 

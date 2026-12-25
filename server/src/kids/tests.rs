@@ -9,6 +9,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+mod blocked_elsewhere;
 mod blocked_versions;
 mod release_ratings;
 
