@@ -18,6 +18,7 @@ const EVERYWHERE: [&str; 6] = ["saved", "library", "membership", "home", "opened
 
 struct Document {
     imdb: Named,
+    series_imdb: Named,
     certification: Named,
     listed_rating: Named,
     address: std::net::SocketAddr,
@@ -30,21 +31,29 @@ async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
 async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let document = Document { imdb: Named::default(), certification: Named::default(), listed_rating: Named::default(), address };
+    let document = Document {
+        imdb: Named::default(),
+        series_imdb: Named::default(),
+        certification: Named::default(),
+        listed_rating: Named::default(),
+        address,
+    };
     *document.imdb.lock().unwrap() = Some(FILM_IMDB);
-    let (imdb, certification, listed_rating) = (document.imdb.clone(), document.certification.clone(), document.listed_rating.clone());
+    let (imdb, series_imdb) = (document.imdb.clone(), document.series_imdb.clone());
+    let (certification, listed_rating) = (document.certification.clone(), document.listed_rating.clone());
     let meta = get(move |AxumPath((addon, _, id)): AxumPath<(String, String, String)>| {
         let own = [LISTS_SIMKL_IDS, LISTS_THEM_TOO].iter().any(|listing| addon == listing.to_string());
         let listed_rating = listed_rating.lock().unwrap().unwrap_or("R");
         let rating = if own { listed_rating } else { "PG" };
-        let (imdb, certification) = (*imdb.lock().unwrap(), certification.lock().unwrap().unwrap_or("PG"));
+        let (imdb, series_imdb) = (*imdb.lock().unwrap(), series_imdb.lock().unwrap().unwrap_or(SHOW));
+        let certification = certification.lock().unwrap().unwrap_or("PG");
         async move {
             Json(match id.trim_end_matches(".json") {
                 FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":if own { rating } else { certification }}}),
                 UNRATED_FILM => json!({"meta":{"id":UNRATED_FILM,"type":"movie","name":"Unrated film","certification":own.then_some("G")}}),
                 FILM_IMDB => json!({"meta":{"id":FILM_IMDB,"type":"movie","name":"Film","certification":certification}}),
                 other @ (OTHER_FILM | OTHER_IMDB) => json!({"meta":{"id":other,"type":"movie","name":"Other film","imdb_id":OTHER_IMDB,"certification":"PG"}}),
-                SERIES => json!({"meta":{"id":SERIES,"type":"series","name":"Show","imdb_id":SHOW,"certification":rating,
+                SERIES => json!({"meta":{"id":SERIES,"type":"series","name":"Show","imdb_id":series_imdb,"certification":rating,
                     "videos":[{"id":"simkl:tv:43:1:1","season":1,"episode":1}]}}),
                 PLAIN_FILM => json!({"meta":{"id":PLAIN_FILM,"type":"movie","name":"Plain film"}}),
                 PLAIN_SERIES => json!({"meta":{"id":PLAIN_SERIES,"type":"series","name":"Plain show",
@@ -741,6 +750,40 @@ async fn an_approved_title_under_a_simkl_id_closes_when_simkl_rates_it_for_adult
     open(&a, &simkl).await;
     enter(&a, &child).await;
     assert_eq!(state(&a, &child, &entry).await, closed());
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_episode_of_an_approved_series_under_a_simkl_id_waits_for_a_new_read_when_the_series_names_another_title() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    let entry = card_of(&listed_under_simkl_ids(&a, "series").await, SERIES);
+    let child = create_kids(&a, json!({})).await;
+    enter(&a, &child).await;
+    approve(&a, &child, &entry).await;
+    let (status, opened) = detail(&a, "series", &entry).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let path = format!("/api/profiles/{child}/library");
+    let (status, saved) = request(&a, "member-token-1", "PUT", &path, json!({"card":opened["episodes"][0]})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let mut history = Vec::new();
+    for step in ["approved", "names another title", "read again"] {
+        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+        match step {
+            "names another title" => {
+                *document.series_imdb.lock().unwrap() = Some(OTHER_IMDB);
+                forget(&a, &entry).await;
+                assert_eq!(detail(&a, "series", &opened["item"]).await.0, StatusCode::CONFLICT);
+            }
+            "read again" => open(&a, &entry).await,
+            _ => {}
+        }
+        enter(&a, &child).await;
+        let (status, library) = request(&a, "member-token-1", "GET", &format!("/api/v4/profiles/{child}/library"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{library}");
+        history.push((step, library.to_string().contains("\"simkl:tv:43:1:1\"")));
+    }
+    assert_eq!(history, [("approved", true), ("names another title", false), ("read again", true)], "the saved episode in the library");
     task.abort();
 }
 

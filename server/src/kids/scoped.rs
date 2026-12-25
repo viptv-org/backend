@@ -430,7 +430,7 @@ fn permitted(
             return Ok(false);
         };
         return db
-            .query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals WHERE profile_id=?1 AND policy_key=?2)", params![profile, parent_key], |r| r.get(0))
+            .query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN kids_origin_media m ON m.policy_key=a.policy_key AND m.parent_key=m.policy_key WHERE a.profile_id=?1 AND a.policy_key=?2 AND m.account_id=?3 AND m.mismatched=0)", params![profile, parent_key, account], |r| r.get(0))
             .map_err(db_error);
     }
     let (Some((_, _, parent_key, _)), Some(title)) = (&version, title) else {
