@@ -151,9 +151,29 @@ fn capture_lease(
     lease.validate(&db)?;
     Ok(lease)
 }
+fn moved_lease(app: &App, lease: ResourceLease) -> Result<Option<ResourceLease>, ApiError> {
+    let db = app.db.lock().unwrap();
+    let policy_revision = kids::revision(&db, &lease.principal)?;
+    if policy_revision == lease.policy_revision {
+        return Ok(None);
+    }
+    let lease = ResourceLease { policy_revision, ..lease };
+    lease.validate(&db)?;
+    Ok(Some(lease))
+}
+const REPEATED_BODY: usize = 2 * 1024 * 1024;
+fn repeatable(req: &Request) -> bool {
+    let path = req.uri().path().trim_start_matches("/api").trim_start_matches("/v4");
+    match req.method().as_str() {
+        "GET" | "HEAD" => true,
+        "POST" => path == "/streams",
+        "PUT" => matches!(path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice(), ["profiles", _, "library"]),
+        _ => false,
+    }
+}
 pub(crate) async fn authorize_resources(
-    State(mut app): State<App>,
-    mut req: Request,
+    State(app): State<App>,
+    req: Request,
     next: Next,
 ) -> Response {
     let Some(principal) = req.extensions().get::<auth::Principal>().cloned() else {
@@ -203,8 +223,35 @@ pub(crate) async fn authorize_resources(
             Err(error) => return error.into_response(),
         }
     };
+    if lease.policy_revision == 0 || !repeatable(&req) {
+        return run_with_lease(app, req, next, principal, lease, restricted_hint).await;
+    }
+    let (parts, body) = req.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, REPEATED_BODY).await else {
+        return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Request too large".into()).into_response();
+    };
+    let copy = || Request::from_parts(parts.clone(), axum::body::Body::from(body.clone()));
+    let response =
+        run_with_lease(app.clone(), copy(), next.clone(), principal.clone(), lease.clone(), restricted_hint).await;
+    if response.status() != StatusCode::FORBIDDEN {
+        return response;
+    }
+    let worker_app = app.clone();
+    match blocking(move || moved_lease(&worker_app, lease)).await {
+        Ok(Some(lease)) => run_with_lease(app, copy(), next, principal, lease, None).await,
+        _ => response,
+    }
+}
+async fn run_with_lease(
+    app: App,
+    mut req: Request,
+    next: Next,
+    principal: auth::Principal,
+    lease: ResourceLease,
+    restricted_hint: Option<bool>,
+) -> Response {
     req.extensions_mut().insert(lease.clone());
-    app = app.with_lease(lease);
+    let app = app.with_lease(lease);
     let path = req
         .uri()
         .path()

@@ -2,7 +2,7 @@
 
 A household parent PIN gates parental administration. `GET /api/parent/status` returns `{pin_configured,unlocked,restricted,leave_pin_configured}`; `unlocked` is the session grant and `leave_pin_configured` reports the selected profile. `POST /api/parent/unlock {pin}` records a session-bound grant for 120 seconds. A wrong PIN is 403 `parent_pin_invalid`; five failures lock the account's PIN for five minutes (429). `PUT /api/parent/pin {pin?,current_pin?}` sets, rotates or removes the PIN: rotating needs `current_pin`, an empty `pin` removes it only while no kids profile is enabled, and both clear every session grant. PINs are 4–8 ASCII digits.
 
-Enabling a kids profile needs the household PIN configured. Ownership, the parent grant and the profile's policy revision apply as they do to the other `/api/profiles/:id` routes, and every policy change bumps `revision` so a restricted client re-reads content.
+Enabling a kids profile needs the household PIN configured. Ownership, the parent grant and the profile's policy revision apply as they do to the other `/api/profiles/:id` routes, and every policy change bumps `revision` so a restricted client re-reads content. Metadata that changes what the profile may see bumps it too. A read, a source search or a library save that is running when `revision` moves is checked and answered once more with the new policy; any other request gets 403 `profile_policy_changed`.
 
 ## Per-profile policy
 
