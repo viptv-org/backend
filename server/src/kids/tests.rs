@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 mod blocked_elsewhere;
 mod blocked_versions;
+mod moved_policy;
 mod release_ratings;
 
 async fn fixture() -> (App, tokio::task::JoinHandle<()>) {
