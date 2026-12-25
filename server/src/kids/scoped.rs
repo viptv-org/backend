@@ -7,7 +7,7 @@ use viptv_engine::{
     presentation::Card,
 };
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_media(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,policy_key TEXT NOT NULL,parent_key TEXT NOT NULL,card TEXT NOT NULL,age INTEGER,conflict INTEGER NOT NULL,current INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id,policy_key));CREATE INDEX IF NOT EXISTS kids_origin_policy ON kids_origin_media(account_id,policy_key);CREATE INDEX IF NOT EXISTS kids_origin_lookup ON kids_origin_media(account_id,kind,lookup_id);CREATE TABLE IF NOT EXISTS kids_origin_approvals(profile_id INTEGER NOT NULL REFERENCES profiles(id)ON DELETE CASCADE,policy_key TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(profile_id,policy_key));")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_media(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,policy_key TEXT NOT NULL,parent_key TEXT NOT NULL,card TEXT NOT NULL,age INTEGER,conflict INTEGER NOT NULL,current INTEGER NOT NULL DEFAULT 1,mismatched INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id,policy_key));CREATE INDEX IF NOT EXISTS kids_origin_policy ON kids_origin_media(account_id,policy_key);CREATE INDEX IF NOT EXISTS kids_origin_lookup ON kids_origin_media(account_id,kind,lookup_id);CREATE TABLE IF NOT EXISTS kids_origin_approvals(profile_id INTEGER NOT NULL REFERENCES profiles(id)ON DELETE CASCADE,policy_key TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(profile_id,policy_key));")?;
     let has: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kids_origin_media')WHERE name='current')",
         [],
@@ -16,6 +16,16 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     if !has {
         db.execute_batch(
             "ALTER TABLE kids_origin_media ADD COLUMN current INTEGER NOT NULL DEFAULT 1",
+        )?;
+    }
+    let has: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kids_origin_media')WHERE name='mismatched')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        db.execute_batch(
+            "ALTER TABLE kids_origin_media ADD COLUMN mismatched INTEGER NOT NULL DEFAULT 0",
         )?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_ambiguous(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id));")?;
@@ -244,7 +254,7 @@ fn observe(
     let changed = old.as_ref().is_some_and(|(prior_age, prior_conflict)| {
         *prior_age != age || !*prior_conflict && conflict
     }) || held.is_some_and(|held| held != stricter(held, (age, conflict)));
-    db.prepare_cached("INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at,title_key)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(account_id,origin,kind,lookup_id,policy_key)DO UPDATE SET current=1,title_key=excluded.title_key,parent_key=excluded.parent_key,card=excluded.card,age=excluded.age,conflict=excluded.conflict,updated_at=excluded.updated_at").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy,parent_key,stored,age,conflict,util::now(),title])).map_err(db_error)?;
+    db.prepare_cached("INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at,title_key)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(account_id,origin,kind,lookup_id,policy_key)DO UPDATE SET current=1,mismatched=0,title_key=excluded.title_key,parent_key=excluded.parent_key,card=excluded.card,age=excluded.age,conflict=excluded.conflict,updated_at=excluded.updated_at").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy,parent_key,stored,age,conflict,util::now(),title])).map_err(db_error)?;
     Ok(changed || hidden || loses_rating || newly_blocked)
 }
 fn approved(
@@ -311,8 +321,8 @@ fn permitted(
     if ambiguous {
         return Ok(false);
     }
-    let version:Option<(bool,String,Option<String>)>=db.query_row("SELECT current,parent_key,json_extract(card,'$.parent_identity.id') FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin,kind,lookup,policy],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
-    let parent = version.as_ref().and_then(|(_, _, parent)| parent.as_deref());
+    let version:Option<(bool,bool,String,Option<String>)>=db.query_row("SELECT current,mismatched,parent_key,json_extract(card,'$.parent_identity.id') FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin,kind,lookup,policy],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db_error)?;
+    let parent = version.as_ref().and_then(|(_, _, _, parent)| parent.as_deref());
     if super::blocked::card_blocked(db, p, card, parent)? {
         return Ok(false);
     }
@@ -327,7 +337,7 @@ fn permitted(
     if adult || is_adult(title) || is_adult(series) {
         return Ok(false);
     }
-    if version.as_ref().is_some_and(|(current, _, _)| !current) {
+    if version.as_ref().is_some_and(|(_, mismatched, _, _)| *mismatched) {
         return Ok(false);
     }
     let canonical = verified_storage_identity(card);
@@ -345,11 +355,11 @@ fn permitted(
             Legacy::Adult => return Ok(false),
         }
     }
-    let (Some((_, parent_key, _)), Some(title)) = (&version, title) else {
+    let (Some((_, _, parent_key, _)), Some(title)) = (&version, title) else {
         return Ok(canonical_shared && legacy_present && legacy_allows);
     };
     let roots = db
-        .prepare_cached("SELECT age,conflict FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND parent_key=policy_key AND current=1")
+        .prepare_cached("SELECT age,conflict FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND parent_key=policy_key")
         .and_then(|mut q| {
             q.query_map(params![account, parent_key], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<Verdict>, _>>()
@@ -589,7 +599,7 @@ pub(crate) fn invalidate_mismatch(
         let stored: Card =
             serde_json::from_str(&stored).map_err(|_| ApiError::from("Metadata unavailable"))?;
         if !metadata_assertions_match(&stored, actual) {
-            db.execute("UPDATE kids_origin_media SET current=0 WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin_key(origin)?,actual.identity.kind,actual.identity.id,key]).map_err(db_error)?;
+            db.execute("UPDATE kids_origin_media SET current=0,mismatched=1 WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin_key(origin)?,actual.identity.kind,actual.identity.id,key]).map_err(db_error)?;
         }
     }
     Ok(())
