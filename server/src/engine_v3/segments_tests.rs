@@ -1132,7 +1132,7 @@ async fn a_row_that_cannot_be_right_leaves_its_kind_to_the_next_row() {
     let right = json!([{"kind":"credits","start_ms":1332000,"end_ms":1422000}]);
     for (name, sources, expected) in [
         (
-            "an outro in the first half",
+            "an outro long before the end",
             [
                 json!([{"interval":{"startTime":534.6,"endTime":624.6},"skipType":"ed","episodeLength":1422.0}]),
                 json!([]),
@@ -1142,9 +1142,9 @@ async fn a_row_that_cannot_be_right_leaves_its_kind_to_the_next_row() {
             right.clone(),
         ),
         (
-            "an outro in the first half of the length its own source states",
+            "an outro long before the length its own source states",
             [
-                json!([{"interval":{"startTime":534.6,"endTime":624.6},"skipType":"ed","episodeLength":1422.0}]),
+                json!([{"interval":{"startTime":775.7,"endTime":869.1},"skipType":"ed","episodeLength":1422.0}]),
                 json!([]),
                 json!({}),
                 json!({}),
@@ -1152,7 +1152,7 @@ async fn a_row_that_cannot_be_right_leaves_its_kind_to_the_next_row() {
             json!([]),
         ),
         (
-            "a mixed outro in the first half",
+            "a mixed outro long before the end",
             [
                 json!([{"interval":{"startTime":24.4,"endTime":114.4},"skipType":"mixed-ed","episodeLength":1422.0}]),
                 json!([]),
@@ -1213,7 +1213,7 @@ async fn rows_at_the_edge_of_what_real_answers_hold_are_served() {
             [
                 json!([
                     {"interval":{"startTime":640.0,"endTime":730.0},"skipType":"op","episodeLength":1422.0},
-                    {"interval":{"startTime":1100.0,"endTime":1190.0},"skipType":"mixed-ed","episodeLength":1422.0}
+                    {"interval":{"startTime":1066.0,"endTime":1156.0},"skipType":"mixed-ed","episodeLength":1422.0}
                 ]),
                 json!([{"at":656.4,"type":{"name":"Recap"}},{"at":664.9,"type":{"name":"Canon"}}]),
                 json!({}),
@@ -1225,7 +1225,7 @@ async fn rows_at_the_edge_of_what_real_answers_hold_are_served() {
         json!([
             {"kind":"intro","start_ms":640000,"end_ms":730000},
             {"kind":"recap","start_ms":656400,"end_ms":664900},
-            {"kind":"credits","start_ms":1100000,"end_ms":1190000,"mixed":true}
+            {"kind":"credits","start_ms":1066000,"end_ms":1156000,"mixed":true}
         ])
     );
 }

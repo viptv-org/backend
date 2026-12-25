@@ -66,7 +66,7 @@ impl Segment {
 
     fn fits(&self, length: &Length) -> bool {
         match self.kind {
-            "credits" => self.start_ms * 2 >= length.ms,
+            "credits" => self.start_ms * 5 >= length.ms * 3,
             _ => !length.stated || self.start_ms * 3 <= length.ms * 2,
         }
     }
