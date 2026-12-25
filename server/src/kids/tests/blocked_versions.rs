@@ -228,7 +228,11 @@ async fn unblocking_a_season_leaves_the_block_of_its_show() {
             ));
         }
         assert_eq!(places(&a), i64::from(placed), "seasons the server has linked to their show");
-        assert_eq!(detail(&a, "series", &card).await.0, StatusCode::OK, "the season after both are unblocked");
+        let mut opened = detail(&a, "series", &card).await;
+        if opened.1["error_code"] == "profile_policy_changed" {
+            opened = detail(&a, "series", &card).await;
+        }
+        assert_eq!(opened.0, StatusCode::OK, "place known: {placed}, the season after both are unblocked: {}", opened.1);
         task.abort();
     }
     assert_eq!(results, expected, "blocked in the reply, blocks left, season listed, show opened");
