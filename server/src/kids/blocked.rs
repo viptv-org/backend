@@ -1,41 +1,76 @@
 use super::*;
-use viptv_engine::{origin::verified_storage_identity, presentation::Card};
+use crate::engine_v3::anime_show::anime_season;
+use viptv_engine::{
+    origin::{shared_identity, verified_storage_identity},
+    presentation::Card,
+};
 
-pub(crate) fn blocked(
+pub(super) fn sql_blockable_ids(account: &str, kind: &str, title: &str, unnamed: &str) -> String {
+    let own = sql_title_ids(account, kind, title, unnamed);
+    format!("{own} UNION ALL SELECT json_extract(s.place,'$.identity.id') FROM anime_season_places s WHERE s.account_id={account} AND s.release={title}")
+}
+fn sql_title_ids(account: &str, kind: &str, title: &str, unnamed: &str) -> String {
+    let shared = |version: &str| format!("{version}.policy_key LIKE '[\"shared\",%'");
+    let (names, current_names) = (shared("v"), shared("c"));
+    format!("SELECT {title} UNION ALL SELECT json_extract(v.policy_key,'$[2]') FROM kids_origin_media v WHERE {unnamed} AND v.account_id={account} AND v.kind={kind} AND v.lookup_id={title} AND {names} AND (v.current=1 OR NOT EXISTS(SELECT 1 FROM kids_origin_media c WHERE c.account_id=v.account_id AND c.origin=v.origin AND c.kind=v.kind AND c.lookup_id=v.lookup_id AND c.current=1 AND {current_names}))")
+}
+pub(super) fn card_blocked(
     db: &Connection,
     p: &auth::Principal,
-    kind: &str,
-    id: &str,
+    card: &Card,
+    stored_parent: Option<&str>,
 ) -> Result<bool, ApiError> {
     let auth::Principal::Account {
+        account_id,
         profile_id: Some(profile),
         ..
     } = p
     else {
         return Ok(false);
     };
+    let mut title = card.clone();
+    if let Some(parent) = title.parent_identity.take() {
+        title.identity = parent;
+    } else if let Some(parent) = stored_parent {
+        title.identity.id = parent.to_owned();
+        title.identity.ids.clear();
+        title.identity.episode = None;
+    }
+    let named = verified_storage_identity(&title);
+    let ids = sql_blockable_ids("?2", "?3", "?4", "?5");
+    db.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM kids_blocked b WHERE b.profile_id=?1 AND b.kind=?3 AND b.id IN(SELECT ?6 UNION ALL SELECT ?7 UNION ALL SELECT ?8 UNION ALL {ids}))"))
+        .and_then(|mut q| {
+            q.query_row(
+                params![
+                    profile,
+                    account_id,
+                    title.identity.kind,
+                    title.identity.id,
+                    !shared_identity(&named),
+                    card.identity.id,
+                    verified_storage_identity(card).id,
+                    named.id
+                ],
+                |r| r.get(0),
+            )
+        })
+        .map_err(db_error)
+}
+pub(super) fn names_blocked_title(
+    db: &Connection,
+    account: i64,
+    card: &Card,
+) -> Result<bool, ApiError> {
+    let named = verified_storage_identity(card);
+    if named.id == card.identity.id {
+        return Ok(false);
+    }
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id=?3)",
-        params![profile, kind, id],
+        "SELECT EXISTS(SELECT 1 FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id WHERE o.account_id=?1 AND b.kind=?2 AND b.id=?3)",
+        params![account, named.kind, named.id],
         |r| r.get(0),
     )
     .map_err(db_error)
-}
-pub(crate) fn card_blocked(
-    db: &Connection,
-    p: &auth::Principal,
-    card: &Card,
-) -> Result<bool, ApiError> {
-    if blocked(db, p, &card.identity.kind, &card.identity.id)? {
-        return Ok(true);
-    }
-    if let Some(parent) = &card.parent_identity {
-        if blocked(db, p, &parent.kind, &parent.id)? {
-            return Ok(true);
-        }
-    }
-    let canonical = verified_storage_identity(card);
-    blocked(db, p, &canonical.kind, &canonical.id)
 }
 fn text(value: Option<&String>, limit: usize) -> Option<String> {
     value
@@ -111,7 +146,7 @@ pub(crate) async fn set(
         let mut db = app.db.lock().unwrap();
         let tx = db.transaction().map_err(db_error)?;
         app.request_lease().validate(&tx)?;
-        manager(&tx, &app.identity(), Some(profile))?;
+        let account = manager(&tx, &app.identity(), Some(profile))?;
         if request.blocked {
             let count: i64 = tx
                 .query_row(
@@ -135,15 +170,25 @@ pub(crate) async fn set(
             }
             tx.execute("INSERT INTO kids_blocked(profile_id,kind,id,name,poster,blocked_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(profile_id,kind,id) DO UPDATE SET name=excluded.name,poster=excluded.poster",params![profile,request.kind,request.id,name,poster,util::now()]).map_err(db_error)?;
         } else {
+            let names_its_show = request.kind == "series" && anime_season(&request.id);
+            let ids = sql_title_ids("?4", "?2", "?3", "?5");
             tx.execute(
-                "DELETE FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id=?3",
-                params![profile, request.kind, request.id],
+                &format!("DELETE FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id IN({ids})"),
+                params![profile, request.kind, request.id, account, !names_its_show],
             )
             .map_err(db_error)?;
         }
+        let ids = sql_blockable_ids("?4", "?2", "?3", "1");
+        let blocked: bool = tx
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM kids_blocked WHERE profile_id=?1 AND kind=?2 AND id IN({ids}))"),
+                params![profile, request.kind, request.id, account],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
         tx.execute("INSERT INTO kids_profiles(profile_id,revision) VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
-        Ok(axum::Json(json!({"blocked":request.blocked})))
+        Ok(axum::Json(json!({"blocked":blocked})))
     })
     .await
 }

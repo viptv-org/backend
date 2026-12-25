@@ -1,31 +1,43 @@
 use super::*;
 
-const SEASON: &str = "kitsu:11";
-const SHOW: &str = "tt0409591";
-const OTHER: &str = "tt9999999";
+pub(super) const SEASON: &str = "kitsu:11";
+pub(super) const SHOW: &str = "tt0409591";
+pub(super) const OTHER: &str = "tt9999999";
+pub(super) const FILM: &str = "film:7";
+pub(super) const ANIME_FILM: &str = "kitsu:12";
 
-type Named = Arc<std::sync::Mutex<Option<&'static str>>>;
+pub(super) type Named = Arc<std::sync::Mutex<Option<&'static str>>>;
 
-async fn stack() -> (App, tokio::task::JoinHandle<()>) {
+pub(super) async fn stack() -> (App, tokio::task::JoinHandle<()>) {
     named_stack(Named::default()).await
 }
 
-async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<()>) {
+pub(super) async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<()>) {
     let meta = get(move |AxumPath((_, _, id)): AxumPath<(String, String, String)>| {
         let imdb = *named.lock().unwrap();
         async move { Json(match id.trim_end_matches(".json") {
             SEASON => json!({"meta":{"id":SEASON,"type":"series","name":"Season","kitsu_id":"11","imdb_id":imdb,"certification":"PG",
                 "videos":[{"id":"kitsu:11:1","season":1,"episode":1},{"id":"kitsu:11:2","season":1,"episode":2}]}}),
+            film @ (FILM | ANIME_FILM) => json!({"meta":{"id":film,"type":"movie","name":"Film","imdb_id":imdb,"certification":"PG"}}),
             SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","tvdb_id":"78857","certification":"R",
                 "videos":[{"id":"tt0409591:1:1","season":1,"episode":1},{"id":"tt0409591:1:2","season":1,"episode":2},{"id":"tt0409591:2:1","season":2,"episode":1}]}}),
             _ => json!({}),
         }) }
     });
+    let metas = get(|AxumPath(path): AxumPath<Vec<(String, String)>>| async move {
+        Json(if path[1].1 == "movie" {
+            json!({"metas":[{"id":FILM,"type":"movie","name":"Film"}]})
+        } else {
+            json!({"metas":[{"id":SEASON,"type":"series","name":"Season"}]})
+        })
+    });
     let routes = Router::new()
         .route("/a/:addon/meta/:kind/:id", meta)
+        .route("/a/:addon/catalog/:kind/:catalog", metas.clone())
+        .route("/a/:addon/catalog/:kind/:catalog/:extra", metas)
         .route(
-            "/a/:addon/catalog/:kind/:catalog",
-            get(|| async { Json(json!({"metas":[{"id":SEASON,"type":"series","name":"Season"}]})) }),
+            "/a/:addon/stream/:kind/:id",
+            get(|| async { Json(json!({"streams":[{"url":"http://fixture.invalid/season.mp4","name":"Fixture"}]})) }),
         )
         .route(
             "/redirect",
@@ -66,7 +78,7 @@ async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<()>) {
         ),
         (
             16i64,
-            json!({"id":"seasons","name":"Seasons","resources":["meta","catalog"],"types":["series"],"idPrefixes":["kitsu"],"catalogs":[{"id":"seasons","type":"series"}]}),
+            json!({"id":"seasons","name":"Seasons","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["kitsu","film"],"catalogs":[{"id":"seasons","type":"series","extra":[{"name":"search"}]},{"id":"films","type":"movie"}]}),
         ),
     ] {
         a.db.lock()
@@ -86,7 +98,7 @@ async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<()>) {
     (a, task)
 }
 
-async fn second_kids(a: &App) -> String {
+pub(super) async fn second_kids(a: &App) -> String {
     let (status, child) = request(
         a,
         "member-token-1",
@@ -101,21 +113,26 @@ async fn second_kids(a: &App) -> String {
     id
 }
 
-async fn approve(a: &App, profile: &str, card: &Value) {
+pub(super) async fn approve(a: &App, profile: &str, card: &Value) {
     let (status, body) = request(
         a,
         "member-token-1",
         "POST",
         &format!("/api/profiles/{profile}/approvals"),
-        json!({"type":"series","id":SEASON,"approved":true,"metadata_origin":card["metadata_origin"],"card":card}),
+        json!({"type":card["identity"]["kind"],"id":card["identity"]["id"],"approved":true,"metadata_origin":card["metadata_origin"],"card":card}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "approve for {profile}: {body}");
 }
 
-async fn approve_named(a: &App, named: &Named, imdb: Option<&'static str>, profile: &str, card: &Value) {
+pub(super) async fn forget(a: &App, card: &Value) {
+    let (kind, id) = (card["identity"]["kind"].as_str().unwrap(), card["identity"]["id"].as_str().unwrap());
+    a.addons.clone().for_account(1).forget_meta(kind, id).await.unwrap();
+}
+
+pub(super) async fn approve_named(a: &App, named: &Named, imdb: Option<&'static str>, profile: &str, card: &Value) {
     *named.lock().unwrap() = imdb;
-    a.addons.clone().for_account(1).forget_meta("series", SEASON).await.unwrap();
+    forget(a, card).await;
     approve(a, profile, card).await;
 }
 
@@ -155,13 +172,13 @@ fn imdb_of(card: &Value) -> Option<String> {
         .map(|id| id["value"].as_str().unwrap().to_owned())
 }
 
-async fn open(a: &App, card: &Value) -> Value {
-    let (status, body) = detail(a, "series", card).await;
+pub(super) async fn open(a: &App, card: &Value) -> Value {
+    let (status, body) = detail(a, card["identity"]["kind"].as_str().unwrap(), card).await;
     assert_eq!(status, StatusCode::OK, "details: {body}");
     body
 }
 
-async fn listed(a: &App, profile: &str) -> bool {
+pub(super) async fn listed(a: &App, profile: &str) -> bool {
     switch(a, profile).await;
     let listed = catalog_ids(a, "series").await == vec![SEASON];
     unlock(a).await;
@@ -169,7 +186,7 @@ async fn listed(a: &App, profile: &str) -> bool {
     listed
 }
 
-fn revision_of(a: &App, profile: &str) -> i64 {
+pub(super) fn revision_of(a: &App, profile: &str) -> i64 {
     a.db.lock()
         .unwrap()
         .query_row(
