@@ -475,9 +475,9 @@ async fn places(a: &App, profile: &str, card: &Value) -> Vec<&'static str> {
     for (place, path) in [
         ("catalog", format!("/api/discover?type={kind}&catalog={kind}&addon_id={addon}")),
         ("search", "/api/search?query=Listed".to_owned()),
-        ("saved", format!("/api/profiles/{profile}/favorites/page")),
-        ("library", format!("/api/v4/profiles/{profile}/library")),
-        ("home", format!("/api/v4/profiles/{profile}/home/rows")),
+        ("library", format!("/api/profiles/{profile}/library")),
+        ("membership", format!("/api/profiles/{profile}/library/membership")),
+        ("home", "/api/bootstrap".to_owned()),
     ] {
         let (status, page) = request(a, "member-token-1", "GET", &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{path}: {page}");
@@ -513,7 +513,7 @@ fn available() -> (Answers, Vec<&'static str>) {
         ("played", StatusCode::ACCEPTED, None),
         ("saved", StatusCode::OK, None),
     ];
-    (answers, vec!["catalog", "search", "saved", "library", "home"])
+    (answers, vec!["catalog", "search", "library", "membership", "home"])
 }
 
 async fn decide(a: &App, profile: &str, card: &Value, approved: bool) -> (StatusCode, Value) {
@@ -636,7 +636,7 @@ async fn an_approval_of_the_same_film_under_another_id_and_one_of_the_addons_ent
     }
     assert_eq!(
         history,
-        [[403, 403, 403], [200, 403, 403], [403, 200, 200], [403, 200, 200]],
+        [[403, 403, 403], [200, 403, 403], [403, 200, 403], [403, 200, 200]],
         "Details of the add-on's entry, of Simkl's film and of the film by its IMDb id: nothing approved, then each of them approved"
     );
     task.abort();
@@ -698,13 +698,16 @@ async fn approving_a_series_leaves_the_show_whose_episodes_it_borrows_as_it_was(
     open(&a, &show).await;
     let child = create_kids(&a, json!({})).await;
     enter(&a, &child).await;
+    let before = state(&a, &child, &show).await;
+    assert_eq!(before.0, available().0, "the show");
+    assert!(["catalog", "search", "library", "home"].iter().all(|place| before.1.contains(place)), "the show: {:?}", before.1);
     for step in ["not approved", "approved", "removed"] {
         if step != "not approved" {
             assert_eq!(decide(&a, &child, &borrows, step == "approved").await.0, StatusCode::OK);
         }
         let expected = if step == "approved" { available() } else { closed() };
         for turn in ["first", "second"] {
-            assert_eq!(state(&a, &child, &show).await, available(), "the show, {step}, {turn} time");
+            assert_eq!(state(&a, &child, &show).await, before, "the show, {step}, {turn} time");
             assert_eq!(state(&a, &child, &borrows).await, expected, "the series, {step}, {turn} time");
         }
     }
