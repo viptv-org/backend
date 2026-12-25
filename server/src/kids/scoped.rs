@@ -1,5 +1,6 @@
 use super::*;
 use viptv_engine::{
+    identity::MediaIdentity,
     origin::{
         metadata_assertions_match, shared_identity, verified_storage_identity, MetadataOrigin,
     },
@@ -18,6 +19,29 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_ambiguous(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id));")?;
+    init_titles(db)
+}
+fn init_titles(db: &Connection) -> rusqlite::Result<()> {
+    let has: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kids_origin_media')WHERE name='title_key')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        db.execute_batch("ALTER TABLE kids_origin_media ADD COLUMN title_key TEXT NOT NULL DEFAULT ''")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS kids_origin_title ON kids_origin_media(account_id,title_key);")?;
+    let unnamed = db
+        .prepare("SELECT rowid,card FROM kids_origin_media WHERE title_key='' AND lookup_id GLOB 'simkl:*'")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (row, card) in unnamed {
+        let Some(title) = serde_json::from_str::<Card>(&card).ok().and_then(|card| title_key(&card).ok()) else {
+            continue;
+        };
+        db.execute("UPDATE kids_origin_media SET title_key=?2 WHERE rowid=?1", params![row, title])?;
+    }
+    db.execute("UPDATE kids_origin_media SET title_key=policy_key WHERE title_key=''", [])?;
     Ok(())
 }
 fn key(card: &Card) -> Result<String, ApiError> {
@@ -39,6 +63,29 @@ fn key(card: &Card) -> Result<String, ApiError> {
             .map_err(|_| ApiError::from("Invalid metadata origin"))?
     };
     Ok(json!([scope, identity.kind, identity.id]).to_string())
+}
+pub(super) fn named_identity(card: &Card) -> MediaIdentity {
+    let own = verified_storage_identity(card);
+    if !own.id.starts_with("simkl:") {
+        return own;
+    }
+    let mut private = card.clone();
+    private.identity.id = "title".into();
+    if let Some(parent) = &mut private.parent_identity {
+        parent.id = "title".into();
+    }
+    Some(verified_storage_identity(&private)).filter(shared_identity).unwrap_or(own)
+}
+pub(super) fn names_title(identity: &MediaIdentity) -> bool {
+    shared_identity(identity) && !identity.id.starts_with("simkl:")
+}
+fn title_key(card: &Card) -> Result<String, ApiError> {
+    let named = named_identity(card);
+    if names_title(&named) {
+        Ok(json!(["shared", named.kind, named.id]).to_string())
+    } else {
+        key(card)
+    }
 }
 fn origin_key(origin: &MetadataOrigin) -> Result<String, ApiError> {
     origin
@@ -158,7 +205,9 @@ fn observe(
     let versions = stored_versions(db, Some(account), origin, &card.identity.kind, &card.identity.id)?;
     let held = strictest(&versions);
     db.prepare_cached("UPDATE kids_origin_media SET current=0 WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key<>?5").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy])).map_err(db_error)?;
-    let prior_parent:Option<String>=db.prepare_cached("SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5").and_then(|mut q|q.query_row(params![account,origin,card.identity.kind,card.identity.id,policy],|r|r.get(0)).optional()).map_err(db_error)?;
+    let title = title_key(card)?;
+    let (prior_parent, prior_title): (Option<String>, Option<String>)=db.prepare_cached("SELECT parent_key,title_key FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5").and_then(|mut q|q.query_row(params![account,origin,card.identity.kind,card.identity.id,policy],|r|Ok((r.get(0)?,r.get(1)?))).optional()).map_err(db_error)?.unzip();
+    let title = prior_title.clone().filter(|_| title == policy).unwrap_or(title);
     let mut hidden = false;
     if prior_parent.is_some_and(|prior| prior != parent_key) {
         hidden = db.prepare_cached("INSERT OR IGNORE INTO kids_origin_ambiguous(account_id,origin,kind,lookup_id)VALUES(?1,?2,?3,?4)").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id])).map_err(db_error)? > 0;
@@ -190,12 +239,12 @@ fn observe(
         && held.is_some_and(|(age, _)| age.is_some())
         && !same_title(&versions, card).any(|(version, _)| version.age.is_some());
     let newly_blocked =
-        old.is_none() && !inherited && super::blocked::names_blocked_title(db, account, card)?;
+        prior_title.as_ref() != Some(&title) && !inherited && super::blocked::names_blocked_title(db, account, card)?;
     let age = age.into_iter().chain(old.and_then(|(age, _)| age)).max();
     let changed = old.as_ref().is_some_and(|(prior_age, prior_conflict)| {
         *prior_age != age || !*prior_conflict && conflict
     }) || held.is_some_and(|held| held != stricter(held, (age, conflict)));
-    db.prepare_cached("INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(account_id,origin,kind,lookup_id,policy_key)DO UPDATE SET current=1,parent_key=excluded.parent_key,card=excluded.card,age=excluded.age,conflict=excluded.conflict,updated_at=excluded.updated_at").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy,parent_key,stored,age,conflict,util::now()])).map_err(db_error)?;
+    db.prepare_cached("INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at,title_key)VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(account_id,origin,kind,lookup_id,policy_key)DO UPDATE SET current=1,title_key=excluded.title_key,parent_key=excluded.parent_key,card=excluded.card,age=excluded.age,conflict=excluded.conflict,updated_at=excluded.updated_at").and_then(|mut q|q.execute(params![account,origin,card.identity.kind,card.identity.id,policy,parent_key,stored,age,conflict,util::now(),title])).map_err(db_error)?;
     Ok(changed || hidden || loses_rating || newly_blocked)
 }
 fn approved(
@@ -210,10 +259,13 @@ fn approved(
     };
     let mut approved = false;
     for (version, card) in same_title(versions, &shown) {
-        let title = verified_storage_identity(&card);
-        let (own, shared): (bool, bool) = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals WHERE profile_id=?1 AND policy_key=?2),EXISTS(SELECT 1 FROM kids_approvals WHERE profile_id=?1 AND kind=?3 AND id=?4)").and_then(|mut q|q.query_row(params![profile,version.policy,title.kind,title.id],|r|Ok((r.get(0)?,r.get(1)?)))).map_err(db_error)?;
-        approved |= own
-            || shared && shared_identity(&title) && policy::allow_item(db, p, &title.kind, &title.id)?;
+        let named = title_key(&card)?;
+        let own: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals WHERE profile_id=?1 AND (policy_key=?2 OR policy_key=?3 AND NOT EXISTS(SELECT 1 FROM kids_origin_media WHERE account_id=?4 AND policy_key=?3 AND age>=18)))").and_then(|mut q|q.query_row(params![profile,version.policy,named,p.account_id()],|r|r.get(0))).map_err(db_error)?;
+        approved |= own;
+        for title in [verified_storage_identity(&card), named_identity(&card)] {
+            let shared: bool = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM kids_approvals WHERE profile_id=?1 AND kind=?2 AND id=?3)").and_then(|mut q|q.query_row(params![profile,title.kind,title.id],|r|r.get(0))).map_err(db_error)?;
+            approved |= shared && shared_identity(&title) && policy::allow_item(db, p, &title.kind, &title.id)?;
+        }
     }
     Ok(approved)
 }
@@ -507,7 +559,7 @@ pub(crate) fn observe_document(
         db.execute("UPDATE kids_profiles SET revision=revision+1 WHERE enabled=1 AND profile_id IN(SELECT profile_id FROM profile_owners WHERE account_id=?1)",[account]).map_err(db_error)?;
     }
     let blocked = super::blocked::sql_blocked_policies("?1");
-    db.execute(&format!("DELETE FROM kids_origin_media WHERE account_id=?1 AND rowid NOT IN(SELECT rowid FROM kids_origin_media WHERE account_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 10000) AND policy_key NOT IN({blocked}) AND NOT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key IN(kids_origin_media.policy_key,kids_origin_media.parent_key) AND (kids_origin_media.current=1 OR kids_origin_media.policy_key=kids_origin_media.parent_key))"),[account]).map_err(db_error)?;
+    db.execute(&format!("DELETE FROM kids_origin_media WHERE account_id=?1 AND rowid NOT IN(SELECT rowid FROM kids_origin_media WHERE account_id=?1 ORDER BY updated_at DESC,rowid DESC LIMIT 10000) AND title_key NOT IN({blocked}) AND NOT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key IN(kids_origin_media.policy_key,kids_origin_media.parent_key) AND (kids_origin_media.current=1 OR kids_origin_media.policy_key=kids_origin_media.parent_key))"),[account]).map_err(db_error)?;
     Ok(())
 }
 
