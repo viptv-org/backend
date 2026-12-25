@@ -143,6 +143,53 @@ fn rated(versions: &[Version], policy: &str) -> bool {
 fn is_adult(verdict: Option<Verdict>) -> bool {
     verdict.is_some_and(|(age, _)| age >= Some(metadata::RESTRICTED_AGE))
 }
+enum Legacy {
+    Absent,
+    Allowed,
+    Refused,
+    Adult,
+}
+fn legacy_verdict(
+    db: &Connection,
+    p: &auth::Principal,
+    kind: &str,
+    id: &str,
+) -> Result<Legacy, ApiError> {
+    let Some((_, parent, age, _)) = metadata::media(db, p, kind, id)? else {
+        return Ok(Legacy::Absent);
+    };
+    let root = if parent == id {
+        age
+    } else {
+        metadata::media(db, p, kind, &parent)?.and_then(|(_, _, age, _)| age)
+    };
+    if age.is_some_and(|age| age >= metadata::RESTRICTED_AGE)
+        || root.is_some_and(|age| age >= metadata::RESTRICTED_AGE)
+    {
+        return Ok(Legacy::Adult);
+    }
+    Ok(if policy::allow_item(db, p, kind, id)? {
+        Legacy::Allowed
+    } else {
+        Legacy::Refused
+    })
+}
+fn shared_identities(card: &Card, versions: &[Version]) -> Vec<(String, String)> {
+    let mut identities: Vec<(String, String)> = Vec::new();
+    for candidate in std::iter::once(card.clone())
+        .chain(same_title(versions, card).map(|(_, stored)| stored))
+    {
+        let identity = verified_storage_identity(&candidate);
+        if shared_identity(&identity)
+            && !identities
+                .iter()
+                .any(|(kind, id)| *kind == identity.kind && *id == identity.id)
+        {
+            identities.push((identity.kind, identity.id));
+        }
+    }
+    identities
+}
 fn observe(
     db: &Connection,
     account: i64,
@@ -284,11 +331,22 @@ fn permitted(
         return Ok(false);
     }
     let canonical = verified_storage_identity(card);
-    if shared_identity(&canonical) && policy::allow_item(db, p, &canonical.kind, &canonical.id)? {
-        return Ok(true);
+    let canonical_shared = shared_identity(&canonical);
+    let mut legacy_present = false;
+    let mut legacy_allows = true;
+    for (kind, id) in shared_identities(card, &versions) {
+        match legacy_verdict(db, p, &kind, &id)? {
+            Legacy::Absent => {}
+            Legacy::Allowed => legacy_present = true,
+            Legacy::Refused => {
+                legacy_present = true;
+                legacy_allows = false;
+            }
+            Legacy::Adult => return Ok(false),
+        }
     }
     let (Some((_, parent_key, _)), Some(title)) = (&version, title) else {
-        return Ok(false);
+        return Ok(canonical_shared && legacy_present && legacy_allows);
     };
     let roots = db
         .prepare_cached("SELECT age,conflict FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND parent_key=policy_key AND current=1")
@@ -312,7 +370,8 @@ fn permitted(
     let age = super::limits::age_sql(&ceiling);
     let allowed:bool=db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM kids_profiles k,(SELECT ?2 AS kind,?3 AS age,?4 AS conflict) m,(SELECT ?5 AS age,?6 AS conflict) root WHERE k.profile_id=?1 AND (EXISTS(SELECT 1 FROM kids_origin_approvals a WHERE a.profile_id=?1 AND a.policy_key=?7) OR ({unrated} AND {age} AND (k.allow_unrated=1 OR ?8))))"),params![profile,kind,title.0,title.1,root.0,root.1,parent_key,rated],|r|r.get(0)).map_err(db_error)?;
     let titles = if parent.is_some() { &parents } else { &versions };
-    Ok(allowed || approved(db, p, *profile, titles, parent_key)?)
+    Ok(approved(db, p, *profile, titles, parent_key)?
+        || allowed && (!legacy_present || legacy_allows))
 }
 pub(crate) fn require_card_db(
     db: &Connection,

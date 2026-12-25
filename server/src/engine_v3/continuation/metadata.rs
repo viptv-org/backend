@@ -197,8 +197,9 @@ pub(super) async fn document(
                 meta,
             )?;
         }
-        kids::scoped::require_card_db(&tx, &lease.principal, &detail.item)?;
+        let allowed = kids::scoped::require_card_db(&tx, &lease.principal, &detail.item);
         tx.commit().map_err(db_error)?;
+        allowed?;
     }
     let rows = meta["videos"]
         .as_array()
