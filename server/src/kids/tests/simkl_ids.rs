@@ -18,6 +18,10 @@ struct Document {
 }
 
 async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
+    stack_on(crate::auth_integration_tests::fixture()).await
+}
+
+async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let document = Document { imdb: Named::default(), certification: Named::default(), address };
@@ -67,7 +71,6 @@ async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
             }
         });
     let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    let mut a = crate::auth_integration_tests::fixture();
     a.addons.allow_test_loopback = true;
     a.simkl = Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
     let manifest = json!({"id":"lists","name":"Lists","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["tt","simkl"],
@@ -341,22 +344,37 @@ async fn listed_under_simkl_ids(a: &App, kind: &str) -> Vec<Value> {
     page["cards"].as_array().unwrap().clone()
 }
 
-async fn answers(a: &App, profile: &str, card: &Value) -> Vec<(&'static str, StatusCode)> {
-    let (opened, document) = detail(a, card["identity"]["kind"].as_str().unwrap(), card).await;
+async fn answers(a: &App, profile: &str, card: &Value) -> Vec<(&'static str, StatusCode, Option<String>)> {
+    let refusal = |body: &Value| body["error"].as_str().map(str::to_owned);
+    let kind = card["identity"]["kind"].as_str().unwrap();
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("metadata_origin", &card["metadata_origin"].to_string());
+    query.append_pair("card", &card.to_string());
+    let path = format!("/api/v4/profiles/{profile}/detail/{kind}/{}?{}", id_of(card), query.finish());
+    let (page, details) = request(a, "member-token-1", "GET", &path, Value::Null).await;
+    let (opened, document) = detail(a, kind, card).await;
     let wanted = document["episodes"].as_array().and_then(|episodes| episodes.first()).unwrap_or(card);
-    let source = json!({"type":card["identity"]["kind"],"id":wanted["identity"]["id"],"metadata_origin":wanted["metadata_origin"],"card":wanted,"only_addons":true});
+    let source = json!({"type":kind,"id":wanted["identity"]["id"],"metadata_origin":wanted["metadata_origin"],"card":wanted,"only_addons":true});
     let played = match find_source(a, source).await {
         Ok(source) => play(a, &source).await,
         Err(status) => status,
     };
     let path = format!("/api/profiles/{profile}/library");
-    let (saved, _) = request(a, "member-token-1", "PUT", &path, json!({"card":card})).await;
-    vec![("opened", opened), ("played", played), ("saved", saved)]
+    let (saved, library) = request(a, "member-token-1", "PUT", &path, json!({"card":card})).await;
+    vec![
+        ("details", page, refusal(&details)),
+        ("opened", opened, refusal(&document)),
+        ("played", played, None),
+        ("saved", saved, refusal(&library)),
+    ]
 }
 
 #[tokio::test]
-async fn a_title_an_addon_lists_under_a_simkl_id_works_without_limits_and_stays_out_of_kids_profiles() {
-    let (a, document, task) = stack().await;
+async fn a_title_an_addon_lists_under_a_simkl_id_is_answered_by_the_limits_of_the_profile_that_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("viptv.sqlite")).unwrap();
+    let (a, document, task) = stack_on(crate::auth_integration_tests::seeded(crate::test_support::app_with_db(db))).await;
+    assert!(a.read_pool.is_pooled());
     let manifest = json!({"id":"simkl-ids","name":"Simkl ids","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["simkl"],
         "catalogs":[{"id":"series","type":"series"},{"id":"movie","type":"movie"}]});
     a.db.lock()
@@ -374,23 +392,33 @@ async fn a_title_an_addon_lists_under_a_simkl_id_works_without_limits_and_stays_
     for (kind, id) in [("movie", FILM), ("movie", PLAIN_FILM), ("series", SERIES), ("series", PLAIN_SERIES)] {
         let card = card_of(&listed_under_simkl_ids(&a, kind).await, id);
         assert_eq!(card["metadata_origin"]["connection_id"], format!("addon:{LISTS_SIMKL_IDS}"));
-        assert_eq!(
-            answers(&a, "1", &card).await,
-            [("opened", StatusCode::OK), ("played", StatusCode::ACCEPTED), ("saved", StatusCode::OK)],
-            "{id} without limits"
-        );
         listed.push(card);
     }
-    enter(&a, &child).await;
-    for card in &listed {
-        assert_eq!(listed_under_simkl_ids(&a, card["identity"]["kind"].as_str().unwrap()).await, Vec::<Value>::new());
-        assert_eq!(
-            answers(&a, &child, card).await,
-            [("opened", StatusCode::FORBIDDEN), ("played", StatusCode::FORBIDDEN), ("saved", StatusCode::FORBIDDEN)],
-            "{} in a kids profile",
-            id_of(card)
-        );
+    let without_limits = vec![
+        ("details", StatusCode::OK, None),
+        ("opened", StatusCode::OK, None),
+        ("played", StatusCode::ACCEPTED, None),
+        ("saved", StatusCode::OK, None),
+    ];
+    let refused = Some("This title is unavailable in this kids profile".to_owned());
+    let for_kids = vec![
+        ("details", StatusCode::FORBIDDEN, refused.clone()),
+        ("opened", StatusCode::FORBIDDEN, refused.clone()),
+        ("played", StatusCode::FORBIDDEN, None),
+        ("saved", StatusCode::FORBIDDEN, refused),
+    ];
+    for turn in ["first", "second"] {
+        enter(&a, &child).await;
+        for card in &listed {
+            assert_eq!(answers(&a, &child, card).await, for_kids, "{} in a kids profile, {turn} time", id_of(card));
+            let kind = card["identity"]["kind"].as_str().unwrap();
+            assert_eq!(listed_under_simkl_ids(&a, kind).await, Vec::<Value>::new(), "{turn} time");
+        }
+        assert_eq!(served(&a, &child, &from_simkl).await, shown(&from_simkl, &[]), "the same ids from Simkl itself, {turn} time");
+        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+        for card in &listed {
+            assert_eq!(answers(&a, "1", card).await, without_limits, "{} without limits, {turn} time", id_of(card));
+        }
     }
-    assert_eq!(served(&a, &child, &from_simkl).await, shown(&from_simkl, &[]), "the same ids from Simkl itself");
     task.abort();
 }
