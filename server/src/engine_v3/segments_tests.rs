@@ -1172,6 +1172,169 @@ async fn an_outro_without_an_end_leaves_it_to_a_later_source_that_knows_the_end(
     );
 }
 
+async fn served(sources: [Value; 4], length_ms: Option<u64>) -> Value {
+    let [aniskip, animeskip, theintrodb, skipdb] = sources;
+    let (mut app, stack_task) = stack().await;
+    let fribb = fribb(json!([])).await;
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    let aniskip = source(json!({"38524/10": aniskip})).await;
+    let animeskip = animeskip_source(json!([
+        {"season":"1","number":"10","absoluteNumber":"10","deletedAt":null,"timestamps":animeskip}
+    ]))
+    .await;
+    let theintrodb = segments_fake("/media", theintrodb).await;
+    let skipdb = segments_fake("/api/segments", json!({"segments":skipdb})).await;
+    app.segments = Arc::new(Service::fixture(
+        Some(&aniskip.base),
+        Some(&animeskip.base),
+        Some(&theintrodb.base),
+        Some(&skipdb.base),
+    ));
+    let answer = answer(&app, &lease(), Some(&episode_card(3, 22)), length_ms).await;
+    stack_task.abort();
+    answer["segments"].clone()
+}
+
+#[tokio::test]
+async fn a_row_that_cannot_be_right_leaves_its_kind_to_the_next_row() {
+    let outro = json!({"outro":{"start_ms":1332000,"end_ms":1422000}});
+    let right = json!([{"kind":"credits","start_ms":1332000,"end_ms":1422000}]);
+    for (name, sources, expected) in [
+        (
+            "an outro in the first half",
+            [
+                json!([{"interval":{"startTime":534.6,"endTime":624.6},"skipType":"ed","episodeLength":1422.0}]),
+                json!([]),
+                json!({}),
+                outro.clone(),
+            ],
+            right.clone(),
+        ),
+        (
+            "an outro in the first half of the length its own source states",
+            [
+                json!([{"interval":{"startTime":534.6,"endTime":624.6},"skipType":"ed","episodeLength":1422.0}]),
+                json!([]),
+                json!({}),
+                json!({}),
+            ],
+            json!([]),
+        ),
+        (
+            "a mixed outro in the first half",
+            [
+                json!([{"interval":{"startTime":24.4,"endTime":114.4},"skipType":"mixed-ed","episodeLength":1422.0}]),
+                json!([]),
+                json!({}),
+                outro.clone(),
+            ],
+            right.clone(),
+        ),
+        (
+            "an outro before a later one of the same source",
+            [
+                json!([]),
+                json!([]),
+                json!({"credits":[{"start_ms":263514,"end_ms":311812},{"start_ms":1332000,"end_ms":1422000}]}),
+                json!({}),
+            ],
+            right.clone(),
+        ),
+        (
+            "an intro in the last third",
+            [
+                json!([{"interval":{"startTime":1332.0,"endTime":1422.0},"skipType":"ed","episodeLength":1480.0}]),
+                json!([{"at":1230.0,"type":{"name":"New Intro"}},{"at":1320.0,"type":{"name":"Canon"}}]),
+                json!({"intro":[{"start_ms":1270167,"end_ms":1330014}]}),
+                json!({}),
+            ],
+            right.clone(),
+        ),
+        (
+            "a recap in the last third",
+            [
+                json!([{"interval":{"startTime":1332.0,"endTime":1422.0},"skipType":"ed","episodeLength":1480.0}]),
+                json!([]),
+                json!({}),
+                json!({"recap":{"start_ms":1316500,"end_ms":1328400}}),
+            ],
+            right.clone(),
+        ),
+        (
+            "a start below 0",
+            [
+                json!([{"interval":{"startTime":-5.0,"endTime":90.0},"skipType":"op","episodeLength":1422.0}]),
+                json!([{"at":-1375.0,"type":{"name":"Intro"}},{"at":90.0,"type":{"name":"Canon"}}]),
+                json!({"intro":[{"start_ms":-1375000,"end_ms":90000}],"recap":[{"start_ms":-1,"end_ms":30000}]}),
+                json!({"intro":{"start_ms":-5000,"end_ms":90000}}),
+            ],
+            json!([]),
+        ),
+    ] {
+        assert_eq!(served(sources, None).await, expected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn rows_at_the_edge_of_what_real_answers_hold_are_served() {
+    assert_eq!(
+        served(
+            [
+                json!([
+                    {"interval":{"startTime":640.0,"endTime":730.0},"skipType":"op","episodeLength":1422.0},
+                    {"interval":{"startTime":1100.0,"endTime":1190.0},"skipType":"mixed-ed","episodeLength":1422.0}
+                ]),
+                json!([{"at":656.4,"type":{"name":"Recap"}},{"at":664.9,"type":{"name":"Canon"}}]),
+                json!({}),
+                json!({}),
+            ],
+            None
+        )
+        .await,
+        json!([
+            {"kind":"intro","start_ms":640000,"end_ms":730000},
+            {"kind":"recap","start_ms":656400,"end_ms":664900},
+            {"kind":"credits","start_ms":1100000,"end_ms":1190000,"mixed":true}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn the_playing_files_length_decides_where_a_row_can_be() {
+    let rows = || {
+        [
+            json!([]),
+            json!([]),
+            json!({}),
+            json!({"intro":{"start_ms":900000,"end_ms":990000},"outro":{"start_ms":1200000,"end_ms":1290000}}),
+        ]
+    };
+    let intro = json!({"kind":"intro","start_ms":900000,"end_ms":990000});
+    let outro = json!({"kind":"credits","start_ms":1200000,"end_ms":1290000});
+    assert_eq!(served(rows(), None).await, json!([intro, outro]));
+    assert_eq!(served(rows(), Some(1_300_000)).await, json!([outro]));
+    assert_eq!(served(rows(), Some(2_500_000)).await, json!([intro]));
+}
+
+#[tokio::test]
+#[ignore = "asks the real SkipDB; run it to see whether its address or its answers changed"]
+async fn the_real_skipdb_answers_at_its_address() {
+    let service = Service::fixture(None, None, None, Some(super::segments::SKIPDB_BASE));
+    let target = Target {
+        season: Some(1),
+        episode: 1,
+        mal: None,
+        anilist: None,
+        release_episode: None,
+        tvdb: None,
+        tmdb: None,
+        imdb: Some("tt0903747".into()),
+    };
+    let segments = wire(service.lookup(&target).await);
+    let kinds: Vec<&str> = segments.as_array().unwrap().iter().filter_map(|segment| segment["kind"].as_str()).collect();
+    assert_eq!(kinds, ["intro", "credits"], "{segments}");
+}
+
 fn twin_cour_card(episode: u32) -> Card {
     show_episode_card(
         "tt5559900",
