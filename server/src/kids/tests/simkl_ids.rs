@@ -479,8 +479,10 @@ async fn places(a: &App, profile: &str, card: &Value) -> Vec<&'static str> {
         ("membership", format!("/api/profiles/{profile}/library/membership")),
         ("home", "/api/bootstrap".to_owned()),
     ] {
-        let (status, page) = request(a, "member-token-1", "GET", &path, Value::Null).await;
-        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        let a = a.clone();
+        let asked = async move { request(&a, "member-token-1", "GET", &path, Value::Null).await };
+        let (status, page) = crate::test_support::spawn(asked).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{place}: {page}");
         if holds(&page, card) {
             places.push(place);
         }
@@ -491,9 +493,8 @@ async fn places(a: &App, profile: &str, card: &Value) -> Vec<&'static str> {
 type Answers = Vec<(&'static str, StatusCode, Option<String>)>;
 
 async fn state(a: &App, profile: &str, card: &Value) -> (Answers, Vec<&'static str>) {
-    let (a, profile, card) = (a.clone(), profile.to_owned(), card.clone());
-    let state = async move { (answers(&a, &profile, &card).await, places(&a, &profile, &card).await) };
-    crate::test_support::spawn(state).await.unwrap()
+    let answers = answers(a, profile, card).await;
+    (answers, places(a, profile, card).await)
 }
 
 fn closed() -> (Answers, Vec<&'static str>) {
