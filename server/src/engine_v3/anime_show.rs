@@ -491,6 +491,11 @@ pub(crate) fn anime_season(id: &str) -> bool {
     id.starts_with(SIMKL_ANIME) || ANIME_ADDONS.iter().any(|prefix| id.starts_with(*prefix))
 }
 
+pub(crate) fn sql_anime_season(id: &str) -> String {
+    let named = [SIMKL_ANIME].into_iter().chain(ANIME_ADDONS).map(|prefix| format!("{id} GLOB '{prefix}*'"));
+    format!("({})", named.collect::<Vec<_>>().join(" OR "))
+}
+
 pub(crate) fn anime_release(id: &str) -> bool {
     anime_season(id) && (!id.starts_with(SIMKL_ANIME) || simkl_anime(id).is_some())
 }

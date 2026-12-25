@@ -1,6 +1,6 @@
 use super::blocked_versions::{blocks, enter, find_source, play, saved, set_block, settled_detail, show_card};
 use super::release_ratings::{
-    forget, open, revision_of, second_kids, two_catalogs, Named, FILM, FILM_ELSEWHERE, FILM_IMDB, OTHER_FILM, SEASON,
+    approve, forget, open, revision_of, second_kids, two_catalogs, Named, FILM, FILM_ELSEWHERE, FILM_IMDB, OTHER_FILM, SEASON,
     SHOW, SHOW_ELSEWHERE,
 };
 use super::*;
@@ -183,7 +183,7 @@ async fn a_blocked_film_keeps_covering_its_other_entries_after_older_documents_a
     set_block(&a, &child, ("movie", FILM, true)).await;
     {
         let db = a.db.lock().unwrap();
-        db.execute("UPDATE kids_origin_media SET updated_at=updated_at+2000000 WHERE current=1", []).unwrap();
+        db.execute("UPDATE kids_origin_media SET updated_at=updated_at+2000000 WHERE current=1 AND lookup_id<>?1", [FILM_ELSEWHERE]).unwrap();
         db.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000) INSERT INTO kids_origin_media(account_id,origin,kind,lookup_id,policy_key,parent_key,card,age,conflict,updated_at) SELECT 1,'filler','movie',i,i,i,'{}',10,0,?1+1000000 FROM n", [util::now()]).unwrap();
     }
     open(&a, &card_of(&cards(&a, "series").await, SEASON)).await;
@@ -191,9 +191,9 @@ async fn a_blocked_film_keeps_covering_its_other_entries_after_older_documents_a
         .db
         .lock()
         .unwrap()
-        .query_row("SELECT count(*) FROM kids_origin_media WHERE lookup_id=?1", [FILM], |r| r.get(0))
+        .query_row("SELECT count(*) FROM kids_origin_media WHERE lookup_id IN(?1,?2)", [FILM, FILM_ELSEWHERE], |r| r.get(0))
         .unwrap();
-    assert_eq!((versions, listed_for(&a, &child).await), (2, vec![OTHER_FILM.to_owned()]), "stored versions of the blocked film, listed");
+    assert_eq!((versions, listed_for(&a, &child).await), (3, vec![OTHER_FILM.to_owned()]), "stored versions of the blocked film's two entries, listed");
     task.abort();
 }
 
@@ -258,5 +258,30 @@ async fn a_block_on_a_season_leaves_its_show_and_one_on_the_show_covers_its_seas
         expected.push((step, answer, opened.to_vec()));
     }
     assert_eq!(results, expected, "blocked in the reply, opened: {ids:?}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_approved_show_stays_allowed_next_to_a_blocked_season_and_after_its_own_block_is_lifted_elsewhere() {
+    let (a, task) = two_catalogs(naming(Some(SHOW))).await;
+    let series = cards(&a, "series").await;
+    let shows = [card_of(&series, SHOW_ELSEWHERE), show_card(&a).await];
+    let season = card_of(&series, SEASON);
+    for title in shows.iter().chain([&season]) {
+        open(&a, title).await;
+    }
+    let child = create_kids(&a, json!({})).await;
+    approve(&a, &child, &shows[0]).await;
+    enter(&a, &child).await;
+    let mut history = Vec::new();
+    for (id, blocked) in [(SEASON, true), (SHOW, true), (SHOW_ELSEWHERE, false)] {
+        set_block(&a, &child, ("series", id, blocked)).await;
+        let mut statuses = Vec::new();
+        for title in shows.iter().chain([&season]) {
+            statuses.push(settled_detail(&a, title).await.0.as_u16());
+        }
+        history.push(statuses);
+    }
+    assert_eq!(history, [[200, 200, 403], [403, 403, 403], [200, 200, 403]], "the show in both add-ons, the season");
     task.abort();
 }
