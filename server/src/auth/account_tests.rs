@@ -186,7 +186,7 @@ fn seed(app: &App, account: i64) {
     db.execute("INSERT INTO kids_ambiguous VALUES(?1,'movie','tt1')", [account])
         .unwrap();
     db.execute(
-        "INSERT INTO kids_origin_media VALUES(?1,'addon:1','movie','tt1','policy','parent','{}',5,0,1,0)",
+        "INSERT INTO kids_origin_media VALUES(?1,'addon:1','movie','tt1','policy','parent','{}',5,0,1,0,'policy')",
         [account],
     )
     .unwrap();

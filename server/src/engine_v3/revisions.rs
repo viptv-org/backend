@@ -160,7 +160,7 @@ pub(crate) fn read(db: &Connection, app: &App, profile: i64) -> Result<Value, Ap
 }
 
 fn cacheable_scope(app: &App, profile: i64) -> Option<i64> {
-    if !app.read_pool.is_pooled() {
+    if !app.read_pool.is_pooled() || app.request_lease().policy_revision > 0 {
         return None;
     }
     let principal = app.identity();

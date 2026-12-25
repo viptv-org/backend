@@ -569,7 +569,13 @@ impl StreamEntry {
 }
 impl App {
     pub fn new(db: Connection, client: reqwest::Client) -> Result<Self, String> {
-        let secret_vault = secret_store::Vault::from_environment()?.map(Arc::new);
+        Self::with_vault(db, client, secret_store::Vault::from_environment()?.map(Arc::new))
+    }
+    pub(crate) fn with_vault(
+        db: Connection,
+        client: reqwest::Client,
+        secret_vault: Option<Arc<secret_store::Vault>>,
+    ) -> Result<Self, String> {
         let db_path = db.path().map(str::to_owned);
         db_pool::tune_writer(&db).map_err(|_| "Database setup failed")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY,name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS favorites(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,id TEXT NOT NULL,type TEXT NOT NULL,name TEXT NOT NULL,poster TEXT,PRIMARY KEY(profile_id,type,id)); CREATE TABLE IF NOT EXISTS progress(profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,id TEXT NOT NULL,type TEXT NOT NULL,name TEXT NOT NULL,poster TEXT,position REAL NOT NULL,duration REAL NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(profile_id,type,id));").map_err(|_|"Database initialization failed")?;
@@ -614,8 +620,10 @@ impl App {
         let db = Arc::new(Mutex::new(db));
         let mut addons = Addons::new(db.clone())?;
         addons.vault = secret_vault.clone();
+        addons.stored_keys = db_pool::StoredKeys::new(secret_vault.as_deref());
         if let Ok(guard) = db.lock() {
             let _ = db_pool::init_performance_indexes(&guard);
+            let _ = db_pool::init_stored_answers(&guard, &addons.stored_keys);
         }
         let read_pool = db_pool::DbReadPool::open(db.clone(), db_path.as_deref());
         addons.read_pool = Some(read_pool.clone());

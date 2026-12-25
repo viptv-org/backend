@@ -1,4 +1,4 @@
-use super::blocked_versions::{blocks, enter, find_source, play, saved, set_block, settled_detail, show_card};
+use super::blocked_versions::{blocks, enter, find_source, play, saved, set_block, show_card};
 use super::release_ratings::{
     approve, forget, open, revision_of, second_kids, two_catalogs, Named, FILM, FILM_ELSEWHERE, FILM_IMDB, OTHER_FILM, SEASON,
     SHOW, SHOW_ELSEWHERE,
@@ -252,7 +252,7 @@ async fn a_block_on_a_season_leaves_its_show_and_one_on_the_show_covers_its_seas
         let answered = set_block(&a, &child, ("series", id, blocked)).await;
         let mut statuses = Vec::new();
         for title in &titles {
-            statuses.push(settled_detail(&a, title).await.0.as_u16());
+            statuses.push(detail(&a, "series", title).await.0.as_u16());
         }
         results.push((step, answered, statuses));
         expected.push((step, answer, opened.to_vec()));
@@ -278,7 +278,7 @@ async fn an_approved_show_stays_allowed_next_to_a_blocked_season_and_after_its_o
         set_block(&a, &child, ("series", id, blocked)).await;
         let mut statuses = Vec::new();
         for title in shows.iter().chain([&season]) {
-            statuses.push(settled_detail(&a, title).await.0.as_u16());
+            statuses.push(detail(&a, "series", title).await.0.as_u16());
         }
         history.push(statuses);
     }

@@ -1,4 +1,6 @@
-use crate::{auth, db_error, util, ApiError};
+use crate::{auth, db_error, secret_store::Vault, util, ApiError};
+use rand_core::{OsRng, RngCore};
+use ring::hmac;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{
@@ -9,6 +11,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use viptv_engine::presentation::Card;
+
+#[cfg(test)]
+mod stored_answers_tests;
 
 const READ_POOL_SIZE: usize = 12;
 
@@ -125,7 +131,7 @@ pub(crate) fn tune_writer(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// Create missing hot-path composite indexes and persistent SWR cache table after schema init.
+/// Create missing hot-path composite indexes after schema init.
 pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_addons_account_enabled_order
@@ -150,7 +156,42 @@ pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> 
             ON provider_live(provider_id, epg_channel_id);
          CREATE INDEX IF NOT EXISTS idx_live_custom_categories_account
             ON live_custom_categories(account_id);
-         CREATE TABLE IF NOT EXISTS api_swr_cache_v1 (
+         PRAGMA optimize;",
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct StoredKeys {
+    form: String,
+    key: hmac::Key,
+}
+pub(crate) struct StoredKey(String);
+
+impl StoredKeys {
+    pub(crate) fn new(vault: Option<&Vault>) -> Self {
+        let key = match vault {
+            Some(vault) => vault.derived_key("stored-answers"),
+            None => {
+                let mut random = [0; 32];
+                OsRng.fill_bytes(&mut random);
+                hmac::Key::new(hmac::HMAC_SHA256, &random)
+            }
+        };
+        let form = format!("hmac-sha256:{}:", &digest(&key, "form")[..8]);
+        Self { form, key }
+    }
+    pub(crate) fn of(&self, request: &str) -> StoredKey {
+        StoredKey(format!("{}{}", self.form, digest(&self.key, request)))
+    }
+}
+
+fn digest(key: &hmac::Key, text: &str) -> String {
+    hmac::sign(key, text.as_bytes()).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn init_stored_answers(db: &Connection, keys: &StoredKeys) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS api_swr_cache_v1 (
             cache_key TEXT PRIMARY KEY,
             body TEXT NOT NULL,
             fresh_until INTEGER NOT NULL,
@@ -159,13 +200,36 @@ pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> 
          );
          CREATE INDEX IF NOT EXISTS idx_api_swr_cache_stale_until
             ON api_swr_cache_v1(stale_until);
-         PRAGMA optimize;",
-    )
+         PRAGMA secure_delete = ON;",
+    )?;
+    let mut removed = 0;
+    // Small steps: an interrupted start keeps what it removed.
+    loop {
+        let step = db.execute(
+            "DELETE FROM api_swr_cache_v1 WHERE rowid IN(SELECT rowid FROM api_swr_cache_v1 WHERE cache_key NOT GLOB ?1 || '*' LIMIT 20)",
+            [&keys.form],
+        )?;
+        if step == 0 {
+            break;
+        }
+        removed += step;
+    }
+    db.execute_batch("PRAGMA secure_delete = OFF;")?;
+    if removed > 0 {
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    prune_stored_answers(db)
+}
+
+fn prune_stored_answers(db: &Connection) -> rusqlite::Result<()> {
+    db.prepare_cached("DELETE FROM api_swr_cache_v1 WHERE stale_until<=?1")?
+        .execute([util::now()])?;
+    Ok(())
 }
 
 /// Lightweight persistent L2 cache (stored in `api_swr_cache_v1`) for recommendations
 /// and warm addon catalog snapshots across restarts.
-pub(crate) fn swr_read(db: &Connection, key: &str) -> Option<(Value, bool)> {
+pub(crate) fn swr_read(db: &Connection, key: &StoredKey) -> Option<(Value, bool)> {
     let now = util::now();
     let mut stmt = db
         .prepare_cached(
@@ -173,7 +237,7 @@ pub(crate) fn swr_read(db: &Connection, key: &str) -> Option<(Value, bool)> {
         )
         .ok()?;
     let (body, fresh_until): (String, i64) = stmt
-        .query_row(params![key, now], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![key.0, now], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .ok()??;
     let value = serde_json::from_str(&body).ok()?;
@@ -182,7 +246,7 @@ pub(crate) fn swr_read(db: &Connection, key: &str) -> Option<(Value, bool)> {
 
 pub(crate) fn swr_write(
     db: &Connection,
-    key: &str,
+    key: &StoredKey,
     value: &Value,
     fresh_secs: i64,
     stale_secs: i64,
@@ -193,6 +257,7 @@ pub(crate) fn swr_write(
     if body.len() > 2 * 1024 * 1024 {
         return;
     }
+    let _ = prune_stored_answers(db);
     let now = util::now();
     let _ = db
         .prepare_cached(
@@ -200,7 +265,7 @@ pub(crate) fn swr_write(
              VALUES(?1,?2,?3,?4,?5)",
         )
         .and_then(|mut s| {
-            s.execute(params![key, body, now + fresh_secs, now + stale_secs, now])
+            s.execute(params![key.0, body, now + fresh_secs, now + stale_secs, now])
         });
 }
 
@@ -302,8 +367,8 @@ pub(crate) struct ReadModelCaches {
     pub(crate) watched: RwLock<HashMap<(i64, u64, u64), Arc<crate::engine_v3::watched::Watched>>>,
     /// Cached `DiscoveryControls` JSON keyed by `(account_id, profile_id, config_rev, addon_rev, policy_rev, kind_key, genre_key)`.
     pub(crate) controls: RwLock<HashMap<(i64, i64, u64, u64, i64, String, String), Arc<Value>>>,
-    /// Cached recommendations JSON keyed by `(kind, canonical_id)` with timestamp.
-    pub(crate) recommendations: RwLock<HashMap<(String, String), (Instant, Arc<Value>)>>,
+    /// Simkl's public list for a title keyed like its stored entry; nothing of a profile goes in here.
+    pub(crate) recommendations: RwLock<HashMap<String, (Instant, Arc<Vec<Card>>)>>,
 }
 
 impl ReadModelCaches {
@@ -326,6 +391,9 @@ impl ReadModelCaches {
     }
 
     pub(crate) fn put_session(&self, access_hash: String, sess: CachedSession) {
+        if sess.policy_revision > 0 {
+            return;
+        }
         if let Ok(mut guard) = self.sessions.write() {
             if guard.len() >= 4096 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < Self::SESSION_TTL);
@@ -535,9 +603,9 @@ impl ReadModelCaches {
         }
     }
 
-    pub(crate) fn get_recs(&self, kind: &str, id: &str) -> Option<Arc<Value>> {
+    pub(crate) fn get_recs(&self, key: &str) -> Option<Arc<Vec<Card>>> {
         let guard = self.recommendations.read().ok()?;
-        let (ts, val) = guard.get(&(kind.to_owned(), id.to_owned()))?;
+        let (ts, val) = guard.get(key)?;
         if ts.elapsed() < Duration::from_secs(6 * 3600) {
             Some(val.clone())
         } else {
@@ -545,7 +613,7 @@ impl ReadModelCaches {
         }
     }
 
-    pub(crate) fn put_recs(&self, kind: String, id: String, value: Arc<Value>) {
+    pub(crate) fn put_recs(&self, key: String, value: Arc<Vec<Card>>) {
         if let Ok(mut guard) = self.recommendations.write() {
             if guard.len() >= 1024 {
                 guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(6 * 3600));
@@ -553,7 +621,7 @@ impl ReadModelCaches {
                     guard.clear();
                 }
             }
-            guard.insert((kind, id), (Instant::now(), value));
+            guard.insert(key, (Instant::now(), value));
         }
     }
 }

@@ -126,7 +126,11 @@ pub(crate) fn encrypt_fixture_db(db: &Connection, vault: &crate::secret_store::V
 }
 
 pub(crate) fn app_with_db(db: Connection) -> App {
-    let mut app = App::new(db, reqwest::Client::new()).unwrap();
+    app_with_vault(db, None)
+}
+
+pub(crate) fn app_with_vault(db: Connection, vault: Option<std::sync::Arc<crate::secret_store::Vault>>) -> App {
+    let mut app = App::with_vault(db, reqwest::Client::new(), vault).unwrap();
     app.direct_probe = std::sync::Arc::new(crate::gateway::direct_probe::Probe::protocol_fixture());
     app
 }
