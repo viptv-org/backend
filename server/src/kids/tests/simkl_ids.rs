@@ -491,8 +491,9 @@ async fn places(a: &App, profile: &str, card: &Value) -> Vec<&'static str> {
 type Answers = Vec<(&'static str, StatusCode, Option<String>)>;
 
 async fn state(a: &App, profile: &str, card: &Value) -> (Answers, Vec<&'static str>) {
-    let answers = answers(a, profile, card).await;
-    (answers, places(a, profile, card).await)
+    let (a, profile, card) = (a.clone(), profile.to_owned(), card.clone());
+    let state = async move { (answers(&a, &profile, &card).await, places(&a, &profile, &card).await) };
+    crate::test_support::spawn(state).await.unwrap()
 }
 
 fn closed() -> (Answers, Vec<&'static str>) {
