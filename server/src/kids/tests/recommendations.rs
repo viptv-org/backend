@@ -1,6 +1,7 @@
 use super::blocked_versions::{enter, set_block};
 use super::release_ratings::approve;
 use super::*;
+use crate::test_support::{app_with_vault, vault};
 use axum::{
     body::{to_bytes, Body},
     extract::Query,
@@ -102,7 +103,7 @@ fn server(sources: &Sources, dir: Option<&Path>) -> App {
         Some(dir) => Connection::open(dir.join("viptv.sqlite")),
         None => Connection::open_in_memory(),
     };
-    let a = crate::auth_integration_tests::seeded(crate::test_support::app_with_db(db.unwrap()));
+    let a = crate::auth_integration_tests::seeded(app_with_vault(db.unwrap(), Some(vault())));
     assert_eq!(a.read_pool.is_pooled(), dir.is_some());
     for (id, account) in [(4i64, 1i64), (5, 2)] {
         let manifest = json!({"id":format!("films-{id}"),"name":"Films","resources":["meta","catalog"],"types":["movie"],"idPrefixes":["tt"],
@@ -121,9 +122,7 @@ fn server(sources: &Sources, dir: Option<&Path>) -> App {
 
 fn restarted(sources: &Sources, dir: &Path) -> App {
     let db = Connection::open(dir.join("viptv.sqlite")).unwrap();
-    let mut a = crate::test_support::app_with_db(db);
-    crate::test_support::configure_vault(&mut a);
-    connect(a, sources)
+    connect(app_with_vault(db, Some(vault())), sources)
 }
 
 #[derive(Default)]
@@ -283,7 +282,7 @@ async fn a_list_from_simkl_is_kept_over_a_restart() {
     let reads = sources.simkl_reads.load(Ordering::SeqCst);
     let stored = || {
         let key = format!("simkl_recs:Movie:{LISTED_BY_SIMKL}");
-        crate::db_pool::swr_read(&a.db.lock().unwrap(), &key).is_some()
+        crate::db_pool::swr_read(&a.db.lock().unwrap(), &a.addons.stored_keys.of(&key)).is_some()
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !stored() {

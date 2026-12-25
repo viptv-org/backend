@@ -86,6 +86,7 @@ pub struct Addons {
     account_id: i64,
     engine_ids: Option<Arc<std::collections::HashSet<i64>>>,
     pub(crate) vault: Option<Arc<crate::secret_store::Vault>>,
+    pub(crate) stored_keys: crate::db_pool::StoredKeys,
     pub(crate) logos: Arc<logo::Cache>,
     public_meta: Arc<public_meta::Cache>,
     protected_fetch: bool,
@@ -149,6 +150,7 @@ impl Addons {
             account_id: 0,
             engine_ids: None,
             vault: None,
+            stored_keys: crate::db_pool::StoredKeys::new(None),
             logos: Arc::new(logo::Cache::new()),
             protected_fetch: false,
             meta_results: Default::default(),
@@ -510,7 +512,7 @@ impl Addons {
         // L2 persistent SWR cache for file-backed production DBs (warm across server restarts).
         if stale_hit.is_none() && stale_extra > 0 {
             if let Some(pool) = self.read_pool.clone().filter(|p| p.is_pooled()) {
-                let l2_key = format!("addon_swr:{key}");
+                let l2_key = self.stored_keys.of(&format!("addon_swr:{key}"));
                 if let Ok(Some((val, is_fresh))) = pool
                     .read(move |db| Ok(crate::db_pool::swr_read(db, &l2_key)))
                     .await
@@ -643,7 +645,7 @@ impl Addons {
         drop(cache);
         if stale_extra > 0 && self.read_pool.as_ref().is_some_and(|p| p.is_pooled()) {
             let db_arc = self.db.clone();
-            let l2_key = format!("addon_swr:{key}");
+            let l2_key = self.stored_keys.of(&format!("addon_swr:{key}"));
             let val_clone = v.clone();
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
