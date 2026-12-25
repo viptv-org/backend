@@ -86,6 +86,7 @@ pub struct Addons {
     account_id: i64,
     engine_ids: Option<Arc<std::collections::HashSet<i64>>>,
     pub(crate) vault: Option<Arc<crate::secret_store::Vault>>,
+    pub(crate) stored_keys: crate::db_pool::StoredKeys,
     pub(crate) logos: Arc<logo::Cache>,
     public_meta: Arc<public_meta::Cache>,
     protected_fetch: bool,
