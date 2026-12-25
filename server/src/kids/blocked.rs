@@ -5,8 +5,23 @@ use viptv_engine::{
     presentation::Card,
 };
 
-pub(super) fn sql_blockable_ids(account: &str, kind: &str, title: &str) -> String {
+pub(crate) fn sql_blockable_ids(account: &str, kind: &str, title: &str) -> String {
     sql_in_every_addon(account, kind, &sql_covering_ids(account, kind, title, "1"))
+}
+pub(crate) fn title_blocked(
+    db: &Connection,
+    account: i64,
+    profile: i64,
+    kind: &str,
+    id: &str,
+) -> Result<bool, ApiError> {
+    let ids = sql_blockable_ids("?2", "?3", "?4");
+    db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM kids_blocked WHERE profile_id=?1 AND kind=?3 AND id IN({ids}))"),
+        params![profile, account, kind, id],
+        |r| r.get(0),
+    )
+    .map_err(db_error)
 }
 pub(super) fn sql_blocked_policies(account: &str) -> String {
     let blocks = format!("FROM kids_blocked b JOIN profile_owners o ON o.profile_id=b.profile_id AND o.account_id={account}");

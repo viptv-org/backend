@@ -285,3 +285,66 @@ async fn an_approved_show_stays_allowed_next_to_a_blocked_season_and_after_its_o
     assert_eq!(history, [[200, 200, 403], [403, 403, 403], [200, 200, 403]], "the show in both add-ons, the season");
     task.abort();
 }
+
+async fn parent_search(a: &App, profile: Option<&str>) -> (StatusCode, Value) {
+    let query = match profile {
+        Some(profile) => format!("/api/parent/search?query=Title&profile_id={profile}"),
+        None => "/api/parent/search?query=Title".to_owned(),
+    };
+    request(a, "member-token-1", "GET", &query, Value::Null).await
+}
+
+fn parent_items(body: &Value) -> std::collections::HashMap<String, Value> {
+    body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row["items"].as_array().unwrap().iter())
+        .map(|item| (id_of(&item["card"]), item.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn parent_search_marks_titles_covered_by_a_block() {
+    let (a, task) = two_catalogs(naming(Some(SHOW))).await;
+    let mut titles = cards(&a, "series").await;
+    titles.push(show_card(&a).await);
+    for title in &titles {
+        open(&a, title).await;
+    }
+    let child = create_kids(&a, json!({"max_age":17,"allow_unrated":true})).await;
+    let (status, body) = parent_search(&a, Some(&child)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = parent_items(&body);
+    assert_eq!(before[SEASON]["blocked"], false, "season before its show is blocked: {before:?}");
+    assert_eq!(set_block(&a, &child, ("series", SHOW, true)).await, true);
+    let (status, body) = parent_search(&a, Some(&child)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after = parent_items(&body);
+    assert_eq!(after[SEASON]["blocked"], true, "season with its show blocked");
+    assert_eq!(after[SHOW_ELSEWHERE]["blocked"], true, "show blocked under its own id");
+    let (status, body) = parent_search(&a, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(parent_items(&body).values().all(|item| item.get("blocked").is_none()), "no profile names no field");
+    for (token, profile) in [("member-token-1", "999"), ("member-token-2", child.as_str())] {
+        let path = format!("/api/parent/search?query=Title&profile_id={profile}");
+        let (status, body) = request(&a, token, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{token} {profile}: {body}");
+    }
+    task.abort();
+
+    let (a, task) = two_catalogs(naming(Some(FILM_IMDB))).await;
+    let films = cards(&a, "movie").await;
+    for film in &films {
+        open(&a, &film).await;
+    }
+    let child = create_kids(&a, json!({})).await;
+    assert_eq!(set_block(&a, &child, ("movie", FILM, true)).await, true);
+    let (status, body) = parent_search(&a, Some(&child)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = parent_items(&body);
+    for (id, blocked) in [(FILM, true), (FILM_IMDB, true), (FILM_ELSEWHERE, true), (OTHER_FILM, false)] {
+        assert_eq!(items[id]["blocked"], blocked, "{id} in {items:?}");
+    }
+    task.abort();
+}
