@@ -160,11 +160,17 @@ pub(crate) async fn start_streams(
         }
         v = safe;
     }
+    let limited = metadata_proof.is_some() && kids::restricted(&a.db.lock().unwrap(), &a.identity()).unwrap_or(true);
+    let own_sources_only = limited
+        && metadata_proof
+            .as_ref()
+            .and_then(|proof| proof.card.metadata_origin.as_ref())
+            .is_some_and(|origin| kids::scoped::addon_claims_simkl_id(&origin.provider_id, v["id"].as_str().unwrap_or("")));
     let allow_iptv = metadata_proof.as_ref().is_none_or(|_| {
-        !kids::restricted(&a.db.lock().unwrap(), &a.identity()).unwrap_or(true)
+        !limited
             || !v["imdb_id"].is_null()
             || !v["tmdb_id"].is_null()
-            || v["id"].as_str().is_some_and(|id| id.starts_with("simkl:"))
+            || !own_sources_only && v["id"].as_str().is_some_and(|id| id.starts_with("simkl:"))
     });
     let metadata_app = if let Some((provider, addon, _)) = &metadata_origin {
         let lease = a.request_lease();
@@ -223,7 +229,7 @@ pub(crate) async fn start_streams(
         })
         .filter(|(source, _, _)| {
             metadata_proof.as_ref().is_none_or(|proof| {
-                if viptv_engine::origin::shared_identity(&proof.card.identity) {
+                if viptv_engine::origin::shared_identity(&proof.card.identity) && !own_sources_only {
                     return true;
                 }
                 proof

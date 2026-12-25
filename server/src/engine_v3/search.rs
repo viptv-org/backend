@@ -431,7 +431,7 @@ impl Search {
         let db = self.report_blocked.then(|| self.app.db.lock().ok()).flatten();
         let account = scope.lease().principal.account_id();
         row["items"] = json!(cards.as_array().into_iter().flatten().map(|card| {
-            let supported = metadata_ready && (crate::kids::titles::canonical(&provider, card["identity"]["kind"].as_str().unwrap_or(""), card["identity"]["id"].as_str().unwrap_or("")) || provider == "stremio" && card["metadata_origin"].is_object() && !card["identity"]["id"].as_str().is_some_and(|id| id.starts_with("simkl:")));
+            let supported = metadata_ready && (crate::kids::titles::canonical(&provider, card["identity"]["kind"].as_str().unwrap_or(""), card["identity"]["id"].as_str().unwrap_or("")) || provider == "stremio" && card["metadata_origin"].is_object());
             let message = if !metadata_ready { Some("Metadata is not configured for this result.") } else if !supported { Some("This result does not have a supported metadata origin.") } else { None };
             let blocked = self.report_blocked.then(|| {
                 let (Some(db), Some(account)) = (db.as_deref(), account) else { return false };

@@ -85,7 +85,8 @@ pub(super) fn indexed_cards(
             continue;
         };
         projected.metadata_origin = origin.clone();
-        if projected.identity.id.starts_with("simkl:")
+        if origin.is_none()
+            && projected.identity.id.starts_with("simkl:")
             && (provider == "stremio" || provider.starts_with("addon:"))
         {
             continue;
@@ -155,7 +156,8 @@ pub(super) fn allowed_cards(app: &App, cards: Vec<Card>) -> Result<Vec<Card>, Ap
             safe.push(card);
             continue;
         }
-        if card.identity.id.starts_with("simkl:")
+        if card.metadata_origin.as_ref().is_none_or(|origin| origin.provider_id == "simkl")
+            && card.identity.id.starts_with("simkl:")
             && (card.provider_id == "stremio" || card.provider_id.starts_with("addon:"))
         {
             continue;

@@ -55,31 +55,29 @@ fn init_titles(db: &Connection) -> rusqlite::Result<()> {
     db.execute("UPDATE kids_origin_media SET title_key=policy_key WHERE title_key=''", [])?;
     Ok(())
 }
-pub(super) fn addon_claims_simkl_id(provider: &str, id: &str) -> bool {
+pub(crate) fn addon_claims_simkl_id(provider: &str, id: &str) -> bool {
     provider == "stremio" && id.starts_with("simkl:")
 }
 fn claims_simkl_id(card: &Card) -> bool {
-    card.metadata_origin
-        .as_ref()
-        .is_some_and(|origin| addon_claims_simkl_id(&origin.provider_id, &card.identity.id))
+    card.metadata_origin.as_ref().is_some_and(|origin| {
+        let claims = |identity: &MediaIdentity| addon_claims_simkl_id(&origin.provider_id, &identity.id);
+        claims(&card.identity) || card.parent_identity.as_ref().is_some_and(claims)
+    })
 }
 fn key(card: &Card) -> Result<String, ApiError> {
-    let identity = verified_storage_identity(card);
+    let claimed = claims_simkl_id(card);
+    let identity = if claimed { card.identity.clone() } else { verified_storage_identity(card) };
     let origin = card
         .metadata_origin
         .as_ref()
         .ok_or("Metadata origin is required")?;
-    if claims_simkl_id(card) {
-        return Err(forbidden());
-    }
-    let scope = if shared_identity(&identity)
+    let scope = if !claimed
+        && shared_identity(&identity)
         && (!identity.id.starts_with("simkl:") || origin.provider_id == "simkl")
     {
         "shared".to_owned()
     } else {
-        origin
-            .key()
-            .map_err(|_| ApiError::from("Invalid metadata origin"))?
+        place(origin, claimed)?
     };
     Ok(json!([scope, identity.kind, identity.id]).to_string())
 }
@@ -100,7 +98,7 @@ pub(super) fn names_title(identity: &MediaIdentity) -> bool {
 }
 fn title_key(card: &Card) -> Result<String, ApiError> {
     let named = named_identity(card);
-    if names_title(&named) {
+    if names_title(&named) && !claims_simkl_id(card) {
         Ok(json!(["shared", named.kind, named.id]).to_string())
     } else {
         key(card)
@@ -110,6 +108,10 @@ fn origin_key(origin: &MetadataOrigin) -> Result<String, ApiError> {
     origin
         .key()
         .map_err(|_| ApiError::from("Invalid metadata origin"))
+}
+fn place(origin: &MetadataOrigin, claimed: bool) -> Result<String, ApiError> {
+    let origin = origin_key(origin)?;
+    Ok(if claimed { json!([origin, "simkl"]).to_string() } else { origin })
 }
 type Verdict = (Option<i64>, bool);
 struct Version {
@@ -372,7 +374,8 @@ fn permitted(
     }
     let policy = key(card)?;
     let account = p.account_id();
-    let origin = origin_key(origin)?;
+    let claimed = claims_simkl_id(card);
+    let origin = place(origin, claimed)?;
     let (kind, lookup) = (&card.identity.kind, &card.identity.id);
     let ambiguous:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_ambiguous WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4)",params![account,origin,kind,lookup],|r|r.get(0)).map_err(db_error)?;
     if ambiguous {
@@ -421,6 +424,14 @@ fn permitted(
     }
     if version.as_ref().is_some_and(|(_, mismatched, _, _)| *mismatched) {
         return Ok(false);
+    }
+    if claimed {
+        let Some((_, _, parent_key, _)) = &version else {
+            return Ok(false);
+        };
+        return db
+            .query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN kids_origin_media m ON m.policy_key=a.policy_key AND m.parent_key=m.policy_key WHERE a.profile_id=?1 AND a.policy_key=?2 AND m.account_id=?3 AND m.mismatched=0)", params![profile, parent_key, account], |r| r.get(0))
+            .map_err(db_error);
     }
     let (Some((_, _, parent_key, _)), Some(title)) = (&version, title) else {
         let Some(title) = title else {
@@ -496,10 +507,11 @@ pub(crate) fn lookup_db(
     id: &str,
     expected: Option<&Card>,
 ) -> Result<Card, ApiError> {
+    let claimed = addon_claims_simkl_id(&origin.provider_id, id) || expected.is_some_and(claims_simkl_id);
     let mut query=db.prepare("SELECT card FROM kids_origin_media WHERE current=1 AND account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 ORDER BY policy_key LIMIT 32").map_err(db_error)?;
     let rows = query
         .query_map(
-            params![p.account_id(), origin_key(origin)?, kind, id],
+            params![p.account_id(), place(origin, claimed)?, kind, id],
             |r| r.get::<_, String>(0),
         )
         .map_err(db_error)?
@@ -559,7 +571,7 @@ pub(crate) fn approve_db(
     let versions = stored_versions(
         db,
         app.identity().account_id(),
-        &origin_key(origin)?,
+        &place(origin, claims_simkl_id(card))?,
         &card.identity.kind,
         &card.identity.id,
     )?;
@@ -601,6 +613,13 @@ pub(crate) fn approve_db(
             )
             .map_err(db_error)?;
         }
+        if claims_simkl_id(card) && !approved_in_account(db, app.identity().account_id(), &policy)? {
+            db.execute(
+                "DELETE FROM kids_origin_media WHERE account_id=?1 AND parent_key=?2",
+                params![app.identity().account_id(), policy],
+            )
+            .map_err(db_error)?;
+        }
     }
     db.execute("INSERT INTO kids_profiles(profile_id,revision)VALUES(?1,1)ON CONFLICT(profile_id)DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
     Ok(json!({"approved":approved}))
@@ -614,6 +633,10 @@ pub(crate) fn list_db(db: &Connection, profile: i64) -> Result<Vec<Value>, ApiEr
     result
 }
 
+fn approved_in_account(db: &Connection, account: Option<i64>, policy: &str) -> Result<bool, ApiError> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_approvals a JOIN profile_owners o ON o.profile_id=a.profile_id WHERE o.account_id=?1 AND a.policy_key=?2)", params![account, policy], |r| r.get(0))
+        .map_err(db_error)
+}
 pub(crate) fn observe_document(
     db: &Connection,
     account: i64,
@@ -621,14 +644,25 @@ pub(crate) fn observe_document(
     episodes: &[Card],
     meta: &Value,
 ) -> Result<(), ApiError> {
-    if claims_simkl_id(parent) {
+    if claims_simkl_id(parent) && !approved_in_account(db, Some(account), &key(parent)?)? {
         return Ok(());
     }
-    let origin = origin_key(
+    store_document(db, account, parent, episodes, meta)
+}
+pub(super) fn store_document(
+    db: &Connection,
+    account: i64,
+    parent: &Card,
+    episodes: &[Card],
+    meta: &Value,
+) -> Result<(), ApiError> {
+    let claimed = claims_simkl_id(parent);
+    let origin = place(
         parent
             .metadata_origin
             .as_ref()
             .ok_or("Metadata origin is required")?,
+        claimed,
     )?;
     let parent_key = key(parent)?;
     let mut changed = observe(db, account, &origin, parent, None, meta)?;
@@ -639,7 +673,7 @@ pub(crate) fn observe_document(
             rows.entry(id).or_insert(raw);
         }
     }
-    for episode in episodes.iter().filter(|episode| !claims_simkl_id(episode)) {
+    for episode in episodes.iter().filter(|episode| claimed || !claims_simkl_id(episode)) {
         let raw = rows
             .get(episode.identity.id.as_str())
             .ok_or("Episode metadata unavailable")?;
@@ -650,7 +684,7 @@ pub(crate) fn observe_document(
         let own = if Some(own) == parent.metadata_origin.as_ref() {
             origin.clone()
         } else {
-            origin_key(own)?
+            place(own, claims_simkl_id(episode))?
         };
         changed |= observe(db, account, &own, episode, Some(&parent_key), raw)?;
     }
@@ -671,11 +705,12 @@ pub(crate) fn invalidate_mismatch(
         return Ok(());
     };
     let mut query=db.prepare("SELECT policy_key,card FROM kids_origin_media WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4").map_err(db_error)?;
+    let origin = place(origin, claims_simkl_id(actual))?;
     let rows = query
         .query_map(
             params![
                 account,
-                origin_key(origin)?,
+                origin,
                 actual.identity.kind,
                 actual.identity.id
             ],
@@ -688,7 +723,7 @@ pub(crate) fn invalidate_mismatch(
         let stored: Card =
             serde_json::from_str(&stored).map_err(|_| ApiError::from("Metadata unavailable"))?;
         if !metadata_assertions_match(&stored, actual) {
-            db.execute("UPDATE kids_origin_media SET current=0,mismatched=1 WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin_key(origin)?,actual.identity.kind,actual.identity.id,key]).map_err(db_error)?;
+            db.execute("UPDATE kids_origin_media SET current=0,mismatched=1 WHERE account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 AND policy_key=?5",params![account,origin,actual.identity.kind,actual.identity.id,key]).map_err(db_error)?;
         }
     }
     Ok(())
