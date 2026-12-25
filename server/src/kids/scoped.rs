@@ -55,13 +55,21 @@ fn init_titles(db: &Connection) -> rusqlite::Result<()> {
     db.execute("UPDATE kids_origin_media SET title_key=policy_key WHERE title_key=''", [])?;
     Ok(())
 }
+pub(super) fn addon_claims_simkl_id(provider: &str, id: &str) -> bool {
+    provider == "stremio" && id.starts_with("simkl:")
+}
+fn claims_simkl_id(card: &Card) -> bool {
+    card.metadata_origin
+        .as_ref()
+        .is_some_and(|origin| addon_claims_simkl_id(&origin.provider_id, &card.identity.id))
+}
 fn key(card: &Card) -> Result<String, ApiError> {
     let identity = verified_storage_identity(card);
     let origin = card
         .metadata_origin
         .as_ref()
         .ok_or("Metadata origin is required")?;
-    if origin.provider_id == "stremio" && card.identity.id.starts_with("simkl:") {
+    if claims_simkl_id(card) {
         return Err(forbidden());
     }
     let scope = if shared_identity(&identity)
@@ -536,6 +544,9 @@ pub(crate) fn observe_document(
     episodes: &[Card],
     meta: &Value,
 ) -> Result<(), ApiError> {
+    if claims_simkl_id(parent) {
+        return Ok(());
+    }
     let origin = origin_key(
         parent
             .metadata_origin
@@ -551,7 +562,7 @@ pub(crate) fn observe_document(
             rows.entry(id).or_insert(raw);
         }
     }
-    for episode in episodes {
+    for episode in episodes.iter().filter(|episode| !claims_simkl_id(episode)) {
         let raw = rows
             .get(episode.identity.id.as_str())
             .ok_or("Episode metadata unavailable")?;
