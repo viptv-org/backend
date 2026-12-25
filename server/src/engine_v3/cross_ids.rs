@@ -98,6 +98,7 @@ pub(crate) struct AnimeEntry {
     pub(crate) tmdb: Option<u64>,
     pub(crate) imdb: Option<String>,
     pub(crate) tvdb_season: Option<u32>,
+    pub(crate) tvdb_offset: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +235,7 @@ impl Mapping {
                     tmdb: entry.tmdb,
                     imdb: entry.imdb.clone(),
                     tvdb_season: entry.season,
+                    tvdb_offset: entry.episode_offset.unwrap_or(0),
                 })
             })
             .collect()

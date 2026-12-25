@@ -18,7 +18,13 @@ pub(crate) async fn segments(
         .metadata_proof
         .as_ref()
         .map(|proof| proof.card.clone());
-    Ok(Json(bounded_answer(&app, &lease, card.as_ref()).await))
+    Ok(Json(bounded_answer(&app, &lease, card.as_ref(), length_ms(&entry)).await))
+}
+
+fn length_ms(entry: &Entry) -> Option<u64> {
+    let state = entry.state.lock().unwrap();
+    let seconds = state.delivery.as_ref()?["duration"].as_f64()?;
+    (seconds > 0.0).then(|| (seconds * 1000.0).round() as u64)
 }
 
 pub(crate) fn limiter() -> rate::Limiter {
@@ -58,7 +64,7 @@ pub(crate) async fn by_title(
     if !plausible_ids(&request.card) {
         return Err(Error::Code("invalid_segments_request"));
     }
-    Ok(Json(bounded_answer(&app, &lease, Some(&request.card)).await))
+    Ok(Json(bounded_answer(&app, &lease, Some(&request.card), None).await))
 }
 
 fn plausible_ids(card: &Card) -> bool {
@@ -82,10 +88,10 @@ fn token(value: &str, max: usize, extra: &[char]) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
 }
 
-async fn bounded_answer(app: &App, lease: &ResourceLease, card: Option<&Card>) -> Value {
+async fn bounded_answer(app: &App, lease: &ResourceLease, card: Option<&Card>, length_ms: Option<u64>) -> Value {
     tokio::time::timeout(
         BUDGET,
-        crate::engine_v3::segments::answer(app, lease, card),
+        crate::engine_v3::segments::answer(app, lease, card, length_ms),
     )
     .await
     .unwrap_or_else(|_| crate::engine_v3::segments::empty())

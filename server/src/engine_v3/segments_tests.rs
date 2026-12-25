@@ -177,19 +177,22 @@ fn skip_types_convert_to_milliseconds_prefer_pure_over_mixed_and_ignore_impossib
                 kind: "recap",
                 start_ms: 0,
                 end_ms: 30_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "intro",
                 start_ms: 310_571,
                 end_ms: 400_571,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 1_290_000,
                 end_ms: 1_380_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
         ]
     );
@@ -205,13 +208,15 @@ fn skip_types_convert_to_milliseconds_prefer_pure_over_mixed_and_ignore_impossib
                 kind: "intro",
                 start_ms: 80_000,
                 end_ms: 170_000,
-                mixed: true
+                mixed: true,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 1_300_500,
                 end_ms: 1_390_000,
-                mixed: true
+                mixed: true,
+                open_ended: false
             },
         ]
     );
@@ -386,13 +391,15 @@ fn skipdb_maps_outro_to_credits_and_ignores_preview() {
                 kind: "intro",
                 start_ms: 229_500,
                 end_ms: 246_500,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 3_434_000,
                 end_ms: 3_500_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
         ]
     );
@@ -511,17 +518,17 @@ async fn an_anime_episode_asks_for_its_mal_release_episode_and_serves_both_segme
     assert_eq!(resolved.mal, Some(38524));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"intro","start_ms":310571,"end_ms":400571},
             {"kind":"credits","start_ms":1290000,"end_ms":1380000}
         ]})
     );
     assert_eq!(
-        answer(&app, &lease(), Some(&episode_card(3, 23))).await,
+        answer(&app, &lease(), Some(&episode_card(3, 23)), None).await,
         json!({"segments":[]})
     );
-    assert_eq!(answer(&app, &lease(), None).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), None, None).await, json!({"segments":[]}));
     stack_task.abort();
 }
 
@@ -542,7 +549,7 @@ async fn episode_zero_and_an_absent_season_still_name_a_target() {
     let resolved = target(&app, &lease(), &flat).await.unwrap();
     assert_eq!(resolved.season, Some(1));
     assert_eq!(resolved.episode, 23);
-    assert_eq!(answer(&app, &lease(), Some(&prologue)).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), Some(&prologue), None).await, json!({"segments":[]}));
     stack_task.abort();
 }
 
@@ -562,7 +569,7 @@ async fn an_episode_card_whose_own_ids_are_opaque_uses_its_parent_show() {
     assert_eq!(resolved.mal, Some(38524));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"intro","start_ms":310571,"end_ms":400571},
             {"kind":"credits","start_ms":1290000,"end_ms":1380000}
@@ -624,7 +631,7 @@ async fn a_show_episode_without_anime_ids_asks_aniskip_for_its_listed_release_ep
     assert_eq!((resolved.season, resolved.episode), (Some(4), 1));
     assert_eq!(resolved.tvdb, Some(79824));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[{"kind":"intro","start_ms":90000,"end_ms":180000}]})
     );
     assert_eq!(source.reads.load(Ordering::SeqCst), 1);
@@ -641,7 +648,7 @@ async fn a_show_episode_the_anime_episode_list_does_not_name_asks_for_no_release
     for card in [shippuden_card(4, 3), shippuden_card(1, 1), shippuden_card(0, 1)] {
         let resolved = target(&app, &lease(), &card).await.unwrap();
         assert_eq!(resolved.release_episode, None);
-        assert_eq!(answer(&app, &lease(), Some(&card)).await, json!({"segments":[]}));
+        assert_eq!(answer(&app, &lease(), Some(&card), None).await, json!({"segments":[]}));
     }
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     stack_task.abort();
@@ -669,7 +676,7 @@ async fn two_anime_entries_listing_the_same_show_episode_ask_for_no_release_epis
     );
     let resolved = target(&app, &lease(), &card).await.unwrap();
     assert_eq!(resolved.release_episode, None);
-    assert_eq!(answer(&app, &lease(), Some(&card)).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), Some(&card), None).await, json!({"segments":[]}));
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     stack_task.abort();
 }
@@ -701,7 +708,7 @@ async fn a_split_cour_show_episode_reaches_the_cour_whose_season_and_episode_lis
     assert_eq!(resolved.anilist, Some(104578));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"intro","start_ms":310571,"end_ms":400571},
             {"kind":"credits","start_ms":1290000,"end_ms":1380000}
@@ -843,7 +850,7 @@ async fn a_show_mapped_to_several_fribb_entries_asks_animeskip_for_no_mismatched
     let resolved = target(&app, &lease(), &card).await.unwrap();
     assert_eq!(resolved.mal, None);
     assert_eq!(resolved.anilist, None);
-    assert_eq!(answer(&app, &lease(), Some(&card)).await, json!({"segments":[]}));
+    assert_eq!(answer(&app, &lease(), Some(&card), None).await, json!({"segments":[]}));
     assert!(asked.lock().unwrap().is_empty());
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     stack_task.abort();
@@ -880,7 +887,7 @@ async fn a_show_mapped_to_one_fribb_entry_still_asks_animeskip_for_its_anime() {
     assert_eq!(resolved.anilist, Some(104578));
     assert_eq!(resolved.release_episode, None);
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[{"kind":"intro","start_ms":90000,"end_ms":180000}]})
     );
     assert_eq!(source.reads.load(Ordering::SeqCst), 2);
@@ -938,19 +945,22 @@ fn animeskip_timestamps_end_at_the_next_timestamp_and_ignore_unknown_types() {
                 kind: "recap",
                 start_ms: 0,
                 end_ms: 24_500,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "intro",
                 start_ms: 90_000,
                 end_ms: 180_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
             super::segments::Segment {
                 kind: "credits",
                 start_ms: 1_290_000,
                 end_ms: 1_350_000,
-                mixed: false
+                mixed: false,
+                open_ended: false
             },
         ])
     );
@@ -1032,7 +1042,8 @@ fn animeskip_falls_back_to_the_season_coordinates_when_no_release_episode_is_kno
             kind: "intro",
             start_ms: 20_000,
             end_ms: 110_000,
-            mixed: false
+            mixed: false,
+            open_ended: false
         }])
     );
     let missing = Target {
@@ -1186,7 +1197,7 @@ async fn a_cour_without_an_episode_list_is_counted_by_the_id_mapping() {
         let resolved = target(&app, &lease(), &card).await.unwrap();
         assert_eq!((resolved.mal, resolved.anilist, resolved.release_episode), (Some(mal), Some(mal), Some(1)));
         assert_eq!(
-            answer(&app, &lease(), Some(&card)).await,
+            answer(&app, &lease(), Some(&card), None).await,
             json!({"segments":[{"kind":"credits","start_ms":start_ms,"end_ms":start_ms + 90000}]})
         );
     }
@@ -1227,7 +1238,7 @@ async fn an_anime_episode_asks_animeskip_with_its_anilist_show_and_release_episo
     assert_eq!(resolved.anilist, Some(104578));
     assert_eq!(resolved.release_episode, Some(10));
     assert_eq!(
-        answer(&app, &lease(), Some(&card)).await,
+        answer(&app, &lease(), Some(&card), None).await,
         json!({"segments":[
             {"kind":"recap","start_ms":0,"end_ms":24500},
             {"kind":"intro","start_ms":90000,"end_ms":180000},
@@ -1269,7 +1280,7 @@ async fn a_title_lookup_answers_what_the_playback_route_answers_for_the_same_car
     for card in [episode_card(3, 22), episode_card(3, 23)] {
         let (status, value) = by_title(&app, Some("member-token-1"), title_body(&card)).await;
         assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value, answer(&app, &lease(), Some(&card)).await);
+        assert_eq!(value, answer(&app, &lease(), Some(&card), None).await);
     }
     let (_, known) = by_title(&app, Some("member-token-1"), title_body(&episode_card(3, 22))).await;
     assert_eq!(
