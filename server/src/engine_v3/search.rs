@@ -229,6 +229,7 @@ fn prepare(
     if !parent && q.profile_id.is_some() {
         return Err("Target profiles are only supported in parent search".into());
     }
+    let report_blocked = parent && q.profile_id.is_some();
     let profile = if parent {
         q.profile_id.unwrap_or(selected_profile)
     } else {
@@ -368,6 +369,7 @@ fn prepare(
         query: query.to_owned(),
         plans,
         parent: parent_scope,
+        report_blocked,
         revision: configuration.scope.revision,
         addon_revision,
         deadline,
@@ -380,6 +382,7 @@ struct Search {
     query: String,
     plans: Vec<Plan>,
     parent: Option<crate::kids::parent_scope::ParentScope>,
+    report_blocked: bool,
     revision: u64,
     addon_revision: String,
     deadline: tokio::time::Instant,
@@ -425,10 +428,21 @@ impl Search {
             .as_object_mut()
             .and_then(|row| row.remove("cards"))
             .unwrap_or(json!([]));
+        let db = self.report_blocked.then(|| self.app.db.lock().ok()).flatten();
+        let account = scope.lease().principal.account_id();
         row["items"] = json!(cards.as_array().into_iter().flatten().map(|card| {
             let supported = metadata_ready && (crate::kids::titles::canonical(&provider, card["identity"]["kind"].as_str().unwrap_or(""), card["identity"]["id"].as_str().unwrap_or("")) || provider == "stremio" && card["metadata_origin"].is_object() && !card["identity"]["id"].as_str().is_some_and(|id| id.starts_with("simkl:")));
             let message = if !metadata_ready { Some("Metadata is not configured for this result.") } else if !supported { Some("This result does not have a supported metadata origin.") } else { None };
-            json!({"card":card,"approval_supported":supported,"message":message})
+            let blocked = self.report_blocked.then(|| {
+                let (Some(db), Some(account)) = (db.as_deref(), account) else { return false };
+                let kind = card["identity"]["kind"].as_str().unwrap_or("");
+                let id = card["identity"]["id"].as_str().unwrap_or("");
+                crate::kids::blocked::title_blocked(db, account, scope.profile(), kind, id).unwrap_or(false)
+            });
+            match blocked {
+                Some(blocked) => json!({"card":card,"approval_supported":supported,"message":message,"blocked":blocked}),
+                None => json!({"card":card,"approval_supported":supported,"message":message}),
+            }
         }).collect::<Vec<_>>());
     }
     fn recheck(&self) -> Result<(), ApiError> {
