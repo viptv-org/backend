@@ -22,6 +22,7 @@ const MAX_RESULTS: usize = 64;
 const MAX_SECONDS: f64 = 86_400.0;
 const MAX_MILLISECONDS: f64 = 86_400_000.0;
 const MAX_INFERRED_MS: u64 = 600_000;
+const OPEN_ENDED_MS: u64 = 600_000;
 const MAX_CACHED: usize = 4096;
 const MAX_CROSSWALK_CANDIDATES: usize = 4;
 const SHOW_NAMESPACES: [&str; 3] = ["tvdb", "tmdb", "imdb"];
@@ -36,6 +37,49 @@ pub(crate) struct Segment {
     pub(crate) end_ms: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) mixed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) open_ended: bool,
+}
+
+impl Segment {
+    fn new(kind: &'static str, start_ms: u64, end: End) -> Option<Self> {
+        let (end_ms, open_ended) = match end {
+            End::At(end_ms) => (end_ms, false),
+            End::Open if kind == "credits" && start_ms > 0 => (start_ms + OPEN_ENDED_MS, true),
+            End::Open => return None,
+        };
+        (end_ms > start_ms).then_some(Self {
+            kind,
+            start_ms,
+            end_ms,
+            mixed: false,
+            open_ended,
+        })
+    }
+
+    fn ending_with(self, length_ms: Option<u64>) -> Self {
+        match length_ms {
+            Some(length_ms) if self.open_ended && length_ms > self.start_ms => Self {
+                end_ms: length_ms,
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
+enum End {
+    At(u64),
+    Open,
+}
+
+impl End {
+    fn milliseconds(value: &Value) -> Option<Self> {
+        if value.is_null() {
+            return Some(Self::Open);
+        }
+        milliseconds_ms(value).map(Self::At)
+    }
 }
 
 #[derive(Clone)]
@@ -244,8 +288,10 @@ impl Service {
 
     fn merge(&self, merged: &mut Vec<Segment>, incoming: Vec<Segment>) {
         for segment in incoming {
-            if !merged.iter().any(|existing| existing.kind == segment.kind) {
-                merged.push(segment);
+            match merged.iter_mut().find(|existing| existing.kind == segment.kind) {
+                Some(existing) if existing.open_ended && !segment.open_ended => *existing = segment,
+                Some(_) => {}
+                None => merged.push(segment),
             }
         }
     }
@@ -397,15 +443,10 @@ pub(crate) fn parse(document: &Value) -> Vec<Segment> {
         ) else {
             continue;
         };
-        if end_ms <= start_ms {
+        let Some(segment) = Segment::new(kind, start_ms, End::At(end_ms)) else {
             continue;
-        }
-        let segment = Segment {
-            kind,
-            start_ms,
-            end_ms,
-            mixed,
         };
+        let segment = Segment { mixed, ..segment };
         match segments.iter_mut().find(|existing| existing.kind == kind) {
             Some(existing) if existing.mixed && !mixed => *existing = segment,
             Some(_) => {}
@@ -429,46 +470,26 @@ pub(crate) fn parse_theintrodb(document: &Value) -> Vec<Segment> {
 }
 
 fn introdb_segment(list: &Value, kind: &'static str) -> Option<Segment> {
-    for row in list.as_array().into_iter().flatten().take(MAX_RESULTS) {
+    list.as_array().into_iter().flatten().take(MAX_RESULTS).find_map(|row| {
         let start_ms = match &row["start_ms"] {
             Value::Null => 0,
             value => milliseconds_ms(value)?,
         };
-        let end_ms = milliseconds_ms(&row["end_ms"])?;
-        if end_ms <= start_ms {
-            continue;
-        }
-        return Some(Segment {
-            kind,
-            start_ms,
-            end_ms,
-            mixed: false,
-        });
-    }
-    None
+        Segment::new(kind, start_ms, End::milliseconds(&row["end_ms"])?)
+    })
 }
 
 pub(crate) fn parse_skipdb(document: &Value) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
     for (field, kind) in [("intro", "intro"), ("recap", "recap"), ("outro", "credits")] {
-        let Some(row) = document["segments"][field].as_object() else {
-            continue;
-        };
-        let (Some(start_ms), Some(end_ms)) = (
+        let row = &document["segments"][field];
+        let (Some(start_ms), Some(end)) = (
             milliseconds_ms(&row["start_ms"]),
-            milliseconds_ms(&row["end_ms"]),
+            End::milliseconds(&row["end_ms"]),
         ) else {
             continue;
         };
-        if end_ms <= start_ms {
-            continue;
-        }
-        segments.push(Segment {
-            kind,
-            start_ms,
-            end_ms,
-            mixed: false,
-        });
+        segments.extend(Segment::new(kind, start_ms, end));
     }
     segments.sort_by_key(|segment| segment.start_ms);
     segments
@@ -580,21 +601,15 @@ fn animeskip_timestamps(timestamps: &Value) -> Vec<Segment> {
         let Some(kind) = kind else {
             continue;
         };
-        let Some((end_ms, _)) = points.get(position + 1) else {
-            continue;
+        let end = match points.get(position + 1) {
+            Some((end_ms, _)) if end_ms - start_ms > MAX_INFERRED_MS => continue,
+            Some((end_ms, _)) => End::At(*end_ms),
+            None => End::Open,
         };
-        if *end_ms <= *start_ms || *end_ms - *start_ms > MAX_INFERRED_MS {
-            continue;
-        }
         if segments.iter().any(|segment| segment.kind == *kind) {
             continue;
         }
-        segments.push(Segment {
-            kind,
-            start_ms: *start_ms,
-            end_ms: *end_ms,
-            mixed: false,
-        });
+        segments.extend(Segment::new(kind, *start_ms, end));
     }
     segments
 }
@@ -735,6 +750,7 @@ async fn crosswalk(
                 && agrees(show, "tmdb", entry.tmdb.map(|value| value.to_string()).as_deref())
         })
         .collect();
+    let offsets: Vec<u32> = candidates.iter().filter_map(|entry| entry.tvdb_offset).collect();
     candidates.sort_by_key(|entry| entry.mal);
     candidates.dedup_by_key(|entry| entry.mal);
     if candidates.is_empty() || candidates.len() > MAX_CROSSWALK_CANDIDATES {
@@ -766,25 +782,34 @@ async fn crosswalk(
             episode: None,
             edition: None,
         };
-        let Some(anime) = super::anime_show::resolve(&app, &release).await else {
-            continue;
-        };
-        if !same_show(show, &anime.identity().ids) {
+        let anime = super::anime_show::resolve(&app, &release).await;
+        if !same_show(show, anime.as_ref().map_or(&release.ids, |anime| &anime.identity().ids)) {
             continue;
         }
-        let Some(episode) = anime.listed_release_episode(shown) else {
+        let episode = match anime.filter(|anime| anime.lists_release_episodes()) {
+            Some(anime) => anime.listed_release_episode(shown).map(|episode| episode.episode),
+            None => placed_episode(&entry, shown.episode, &offsets),
+        };
+        let Some(episode) = episode else {
             continue;
         };
         let mapped = Crosswalk {
             mal: entry.mal,
             anilist: entry.anilist,
-            episode: episode.episode,
+            episode,
         };
         if found.replace(mapped).is_some() {
             return None;
         }
     }
     found
+}
+
+fn placed_episode(entry: &super::cross_ids::AnimeEntry, episode: u32, offsets: &[u32]) -> Option<u32> {
+    entry.tvdb_season?;
+    let start = entry.tvdb_offset?;
+    let in_a_later_cour = offsets.iter().any(|offset| *offset > start && *offset < episode);
+    (!in_a_later_cour && episode > start).then(|| episode - start)
 }
 
 fn agrees(ids: &[ExternalId], namespace: &str, value: Option<&str>) -> bool {
@@ -820,12 +845,19 @@ pub(crate) fn empty() -> Value {
     json!({"segments":[]})
 }
 
-pub(crate) async fn answer(app: &App, lease: &ResourceLease, card: Option<&Card>) -> Value {
+pub(crate) async fn answer(app: &App, lease: &ResourceLease, card: Option<&Card>, length_ms: Option<u64>) -> Value {
     let Some(card) = card else {
         return empty();
     };
     let Some(target) = target(app, lease, card).await else {
         return empty();
     };
-    json!({"segments": app.segments.lookup(&target).await})
+    let segments: Vec<Segment> = app
+        .segments
+        .lookup(&target)
+        .await
+        .into_iter()
+        .map(|segment| segment.ending_with(length_ms))
+        .collect();
+    json!({"segments": segments})
 }
