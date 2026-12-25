@@ -616,6 +616,7 @@ impl App {
         addons.vault = secret_vault.clone();
         if let Ok(guard) = db.lock() {
             let _ = db_pool::init_performance_indexes(&guard);
+            let _ = db_pool::init_stored_answers(&guard);
         }
         let read_pool = db_pool::DbReadPool::open(db.clone(), db_path.as_deref());
         addons.read_pool = Some(read_pool.clone());

@@ -248,8 +248,8 @@ async fn each_profile_gets_recommendations_from_its_own_addons() {
             let first = FIRST.recommendations(&a, &FIRST.card(&a, opened).await, &Answer::default()).await;
             assert_eq!(first.ids(), [SUITABLE, ADULT], "{opened}");
             if restart {
-                let key = format!("v4_recs:movie:{opened}");
-                crate::db_pool::swr_write(&a.db.lock().unwrap(), &key, &first.body, 6 * 3600, 24 * 3600);
+                let stored = params![format!("v4_recs:movie:{opened}"), first.body.to_string(), util::now() + 3600];
+                a.db.lock().unwrap().execute("INSERT INTO api_swr_cache_v1 VALUES(?1,?2,?3,?3,0)", stored).unwrap();
                 a = restarted(&sources, dir.path());
             }
             let left: i64 = a
@@ -282,8 +282,8 @@ async fn a_list_from_simkl_is_kept_over_a_restart() {
     assert_eq!(first.ids(), [SUITABLE, ADULT]);
     let reads = sources.simkl_reads.load(Ordering::SeqCst);
     let stored = || {
-        let db = a.db.lock().unwrap();
-        db.query_row("SELECT EXISTS(SELECT 1 FROM api_swr_cache_v1 WHERE cache_key LIKE '%recs:%')", [], |r| r.get::<_, bool>(0)).unwrap()
+        let key = format!("simkl_recs:Movie:{LISTED_BY_SIMKL}");
+        crate::db_pool::swr_read(&a.db.lock().unwrap(), &key).is_some()
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !stored() {
