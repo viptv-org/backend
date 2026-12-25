@@ -336,8 +336,7 @@ async fn reserved_namespace_and_posted_matching_hints_never_mint_scoped_authorit
             json!({"type":"series","id":"simkl:tv:10","metadata_origin":spoof["metadata_origin"],"card":spoof}),
         ),
     ];
-    let (ok, refused) = (StatusCode::OK, StatusCode::FORBIDDEN);
-    for (limited, expected) in [(false, [ok, refused, ok, ok]), (true, [refused; 4])] {
+    let limit = |limited: bool| {
         app.db
             .lock()
             .unwrap()
@@ -346,23 +345,24 @@ async fn reserved_namespace_and_posted_matching_hints_never_mint_scoped_authorit
                 [limited],
             )
             .unwrap();
-        let mut answers = Vec::new();
-        for (path, method, body) in &requests {
-            answers.push(request(&app, "member-token-1", method, path, body.clone()).await.0);
+    };
+    let count = |sql: &str| app.db.lock().unwrap().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    for limited in [false, true] {
+        limit(limited);
+        for (path, method, body) in requests.iter().filter(|(path, _, _)| limited || !path.ends_with("approvals")) {
+            let answer = request(&app, "member-token-1", method, path, body.clone()).await.0;
+            assert_eq!(answer, if limited { StatusCode::FORBIDDEN } else { StatusCode::OK }, "{path}, limited: {limited}");
         }
-        assert_eq!(answers, expected, "limited: {limited}");
-        let kept: i64 = app
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT(SELECT count(*)FROM kids_media WHERE id LIKE 'simkl:%')+(SELECT count(*)FROM kids_origin_media WHERE lookup_id LIKE 'simkl:%')+(SELECT count(*)FROM kids_origin_approvals)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let kept = count("SELECT(SELECT count(*)FROM kids_media WHERE id LIKE 'simkl:%')+(SELECT count(*)FROM kids_origin_media WHERE lookup_id LIKE 'simkl:%')+(SELECT count(*)FROM kids_origin_approvals)");
         assert_eq!(kept, 0, "limited: {limited}");
     }
+    limit(false);
+    let (path, method, body) = &requests[1];
+    assert_eq!(request(&app, "member-token-1", method, path, body.clone()).await.0, StatusCode::OK);
+    let approved = count("SELECT count(*) FROM kids_origin_approvals WHERE policy_key NOT LIKE '[\"shared\"%'");
+    let kept = count("SELECT count(*) FROM kids_origin_media WHERE lookup_id LIKE 'simkl:%'");
+    let shared = count("SELECT(SELECT count(*)FROM kids_media WHERE id LIKE 'simkl:%')+(SELECT count(*)FROM kids_approvals)+(SELECT count(*)FROM kids_origin_approvals WHERE policy_key LIKE '[\"shared\"%')+(SELECT count(*)FROM kids_origin_media WHERE lookup_id LIKE 'simkl:%' AND(policy_key LIKE '[\"shared\"%' OR title_key LIKE '[\"shared\"%'))");
+    assert_eq!((approved, kept, shared), (1, 3, 0), "approvals, documents of the series and its two episodes, any of it shared");
     let host: viptv_engine::presentation::Card =
         serde_json::from_value(detail["item"].clone()).unwrap();
     let safe = super::origins::source_value(&host);

@@ -99,11 +99,6 @@ pub(crate) async fn approve(
             "A scoped title selection is required".into(),
         ));
     }
-    if origin.as_ref().is_some_and(|o| o.provider_id == "stremio")
-        && request.id.starts_with("simkl:")
-    {
-        return Err(forbidden());
-    }
     let (config, _) = crate::engine_v3::configuration::read_parent(&app, &parent_scope)?;
     let addon_revision = app.addons.revision()?;
     let meta = if request.approved {
@@ -208,7 +203,7 @@ pub(crate) async fn approve(
         if request.approved {
             let (card, episodes) = scoped_document.as_ref().ok_or("Metadata unavailable")?;
             let meta = meta.as_ref().ok_or("Metadata unavailable")?;
-            super::scoped::observe_document(
+            super::scoped::store_document(
                 &tx,
                 lease.principal.account_id().ok_or_else(auth::forbidden)?,
                 card,

@@ -7,14 +7,18 @@ const SERIES: &str = "simkl:tv:43";
 const OTHER_FILM: &str = "simkl:movie:44";
 const OTHER_IMDB: &str = "tt0000044";
 const LISTS_SIMKL_IDS: i64 = 6;
+const LISTS_THEM_TOO: i64 = 7;
+const LISTS_BOTH: i64 = 8;
 const PLAIN_SERIES: &str = "simkl:45";
 const PLAIN_FILM: &str = "simkl:46";
 const UNRATED_FILM: &str = "simkl:movie:47";
+const BORROWS_EPISODES: &str = "simkl:48";
 const EVERYWHERE: [&str; 6] = ["saved", "library", "membership", "home", "opened", "played"];
 
 struct Document {
     imdb: Named,
     certification: Named,
+    listed_rating: Named,
     address: std::net::SocketAddr,
 }
 
@@ -25,12 +29,12 @@ async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
 async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let document = Document { imdb: Named::default(), certification: Named::default(), address };
+    let document = Document { imdb: Named::default(), certification: Named::default(), listed_rating: Named::default(), address };
     *document.imdb.lock().unwrap() = Some(FILM_IMDB);
-    let (imdb, certification) = (document.imdb.clone(), document.certification.clone());
+    let (imdb, certification, listed_rating) = (document.imdb.clone(), document.certification.clone(), document.listed_rating.clone());
     let meta = get(move |AxumPath((addon, _, id)): AxumPath<(String, String, String)>| {
-        let own = addon == LISTS_SIMKL_IDS.to_string();
-        let rating = if own { "R" } else { "PG" };
+        let own = [LISTS_SIMKL_IDS, LISTS_THEM_TOO].iter().any(|listing| addon == listing.to_string());
+        let rating = if own { listed_rating.lock().unwrap().unwrap_or("R") } else { "PG" };
         let (imdb, certification) = (*imdb.lock().unwrap(), certification.lock().unwrap().unwrap_or("PG"));
         async move {
             Json(match id.trim_end_matches(".json") {
@@ -43,6 +47,8 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
                 PLAIN_FILM => json!({"meta":{"id":PLAIN_FILM,"type":"movie","name":"Plain film"}}),
                 PLAIN_SERIES => json!({"meta":{"id":PLAIN_SERIES,"type":"series","name":"Plain show",
                     "videos":[{"id":"simkl:45:1","season":1,"episode":1}]}}),
+                BORROWS_EPISODES => json!({"meta":{"id":BORROWS_EPISODES,"type":"series","name":"Another show","certification":"R",
+                    "videos":[{"id":"tt0409591:1:1","season":1,"episode":1}]}}),
                 SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","certification":"PG",
                     "videos":[{"id":"tt0409591:1:1","season":1,"episode":1}]}}),
                 _ => json!({}),
@@ -50,7 +56,9 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
         }
     });
     let metas = get(|AxumPath(path): AxumPath<Vec<(String, String)>>| async move {
-        let (kind, ids) = match (path[0].1 == LISTS_SIMKL_IDS.to_string(), path[1].1 == "movie") {
+        let own = [LISTS_SIMKL_IDS, LISTS_THEM_TOO].iter().any(|listing| path[0].1 == listing.to_string());
+        let (kind, ids) = match (own, path[1].1 == "movie") {
+            (_, false) if path[0].1 == LISTS_BOTH.to_string() => ("series", vec![(SHOW, "PG"), (BORROWS_EPISODES, "R")]),
             (true, true) => ("movie", vec![(FILM, "R"), (UNRATED_FILM, "G"), (PLAIN_FILM, "PG")]),
             (true, false) => ("series", vec![(SERIES, "R"), (PLAIN_SERIES, "PG")]),
             (false, true) => ("movie", vec![(FILM_IMDB, "PG"), (OTHER_IMDB, "PG")]),
@@ -66,7 +74,9 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
         .route("/a/:addon/catalog/:kind/:catalog/:extra", metas)
         .route(
             "/a/:addon/stream/:kind/:id",
-            get(|| async { Json(json!({"streams":[{"url":"http://fixture.invalid/film.mp4","name":"Fixture"}]})) }),
+            get(|AxumPath((addon, _, _)): AxumPath<(String, String, String)>| async move {
+                Json(json!({"streams":[{"url":"http://fixture.invalid/film.mp4","name":format!("Fixture {addon}")}]}))
+            }),
         )
         .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
             if crate::test_support::is_port_probe(&method, uri.path()) {
@@ -342,11 +352,15 @@ async fn documents_stored_by_an_earlier_version_are_covered_after_an_update() {
     task.abort();
 }
 
-async fn listed_under_simkl_ids(a: &App, kind: &str) -> Vec<Value> {
-    let path = format!("/api/discover?type={kind}&catalog={kind}&addon_id={LISTS_SIMKL_IDS}");
+async fn listed_by(a: &App, addon: i64, kind: &str) -> Vec<Value> {
+    let path = format!("/api/discover?type={kind}&catalog={kind}&addon_id={addon}");
     let (status, page) = request(a, "member-token-1", "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     page["cards"].as_array().unwrap().clone()
+}
+
+async fn listed_under_simkl_ids(a: &App, kind: &str) -> Vec<Value> {
+    listed_by(a, LISTS_SIMKL_IDS, kind).await
 }
 
 async fn answers(a: &App, profile: &str, card: &Value) -> Vec<(&'static str, StatusCode, Option<String>)> {
@@ -375,13 +389,18 @@ async fn answers(a: &App, profile: &str, card: &Value) -> Vec<(&'static str, Sta
 }
 
 fn lists_simkl_ids(a: &App, document: &Document) {
-    let manifest = json!({"id":"simkl-ids","name":"Simkl ids","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["simkl"],
-        "catalogs":[{"id":"series","type":"series"},{"id":"movie","type":"movie"}]});
+    lists(a, document, LISTS_SIMKL_IDS, &["simkl"]);
+}
+
+fn lists(a: &App, document: &Document, addon: i64, prefixes: &[&str]) {
+    let extra = json!([{"name":"search"}]);
+    let manifest = json!({"id":format!("lists-{addon}"),"name":"Simkl ids","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":prefixes,
+        "catalogs":[{"id":"series","type":"series","extra":extra},{"id":"movie","type":"movie","extra":extra}]});
     a.db.lock()
         .unwrap()
         .execute(
             "INSERT INTO addons(id,name,manifest_url,manifest,account_id)VALUES(?1,'Simkl ids',?2,?3,1)",
-            params![LISTS_SIMKL_IDS, format!("http://{}/a/{LISTS_SIMKL_IDS}/manifest.json", document.address), manifest.to_string()],
+            params![addon, format!("http://{}/a/{addon}/manifest.json", document.address), manifest.to_string()],
         )
         .unwrap();
     crate::test_support::encrypt_fixture_sources(a);
@@ -436,4 +455,291 @@ async fn a_title_an_addon_lists_under_a_simkl_id_is_answered_by_the_limits_of_th
         }
         task.abort();
     }
+}
+
+fn holds(page: &Value, card: &Value) -> bool {
+    match page {
+        Value::Array(values) => values.iter().any(|value| holds(value, card)),
+        Value::Object(fields) => {
+            page["identity"]["id"] == card["identity"]["id"] && page["metadata_origin"] == card["metadata_origin"]
+                || fields.values().any(|value| holds(value, card))
+        }
+        _ => false,
+    }
+}
+
+async fn places(a: &App, profile: &str, card: &Value) -> Vec<&'static str> {
+    let addon = card["metadata_origin"]["connection_id"].as_str().unwrap().trim_start_matches("addon:");
+    let kind = card["identity"]["kind"].as_str().unwrap();
+    let mut places = Vec::new();
+    for (place, path) in [
+        ("catalog", format!("/api/discover?type={kind}&catalog={kind}&addon_id={addon}")),
+        ("search", "/api/search?query=Listed".to_owned()),
+        ("saved", format!("/api/profiles/{profile}/favorites/page")),
+        ("library", format!("/api/v4/profiles/{profile}/library")),
+        ("home", format!("/api/v4/profiles/{profile}/home/rows")),
+    ] {
+        let (status, page) = request(a, "member-token-1", "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        if holds(&page, card) {
+            places.push(place);
+        }
+    }
+    places
+}
+
+type Answers = Vec<(&'static str, StatusCode, Option<String>)>;
+
+async fn state(a: &App, profile: &str, card: &Value) -> (Answers, Vec<&'static str>) {
+    let answers = answers(a, profile, card).await;
+    (answers, places(a, profile, card).await)
+}
+
+fn closed() -> (Answers, Vec<&'static str>) {
+    let refused = Some("This title is unavailable in this kids profile".to_owned());
+    let answers = vec![
+        ("details", StatusCode::FORBIDDEN, refused.clone()),
+        ("opened", StatusCode::FORBIDDEN, refused.clone()),
+        ("played", StatusCode::FORBIDDEN, None),
+        ("saved", StatusCode::FORBIDDEN, refused),
+    ];
+    (answers, Vec::new())
+}
+
+fn available() -> (Answers, Vec<&'static str>) {
+    let answers = vec![
+        ("details", StatusCode::OK, None),
+        ("opened", StatusCode::OK, None),
+        ("played", StatusCode::ACCEPTED, None),
+        ("saved", StatusCode::OK, None),
+    ];
+    (answers, vec!["catalog", "search", "saved", "library", "home"])
+}
+
+async fn decide(a: &App, profile: &str, card: &Value, approved: bool) -> (StatusCode, Value) {
+    let identity = &card["identity"];
+    let body = json!({"type":identity["kind"],"id":identity["id"],"approved":approved,"metadata_origin":card["metadata_origin"],"card":card});
+    request(a, "member-token-1", "POST", &format!("/api/profiles/{profile}/approvals"), body).await
+}
+
+async fn approvals(a: &App, profile: &str) -> Vec<(String, Value)> {
+    let path = format!("/api/profiles/{profile}/approvals");
+    let (status, body) = request(a, "member-token-1", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut approvals: Vec<_> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["id"].as_str().unwrap().to_owned(), item["metadata_origin"]["connection_id"].clone()))
+        .collect();
+    approvals.sort_by(|one, other| one.0.cmp(&other.0));
+    approvals
+}
+
+async fn offered(a: &App, profile: &str) -> Vec<(String, bool)> {
+    let path = format!("/api/parent/search?query=Listed&profile_id={profile}");
+    let (status, body) = request(a, "member-token-1", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut offered: Vec<_> = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["addon_id"] == LISTS_SIMKL_IDS)
+        .flat_map(|row| row["items"].as_array().unwrap())
+        .map(|item| (id_of(&item["card"]).to_owned(), item["approval_supported"] == true))
+        .collect();
+    offered.sort();
+    offered
+}
+
+async fn cards_of(a: &App, addon: i64) -> Vec<Value> {
+    let mut cards = Vec::new();
+    for (kind, ids) in [("movie", vec![FILM, UNRATED_FILM, PLAIN_FILM]), ("series", vec![SERIES, PLAIN_SERIES])] {
+        let listed = listed_by(a, addon, kind).await;
+        cards.extend(ids.into_iter().map(|id| card_of(&listed, id)));
+    }
+    cards
+}
+
+#[tokio::test]
+async fn an_approval_opens_an_addons_title_under_a_simkl_id_and_nothing_else_until_it_is_removed() {
+    for keeps_answers in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = if keeps_answers { Connection::open(dir.path().join("viptv.sqlite")) } else { Connection::open_in_memory() };
+        let app = crate::auth_integration_tests::seeded(crate::test_support::app_with_db(db.unwrap()));
+        let (a, document, task) = stack_on(app).await;
+        lists_simkl_ids(&a, &document);
+        lists(&a, &document, LISTS_THEM_TOO, &["simkl"]);
+        let from_simkl = [by_simkl("movie", FILM), by_simkl("series", SERIES)];
+        let child = child_with_a_library(&a, &from_simkl).await;
+        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+        let (listed, elsewhere) = (cards_of(&a, LISTS_SIMKL_IDS).await, cards_of(&a, LISTS_THEM_TOO).await);
+        enter(&a, &child).await;
+        let supported = [PLAIN_SERIES, PLAIN_FILM, FILM, UNRATED_FILM, SERIES].map(|id| (id.to_owned(), true));
+        assert_eq!(offered(&a, &child).await, supported, "parent search");
+        for step in ["not approved", "approved", "removed", "approved again", "removed again"] {
+            let approved = step.starts_with("approved");
+            unlock(&a).await;
+            if step != "not approved" {
+                for card in &listed {
+                    let answer = decide(&a, &child, card, approved).await;
+                    assert_eq!(answer, (StatusCode::OK, json!({"approved":approved})), "{} {step}", id_of(card));
+                }
+            }
+            let approvals = approvals(&a, &child).await;
+            assert_eq!(approvals.len(), if approved { listed.len() } else { 0 }, "{step}: {approvals:?}");
+            assert!(approvals.iter().all(|(_, addon)| *addon == format!("addon:{LISTS_SIMKL_IDS}")), "{step}: {approvals:?}");
+            for card in &listed {
+                let expected = if approved { available() } else { closed() };
+                assert_eq!(state(&a, &child, card).await, expected, "{} {step}, kept answers: {keeps_answers}", id_of(card));
+            }
+            for card in &elsewhere {
+                assert_eq!(state(&a, &child, card).await, closed(), "{} of another add-on, {step}", id_of(card));
+            }
+            assert_eq!(served(&a, &child, &from_simkl).await, shown(&from_simkl, &[]), "rated by Simkl, {step}");
+            let unrated = detail(&a, "movie", &by_simkl("movie", UNRATED_FILM)).await;
+            assert_eq!(unrated.0, StatusCode::FORBIDDEN, "not rated by Simkl, {step}");
+        }
+        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+        for card in listed.iter().chain(&elsewhere) {
+            assert_eq!(state(&a, "1", card).await.0, available().0, "{} without limits", id_of(card));
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn an_approval_of_the_same_film_under_another_id_and_one_of_the_addons_entry_stay_apart() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    let simkl = by_simkl("movie", FILM);
+    open(&a, &simkl).await;
+    let imdb = card_of(&catalog(&a, "movie").await, FILM_IMDB);
+    open(&a, &imdb).await;
+    let entry = card_of(&listed_under_simkl_ids(&a, "movie").await, FILM);
+    let child = create_kids(&a, json!({"max_age":6})).await;
+    enter(&a, &child).await;
+    let films = [&entry, &simkl, &imdb];
+    let mut history = Vec::new();
+    for approved in [None, Some(&entry), Some(&simkl), Some(&imdb)] {
+        if let Some(film) = approved {
+            assert_eq!(decide(&a, &child, film, true).await.0, StatusCode::OK);
+        }
+        let mut opened = Vec::new();
+        for film in films {
+            opened.push(detail(&a, "movie", film).await.0.as_u16());
+        }
+        history.push(opened);
+        if let Some(film) = approved {
+            assert_eq!(decide(&a, &child, film, false).await.0, StatusCode::OK);
+        }
+    }
+    assert_eq!(
+        history,
+        [[403, 403, 403], [200, 403, 403], [403, 200, 200], [403, 200, 200]],
+        "Details of the add-on's entry, of Simkl's film and of the film by its IMDb id: nothing approved, then each of them approved"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_block_outranks_the_approval_of_an_addons_title_under_a_simkl_id() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    let listed = cards_of(&a, LISTS_SIMKL_IDS).await;
+    let child = create_kids(&a, json!({})).await;
+    enter(&a, &child).await;
+    for card in &listed {
+        approve(&a, &child, card).await;
+        assert_eq!(state(&a, &child, card).await, available(), "{}", id_of(card));
+    }
+    for (card, blocked) in [(FILM, FILM), (FILM, FILM_IMDB), (SERIES, SERIES), (SERIES, SHOW), (PLAIN_SERIES, PLAIN_SERIES)] {
+        let card = card_of(&listed, card);
+        let kind = card["identity"]["kind"].as_str().unwrap();
+        set_block(&a, &child, (kind, blocked, true)).await;
+        assert_eq!(state(&a, &child, &card).await, closed(), "{} blocked as {blocked}", id_of(&card));
+        set_block(&a, &child, (kind, blocked, false)).await;
+        assert_eq!(state(&a, &child, &card).await, available(), "{} unblocked as {blocked}", id_of(&card));
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_title_an_addon_rates_for_adults_under_a_simkl_id_is_never_opened_by_an_approval() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    let listed = cards_of(&a, LISTS_SIMKL_IDS).await;
+    let child = create_kids(&a, json!({})).await;
+    for card in [card_of(&listed, FILM), card_of(&listed, SERIES)] {
+        enter(&a, &child).await;
+        *document.listed_rating.lock().unwrap() = Some("NC-17");
+        forget(&a, &card).await;
+        let (_, refused) = decide(&a, &child, &card, true).await;
+        assert_eq!(refused["error"], "Adult titles cannot be approved for kids profiles");
+        assert_eq!(state(&a, &child, &card).await, closed(), "{} rated for adults", id_of(&card));
+        *document.listed_rating.lock().unwrap() = None;
+        forget(&a, &card).await;
+        approve(&a, &child, &card).await;
+        assert_eq!(state(&a, &child, &card).await, available(), "{} no longer rated for adults", id_of(&card));
+        *document.listed_rating.lock().unwrap() = Some("NC-17");
+        forget(&a, &card).await;
+        assert_eq!(state(&a, &child, &card).await, closed(), "{} rated for adults after its approval", id_of(&card));
+        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn approving_a_series_leaves_the_show_whose_episodes_it_borrows_as_it_was() {
+    let (a, document, task) = stack().await;
+    lists(&a, &document, LISTS_BOTH, &["simkl", "tt"]);
+    let listed = listed_by(&a, LISTS_BOTH, "series").await;
+    let (show, borrows) = (card_of(&listed, SHOW), card_of(&listed, BORROWS_EPISODES));
+    open(&a, &show).await;
+    let child = create_kids(&a, json!({})).await;
+    enter(&a, &child).await;
+    for step in ["not approved", "approved", "removed"] {
+        if step != "not approved" {
+            assert_eq!(decide(&a, &child, &borrows, step == "approved").await.0, StatusCode::OK);
+        }
+        let expected = if step == "approved" { available() } else { closed() };
+        for turn in ["first", "second"] {
+            assert_eq!(state(&a, &child, &show).await, available(), "the show, {step}, {turn} time");
+            assert_eq!(state(&a, &child, &borrows).await, expected, "the series, {step}, {turn} time");
+        }
+    }
+    task.abort();
+}
+
+async fn sources(a: &App, card: &Value) -> Vec<String> {
+    let wanted = json!({"type":card["identity"]["kind"],"id":card["identity"]["id"],"metadata_origin":card["metadata_origin"],"card":card,"only_addons":true});
+    let (status, job) = request(a, "member-token-1", "POST", "/api/streams", wanted).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    let poll = format!("/api/streams/{}", job["id"].as_str().unwrap());
+    let found = crate::test_support::eventually("the source search finishes", async || {
+        let (status, found) = request(a, "member-token-1", "GET", &poll, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        (found["done"] == true).then_some(found)
+    })
+    .await
+    .to_string();
+    [4, LISTS_SIMKL_IDS, LISTS_THEM_TOO].iter().map(|addon| format!("Fixture {addon}")).filter(|name| found.contains(name)).collect()
+}
+
+#[tokio::test]
+async fn an_approved_title_under_a_simkl_id_finds_sources_only_in_the_addon_it_was_approved_in() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    lists(&a, &document, LISTS_THEM_TOO, &["simkl"]);
+    let simkl = by_simkl("movie", FILM);
+    open(&a, &simkl).await;
+    let entry = card_of(&listed_under_simkl_ids(&a, "movie").await, FILM);
+    let everywhere = ["Fixture 4", "Fixture 6", "Fixture 7"];
+    assert_eq!(sources(&a, &entry).await, everywhere, "without limits");
+    let child = create_kids(&a, json!({})).await;
+    enter(&a, &child).await;
+    approve(&a, &child, &entry).await;
+    assert_eq!(sources(&a, &entry).await, ["Fixture 6"], "the approved entry in a kids profile");
+    assert_eq!(sources(&a, &simkl).await, everywhere, "Simkl's film in a kids profile");
+    task.abort();
 }
