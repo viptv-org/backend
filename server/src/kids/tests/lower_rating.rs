@@ -1,5 +1,6 @@
 use super::blocked_versions::find_source;
 use super::release_ratings::{approve, forget};
+use super::simkl_ids::{approvals, decide};
 use super::*;
 use rusqlite::OptionalExtension;
 use std::sync::Mutex;
@@ -352,4 +353,64 @@ async fn an_episode_of_an_approved_series_is_allowed_when_its_own_row_is_missing
         task.abort();
     }
     assert_eq!(results, expected, "an approval of the series covers its episode below 18");
+}
+
+#[tokio::test]
+async fn a_title_rated_for_adults_by_its_imdb_id_in_another_source_cannot_be_approved() {
+    let refusal = Some("Adult titles cannot be approved for kids profiles".to_owned());
+    let mut results = Vec::new();
+    let mut expected = Vec::new();
+    for (approved, canon_rating, opaque_rating, refused) in [
+        (OPAQUE, "NC-17", "PG", true),
+        (OPAQUE, "R", "PG", false),
+        (CANON, "PG", "NC-17", true),
+        (CANON, "PG", "R", false),
+    ] {
+        let case = format!("{approved}: rated {canon_rating} by its IMDb id and {opaque_rating} by the other add-on");
+        let state = choices(Some(CANON), canon_rating, opaque_rating);
+        let (a, task) = stack(state.clone()).await;
+        let card = if approved == OPAQUE {
+            read_canon_legacy(&a).await;
+            card_of(&catalog_addon(&a, ADDON_OPAQUE).await, OPAQUE)
+        } else {
+            read_opaque(&a, &state, Some(CANON)).await;
+            card_of(&catalog_addon(&a, ADDON_CANON).await, CANON)
+        };
+        let child = create_kids(&a, json!({"max_age":6})).await;
+        let (status, answer) = decide(&a, &child, &card, true).await;
+        let stored = approvals(&a, &child).await.len();
+        switch(&a, &child).await;
+        let opened = detail(&a, "movie", &card).await.0;
+        unlock(&a).await;
+        let removed = decide(&a, &child, &card, false).await.0;
+        let left = approvals(&a, &child).await.len();
+        results.push((case.clone(), status, answer["error"].as_str().map(str::to_owned), stored, opened, removed, left));
+        expected.push(if refused {
+            (case, StatusCode::BAD_REQUEST, refusal.clone(), 0, StatusCode::FORBIDDEN, StatusCode::OK, 0)
+        } else {
+            (case, StatusCode::OK, None, 1, StatusCode::OK, StatusCode::OK, 0)
+        });
+        task.abort();
+    }
+    assert_eq!(results, expected, "the answer to approving, approvals stored, Details, the answer to removing, approvals left");
+}
+
+#[tokio::test]
+async fn a_blocked_title_can_still_be_approved() {
+    let (a, task) = stack(choices(Some(CANON), "PG", "R")).await;
+    let card = card_of(&catalog_addon(&a, ADDON_OPAQUE).await, OPAQUE);
+    let child = create_kids(&a, json!({"max_age":6})).await;
+    assert!(super::blocked_versions::set_block(&a, &child, ("movie", OPAQUE, true)).await);
+    let answer = decide(&a, &child, &card, true).await;
+    assert_eq!(answer, (StatusCode::OK, json!({"approved":true})));
+    let mut opened = Vec::new();
+    for blocked in [true, false] {
+        super::blocked_versions::set_block(&a, &child, ("movie", OPAQUE, blocked)).await;
+        switch(&a, &child).await;
+        opened.push(detail(&a, "movie", &card).await.0);
+        unlock(&a).await;
+        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+    }
+    assert_eq!(opened, [StatusCode::FORBIDDEN, StatusCode::OK], "blocked, then unblocked");
+    task.abort();
 }

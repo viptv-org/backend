@@ -352,6 +352,42 @@ fn another_title(one: &Card, other: &Card) -> bool {
     let (one, other) = (imdb(one), imdb(other));
     !one.is_empty() && !other.is_empty() && one.is_disjoint(&other)
 }
+pub(super) fn rated_for_adults(db: &Connection, account: Option<i64>, policy: &str) -> Result<bool, ApiError> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media m WHERE m.account_id=?1 AND m.policy_key IN(SELECT ?2 UNION ALL SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2) AND m.age>=18)",params![account,policy],|r|r.get(0)).map_err(db_error)
+}
+struct Ratings {
+    versions: Vec<Version>,
+    parents: Vec<Version>,
+    shared: Vec<(String, String)>,
+    title: Option<Verdict>,
+    series: Option<Verdict>,
+    legacy_title: Option<Verdict>,
+    legacy_root: Option<Verdict>,
+    adult: bool,
+}
+fn ratings(
+    db: &Connection,
+    p: &auth::Principal,
+    card: &Card,
+    (origin, policy): (&str, &str),
+    parent: Option<&str>,
+) -> Result<Ratings, ApiError> {
+    let (account, kind) = (p.account_id(), &card.identity.kind);
+    let versions = stored_versions(db, account, origin, kind, &card.identity.id)?;
+    let parents = match parent {
+        Some(parent) => stored_versions(db, account, origin, kind, parent)?,
+        None => Vec::new(),
+    };
+    let series = strictest(&parents);
+    let shared = shared_identities(card, &versions);
+    let (legacy_title, legacy_root) = legacy_verdicts(db, p, &shared)?;
+    let title = match (strictest(&versions), legacy_title) {
+        (Some(one), Some(other)) => Some(stricter(one, other)),
+        (one, other) => one.or(other),
+    };
+    let adult = [title, series, legacy_root].into_iter().any(is_adult) || rated_for_adults(db, account, policy)?;
+    Ok(Ratings { versions, parents, shared, title, series, legacy_title, legacy_root, adult })
+}
 fn permitted(
     db: &Connection,
     p: &auth::Principal,
@@ -391,16 +427,14 @@ fn permitted(
                 .then(|| card.parent_identity.as_ref().map(|parent| parent.id.as_str()))
                 .flatten()
         });
-    if super::blocked::card_blocked(db, p, card, parent)? {
+    if super::blocked::card_blocked(db, account, *profile, card, parent)? {
         return Ok(false);
     }
-    let versions = stored_versions(db, account, &origin, kind, lookup)?;
-    let parents = match parent {
-        Some(parent) => stored_versions(db, account, &origin, kind, parent)?,
-        None => Vec::new(),
-    };
-    let series = strictest(&parents);
-    let shared = shared_identities(card, &versions);
+    let Ratings { versions, parents, shared, title, series, legacy_title, legacy_root, adult } =
+        ratings(db, p, card, (&origin, &policy), parent)?;
+    if adult {
+        return Ok(false);
+    }
     for (legacy_kind, legacy_id) in &shared {
         let ambiguous: bool = db
             .query_row(
@@ -412,15 +446,6 @@ fn permitted(
         if ambiguous {
             return Ok(false);
         }
-    }
-    let (legacy_title, legacy_root) = legacy_verdicts(db, p, &shared)?;
-    let title = match (strictest(&versions), legacy_title) {
-        (Some(one), Some(other)) => Some(stricter(one, other)),
-        (one, other) => one.or(other),
-    };
-    let adult:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media m WHERE m.account_id=?1 AND m.policy_key IN(SELECT ?2 UNION ALL SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2) AND m.age>=18)",params![account,policy],|r|r.get(0)).map_err(db_error)?;
-    if adult || is_adult(title) || is_adult(series) || is_adult(legacy_root) {
-        return Ok(false);
     }
     if version.as_ref().is_some_and(|(_, mismatched, _, _)| *mismatched) {
         return Ok(false);
@@ -499,6 +524,39 @@ pub(crate) fn require_card(
         Err(forbidden())
     }
 }
+fn current_cards(
+    db: &Connection,
+    account: Option<i64>,
+    origin: &str,
+    kind: &str,
+    id: &str,
+) -> Result<Vec<Card>, ApiError> {
+    let rows = db
+        .prepare_cached("SELECT card FROM kids_origin_media WHERE current=1 AND account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 ORDER BY policy_key LIMIT 32")
+        .and_then(|mut q| {
+            q.query_map(params![account, origin, kind, id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(db_error)?;
+    Ok(rows.iter().filter_map(|raw| serde_json::from_str(raw).ok()).collect())
+}
+pub(crate) fn listed_blocked(db: &Connection, account: i64, profile: i64, listed: &Value) -> Result<bool, ApiError> {
+    let kind = listed["identity"]["kind"].as_str().unwrap_or("");
+    let id = listed["identity"]["id"].as_str().unwrap_or("");
+    if addon_claims_simkl_id(listed["metadata_origin"]["provider_id"].as_str().unwrap_or(""), id) {
+        let origin: MetadataOrigin = serde_json::from_value(listed["metadata_origin"].clone())
+            .map_err(|_| ApiError::from("Invalid metadata origin"))?;
+        let stored = current_cards(db, Some(account), &place(&origin, true)?, kind, id)?;
+        if !stored.is_empty() {
+            for card in &stored {
+                if super::blocked::card_blocked(db, Some(account), profile, card, None)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+    }
+    super::blocked::title_blocked(db, account, profile, kind, id)
+}
 pub(crate) fn lookup_db(
     db: &Connection,
     p: &auth::Principal,
@@ -508,18 +566,8 @@ pub(crate) fn lookup_db(
     expected: Option<&Card>,
 ) -> Result<Card, ApiError> {
     let claimed = addon_claims_simkl_id(&origin.provider_id, id) || expected.is_some_and(claims_simkl_id);
-    let mut query=db.prepare("SELECT card FROM kids_origin_media WHERE current=1 AND account_id=?1 AND origin=?2 AND kind=?3 AND lookup_id=?4 ORDER BY policy_key LIMIT 32").map_err(db_error)?;
-    let rows = query
-        .query_map(
-            params![p.account_id(), place(origin, claimed)?, kind, id],
-            |r| r.get::<_, String>(0),
-        )
-        .map_err(db_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_error)?;
-    let mut matching = rows
+    let mut matching = current_cards(db, p.account_id(), &place(origin, claimed)?, kind, id)?
         .into_iter()
-        .filter_map(|raw| serde_json::from_str::<Card>(&raw).ok())
         .filter(|card| expected.is_none_or(|expected| metadata_assertions_match(expected, card)));
     let card = matching.next().ok_or_else(forbidden)?;
     if matching.next().is_some() {
@@ -568,16 +616,10 @@ pub(crate) fn approve_db(
     manager(db, &app.identity(), Some(profile))?;
     let policy = key(card)?;
     let origin = card.metadata_origin.as_ref().ok_or("Metadata origin is required")?;
-    let versions = stored_versions(
-        db,
-        app.identity().account_id(),
-        &place(origin, claims_simkl_id(card))?,
-        &card.identity.kind,
-        &card.identity.id,
-    )?;
+    let origin = place(origin, claims_simkl_id(card))?;
     if approved {
-        let adult:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2 AND age>=18)",params![app.identity().account_id(),policy],|r|r.get(0)).map_err(db_error)?;
-        if adult || is_adult(strictest(&versions)) {
+        let parent = card.parent_identity.as_ref().map(|parent| parent.id.as_str());
+        if ratings(db, &app.identity(), card, (&origin, &policy), parent)?.adult {
             return Err("Adult titles cannot be approved for kids profiles".into());
         }
         let count:i64=db.query_row("SELECT(SELECT count(*)FROM kids_origin_approvals WHERE profile_id=?1)+(SELECT count(*)FROM kids_approvals WHERE profile_id=?1)",[profile],|r|r.get(0)).map_err(db_error)?;
@@ -605,6 +647,8 @@ pub(crate) fn approve_db(
                 ));
             }
         }
+        let versions =
+            stored_versions(db, app.identity().account_id(), &origin, &card.identity.kind, &card.identity.id)?;
         let others = same_title(&versions, card).map(|(version, _)| version.policy.as_str());
         for policy in std::iter::once(policy.as_str()).chain(others) {
             db.execute(

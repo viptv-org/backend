@@ -21,6 +21,7 @@ struct Document {
     series_imdb: Named,
     certification: Named,
     listed_rating: Named,
+    plain_imdb: Named,
     address: std::net::SocketAddr,
 }
 
@@ -36,17 +37,20 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
         series_imdb: Named::default(),
         certification: Named::default(),
         listed_rating: Named::default(),
+        plain_imdb: Named::default(),
         address,
     };
     *document.imdb.lock().unwrap() = Some(FILM_IMDB);
     let (imdb, series_imdb) = (document.imdb.clone(), document.series_imdb.clone());
     let (certification, listed_rating) = (document.certification.clone(), document.listed_rating.clone());
+    let plain_imdb = document.plain_imdb.clone();
     let meta = get(move |AxumPath((addon, _, id)): AxumPath<(String, String, String)>| {
         let own = [LISTS_SIMKL_IDS, LISTS_THEM_TOO].iter().any(|listing| addon == listing.to_string());
         let listed_rating = listed_rating.lock().unwrap().unwrap_or("R");
         let rating = if own { listed_rating } else { "PG" };
         let (imdb, series_imdb) = (*imdb.lock().unwrap(), series_imdb.lock().unwrap().unwrap_or(SHOW));
         let certification = certification.lock().unwrap().unwrap_or("PG");
+        let plain_imdb = *plain_imdb.lock().unwrap();
         async move {
             Json(match id.trim_end_matches(".json") {
                 FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":if own { rating } else { certification }}}),
@@ -55,7 +59,7 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
                 other @ (OTHER_FILM | OTHER_IMDB) => json!({"meta":{"id":other,"type":"movie","name":"Other film","imdb_id":OTHER_IMDB,"certification":"PG"}}),
                 SERIES => json!({"meta":{"id":SERIES,"type":"series","name":"Show","imdb_id":series_imdb,"certification":rating,
                     "videos":[{"id":"simkl:tv:43:1:1","season":1,"episode":1}]}}),
-                PLAIN_FILM => json!({"meta":{"id":PLAIN_FILM,"type":"movie","name":"Plain film"}}),
+                PLAIN_FILM => json!({"meta":{"id":PLAIN_FILM,"type":"movie","name":"Plain film","imdb_id":plain_imdb}}),
                 PLAIN_SERIES => json!({"meta":{"id":PLAIN_SERIES,"type":"series","name":"Plain show",
                     "videos":[{"id":"simkl:45:1","season":1,"episode":1}]}}),
                 BORROWS_EPISODES => json!({"meta":{"id":BORROWS_EPISODES,"type":"series","name":"Another show","certification":listed_rating,
@@ -532,13 +536,13 @@ fn available() -> (Answers, Vec<&'static str>) {
     (answers, vec!["catalog", "search", "library", "membership", "home"])
 }
 
-async fn decide(a: &App, profile: &str, card: &Value, approved: bool) -> (StatusCode, Value) {
+pub(super) async fn decide(a: &App, profile: &str, card: &Value, approved: bool) -> (StatusCode, Value) {
     let identity = &card["identity"];
     let body = json!({"type":identity["kind"],"id":identity["id"],"approved":approved,"metadata_origin":card["metadata_origin"],"card":card});
     request(a, "member-token-1", "POST", &format!("/api/profiles/{profile}/approvals"), body).await
 }
 
-async fn approvals(a: &App, profile: &str) -> Vec<(String, Value)> {
+pub(super) async fn approvals(a: &App, profile: &str) -> Vec<(String, Value)> {
     let path = format!("/api/profiles/{profile}/approvals");
     let (status, body) = request(a, "member-token-1", "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -552,20 +556,30 @@ async fn approvals(a: &App, profile: &str) -> Vec<(String, Value)> {
     approvals
 }
 
-async fn offered(a: &App, profile: &str) -> Vec<(String, bool)> {
+async fn searched_by_the_parent(a: &App, profile: &str, field: &str) -> Vec<(String, bool)> {
     let path = format!("/api/parent/search?query=Listed&profile_id={profile}");
     let (status, body) = request(a, "member-token-1", "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let mut offered: Vec<_> = body["rows"]
+    let mut found: Vec<_> = body["rows"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|row| row["addon_id"] == LISTS_SIMKL_IDS)
         .flat_map(|row| row["items"].as_array().unwrap())
-        .map(|item| (id_of(&item["card"]).to_owned(), item["approval_supported"] == true))
+        .map(|item| (id_of(&item["card"]).to_owned(), item[field].as_bool().unwrap()))
         .collect();
-    offered.sort();
-    offered
+    found.sort();
+    found
+}
+
+async fn offered(a: &App, profile: &str) -> Vec<(String, bool)> {
+    searched_by_the_parent(a, profile, "approval_supported").await
+}
+
+async fn marked_blocked(a: &App, profile: &str) -> Vec<String> {
+    let found = searched_by_the_parent(a, profile, "blocked").await;
+    assert_eq!(found.len(), 5, "{found:?}");
+    found.into_iter().filter(|(_, blocked)| *blocked).map(|(id, _)| id).collect()
 }
 
 async fn cards_of(a: &App, addon: i64) -> Vec<Value> {
@@ -860,4 +874,92 @@ async fn an_approved_title_under_a_simkl_id_finds_sources_only_in_the_addon_it_w
     assert_eq!(sources(&a, &entry).await, ["Fixture 6"], "the approved entry in a kids profile");
     assert_eq!(sources(&a, &simkl).await, everywhere, "Simkl's film in a kids profile");
     task.abort();
+}
+
+#[tokio::test]
+async fn parent_search_marks_an_approved_title_under_a_simkl_id_as_blocked_when_the_block_closes_it() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    let listed = cards_of(&a, LISTS_SIMKL_IDS).await;
+    let child = create_kids(&a, json!({})).await;
+    enter(&a, &child).await;
+    for card in &listed {
+        approve(&a, &child, card).await;
+    }
+    assert_eq!(marked_blocked(&a, &child).await, [""; 0], "nothing blocked");
+    let mut results = Vec::new();
+    let mut expected = Vec::new();
+    for (title, blocked) in [(FILM, FILM), (FILM, FILM_IMDB), (SERIES, SERIES), (SERIES, SHOW), (PLAIN_SERIES, PLAIN_SERIES)] {
+        let card = card_of(&listed, title);
+        let kind = card["identity"]["kind"].as_str().unwrap();
+        set_block(&a, &child, (kind, blocked, true)).await;
+        let during = (detail(&a, kind, &card).await.0, marked_blocked(&a, &child).await, marked_blocked(&a, "1").await);
+        set_block(&a, &child, (kind, blocked, false)).await;
+        let after = (detail(&a, kind, &card).await.0, marked_blocked(&a, &child).await);
+        results.push((title, blocked, during, after));
+        expected.push((title, blocked, (StatusCode::FORBIDDEN, vec![title.to_owned()], Vec::new()), (StatusCode::OK, Vec::new())));
+    }
+    assert_eq!(results, expected, "Details and the titles marked for the child and for a profile without limits, blocked and unblocked");
+    task.abort();
+}
+
+#[tokio::test]
+async fn parent_search_follows_the_imdb_title_the_addons_entry_names_and_not_the_one_simkl_names() {
+    let (a, document, task) = stack().await;
+    lists_simkl_ids(&a, &document);
+    let simkl = by_simkl("movie", FILM);
+    open(&a, &simkl).await;
+    let entry = card_of(&listed_under_simkl_ids(&a, "movie").await, FILM);
+    let child = create_kids(&a, json!({})).await;
+    enter(&a, &child).await;
+    *document.imdb.lock().unwrap() = Some(OTHER_IMDB);
+    forget(&a, &entry).await;
+    approve(&a, &child, &entry).await;
+    let mut history = Vec::new();
+    for blocked in [FILM_IMDB, OTHER_IMDB] {
+        set_block(&a, &child, ("movie", blocked, true)).await;
+        history.push((blocked, detail(&a, "movie", &entry).await.0, marked_blocked(&a, &child).await));
+        set_block(&a, &child, ("movie", blocked, false)).await;
+    }
+    assert_eq!(
+        history,
+        [(FILM_IMDB, StatusCode::OK, vec![]), (OTHER_IMDB, StatusCode::FORBIDDEN, vec![FILM.to_owned()])],
+        "Details of the add-on's entry and the titles marked in parent search"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_title_under_a_simkl_id_cannot_be_approved_while_simkl_or_its_imdb_id_rates_it_for_adults() {
+    let refusal = "Adult titles cannot be approved for kids profiles";
+    for by_imdb in [false, true] {
+        let (a, document, task) = stack().await;
+        lists_simkl_ids(&a, &document);
+        *document.plain_imdb.lock().unwrap() = Some(FILM_IMDB);
+        let rated = if by_imdb { card_of(&catalog(&a, "movie").await, FILM_IMDB) } else { by_simkl("movie", FILM) };
+        let entry = card_of(&listed_under_simkl_ids(&a, "movie").await, if by_imdb { PLAIN_FILM } else { FILM });
+        let rate = async |certification| {
+            *document.certification.lock().unwrap() = Some(certification);
+            forget(&a, &rated).await;
+            open(&a, &rated).await;
+        };
+        let child = create_kids(&a, json!({})).await;
+        rate("R").await;
+        enter(&a, &child).await;
+        assert_eq!(decide(&a, &child, &entry, true).await, (StatusCode::OK, json!({"approved":true})), "{} rated R", id_of(&entry));
+        assert_eq!(state(&a, &child, &entry).await, available(), "{} rated R", id_of(&entry));
+        assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+        rate("NC-17").await;
+        enter(&a, &child).await;
+        assert_eq!(state(&a, &child, &entry).await, closed(), "{} rated for adults after its approval", id_of(&entry));
+        assert_eq!(decide(&a, &child, &entry, false).await, (StatusCode::OK, json!({"approved":false})), "{}", id_of(&entry));
+        assert_eq!(approvals(&a, &child).await, [], "{} removed", id_of(&entry));
+        let revision = revision_of(&a, &child);
+        let (status, answer) = decide(&a, &child, &entry, true).await;
+        assert_eq!((status, answer["error"].as_str()), (StatusCode::BAD_REQUEST, Some(refusal)), "{} rated for adults", id_of(&entry));
+        assert_eq!(approvals(&a, &child).await, [], "{} refused", id_of(&entry));
+        assert_eq!(revision_of(&a, &child), revision, "{} refused", id_of(&entry));
+        assert_eq!(state(&a, &child, &entry).await, closed(), "{} refused", id_of(&entry));
+        task.abort();
+    }
 }
