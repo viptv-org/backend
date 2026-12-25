@@ -1,6 +1,7 @@
 use crate::{auth, db_error, util, ApiError};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{
@@ -10,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 use viptv_engine::presentation::Card;
+
+#[cfg(test)]
+mod stored_answers_tests;
 
 const READ_POOL_SIZE: usize = 12;
 
@@ -126,7 +130,7 @@ pub(crate) fn tune_writer(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// Create missing hot-path composite indexes and persistent SWR cache table after schema init.
+/// Create missing hot-path composite indexes after schema init.
 pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_addons_account_enabled_order
@@ -151,7 +155,17 @@ pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> 
             ON provider_live(provider_id, epg_channel_id);
          CREATE INDEX IF NOT EXISTS idx_live_custom_categories_account
             ON live_custom_categories(account_id);
-         CREATE TABLE IF NOT EXISTS api_swr_cache_v1 (
+         PRAGMA optimize;",
+    )
+}
+
+fn stored_key(key: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(key.as_bytes()))
+}
+
+pub(crate) fn init_stored_answers(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS api_swr_cache_v1 (
             cache_key TEXT PRIMARY KEY,
             body TEXT NOT NULL,
             fresh_until INTEGER NOT NULL,
@@ -160,9 +174,31 @@ pub(crate) fn init_performance_indexes(db: &Connection) -> rusqlite::Result<()> 
          );
          CREATE INDEX IF NOT EXISTS idx_api_swr_cache_stale_until
             ON api_swr_cache_v1(stale_until);
-         DELETE FROM api_swr_cache_v1 WHERE cache_key GLOB 'v4_recs:*';
-         PRAGMA optimize;",
-    )
+         PRAGMA secure_delete = ON;",
+    )?;
+    let mut removed = 0;
+    // Small steps: an interrupted start keeps what it removed.
+    loop {
+        let step = db.execute(
+            "DELETE FROM api_swr_cache_v1 WHERE rowid IN(SELECT rowid FROM api_swr_cache_v1 WHERE cache_key NOT GLOB 'sha256:*' LIMIT 20)",
+            [],
+        )?;
+        if step == 0 {
+            break;
+        }
+        removed += step;
+    }
+    db.execute_batch("PRAGMA secure_delete = OFF;")?;
+    if removed > 0 {
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    prune_stored_answers(db)
+}
+
+fn prune_stored_answers(db: &Connection) -> rusqlite::Result<()> {
+    db.prepare_cached("DELETE FROM api_swr_cache_v1 WHERE stale_until<=?1")?
+        .execute([util::now()])?;
+    Ok(())
 }
 
 /// Lightweight persistent L2 cache (stored in `api_swr_cache_v1`) for recommendations
@@ -175,7 +211,7 @@ pub(crate) fn swr_read(db: &Connection, key: &str) -> Option<(Value, bool)> {
         )
         .ok()?;
     let (body, fresh_until): (String, i64) = stmt
-        .query_row(params![key, now], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![stored_key(key), now], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .ok()??;
     let value = serde_json::from_str(&body).ok()?;
@@ -195,6 +231,7 @@ pub(crate) fn swr_write(
     if body.len() > 2 * 1024 * 1024 {
         return;
     }
+    let _ = prune_stored_answers(db);
     let now = util::now();
     let _ = db
         .prepare_cached(
@@ -202,7 +239,7 @@ pub(crate) fn swr_write(
              VALUES(?1,?2,?3,?4,?5)",
         )
         .and_then(|mut s| {
-            s.execute(params![key, body, now + fresh_secs, now + stale_secs, now])
+            s.execute(params![stored_key(key), body, now + fresh_secs, now + stale_secs, now])
         });
 }
 
