@@ -310,7 +310,7 @@ async fn reserved_namespace_and_posted_matching_hints_never_mint_scoped_authorit
     let detail = detail(&app, 101).await;
     let mut spoof = detail["item"].clone();
     spoof["identity"]["id"] = json!("simkl:tv:10");
-    for (path, method, body) in [
+    let requests = [
         (
             query(
                 "/api/meta/series/simkl:tv:10",
@@ -335,11 +335,33 @@ async fn reserved_namespace_and_posted_matching_hints_never_mint_scoped_authorit
             "POST",
             json!({"type":"series","id":"simkl:tv:10","metadata_origin":spoof["metadata_origin"],"card":spoof}),
         ),
-    ] {
-        assert_eq!(
-            request(&app, "member-token-1", method, &path, body).await.0,
-            StatusCode::FORBIDDEN
-        );
+    ];
+    let (ok, refused) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    for (limited, expected) in [(false, [ok, refused, ok, ok]), (true, [refused; 4])] {
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO kids_profiles(profile_id,enabled,max_age,allow_unrated,revision)VALUES(1,?1,17,1,1)ON CONFLICT(profile_id)DO UPDATE SET enabled=?1,revision=revision+1",
+                [limited],
+            )
+            .unwrap();
+        let mut answers = Vec::new();
+        for (path, method, body) in &requests {
+            answers.push(request(&app, "member-token-1", method, path, body.clone()).await.0);
+        }
+        assert_eq!(answers, expected, "limited: {limited}");
+        let kept: i64 = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT(SELECT count(*)FROM kids_media WHERE id LIKE 'simkl:%')+(SELECT count(*)FROM kids_origin_media WHERE lookup_id LIKE 'simkl:%')+(SELECT count(*)FROM kids_origin_approvals)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 0, "limited: {limited}");
     }
     let host: viptv_engine::presentation::Card =
         serde_json::from_value(detail["item"].clone()).unwrap();

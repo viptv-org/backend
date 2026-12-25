@@ -640,6 +640,9 @@ fn legacy_meta(card: &Value) -> Option<Value> {
     if !["movie", "series"].contains(&kind) || card["title"].is_null() {
         return None;
     }
+    if scoped::addon_claims_simkl_id(card["metadata_origin"]["provider_id"].as_str().unwrap_or(""), id) {
+        return None;
+    }
     let mut meta = json!({"id": id, "type": kind, "name": card["title"]});
     if !card["poster"].is_null() {
         meta["poster"] = card["poster"].clone();
