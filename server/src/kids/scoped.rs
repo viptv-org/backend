@@ -7,7 +7,7 @@ use viptv_engine::{
     presentation::Card,
 };
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_media(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,policy_key TEXT NOT NULL,parent_key TEXT NOT NULL,card TEXT NOT NULL,age INTEGER,conflict INTEGER NOT NULL,current INTEGER NOT NULL DEFAULT 1,mismatched INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id,policy_key));CREATE INDEX IF NOT EXISTS kids_origin_policy ON kids_origin_media(account_id,policy_key);CREATE INDEX IF NOT EXISTS kids_origin_lookup ON kids_origin_media(account_id,kind,lookup_id);CREATE TABLE IF NOT EXISTS kids_origin_approvals(profile_id INTEGER NOT NULL REFERENCES profiles(id)ON DELETE CASCADE,policy_key TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(profile_id,policy_key));")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_media(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,policy_key TEXT NOT NULL,parent_key TEXT NOT NULL,card TEXT NOT NULL,age INTEGER,conflict INTEGER NOT NULL,current INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id,policy_key));CREATE INDEX IF NOT EXISTS kids_origin_policy ON kids_origin_media(account_id,policy_key);CREATE INDEX IF NOT EXISTS kids_origin_lookup ON kids_origin_media(account_id,kind,lookup_id);CREATE TABLE IF NOT EXISTS kids_origin_approvals(profile_id INTEGER NOT NULL REFERENCES profiles(id)ON DELETE CASCADE,policy_key TEXT NOT NULL,card TEXT NOT NULL,PRIMARY KEY(profile_id,policy_key));")?;
     let has: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kids_origin_media')WHERE name='current')",
         [],
@@ -18,6 +18,8 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE kids_origin_media ADD COLUMN current INTEGER NOT NULL DEFAULT 1",
         )?;
     }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_ambiguous(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id));")?;
+    init_titles(db)?;
     let has: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('kids_origin_media')WHERE name='mismatched')",
         [],
@@ -28,8 +30,7 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE kids_origin_media ADD COLUMN mismatched INTEGER NOT NULL DEFAULT 0",
         )?;
     }
-    db.execute_batch("CREATE TABLE IF NOT EXISTS kids_origin_ambiguous(account_id INTEGER NOT NULL REFERENCES auth_accounts(id)ON DELETE CASCADE,origin TEXT NOT NULL,kind TEXT NOT NULL,lookup_id TEXT NOT NULL,PRIMARY KEY(account_id,origin,kind,lookup_id));")?;
-    init_titles(db)
+    Ok(())
 }
 fn init_titles(db: &Connection) -> rusqlite::Result<()> {
     let has: bool = db.query_row(
