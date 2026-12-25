@@ -13,6 +13,7 @@ mod blocked_elsewhere;
 mod blocked_versions;
 mod moved_policy;
 mod release_ratings;
+mod recommendations;
 
 async fn fixture() -> (App, tokio::task::JoinHandle<()>) {
     let mut a = crate::auth_integration_tests::fixture();

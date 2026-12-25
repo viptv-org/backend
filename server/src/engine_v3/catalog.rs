@@ -1,6 +1,6 @@
 use super::*;
 use crate::gateway::diagnostics::{timed, timed_sync};
-use viptv_engine::presentation::{CatalogPage, DetailSnapshot};
+use viptv_engine::presentation::{Card, CatalogPage, DetailSnapshot};
 
 const PAGE_DEADLINE: Duration = Duration::from_secs(6);
 
@@ -679,13 +679,8 @@ async fn resolve(
         if let Some(imdb) = imdb {
             if let Some(kind) = crate::simkl::enrichment::MediaKind::from_stremio(&item.identity.kind)
             {
-                let enriched = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    app.simkl.recommendations_for_imdb(&app.db, kind, &imdb, 24),
-                )
-                .await
-                .unwrap_or_default();
-                recommendations = super::projection::allowed_cards(&app, enriched)?;
+                let listed = simkl_recommendations(&app, kind, &imdb).await;
+                recommendations = super::projection::allowed_cards(&app, listed)?;
             }
         }
     }
@@ -767,6 +762,51 @@ async fn resolve(
         value["failures"] = crate::addon::addon_failures_value(&failures);
     }
     Ok(axum::Json(value))
+}
+
+async fn simkl_recommendations(
+    app: &App,
+    kind: crate::simkl::enrichment::MediaKind,
+    imdb: &str,
+) -> Vec<Card> {
+    let key = format!("simkl_recs:{kind:?}:{imdb}");
+    if let Some(cards) = app.caches.get_recs(&key) {
+        return cards.to_vec();
+    }
+    if app.read_pool.is_pooled() {
+        let stored_key = key.clone();
+        let stored: Option<Vec<Card>> = app
+            .read_pool
+            .read(move |db| Ok(crate::db_pool::swr_read(db, &stored_key)))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(cards, _)| serde_json::from_value(cards).ok());
+        if let Some(cards) = stored {
+            app.caches.put_recs(key, Arc::new(cards.clone()));
+            return cards;
+        }
+    }
+    let cards = tokio::time::timeout(
+        Duration::from_secs(3),
+        app.simkl.recommendations_for_imdb(&app.db, kind, imdb, 24),
+    )
+    .await
+    .unwrap_or_default();
+    if cards.is_empty() {
+        return cards;
+    }
+    app.caches.put_recs(key.clone(), Arc::new(cards.clone()));
+    if app.read_pool.is_pooled() {
+        let db = app.db.clone();
+        let stored = json!(cards);
+        tokio::task::spawn_blocking(move || {
+            if let Ok(db) = db.lock() {
+                crate::db_pool::swr_write(&db, &key, &stored, 6 * 3600, 24 * 3600);
+            }
+        });
+    }
+    cards
 }
 
 pub(super) fn episode_parent(id: &str) -> Option<&str> {
