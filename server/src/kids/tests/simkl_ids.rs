@@ -13,6 +13,7 @@ const PLAIN_SERIES: &str = "simkl:45";
 const PLAIN_FILM: &str = "simkl:46";
 const UNRATED_FILM: &str = "simkl:movie:47";
 const BORROWS_EPISODES: &str = "simkl:48";
+const OWN_SHOW: &str = "show:9";
 const EVERYWHERE: [&str; 6] = ["saved", "library", "membership", "home", "opened", "played"];
 
 struct Document {
@@ -34,7 +35,8 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
     let (imdb, certification, listed_rating) = (document.imdb.clone(), document.certification.clone(), document.listed_rating.clone());
     let meta = get(move |AxumPath((addon, _, id)): AxumPath<(String, String, String)>| {
         let own = [LISTS_SIMKL_IDS, LISTS_THEM_TOO].iter().any(|listing| addon == listing.to_string());
-        let rating = if own { listed_rating.lock().unwrap().unwrap_or("R") } else { "PG" };
+        let listed_rating = listed_rating.lock().unwrap().unwrap_or("R");
+        let rating = if own { listed_rating } else { "PG" };
         let (imdb, certification) = (*imdb.lock().unwrap(), certification.lock().unwrap().unwrap_or("PG"));
         async move {
             Json(match id.trim_end_matches(".json") {
@@ -47,8 +49,10 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
                 PLAIN_FILM => json!({"meta":{"id":PLAIN_FILM,"type":"movie","name":"Plain film"}}),
                 PLAIN_SERIES => json!({"meta":{"id":PLAIN_SERIES,"type":"series","name":"Plain show",
                     "videos":[{"id":"simkl:45:1","season":1,"episode":1}]}}),
-                BORROWS_EPISODES => json!({"meta":{"id":BORROWS_EPISODES,"type":"series","name":"Another show","certification":"R",
-                    "videos":[{"id":"tt0409591:1:1","season":1,"episode":1}]}}),
+                BORROWS_EPISODES => json!({"meta":{"id":BORROWS_EPISODES,"type":"series","name":"Another show","certification":listed_rating,
+                    "videos":[{"id":"tt0409591:1:1","season":1,"episode":1},{"id":"show:9:1","season":1,"episode":2}]}}),
+                OWN_SHOW => json!({"meta":{"id":OWN_SHOW,"type":"series","name":"Own show","certification":"PG",
+                    "videos":[{"id":"show:9:1","season":1,"episode":1}]}}),
                 SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","certification":"PG",
                     "videos":[{"id":"tt0409591:1:1","season":1,"episode":1}]}}),
                 _ => json!({}),
@@ -58,7 +62,7 @@ async fn stack_on(mut a: App) -> (App, Document, tokio::task::JoinHandle<()>) {
     let metas = get(|AxumPath(path): AxumPath<Vec<(String, String)>>| async move {
         let own = [LISTS_SIMKL_IDS, LISTS_THEM_TOO].iter().any(|listing| path[0].1 == listing.to_string());
         let (kind, ids) = match (own, path[1].1 == "movie") {
-            (_, false) if path[0].1 == LISTS_BOTH.to_string() => ("series", vec![(SHOW, "PG"), (BORROWS_EPISODES, "R")]),
+            (_, false) if path[0].1 == LISTS_BOTH.to_string() => ("series", vec![(SHOW, "PG"), (OWN_SHOW, "PG"), (BORROWS_EPISODES, "R")]),
             (true, true) => ("movie", vec![(FILM, "R"), (UNRATED_FILM, "G"), (PLAIN_FILM, "PG")]),
             (true, false) => ("series", vec![(SERIES, "R"), (PLAIN_SERIES, "PG")]),
             (false, true) => ("movie", vec![(FILM_IMDB, "PG"), (OTHER_IMDB, "PG")]),
@@ -372,7 +376,9 @@ async fn answers(a: &App, profile: &str, card: &Value) -> Vec<(&'static str, Sta
     let path = format!("/api/v4/profiles/{profile}/detail/{kind}/{}?{}", id_of(card), query.finish());
     let (page, details) = request(a, "member-token-1", "GET", &path, Value::Null).await;
     let (opened, document) = detail(a, kind, card).await;
-    let wanted = document["episodes"].as_array().and_then(|episodes| episodes.first()).unwrap_or(card);
+    let episode = document["episodes"].as_array().and_then(|episodes| episodes.first());
+    assert_eq!(episode.is_some(), kind == "series" && opened == StatusCode::OK, "an episode of {}", id_of(card));
+    let wanted = episode.unwrap_or(card);
     let source = json!({"type":kind,"id":wanted["identity"]["id"],"metadata_origin":wanted["metadata_origin"],"card":wanted,"only_addons":true});
     let played = match find_source(a, source).await {
         Ok(source) => play(a, &source).await,
@@ -719,25 +725,40 @@ async fn a_title_an_addon_rates_for_adults_under_a_simkl_id_is_never_opened_by_a
 }
 
 #[tokio::test]
-async fn approving_a_series_leaves_the_show_whose_episodes_it_borrows_as_it_was() {
+async fn approving_a_series_leaves_the_shows_whose_episodes_it_borrows_as_they_were() {
     let (a, document, task) = stack().await;
-    lists(&a, &document, LISTS_BOTH, &["simkl", "tt"]);
+    lists(&a, &document, LISTS_BOTH, &["simkl", "tt", "show"]);
     let listed = listed_by(&a, LISTS_BOTH, "series").await;
-    let (show, borrows) = (card_of(&listed, SHOW), card_of(&listed, BORROWS_EPISODES));
-    open(&a, &show).await;
+    let (shows, borrows) = ([SHOW, OWN_SHOW].map(|id| card_of(&listed, id)), card_of(&listed, BORROWS_EPISODES));
+    for show in &shows {
+        open(&a, show).await;
+    }
     let child = create_kids(&a, json!({})).await;
     enter(&a, &child).await;
-    let before = state(&a, &child, &show).await;
-    assert_eq!(before.0, available().0, "the show");
-    assert!(["catalog", "search", "library", "home"].iter().all(|place| before.1.contains(place)), "the show: {:?}", before.1);
-    for step in ["not approved", "approved", "removed"] {
-        if step != "not approved" {
+    let mut before = Vec::new();
+    for show in &shows {
+        let (answers, places) = state(&a, &child, show).await;
+        assert_eq!(answers, available().0, "{}", id_of(show));
+        assert!(["catalog", "search", "library", "home"].iter().all(|place| places.contains(place)), "{}: {places:?}", id_of(show));
+        before.push((answers, places));
+    }
+    for step in ["not approved", "approved", "rated for adults", "removed"] {
+        if step == "rated for adults" {
+            *document.listed_rating.lock().unwrap() = Some("NC-17");
+            forget(&a, &borrows).await;
+        } else if step != "not approved" {
             assert_eq!(decide(&a, &child, &borrows, step == "approved").await.0, StatusCode::OK);
         }
         let expected = if step == "approved" { available() } else { closed() };
         for turn in ["first", "second"] {
-            assert_eq!(state(&a, &child, &show).await, before, "the show, {step}, {turn} time");
+            for (show, before) in shows.iter().zip(&before) {
+                assert_eq!(state(&a, &child, show).await, *before, "{}, {step}, {turn} time", id_of(show));
+            }
             assert_eq!(state(&a, &child, &borrows).await, expected, "the series, {step}, {turn} time");
+        }
+        if step == "approved" {
+            let (_, document) = detail(&a, "series", &borrows).await;
+            assert_eq!(document["episodes"].as_array().unwrap().len(), 2, "{document}");
         }
     }
     task.abort();
