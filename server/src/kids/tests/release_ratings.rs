@@ -2,16 +2,24 @@ use super::*;
 
 const SEASON: &str = "kitsu:11";
 const SHOW: &str = "tt0409591";
+const OTHER: &str = "tt9999999";
+
+type Named = Arc<std::sync::Mutex<Option<&'static str>>>;
 
 async fn stack() -> (App, tokio::task::JoinHandle<()>) {
-    let meta = get(|AxumPath((_, _, id)): AxumPath<(String, String, String)>| async move {
-        Json(match id.trim_end_matches(".json") {
-            SEASON => json!({"meta":{"id":SEASON,"type":"series","name":"Season","kitsu_id":"11","certification":"PG",
+    named_stack(Named::default()).await
+}
+
+async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<()>) {
+    let meta = get(move |AxumPath((_, _, id)): AxumPath<(String, String, String)>| {
+        let imdb = *named.lock().unwrap();
+        async move { Json(match id.trim_end_matches(".json") {
+            SEASON => json!({"meta":{"id":SEASON,"type":"series","name":"Season","kitsu_id":"11","imdb_id":imdb,"certification":"PG",
                 "videos":[{"id":"kitsu:11:1","season":1,"episode":1},{"id":"kitsu:11:2","season":1,"episode":2}]}}),
             SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","tvdb_id":"78857","certification":"R",
                 "videos":[{"id":"tt0409591:1:1","season":1,"episode":1},{"id":"tt0409591:1:2","season":1,"episode":2},{"id":"tt0409591:2:1","season":2,"episode":1}]}}),
             _ => json!({}),
-        })
+        }) }
     });
     let routes = Router::new()
         .route("/a/:addon/meta/:kind/:id", meta)
@@ -105,6 +113,48 @@ async fn approve(a: &App, profile: &str, card: &Value) {
     assert_eq!(status, StatusCode::OK, "approve for {profile}: {body}");
 }
 
+async fn approve_named(a: &App, named: &Named, imdb: Option<&'static str>, profile: &str, card: &Value) {
+    *named.lock().unwrap() = imdb;
+    a.addons.clone().for_account(1).forget_meta("series", SEASON).await.unwrap();
+    approve(a, profile, card).await;
+}
+
+async fn remove(a: &App, profile: &str, card: &Value) -> StatusCode {
+    request(
+        a,
+        "member-token-1",
+        "POST",
+        &format!("/api/profiles/{profile}/approvals"),
+        json!({"type":"series","id":SEASON,"approved":false,"metadata_origin":card["metadata_origin"],"card":card}),
+    )
+    .await
+    .0
+}
+
+async fn approved_ids(a: &App, profile: &str) -> Vec<Option<String>> {
+    let (status, body) = request(
+        a,
+        "member-token-1",
+        "GET",
+        &format!("/api/profiles/{profile}/approvals"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "approvals of {profile}: {body}");
+    let mut ids: Vec<Option<String>> = body["items"].as_array().unwrap().iter().map(|item| imdb_of(&item["card"])).collect();
+    ids.sort();
+    ids
+}
+
+fn imdb_of(card: &Value) -> Option<String> {
+    card["identity"]["ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|id| id["namespace"] == "imdb")
+        .map(|id| id["value"].as_str().unwrap().to_owned())
+}
+
 async fn open(a: &App, card: &Value) -> Value {
     let (status, body) = detail(a, "series", card).await;
     assert_eq!(status, StatusCode::OK, "details: {body}");
@@ -190,5 +240,52 @@ async fn an_approved_season_stays_open_to_its_kids_profile_after_the_show_is_rea
     let own = card_of(&catalog(&a, "series").await, SEASON);
     let shown = open(&a, &own).await;
     assert_eq!(shown["episodes"].as_array().unwrap().len(), 3, "{shown}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn removing_an_approval_through_any_version_of_the_season_takes_it_back() {
+    let shown = Some(SHOW);
+    let mut results = Vec::new();
+    let mut expected = Vec::new();
+    for approvals in [vec![None], vec![shown], vec![None, shown]] {
+        for through_show in [true, false] {
+            let case = format!("approved as {approvals:?}, removed with the show's card: {through_show}");
+            let named = Named::default();
+            let (a, task) = named_stack(named.clone()).await;
+            let card = card_of(&catalog(&a, "series").await, SEASON);
+            assert_eq!(imdb_of(&card), None, "the catalogue doesn't name the show");
+            create_kids(&a, json!({})).await;
+            let child = second_kids(&a).await;
+            for imdb in &approvals {
+                approve_named(&a, &named, *imdb, &child, &card).await;
+            }
+            let detail = open(&a, &card).await["item"].clone();
+            assert_eq!(imdb_of(&detail).as_deref(), Some(SHOW), "Details names the show");
+            assert_eq!(approved_ids(&a, &child).await.len(), approvals.len(), "{case}");
+            assert!(listed(&a, &child).await, "{case}");
+            let status = remove(&a, &child, if through_show { &detail } else { &card }).await;
+            let left = approved_ids(&a, &child).await.len();
+            results.push((case.clone(), status.as_u16(), left, listed(&a, &child).await));
+            expected.push((case, 200, 0, false));
+            task.abort();
+        }
+    }
+    assert_eq!(results, expected, "status, approvals left, still listed");
+}
+
+#[tokio::test]
+async fn removing_an_approval_keeps_the_one_of_another_title_under_the_same_id() {
+    let named = Named::default();
+    let (a, task) = named_stack(named.clone()).await;
+    let card = card_of(&catalog(&a, "series").await, SEASON);
+    create_kids(&a, json!({})).await;
+    let child = second_kids(&a).await;
+    approve_named(&a, &named, Some(OTHER), &child, &card).await;
+    approve_named(&a, &named, Some(SHOW), &child, &card).await;
+    let detail = open(&a, &card).await["item"].clone();
+    assert_eq!(remove(&a, &child, &detail).await, StatusCode::OK);
+    assert_eq!(approved_ids(&a, &child).await, vec![Some(OTHER.to_owned())]);
+    assert!(!listed(&a, &child).await, "the other title's approval doesn't show this one");
     task.abort();
 }

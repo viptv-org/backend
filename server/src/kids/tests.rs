@@ -1321,6 +1321,62 @@ async fn an_unrated_policy_version_keeps_the_rating_of_the_other_one() {
 }
 
 #[tokio::test]
+async fn a_rating_never_moves_to_another_title_under_the_same_id() {
+    let app = crate::auth_integration_tests::fixture();
+    let db = app.db.lock().unwrap();
+    restricted_movie_kids(&db);
+    let title = |imdb: &str| movie_card("addon:1", "opaque", json!([{"namespace":"imdb","value":imdb}]));
+    let (first, second) = (title("tt1234567"), title("tt9999999"));
+    assert_eq!(
+        alternate(&db, &[(first.clone(), "PG"), (second.clone(), "")]),
+        vec![(true, 0), (false, 1), (true, 1), (false, 1)],
+        "allowed, and how far the policy revision moved"
+    );
+    db.execute("UPDATE kids_profiles SET allow_unrated=1", []).unwrap();
+    assert!(
+        scoped::require_card(&db, &kids_viewer(), true, &second).is_ok(),
+        "a profile that allows unrated titles sees it"
+    );
+    alternate(&db, &[(first, "R")]);
+    assert!(
+        !alternate(&db, &[(second, "")])[0].0,
+        "the higher rating of the other title still counts"
+    );
+}
+
+#[tokio::test]
+async fn an_episode_never_takes_the_rating_of_another_series_under_the_same_id() {
+    for (first, second) in [("PG", ""), ("PG", "PG"), ("", "PG")] {
+        let app = crate::auth_integration_tests::fixture();
+        let db = app.db.lock().unwrap();
+        restricted_movie_kids(&db);
+        let read = |imdb: &str, series_rating: &str, episode_rating: &str| -> bool {
+            let series: viptv_engine::presentation::Card = serde_json::from_value(json!({
+                "identity":{"id":"private-show","kind":"series","ids":[{"namespace":"imdb","value":imdb}],"episode":null,"edition":null},
+                "metadata_origin":origin_of("addon:1"),"provider_id":"stremio","title":"Show","badges":[]
+            }))
+            .unwrap();
+            let episode: viptv_engine::presentation::Card = serde_json::from_value(json!({
+                "identity":{"id":"private-episode","kind":"series","ids":[],
+                    "episode":{"order":"aired","season":1,"episode":1},"edition":null},
+                "parent_identity":series.identity,
+                "metadata_origin":origin_of("addon:1"),"provider_id":"stremio","title":"One","badges":[]
+            }))
+            .unwrap();
+            let meta = json!({"id":"private-show","type":"series","name":"Show","certification":series_rating,
+                "videos":[{"id":"private-episode","season":1,"episode":1,"title":"One","certification":episode_rating}]});
+            scoped::observe_document(&db, 1, &series, &[episode.clone()], &meta).unwrap();
+            scoped::require_card(&db, &kids_viewer(), true, &episode).is_ok()
+        };
+        assert!(read("tt1234567", "PG", first), "the first series is rated");
+        assert!(
+            !read("tt9999999", "", second),
+            "the second series has no rating, the episodes were rated {first:?} and {second:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_approval_covers_every_policy_version_of_the_same_title() {
     let approvals = [
         "INSERT INTO kids_origin_approvals(profile_id,policy_key,card) SELECT 1,policy_key,card FROM kids_origin_media WHERE json_extract(policy_key,'$[0]')='shared'",
