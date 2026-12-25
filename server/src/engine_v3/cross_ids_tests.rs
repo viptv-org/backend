@@ -137,3 +137,27 @@ async fn an_unreachable_mapping_keeps_the_direct_ids() {
         }
     );
 }
+#[tokio::test]
+async fn an_odd_row_leaves_the_rest_of_the_file_readable() {
+    let base = source(
+        r#"[{"type":"TV","mal_id":101,"tvdb_id":201,"season":{"tvdb":1},"episode_offset":{"tvdb":-1}},
+            {"type":"TV","mal_id":"102","tvdb_id":202},
+            {"type":"TV","mal_id":103,"tvdb_id":203,"imdb_id":null},
+            "a note",
+            {"type":"TV","mal_id":3269,"tvdb_id":79099}]"#,
+    )
+    .await;
+    let service = Service::fixture(&base);
+    for (mal, tvdb) in [("3269", Some(79099)), ("101", Some(201)), ("102", None)] {
+        let resolved = service.resolve(&ids(&[("mal", mal)])).await;
+        assert_eq!((resolved.tvdb, resolved.episode_offset), (tvdb, None), "{mal}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "downloads the pinned mapping; run it after changing the pinned commit"]
+async fn the_pinned_mapping_loads() {
+    let service = Service::from_env().unwrap();
+    let resolved = service.resolve(&ids(&[("mal", "3269")])).await;
+    assert_eq!((resolved.tvdb, resolved.imdb.as_deref()), (Some(79099), Some("tt1164545")));
+}
