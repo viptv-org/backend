@@ -290,7 +290,8 @@ pub(super) fn apply_approval(
         observe(&tx, account, &kind, &meta, true)?;
         let (_, _, age, _) =
             media(&tx, &app.identity(), &kind, &id)?.ok_or("Metadata unavailable")?;
-        if age.is_some_and(|age| age >= 18) {
+        let shared = json!(["shared", kind, id]).to_string();
+        if age.is_some_and(|age| age >= 18) || scoped::rated_for_adults(tx, Some(account), &shared)? {
             return Err("Adult titles cannot be approved for kids profiles".into());
         }
         let count: i64 = tx
