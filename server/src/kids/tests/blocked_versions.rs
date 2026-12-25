@@ -1,12 +1,12 @@
 use super::release_ratings::{
-    approve, approve_named, forget, listed, named_stack, open, revision_of, second_kids, stack, Named, FILM, OTHER,
-    SEASON, SHOW,
+    approve, approve_named, forget, listed, named_stack, open, revision_of, second_kids, stack, Named, ANIME_FILM,
+    FILM, OTHER, SEASON, SHOW,
 };
 use super::*;
 
 const FILM_IMDB: &str = "tt0371746";
 
-async fn set_block(a: &App, profile: &str, (kind, id, blocked): (&str, &str, bool)) {
+async fn set_block(a: &App, profile: &str, (kind, id, blocked): (&str, &str, bool)) -> bool {
     let (status, body) = request(
         a,
         "member-token-1",
@@ -16,6 +16,7 @@ async fn set_block(a: &App, profile: &str, (kind, id, blocked): (&str, &str, boo
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{id} blocked: {blocked}: {body}");
+    body["blocked"].as_bool().unwrap()
 }
 
 async fn blocks(a: &App, profile: &str) -> Vec<String> {
@@ -28,7 +29,10 @@ async fn blocks(a: &App, profile: &str) -> Vec<String> {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    body["items"].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect()
+    let mut ids: Vec<String> =
+        body["items"].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect();
+    ids.sort();
+    ids
 }
 
 async fn enter(a: &App, profile: &str) {
@@ -144,7 +148,7 @@ impl Season {
 }
 
 #[tokio::test]
-async fn a_block_of_the_show_or_the_season_covers_every_version_until_either_is_unblocked() {
+async fn a_block_of_the_show_or_the_season_covers_every_version_until_it_is_unblocked() {
     let everywhere = ["listed", "searched", "opened", "played"].map(str::to_owned).to_vec();
     let mut results = Vec::new();
     let mut expected = Vec::new();
@@ -161,26 +165,105 @@ async fn a_block_of_the_show_or_the_season_covers_every_version_until_either_is_
             }
             let season = Season { card, episode, sibling, own_document };
             enter(&a, &child).await;
-            for (step, change, shown) in [
-                ("nothing blocked", None, true),
-                ("show blocked", Some((SHOW, true)), false),
-                ("unblocked from the season", Some((SEASON, false)), true),
-                ("show blocked again", Some((SHOW, true)), false),
-                ("unblocked from the show", Some((SHOW, false)), true),
-                ("season blocked", Some((SEASON, true)), false),
-                ("season unblocked", Some((SEASON, false)), true),
+            assert_eq!(season.served(&a).await, everywhere, "nothing blocked");
+            for (step, (id, blocked), answer, shown) in [
+                ("show blocked", (SHOW, true), true, false),
+                ("season unblocked while its show is blocked", (SEASON, false), true, false),
+                ("season blocked too", (SEASON, true), true, false),
+                ("show unblocked while the season is blocked", (SHOW, false), false, false),
+                ("season unblocked", (SEASON, false), false, true),
             ] {
-                if let Some((id, blocked)) = change {
-                    set_block(&a, &child, ("series", id, blocked)).await;
-                }
                 let case = format!("approved: {approved}, the season's own document read last: {own_document}, {step}");
-                results.push((case.clone(), season.served(&a).await));
-                expected.push((case, if shown { everywhere.clone() } else { Vec::new() }));
+                let answered = set_block(&a, &child, ("series", id, blocked)).await;
+                results.push((case.clone(), answered, season.served(&a).await));
+                expected.push((case, answer, if shown { everywhere.clone() } else { Vec::new() }));
             }
             task.abort();
         }
     }
-    assert_eq!(results, expected, "where the kids profile still gets the season");
+    assert_eq!(results, expected, "blocked in the reply, where the kids profile still gets the season");
+}
+
+#[tokio::test]
+async fn unblocking_a_season_leaves_the_block_of_its_show() {
+    let mut results = Vec::new();
+    let mut expected = Vec::new();
+    for (placed, imdb) in [(true, None), (true, Some(SHOW)), (false, Some(SHOW))] {
+        let named = Named::default();
+        let (a, task) = named_stack(named.clone()).await;
+        let card = card_of(&catalog(&a, "series").await, SEASON);
+        let show = show_card(&a).await;
+        if placed {
+            open(&a, &card).await;
+        }
+        let child = create_kids(&a, json!({"max_age":17,"allow_unrated":true})).await;
+        let sibling = second_kids(&a).await;
+        approve_named(&a, &named, imdb, &sibling, &card).await;
+        enter(&a, &child).await;
+        for (step, change, answer, blocked, shown) in [
+            ("nothing blocked", None, None, vec![], true),
+            ("show blocked", Some((SHOW, true)), Some(true), vec![SHOW], false),
+            ("season blocked", Some((SEASON, true)), Some(true), vec![SEASON, SHOW], false),
+            ("season unblocked", Some((SEASON, false)), Some(true), vec![SHOW], false),
+            ("show unblocked", Some((SHOW, false)), Some(false), vec![], true),
+        ] {
+            let case = format!("place known: {placed}, the season's own document names {imdb:?}, {step}");
+            let mut answered = None;
+            if let Some((id, blocked)) = change {
+                answered = Some(set_block(&a, &child, ("series", id, blocked)).await);
+            }
+            results.push((
+                case.clone(),
+                answered,
+                blocks(&a, &child).await,
+                catalog_ids(&a, "series").await == vec![SEASON],
+                detail(&a, "series", &show).await.0.as_u16(),
+            ));
+            expected.push((
+                case,
+                answer,
+                blocked.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                shown,
+                if shown { 200 } else { 403 },
+            ));
+        }
+        assert_eq!(places(&a), i64::from(placed), "seasons the server has linked to their show");
+        assert_eq!(detail(&a, "series", &card).await.0, StatusCode::OK, "the season after both are unblocked");
+        task.abort();
+    }
+    assert_eq!(results, expected, "blocked in the reply, blocks left, season listed, show opened");
+}
+
+async fn show_card(a: &App) -> Value {
+    let path = format!("/api/meta/series/{SHOW}?metadata_provider_id=stremio&metadata_addon_id=4");
+    let (status, body) = request(a, "member-token-1", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    open(a, &body["item"]).await["item"].clone()
+}
+
+fn places(a: &App) -> i64 {
+    a.db.lock().unwrap().query_row("SELECT count(*) FROM anime_season_places", [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn unblocking_a_film_with_an_anime_id_removes_the_block_on_its_imdb_id() {
+    let named = Named::default();
+    let (a, task) = named_stack(named.clone()).await;
+    let mut card = card_of(&catalog(&a, "movie").await, FILM);
+    card["identity"]["id"] = json!(ANIME_FILM);
+    let child = create_kids(&a, json!({})).await;
+    let sibling = second_kids(&a).await;
+    approve_named(&a, &named, Some(FILM_IMDB), &sibling, &card).await;
+    enter(&a, &child).await;
+    assert_eq!(detail(&a, "movie", &card).await.0, StatusCode::OK, "nothing blocked");
+    let mut history = Vec::new();
+    for (id, blocked) in [(FILM_IMDB, true), (ANIME_FILM, false)] {
+        let answered = set_block(&a, &child, ("movie", id, blocked)).await;
+        history.push((answered, detail(&a, "movie", &card).await.0.as_u16()));
+    }
+    assert_eq!(history, vec![(true, 403), (false, 200)], "blocked in the reply, opened");
+    assert_eq!(blocks(&a, &child).await, Vec::<String>::new());
+    task.abort();
 }
 
 #[tokio::test]
@@ -239,19 +322,20 @@ async fn a_block_covers_the_versions_of_one_title_and_not_another_title_under_th
         set_block(&a, &child, ("movie", blocked, true)).await;
         let listed = catalog_ids(&a, "movie").await.len();
         let opened = detail(&a, "movie", &card).await.0;
-        set_block(&a, &child, ("movie", FILM, false)).await;
-        results.push((case.clone(), before, listed, opened.as_u16(), blocks(&a, &child).await, catalog_ids(&a, "movie").await.len()));
+        let answered = set_block(&a, &child, ("movie", FILM, false)).await;
+        results.push((case.clone(), before, listed, opened.as_u16(), answered, blocks(&a, &child).await, catalog_ids(&a, "movie").await.len()));
         expected.push((
             case,
             1,
             usize::from(!hidden),
             if hidden { 403 } else { 200 },
+            false,
             left.into_iter().map(str::to_owned).collect::<Vec<_>>(),
             1,
         ));
         task.abort();
     }
-    assert_eq!(results, expected, "listed before, listed, opened, blocks left after unblocking the film, listed then");
+    assert_eq!(results, expected, "listed before, listed, opened, blocked in the reply to unblocking the film, blocks left, listed then");
 }
 
 #[tokio::test]
@@ -330,11 +414,11 @@ async fn saved_and_unscoped_entries_of_a_season_follow_the_block_of_its_show() {
     }
     enter(&a, &child).await;
     let mut history = vec![saved(&a, &child).await];
-    for (id, blocked) in [(SHOW, true), (SEASON, false)] {
+    for (id, blocked) in [(SHOW, true), (SEASON, false), (SHOW, false)] {
         set_block(&a, &child, ("series", id, blocked)).await;
         history.push(saved(&a, &child).await);
     }
-    assert_eq!(history, vec![vec![FILM, SEASON], vec![FILM], vec![FILM, SEASON]]);
+    assert_eq!(history, vec![vec![FILM, SEASON], vec![FILM], vec![FILM], vec![FILM, SEASON]]);
     task.abort();
 }
 

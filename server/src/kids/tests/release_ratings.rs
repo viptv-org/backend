@@ -4,6 +4,7 @@ pub(super) const SEASON: &str = "kitsu:11";
 pub(super) const SHOW: &str = "tt0409591";
 pub(super) const OTHER: &str = "tt9999999";
 pub(super) const FILM: &str = "film:7";
+pub(super) const ANIME_FILM: &str = "kitsu:12";
 
 pub(super) type Named = Arc<std::sync::Mutex<Option<&'static str>>>;
 
@@ -17,7 +18,7 @@ pub(super) async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<(
         async move { Json(match id.trim_end_matches(".json") {
             SEASON => json!({"meta":{"id":SEASON,"type":"series","name":"Season","kitsu_id":"11","imdb_id":imdb,"certification":"PG",
                 "videos":[{"id":"kitsu:11:1","season":1,"episode":1},{"id":"kitsu:11:2","season":1,"episode":2}]}}),
-            FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":"PG"}}),
+            film @ (FILM | ANIME_FILM) => json!({"meta":{"id":film,"type":"movie","name":"Film","imdb_id":imdb,"certification":"PG"}}),
             SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","tvdb_id":"78857","certification":"R",
                 "videos":[{"id":"tt0409591:1:1","season":1,"episode":1},{"id":"tt0409591:1:2","season":1,"episode":2},{"id":"tt0409591:2:1","season":2,"episode":1}]}}),
             _ => json!({}),
