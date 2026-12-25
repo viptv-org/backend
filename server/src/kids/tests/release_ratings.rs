@@ -12,24 +12,47 @@ pub(super) const SHOW_ELSEWHERE: &str = "serie:5";
 
 pub(super) type Named = Arc<std::sync::Mutex<Option<&'static str>>>;
 
+pub(super) struct HeldFilm {
+    pub(super) holding: std::sync::atomic::AtomicBool,
+    pub(super) asked: tokio::sync::Notify,
+    pub(super) answers: tokio::sync::Semaphore,
+}
+
 pub(super) async fn stack() -> (App, tokio::task::JoinHandle<()>) {
     named_stack(Named::default()).await
 }
 
 pub(super) async fn named_stack(named: Named) -> (App, tokio::task::JoinHandle<()>) {
-    serve(named, Vec::new()).await
+    serve(crate::auth_integration_tests::fixture(), named, Vec::new(), None).await
 }
 
 pub(super) async fn two_catalogs(named: Named) -> (App, tokio::task::JoinHandle<()>) {
     let elsewhere = json!({"id":"elsewhere","name":"Elsewhere","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["tt","movie","serie"],
         "catalogs":[{"id":"series","type":"series","extra":[{"name":"search"}]},{"id":"movies","type":"movie","extra":[{"name":"search"}]}]});
-    serve(named, vec![(17, elsewhere)]).await
+    serve(crate::auth_integration_tests::fixture(), named, vec![(17, elsewhere)], None).await
 }
 
-async fn serve(named: Named, more: Vec<(i64, Value)>) -> (App, tokio::task::JoinHandle<()>) {
+pub(super) async fn stack_holding_the_film(held: Arc<HeldFilm>) -> (App, tokio::task::JoinHandle<()>) {
+    serve(crate::auth_integration_tests::fixture(), Named::default(), Vec::new(), Some(held)).await
+}
+
+pub(super) async fn stack_with_a_session_cache(dir: &std::path::Path) -> (App, tokio::task::JoinHandle<()>) {
+    let db = Connection::open(dir.join("viptv.sqlite")).unwrap();
+    let a = crate::auth_integration_tests::seeded(App::new(db, reqwest::Client::new()).unwrap());
+    assert!(a.read_pool.is_pooled());
+    serve(a, Named::default(), Vec::new(), None).await
+}
+
+async fn serve(mut a: App, named: Named, more: Vec<(i64, Value)>, held: Option<Arc<HeldFilm>>) -> (App, tokio::task::JoinHandle<()>) {
     let meta = get(move |AxumPath((_, _, id)): AxumPath<(String, String, String)>| {
         let imdb = *named.lock().unwrap();
-        async move { Json(match id.trim_end_matches(".json") {
+        let held = held.clone().filter(|held| held.holding.load(Ordering::SeqCst) && id.trim_end_matches(".json") == FILM);
+        async move {
+        if let Some(held) = held {
+            held.asked.notify_one();
+            drop(held.answers.acquire().await.unwrap());
+        }
+        Json(match id.trim_end_matches(".json") {
             SEASON => json!({"meta":{"id":SEASON,"type":"series","name":"Season","kitsu_id":"11","imdb_id":imdb,"certification":"PG",
                 "videos":[{"id":"kitsu:11:1","season":1,"episode":1},{"id":"kitsu:11:2","season":1,"episode":2}]}}),
             film @ (FILM | ANIME_FILM) => json!({"meta":{"id":film,"type":"movie","name":"Film","imdb_id":imdb,"certification":"PG"}}),
@@ -88,7 +111,6 @@ async fn serve(named: Named, more: Vec<(i64, Value)>) -> (App, tokio::task::Join
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    let mut a = crate::auth_integration_tests::fixture();
     a.addons.allow_test_loopback = true;
     a.simkl = Arc::new(crate::simkl::Service::fixture(&format!("http://{address}")));
     for (id, manifest) in [
