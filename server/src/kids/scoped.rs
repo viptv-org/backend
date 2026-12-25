@@ -50,9 +50,6 @@ fn key(card: &Card) -> Result<String, ApiError> {
         .metadata_origin
         .as_ref()
         .ok_or("Metadata origin is required")?;
-    if origin.provider_id == "stremio" && card.identity.id.starts_with("simkl:") {
-        return Err(forbidden());
-    }
     let scope = if shared_identity(&identity)
         && (!identity.id.starts_with("simkl:") || origin.provider_id == "simkl")
     {
@@ -253,7 +250,7 @@ fn permitted(
         return Ok(false);
     };
     let origin = card.metadata_origin.as_ref().ok_or_else(forbidden)?;
-    if origin.provider_id == "iptv" {
+    if origin.provider_id == "iptv" || origin.provider_id == "stremio" && card.identity.id.starts_with("simkl:") {
         return Ok(false);
     }
     let policy = key(card)?;

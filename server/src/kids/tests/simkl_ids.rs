@@ -6,25 +6,30 @@ const FILM: &str = "simkl:movie:42";
 const SERIES: &str = "simkl:tv:43";
 const OTHER_FILM: &str = "simkl:movie:44";
 const OTHER_IMDB: &str = "tt0000044";
+const LISTS_SIMKL_IDS: i64 = 6;
 const EVERYWHERE: [&str; 6] = ["saved", "library", "membership", "home", "opened", "played"];
 
 struct Document {
     imdb: Named,
     certification: Named,
+    address: std::net::SocketAddr,
 }
 
 async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
-    let document = Document { imdb: Named::default(), certification: Named::default() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let document = Document { imdb: Named::default(), certification: Named::default(), address };
     *document.imdb.lock().unwrap() = Some(FILM_IMDB);
     let (imdb, certification) = (document.imdb.clone(), document.certification.clone());
-    let meta = get(move |AxumPath((_, _, id)): AxumPath<(String, String, String)>| {
+    let meta = get(move |AxumPath((addon, _, id)): AxumPath<(String, String, String)>| {
         let (imdb, certification) = (*imdb.lock().unwrap(), certification.lock().unwrap().unwrap_or("PG"));
+        let own = if addon == LISTS_SIMKL_IDS.to_string() { "R" } else { "PG" };
         async move {
             Json(match id.trim_end_matches(".json") {
-                FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":"PG"}}),
+                FILM => json!({"meta":{"id":FILM,"type":"movie","name":"Film","imdb_id":imdb,"certification":own}}),
                 FILM_IMDB => json!({"meta":{"id":FILM_IMDB,"type":"movie","name":"Film","certification":certification}}),
                 other @ (OTHER_FILM | OTHER_IMDB) => json!({"meta":{"id":other,"type":"movie","name":"Other film","imdb_id":OTHER_IMDB,"certification":"PG"}}),
-                SERIES => json!({"meta":{"id":SERIES,"type":"series","name":"Show","imdb_id":SHOW,"certification":"PG",
+                SERIES => json!({"meta":{"id":SERIES,"type":"series","name":"Show","imdb_id":SHOW,"certification":own,
                     "videos":[{"id":"simkl:tv:43:1:1","season":1,"episode":1}]}}),
                 SHOW => json!({"meta":{"id":SHOW,"type":"series","name":"Show","certification":"PG",
                     "videos":[{"id":"tt0409591:1:1","season":1,"episode":1}]}}),
@@ -33,7 +38,12 @@ async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
         }
     });
     let metas = get(|AxumPath(path): AxumPath<Vec<(String, String)>>| async move {
-        let (kind, ids) = if path[1].1 == "movie" { ("movie", vec![FILM_IMDB, OTHER_IMDB]) } else { ("series", vec![SHOW]) };
+        let (kind, ids) = match (path[0].1 == LISTS_SIMKL_IDS.to_string(), path[1].1 == "movie") {
+            (true, true) => ("movie", vec![FILM]),
+            (true, false) => ("series", vec![SERIES]),
+            (false, true) => ("movie", vec![FILM_IMDB, OTHER_IMDB]),
+            (false, false) => ("series", vec![SHOW]),
+        };
         let metas: Vec<Value> = ids.into_iter().map(|id| json!({"id":id,"type":kind,"name":"Listed","certification":"PG"})).collect();
         Json(json!({"metas":metas}))
     });
@@ -52,8 +62,6 @@ async fn stack() -> (App, Document, tokio::task::JoinHandle<()>) {
                 StatusCode::NOT_FOUND
             }
         });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut a = crate::auth_integration_tests::fixture();
     a.addons.allow_test_loopback = true;
@@ -319,5 +327,67 @@ async fn documents_stored_by_an_earlier_version_are_covered_after_an_update() {
         set_block(&a, &child, (title.kind, title.imdb, true)).await;
     }
     assert_eq!(served(&a, &child, &cards).await, shown(&cards, &[FILM, FILM_IMDB, SERIES, SHOW]));
+    task.abort();
+}
+
+async fn listed_under_simkl_ids(a: &App, kind: &str) -> Vec<Value> {
+    let path = format!("/api/discover?type={kind}&catalog={kind}&addon_id={LISTS_SIMKL_IDS}");
+    let (status, page) = request(a, "member-token-1", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["cards"].as_array().unwrap().clone()
+}
+
+async fn answers(a: &App, profile: &str, card: &Value) -> Vec<(&'static str, StatusCode)> {
+    let (opened, document) = detail(a, card["identity"]["kind"].as_str().unwrap(), card).await;
+    let wanted = document["episodes"].as_array().and_then(|episodes| episodes.first()).unwrap_or(card);
+    let source = json!({"type":card["identity"]["kind"],"id":wanted["identity"]["id"],"metadata_origin":wanted["metadata_origin"],"card":wanted,"only_addons":true});
+    let played = match find_source(a, source).await {
+        Ok(source) => play(a, &source).await,
+        Err(status) => status,
+    };
+    let path = format!("/api/profiles/{profile}/library");
+    let (saved, _) = request(a, "member-token-1", "PUT", &path, json!({"card":card})).await;
+    vec![("opened", opened), ("played", played), ("saved", saved)]
+}
+
+#[tokio::test]
+async fn a_title_an_addon_lists_under_a_simkl_id_works_without_limits_and_stays_out_of_kids_profiles() {
+    let (a, document, task) = stack().await;
+    let manifest = json!({"id":"simkl-ids","name":"Simkl ids","resources":["meta","catalog","stream"],"types":["series","movie"],"idPrefixes":["simkl"],
+        "catalogs":[{"id":"series","type":"series"},{"id":"movie","type":"movie"}]});
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO addons(id,name,manifest_url,manifest,account_id)VALUES(?1,'Simkl ids',?2,?3,1)",
+            params![LISTS_SIMKL_IDS, format!("http://{}/a/{LISTS_SIMKL_IDS}/manifest.json", document.address), manifest.to_string()],
+        )
+        .unwrap();
+    crate::test_support::encrypt_fixture_sources(&a);
+    let from_simkl = [by_simkl("movie", FILM), by_simkl("series", SERIES)];
+    let child = child_with_a_library(&a, &from_simkl).await;
+    assert_eq!(leave(&a, None).await.0, StatusCode::OK);
+    let mut listed = Vec::new();
+    for title in TITLES {
+        let card = card_of(&listed_under_simkl_ids(&a, title.kind).await, title.simkl);
+        assert_eq!(card["metadata_origin"]["connection_id"], format!("addon:{LISTS_SIMKL_IDS}"));
+        assert_eq!(
+            answers(&a, "1", &card).await,
+            [("opened", StatusCode::OK), ("played", StatusCode::ACCEPTED), ("saved", StatusCode::OK)],
+            "{} without limits",
+            title.simkl
+        );
+        listed.push(card);
+    }
+    enter(&a, &child).await;
+    for card in &listed {
+        assert_eq!(listed_under_simkl_ids(&a, card["identity"]["kind"].as_str().unwrap()).await, Vec::<Value>::new());
+        assert_eq!(
+            answers(&a, &child, card).await,
+            [("opened", StatusCode::FORBIDDEN), ("played", StatusCode::FORBIDDEN), ("saved", StatusCode::FORBIDDEN)],
+            "{} in a kids profile",
+            id_of(card)
+        );
+    }
+    assert_eq!(served(&a, &child, &from_simkl).await, shown(&from_simkl, &[]), "the same ids from Simkl itself");
     task.abort();
 }
