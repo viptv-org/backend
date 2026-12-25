@@ -85,7 +85,9 @@ impl CrossIds {
         self.mal = self.mal.or(entry.mal);
         self.anilist = self.anilist.or(entry.anilist);
         self.season = self.season.or(entry.season.filter(|season| *season > 0));
-        self.episode_offset = self.episode_offset.or(entry.episode_offset);
+        self.episode_offset = self
+            .episode_offset
+            .or(entry.offset().filter(|offset| *offset > 0));
     }
 }
 
@@ -98,7 +100,7 @@ pub(crate) struct AnimeEntry {
     pub(crate) tmdb: Option<u64>,
     pub(crate) imdb: Option<String>,
     pub(crate) tvdb_season: Option<u32>,
-    pub(crate) tvdb_offset: u32,
+    pub(crate) tvdb_offset: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +114,7 @@ struct Entry {
     tmdb: Option<u64>,
     imdb: Option<String>,
     season: Option<u32>,
-    episode_offset: Option<u32>,
+    episode_offset: Option<i64>,
 }
 
 impl Entry {
@@ -149,11 +151,12 @@ impl Entry {
             tmdb,
             imdb,
             season: raw.season.and_then(|season| season.tvdb),
-            episode_offset: raw
-                .episode_offset
-                .and_then(|offset| offset.tvdb)
-                .filter(|offset| *offset > 0),
+            episode_offset: raw.episode_offset.and_then(|offset| offset.tvdb),
         })
+    }
+
+    fn offset(&self) -> Option<u32> {
+        u32::try_from(self.episode_offset.unwrap_or(0)).ok()
     }
 }
 
@@ -181,7 +184,7 @@ struct RawSeason {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawOffset {
-    tvdb: Option<u32>,
+    tvdb: Option<i64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -235,7 +238,7 @@ impl Mapping {
                     tmdb: entry.tmdb,
                     imdb: entry.imdb.clone(),
                     tvdb_season: entry.season,
-                    tvdb_offset: entry.episode_offset.unwrap_or(0),
+                    tvdb_offset: entry.offset(),
                 })
             })
             .collect()
@@ -254,8 +257,8 @@ impl<'de> serde::de::Visitor<'de> for MappingVisitor<'_> {
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let mut entries = Vec::new();
         let mut index = HashMap::new();
-        while let Some(raw) = seq.next_element::<RawEntry>()? {
-            let Some(entry) = Entry::from(raw) else {
+        while let Some(row) = seq.next_element::<Value>()? {
+            let Some(entry) = serde_json::from_value(row).ok().and_then(Entry::from) else {
                 continue;
             };
             let position = entries.len();

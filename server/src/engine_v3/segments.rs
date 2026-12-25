@@ -750,7 +750,7 @@ async fn crosswalk(
                 && agrees(show, "tmdb", entry.tmdb.map(|value| value.to_string()).as_deref())
         })
         .collect();
-    let offsets: Vec<u32> = candidates.iter().map(|entry| entry.tvdb_offset).collect();
+    let offsets: Vec<u32> = candidates.iter().filter_map(|entry| entry.tvdb_offset).collect();
     candidates.sort_by_key(|entry| entry.mal);
     candidates.dedup_by_key(|entry| entry.mal);
     if candidates.is_empty() || candidates.len() > MAX_CROSSWALK_CANDIDATES {
@@ -807,8 +807,9 @@ async fn crosswalk(
 
 fn placed_episode(entry: &super::cross_ids::AnimeEntry, episode: u32, offsets: &[u32]) -> Option<u32> {
     entry.tvdb_season?;
-    let in_a_later_cour = offsets.iter().any(|offset| *offset > entry.tvdb_offset && *offset < episode);
-    (!in_a_later_cour && episode > entry.tvdb_offset).then(|| episode - entry.tvdb_offset)
+    let start = entry.tvdb_offset?;
+    let in_a_later_cour = offsets.iter().any(|offset| *offset > start && *offset < episode);
+    (!in_a_later_cour && episode > start).then(|| episode - start)
 }
 
 fn agrees(ids: &[ExternalId], namespace: &str, value: Option<&str>) -> bool {
