@@ -37,6 +37,30 @@ pub(crate) async fn eventually<T>(what: &str, mut poll: impl AsyncFnMut() -> Opt
     }
 }
 
+pub(crate) struct StoppedClock {
+    _held: std::sync::mpsc::Sender<()>,
+}
+
+impl StoppedClock {
+    // A running blocking task keeps the paused clock from jumping ahead while sockets are busy.
+    pub(crate) fn new() -> Self {
+        let (held, stopped) = std::sync::mpsc::channel::<()>();
+        tokio::time::pause();
+        tokio::task::spawn_blocking(move || stopped.recv_timeout(std::time::Duration::from_secs(60)));
+        Self { _held: held }
+    }
+
+    pub(crate) async fn pass(&self, time: std::time::Duration) {
+        tokio::time::advance(time).await;
+    }
+}
+
+impl Drop for StoppedClock {
+    fn drop(&mut self) {
+        tokio::time::resume();
+    }
+}
+
 pub(crate) fn vault() ->std::sync::Arc<crate::secret_store::Vault> {
     use base64::Engine;
     std::sync::Arc::new(crate::secret_store::Vault::from_json(

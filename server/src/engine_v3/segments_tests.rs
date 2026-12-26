@@ -2,7 +2,7 @@ use super::anime_show_tests::stack;
 use super::segments::{
     animeskip_segments, answer, choose, parse, parse_skipdb, parse_theintrodb, target, Service, Target,
 };
-use crate::{auth, ResourceLease};
+use crate::{auth, test_support::StoppedClock, ResourceLease};
 use axum::{
     extract::{Path, RawQuery},
     http::StatusCode,
@@ -14,6 +14,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::Duration;
 use viptv_engine::presentation::Card;
 
 struct Source {
@@ -1407,6 +1408,143 @@ async fn a_title_lookup_answers_what_the_playback_route_answers_for_the_same_car
     movie.parent_identity = None;
     let (status, value) = by_title(&app, Some("member-token-1"), title_body(&movie)).await;
     assert_eq!((status, value), (StatusCode::OK, json!({"segments":[]})));
+    stack_task.abort();
+}
+
+fn asked(app: &crate::App, card: Card) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let app = app.clone();
+    crate::test_support::spawn(async move { by_title(&app, Some("member-token-1"), title_body(&card)).await })
+}
+
+fn an_intro() -> Value {
+    json!({"segments":[{"kind":"intro","start_ms":90000,"end_ms":180000}]})
+}
+
+#[tokio::test]
+async fn a_hanging_id_mapping_leaves_the_times_that_arrive_without_it() {
+    let (mut app, stack_task) = stack().await;
+    let mapping = super::cross_ids_tests::held().await;
+    let theintrodb = segments_fake("/media", json!({"intro":[{"start_ms":90000,"end_ms":180000}]})).await;
+    app.segments = Arc::new(Service::fixture(None, None, Some(&theintrodb.base), None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&mapping.base));
+    let clock = StoppedClock::new();
+    let asked = asked(&app, twin_cour_card(1));
+    mapping.started().await;
+    clock.pass(Duration::from_secs(3)).await;
+    assert_eq!(asked.await.unwrap(), (StatusCode::OK, an_intro()));
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn a_hanging_id_mapping_and_a_hanging_source_still_leave_what_is_known_in_time() {
+    let (mut app, stack_task) = stack().await;
+    let mapping = super::cross_ids_tests::held().await;
+    let theintrodb = segments_fake("/media", json!({"intro":[{"start_ms":90000,"end_ms":180000}]})).await;
+    let skipdb = super::cross_ids_tests::held().await;
+    let service = Service::fixture(None, None, Some(&theintrodb.base), Some(&skipdb.base));
+    let known = Target {
+        season: Some(1),
+        episode: 1,
+        mal: None,
+        anilist: None,
+        release_episode: None,
+        tvdb: Some(79900),
+        tmdb: None,
+        imdb: None,
+    };
+    assert_eq!(json!({"segments": service.lookup(&known, None).await}), an_intro());
+    app.segments = Arc::new(service);
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&mapping.base));
+    let clock = StoppedClock::new();
+    let asked = asked(&app, twin_cour_card(1));
+    mapping.started().await;
+    clock.pass(Duration::from_secs(7)).await;
+    assert_eq!(asked.await.unwrap(), (StatusCode::OK, an_intro()));
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn an_episode_that_takes_too_long_to_place_keeps_the_times_its_own_ids_find() {
+    let (mut app, stack_task) = stack().await;
+    let fribb = fribb(json!([
+        unlisted_cour(99011, json!({"season":{"tvdb":1}})),
+        unlisted_cour(99012, json!({"season":{"tvdb":1},"episode_offset":{"tvdb":1}}))
+    ]))
+    .await;
+    let simkl = super::cross_ids_tests::held().await;
+    let theintrodb = segments_fake("/media", json!({"intro":[{"start_ms":90000,"end_ms":180000}]})).await;
+    app.segments = Arc::new(Service::fixture(None, None, Some(&theintrodb.base), None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    app.simkl = Arc::new(crate::simkl::Service::fixture(&simkl.base));
+    let asked = asked(&app, twin_cour_card(1));
+    simkl.started().await;
+    let clock = StoppedClock::new();
+    clock.pass(Duration::from_secs(5)).await;
+    assert_eq!(asked.await.unwrap(), (StatusCode::OK, an_intro()));
+    stack_task.abort();
+}
+
+struct SlowAnimeSkip {
+    source: Source,
+    asked: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Value>>,
+}
+
+async fn slow_animeskip() -> SlowAnimeSkip {
+    let (requests, asked) = tokio::sync::mpsc::unbounded_channel();
+    let routes = Router::new()
+        .route(
+            "/graphql",
+            post(move || {
+                let (answer, answered) = tokio::sync::oneshot::channel::<Value>();
+                requests.send(answer).unwrap();
+                async move { axum::Json(answered.await.unwrap_or_default()) }
+            }),
+        )
+        .fallback(|| async { StatusCode::OK });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/graphql", listener.local_addr().unwrap());
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    SlowAnimeSkip {
+        source: Source {
+            base,
+            reads: Arc::default(),
+            task,
+        },
+        asked,
+    }
+}
+
+#[tokio::test]
+async fn a_source_that_is_still_busy_when_the_time_is_up_does_not_cost_the_others_theirs() {
+    let (mut app, stack_task) = stack().await;
+    let fribb = fribb(json!([])).await;
+    let aniskip = source(fixture_rows()).await;
+    let mut animeskip = slow_animeskip().await;
+    app.segments = Arc::new(Service::fixture(Some(&aniskip.base), Some(&animeskip.source.base), None, None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    let card = episode_card(3, 22);
+    let asked = asked(&app, card.clone());
+    let shows = animeskip.asked.recv().await.unwrap();
+    crate::test_support::eventually("the AniSkip answer", async || {
+        (aniskip.reads.load(Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+    let clock = StoppedClock::new();
+    clock.pass(Duration::from_secs(4)).await;
+    shows
+        .send(json!({"data":{"findShowsByExternalId":[{"id":"show-1","deletedAt":null,"externalLinks":[
+            {"service":"ANILIST","url":"https://anilist.co/anime/104578"}
+        ]}]}}))
+        .unwrap();
+    let _episodes = animeskip.asked.recv().await.unwrap();
+    clock.pass(Duration::from_millis(3500)).await;
+    let known = json!({"segments":[
+        {"kind":"intro","start_ms":310571,"end_ms":400571},
+        {"kind":"credits","start_ms":1290000,"end_ms":1380000}
+    ]});
+    assert_eq!(asked.await.unwrap(), (StatusCode::OK, known.clone()));
+    assert_eq!(answer(&app, &lease(), Some(&card), None).await, known);
+    assert!(animeskip.asked.try_recv().is_err());
     stack_task.abort();
 }
 

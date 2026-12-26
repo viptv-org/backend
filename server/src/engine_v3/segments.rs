@@ -11,6 +11,8 @@ pub(crate) const SKIPDB_BASE: &str = "https://api.skipdb.tv";
 const ANIMESKIP_SHOWS_QUERY: &str = "query Shows($serviceId: String!) { findShowsByExternalId(service: ANILIST, serviceId: $serviceId) { id deletedAt externalLinks { service url } } }";
 const ANIMESKIP_EPISODES_QUERY: &str = "query Episodes($showId: ID!) { findEpisodesByShowId(showId: $showId) { season number absoluteNumber deletedAt timestamps { at type { name } } } }";
 const RELEASE_NAMESPACES: [&str; 4] = ["mal", "kitsu", "anilist", "anidb"];
+const BUDGET: Duration = Duration::from_secs(7);
+const PLACING: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ANISKIP_SPACING: Duration = Duration::from_millis(2000);
 const ANIMESKIP_SPACING: Duration = Duration::from_millis(1500);
@@ -317,14 +319,24 @@ impl Service {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn lookup(&self, target: &Target, length_ms: Option<u64>) -> Vec<Segment> {
+        self.lookup_until(tokio::time::Instant::now() + BUDGET, target, length_ms).await
+    }
+
+    async fn lookup_until(
+        &self,
+        deadline: tokio::time::Instant,
+        target: &Target,
+        length_ms: Option<u64>,
+    ) -> Vec<Segment> {
         let (aniskip, animeskip, theintrodb, skipdb) = tokio::join!(
-            self.aniskip_lookup(target),
-            self.animeskip_lookup(target),
-            self.theintrodb_lookup(target),
-            self.skipdb_lookup(target)
+            tokio::time::timeout_at(deadline, self.aniskip_lookup(target)),
+            tokio::time::timeout_at(deadline, self.animeskip_lookup(target)),
+            tokio::time::timeout_at(deadline, self.theintrodb_lookup(target)),
+            tokio::time::timeout_at(deadline, self.skipdb_lookup(target))
         );
-        let rows = [aniskip, animeskip, theintrodb, skipdb].concat();
+        let rows = [aniskip, animeskip, theintrodb, skipdb].map(Result::unwrap_or_default).concat();
         choose(rows, length_ms)
     }
 
@@ -360,7 +372,9 @@ impl Service {
         if let Some(segments) = self.animeskip.cached(&key) {
             return segments;
         }
-        let (segments, ttl) = self.animeskip_episode(anilist, target).await;
+        let (segments, ttl) = tokio::time::timeout(REQUEST_TIMEOUT, self.animeskip_episode(anilist, target))
+            .await
+            .unwrap_or((None, BACKOFF));
         self.animeskip.remember(key, segments.clone(), ttl);
         segments.unwrap_or_default()
     }
@@ -684,6 +698,7 @@ fn ids_of(card: &Card) -> Vec<ExternalId> {
 }
 
 pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Option<Target> {
+    let placed_by = tokio::time::Instant::now() + PLACING;
     let coordinates = card.identity.episode.as_ref()?;
     let season = coordinates.season_number();
     let own = card.identity.ids.as_slice();
@@ -696,7 +711,8 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
         .into_iter()
         .find_map(|ids| release(ids));
     let ids = ids_of(card);
-    let cross = app.cross_ids.resolve(&ids).await;
+    let known = app.cross_ids.known().await;
+    let cross = known.resolve(&ids);
 
     let mut release_episode = None;
     let mut mal = cross.mal.or_else(|| id_u64(&ids, "mal"));
@@ -709,9 +725,9 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
         episode: coordinates.episode,
     };
     if let Some(release) = &release {
-        if let Some(show) =
-            super::anime_show::resolve(&app.clone().with_lease(lease.clone()), release).await
-        {
+        let app = app.clone().with_lease(lease.clone());
+        let placed = tokio::time::timeout_at(placed_by, super::anime_show::resolve(&app, release)).await;
+        if let Ok(Some(show)) = placed {
             release_episode = show
                 .release_episode(shown)
                 .map(|release_episode| release_episode.episode);
@@ -721,12 +737,13 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
         }
     } else {
         let show = if parent.is_empty() { own } else { parent };
-        if let Some(crosswalk) = crosswalk(app, lease, show, shown).await {
+        let entries = known.anime_entries(show);
+        let placed = tokio::time::timeout_at(placed_by, crosswalk(app, lease, &entries, show, shown)).await;
+        if let Ok(Some(crosswalk)) = placed {
             mal = Some(crosswalk.mal);
             anilist = crosswalk.anilist;
             release_episode = Some(crosswalk.episode);
         } else {
-            let entries = app.cross_ids.anime_entries(show).await;
             let single = match entries.as_slice() {
                 [entry] => Some(entry),
                 _ => None,
@@ -756,17 +773,15 @@ struct Crosswalk {
 async fn crosswalk(
     app: &App,
     lease: &ResourceLease,
+    entries: &[super::cross_ids::AnimeEntry],
     show: &[ExternalId],
     shown: super::anime_show::TvdbEpisode,
 ) -> Option<Crosswalk> {
     if shown.season == 0 {
         return None;
     }
-    let mut candidates: Vec<_> = app
-        .cross_ids
-        .anime_entries(show)
-        .await
-        .into_iter()
+    let mut candidates: Vec<_> = entries
+        .iter()
         .filter(|entry| entry.tvdb_season.is_none_or(|season| season == shown.season))
         .filter(|entry| {
             agrees(show, "tvdb", entry.tvdb.map(|value| value.to_string()).as_deref())
@@ -811,7 +826,7 @@ async fn crosswalk(
         }
         let episode = match anime.filter(|anime| anime.lists_release_episodes()) {
             Some(anime) => anime.listed_release_episode(shown).map(|episode| episode.episode),
-            None => placed_episode(&entry, shown.episode, &offsets),
+            None => placed_episode(entry, shown.episode, &offsets),
         };
         let Some(episode) = episode else {
             continue;
@@ -869,6 +884,7 @@ pub(crate) fn empty() -> Value {
 }
 
 pub(crate) async fn answer(app: &App, lease: &ResourceLease, card: Option<&Card>, length_ms: Option<u64>) -> Value {
+    let deadline = tokio::time::Instant::now() + BUDGET;
     let Some(card) = card else {
         return empty();
     };
@@ -877,7 +893,7 @@ pub(crate) async fn answer(app: &App, lease: &ResourceLease, card: Option<&Card>
     };
     let segments: Vec<Segment> = app
         .segments
-        .lookup(&target, length_ms)
+        .lookup_until(deadline, &target, length_ms)
         .await
         .into_iter()
         .map(|segment| segment.ending_with(length_ms))

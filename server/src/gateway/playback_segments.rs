@@ -1,7 +1,7 @@
 use super::*;
+use crate::engine_v3::segments::answer;
 use viptv_engine::{identity::ExternalId, presentation::Card};
 
-const BUDGET: Duration = Duration::from_secs(8);
 const BODY_LIMIT: usize = 64 * 1024;
 const LOOKUPS_PER_HOUR: u32 = 120;
 const MAX_IDS: usize = 32;
@@ -18,7 +18,7 @@ pub(crate) async fn segments(
         .metadata_proof
         .as_ref()
         .map(|proof| proof.card.clone());
-    Ok(Json(bounded_answer(&app, &lease, card.as_ref(), length_ms(&entry)).await))
+    Ok(Json(answer(&app, &lease, card.as_ref(), length_ms(&entry)).await))
 }
 
 fn length_ms(entry: &Entry) -> Option<u64> {
@@ -64,7 +64,7 @@ pub(crate) async fn by_title(
     if !plausible_ids(&request.card) {
         return Err(Error::Code("invalid_segments_request"));
     }
-    Ok(Json(bounded_answer(&app, &lease, Some(&request.card), None).await))
+    Ok(Json(answer(&app, &lease, Some(&request.card), None).await))
 }
 
 fn plausible_ids(card: &Card) -> bool {
@@ -86,13 +86,4 @@ fn token(value: &str, max: usize, extra: &[char]) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
-}
-
-async fn bounded_answer(app: &App, lease: &ResourceLease, card: Option<&Card>, length_ms: Option<u64>) -> Value {
-    tokio::time::timeout(
-        BUDGET,
-        crate::engine_v3::segments::answer(app, lease, card, length_ms),
-    )
-    .await
-    .unwrap_or_else(|_| crate::engine_v3::segments::empty())
 }
