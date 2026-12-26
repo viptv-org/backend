@@ -2294,17 +2294,25 @@ async fn prepare(
             && native_mp4_candidate
             && (!inspected_tv || receiver.is_some())
             && capabilities.as_ref().is_some_and(|caps| caps.protocols.iter().any(|p| p == "native_mp4"));
+        let audio_only = inspected_tv && request.conversion == Conversion::Audio;
+        if audio_only && (!stereo_aac || receiver.is_none()) {
+            return Err(Error::Code("delivery_unsupported"));
+        }
+        let supports_h264_encode = !inspected_tv || cast::supports_h264_encode(&request.client);
         let (conversion, max_width, max_height) = if inspected_tv && receiver.is_none() {
-            let conversion = match request.conversion {
-                Conversion::Audio => return Err(Error::Code("delivery_unsupported")),
-                Conversion::AudioVideo => Conversion::AudioVideo,
-                Conversion::Auto | Conversion::Video => Conversion::Video,
+            let conversion = if request.conversion == Conversion::AudioVideo {
+                Conversion::AudioVideo
+            } else {
+                Conversion::Video
             };
             let (width, height) = cast::bounded_h264_dimensions(&request.client);
             (conversion, width, height)
         } else {
             (request.conversion, request.client.max_width, request.client.max_height)
         };
+        if !supports_h264_encode && matches!(conversion, Conversion::Video | Conversion::AudioVideo) {
+            return Err(Error::Code("delivery_unsupported"));
+        }
         if source.requires_torrent_gateway {
             entry.state.lock().unwrap().preparing_gateway = Some(GatewayPreparation {
                 target: target.clone(),
@@ -2414,6 +2422,11 @@ async fn prepare(
         let delivery = remote
             .delivery_for(&target.gateway.endpoint,native_mp4)?
             .ok_or(Error::Code("gateway_protocol_invalid"))?;
+        if (!supports_h264_encode && delivery["video_mode"] == "encode")
+            || (audio_only && (delivery["video_mode"] != "copy" || delivery["audio_mode"] != "encode"))
+        {
+            return Err(Error::Code("delivery_unsupported"));
+        }
         cleanup.armed = false;
         delivery
     };

@@ -16,6 +16,7 @@ use std::{
 
 const NATIVE_MP4_WITHOUT_STEREO_AAC: usize = 20;
 const MPEG_TS_RECEIVER_CAPABILITY: usize = 21;
+const MPEG_TS_RECEIVER_VIDEO_ENCODE: usize = 22;
 
 struct Peer {
     frames: Arc<Mutex<Vec<String>>>,
@@ -293,9 +294,59 @@ async fn tv_decoder_envelope_is_independent_of_hls_transport() {
 }
 
 #[tokio::test]
+async fn tv_rejects_h264_encode_above_its_decoder_level() {
+    for (mode, conversion, accepted, starts_gateway) in [
+        (9, "auto", false, false),
+        (MPEG_TS_RECEIVER_CAPABILITY, "video", false, false),
+        (MPEG_TS_RECEIVER_CAPABILITY, "auto", true, true),
+        (MPEG_TS_RECEIVER_VIDEO_ENCODE, "auto", false, true),
+    ] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        peer.mode.store(mode, Ordering::SeqCst);
+        let source = source(&app);
+        let mut input = body(&source, "tv-lower-avc-level", "webos");
+        input["client"]["containers"] = json!(["hls_ts"]);
+        input["client"]["video"] = json!([{"codec":"h264","max_height":720,"max_level":31}]);
+        input["conversion"] = json!(conversion);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        if accepted {
+            assert_eq!(ready["delivery"]["video_mode"], "copy", "{ready}");
+        } else {
+            assert_eq!(ready["error_code"], "delivery_unsupported", "{ready}");
+            assert!(ready["delivery"].is_null(), "{ready}");
+        }
+        let outputs = peer.outputs.lock().unwrap();
+        assert_eq!(!outputs.is_empty(), starts_gateway);
+        if starts_gateway {
+            assert_eq!(outputs[0]["receiver"]["video"][0]["max_level"], 31);
+        }
+    }
+}
+
+#[tokio::test]
 async fn legacy_android_tv_identity_routes_playback_through_inspection() {
-    use axum::{body::{to_bytes, Body}, http::Request};
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
     use tower::ServiceExt;
+
+    async fn submit(app: &App, identity: &str, input: Value) -> (StatusCode, Value) {
+        let response = crate::router(app.clone()).oneshot(
+            Request::post("/api/playback")
+                .header("authorization", "Bearer member-token-1")
+                .header("content-type", "application/json")
+                .header("x-viptv-client", identity)
+                .body(Body::from(input.to_string()))
+                .unwrap(),
+        ).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
 
     let (app, peer) = setup().await;
     gateway(&app, "first", 1);
@@ -309,27 +360,29 @@ async fn legacy_android_tv_identity_routes_playback_through_inspection() {
     ].into_iter().enumerate() {
         let mut input = body(&source, &format!("legacy-android-{index}"), "android");
         input["purpose"] = json!(purpose);
-        let response = crate::router(app.clone()).oneshot(
-            Request::post("/api/playback")
-                .header("authorization", "Bearer member-token-1")
-                .header("content-type", "application/json")
-                .header("x-viptv-client", identity)
-                .body(Body::from(input.to_string()))
-                .unwrap(),
-        ).await.unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
-        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        let (status, response) = submit(&app, identity, input.clone()).await;
         let ready = if purpose == "download" {
             assert_eq!(status, StatusCode::OK, "{response}");
             response
         } else {
             assert_eq!(status, StatusCode::ACCEPTED, "{response}");
-            settled(&app, response["id"].as_str().unwrap()).await
+            let id = response["id"].as_str().unwrap();
+            let ready = settled(&app, id).await;
+            if index == 0 {
+                let (status, replay) = submit(&app, identity, input.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{replay}");
+                assert_eq!(replay["id"], id);
+                let (status, conflict) = submit(&app, "android-phone/1.0", input).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+                assert_eq!(conflict["error_code"], "playback_conflict");
+            }
+            ready
         };
         assert_eq!(ready["delivery"]["kind"], expected, "{identity}, {purpose}: {ready}");
     }
-    assert_eq!(peer.outputs.lock().unwrap()[0]["audio_policy"], "stereo_aac");
+    let outputs = peer.outputs.lock().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["audio_policy"], "stereo_aac");
 }
 
 #[tokio::test]
@@ -369,13 +422,14 @@ async fn roku_release_hints_never_authorize_uninspected_direct_audio() {
 #[tokio::test]
 async fn tv_audio_recovery_preserves_track_selection_and_clock_across_gateway_versions() {
     for (platform, mode, conversion, expected) in [
-        ("roku", NATIVE_MP4_WITHOUT_STEREO_AAC, "auto", "audio"),
-        ("tizen", NATIVE_MP4_WITHOUT_STEREO_AAC, "audio", "audio"),
-        ("webos", NATIVE_MP4_WITHOUT_STEREO_AAC, "video", "audio_video"),
-        ("vizio", NATIVE_MP4_WITHOUT_STEREO_AAC, "audio_video", "audio_video"),
-        ("android_tv", 0, "audio", "audio"),
-        ("roku", MPEG_TS_RECEIVER_CAPABILITY, "audio", "audio"),
-        ("roku", 0, "audio_video", "audio_video"),
+        ("roku", NATIVE_MP4_WITHOUT_STEREO_AAC, "auto", Some("audio")),
+        ("tizen", NATIVE_MP4_WITHOUT_STEREO_AAC, "audio", None),
+        ("webos", NATIVE_MP4_WITHOUT_STEREO_AAC, "video", Some("audio_video")),
+        ("vizio", NATIVE_MP4_WITHOUT_STEREO_AAC, "audio_video", Some("audio_video")),
+        ("android_tv", 0, "audio", Some("audio")),
+        ("android_tv", MPEG_TS_RECEIVER_VIDEO_ENCODE, "audio", None),
+        ("roku", MPEG_TS_RECEIVER_CAPABILITY, "audio", Some("audio")),
+        ("roku", 0, "audio_video", Some("audio_video")),
     ] {
         let (app, peer) = setup().await;
         gateway(&app, "first", 1);
@@ -396,8 +450,19 @@ async fn tv_audio_recovery_preserves_track_selection_and_clock_across_gateway_ve
         let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{start}");
         let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        let Some(expected) = expected else {
+            assert_eq!(ready["error_code"], "delivery_unsupported", "{ready}");
+            assert!(ready["delivery"].is_null(), "{ready}");
+            assert_eq!(peer.outputs.lock().unwrap().len(),
+                usize::from(mode == MPEG_TS_RECEIVER_VIDEO_ENCODE));
+            continue;
+        };
         assert_eq!(ready["status"], "ready", "{ready}");
         assert_eq!(ready["delivery"]["timeline_offset_seconds"], 84.5);
+        if conversion == "audio" {
+            assert_eq!(ready["delivery"]["video_mode"], "copy");
+            assert_eq!(ready["delivery"]["audio_mode"], "encode");
+        }
         let outputs = peer.outputs.lock().unwrap();
         let output = &outputs[0];
         assert_eq!(output["protocol"], "hls");
@@ -840,12 +905,21 @@ async fn setup() -> (App, Peer) {
                 waiting.notified().await;
             }
             let native_mp4=matches!(state.load(Ordering::SeqCst), 9 | NATIVE_MP4_WITHOUT_STEREO_AAC | MPEG_TS_RECEIVER_CAPABILITY) && value["output"]["protocol"]=="native_mp4";
+            let audio_encode = value["output"]["conversion"] == "audio" && value["output"]["audio_policy"] == "stereo_aac";
             let position = value["position_seconds"].clone();
             let mut value = remote(&id);
             if state.load(Ordering::SeqCst)==10 {value["external_captions"]=json!(["srt"]);}
             if state.load(Ordering::SeqCst)==19 {value["renew_after_seconds"]=json!(7);}
             value["playback"]["position"] = position;
             if native_mp4 {value["playback"]["format"]=json!("mp4");value["playback"]["mode"]=json!("direct");value["playback"]["url"]=json!(format!("/media/{id}/pgm_fixture/source.mp4"));}
+            if state.load(Ordering::SeqCst) == MPEG_TS_RECEIVER_VIDEO_ENCODE {
+                value["playback"]["video_mode"] = json!("encode");
+                value["playback"]["mode"] = json!("transcode");
+            }
+            if audio_encode {
+                value["playback"]["audio_mode"] = json!("encode");
+                value["playback"]["mode"] = json!("transcode");
+            }
             if state.load(Ordering::SeqCst) == 1 {
                 value["playback"]["url"] = json!("https://foreign.invalid/private-path");
             }
@@ -858,7 +932,7 @@ async fn setup() -> (App, Peer) {
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
         let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if matches!(mode.load(Ordering::SeqCst),9|NATIVE_MP4_WITHOUT_STEREO_AAC|MPEG_TS_RECEIVER_CAPABILITY){json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
         if !matches!(mode.load(Ordering::SeqCst),11|NATIVE_MP4_WITHOUT_STEREO_AAC) {value["stereo_aac"]=json!(true);}
-        if mode.load(Ordering::SeqCst)==MPEG_TS_RECEIVER_CAPABILITY {value["receiver_hls_ts"]=json!(true);}
+        if matches!(mode.load(Ordering::SeqCst), MPEG_TS_RECEIVER_CAPABILITY | MPEG_TS_RECEIVER_VIDEO_ENCODE) {value["receiver_hls_ts"]=json!(true);}
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)

@@ -204,6 +204,15 @@ pub(super) fn bounded_h264_dimensions(client: &Facts) -> (u32, u32) {
     (client.max_width.min(width).min(1920), client.max_height.min(height).min(1080))
 }
 
+pub(super) fn supports_h264_encode(client: &Facts) -> bool {
+    client
+        .video
+        .iter()
+        .find(|fact| fact.codec == "h264")
+        .and_then(|fact| fact.max_level)
+        .is_none_or(|level| level >= 40)
+}
+
 pub(super) fn receiver(client: &Facts, demuxed_audio: bool, allow_hls_ts: bool) -> Option<Value> {
     let hls_ts_only = client.video.is_empty() || !client.containers.iter().any(|c| c == "hls_fmp4");
     if hls_ts_only && !allow_hls_ts {
