@@ -204,6 +204,8 @@ pub(crate) struct Start {
     foreign_subtitle_language: Option<String>,
     #[serde(skip)]
     decoder_start: bool,
+    #[serde(skip)]
+    legacy_android_tv: bool,
     #[serde(default)]
     conversion: Conversion,
     request_id: String,
@@ -228,6 +230,18 @@ pub(crate) struct Start {
 impl Start {
     fn local_desktop(&self) -> bool {
         self.purpose == Purpose::Playback && matches!(self.client.platform, Platform::Desktop)
+    }
+
+    fn inspected_tv_delivery(&self) -> bool {
+        self.purpose == Purpose::Playback
+            && (self.legacy_android_tv || matches!(
+                self.client.platform,
+                Platform::AndroidTv
+                    | Platform::Tizen
+                    | Platform::Webos
+                    | Platform::Roku
+                    | Platform::Vizio
+            ))
     }
 }
 #[derive(Clone)]
@@ -947,10 +961,7 @@ async fn cancel_gateway_preparation(entry: &Arc<Entry>) {
             .await;
     }
 }
-struct Cleanup {
-    remote: Remote,
-    armed: bool,
-}
+struct Cleanup(Option<Remote>);
 
 async fn control_body(
     request: axum::extract::Request,
@@ -1405,8 +1416,7 @@ pub(crate) async fn cancel_request(
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if self.armed {
-            let remote = self.remote.clone();
+        if let Some(remote) = self.0.take() {
             tokio::spawn(async move {
                 release_remote(&remote).await;
             });
@@ -1691,7 +1701,7 @@ fn direct_eligible(source: &Source, request: &Start) -> bool {
     !source.requires_torrent_gateway
         && request.client.can_play_direct
         && !matches!(request.client.platform, Platform::Vizio)
-        && (request.purpose == Purpose::Download || !matches!(request.client.platform, Platform::Roku))
+        && !request.inspected_tv_delivery()
         && (!matches!(
             request.client.platform,
             Platform::Web | Platform::Webos | Platform::Roku | Platform::Ios
@@ -1723,10 +1733,13 @@ async fn start_mode(
     request_body: axum::extract::Request,
     decoder_start: bool,
 ) -> Result<(StatusCode, Json<Value>), Error> {
+    let android_tv_identity = super::diagnostics::client(request_body.headers())
+        .is_some_and(|identity| identity.starts_with("android-tv/"));
     let bytes = control_body(request_body, 16384).await?;
     let mut request: Start =
         serde_json::from_slice(&bytes).map_err(|_| Error::Code("invalid_playback_request"))?;
     request.decoder_start = decoder_start;
+    request.legacy_android_tv = android_tv_identity && matches!(request.client.platform, Platform::Android);
     let casting = cast::normalize(&mut request)?;
     if request.position == 0.0 {
         request.position = 0.0;
@@ -1744,11 +1757,14 @@ async fn start_mode(
     {
         return Err(Error::Code("invalid_playback_request"));
     }
-    let hash: [u8; 32] = Sha256::digest(
-        serde_json::to_vec(&(&request, decoder_start))
-            .map_err(|_| Error::Code("invalid_playback_request"))?,
-    )
-    .into();
+    let serialized = serde_json::to_vec(&(&request, decoder_start))
+        .map_err(|_| Error::Code("invalid_playback_request"))?;
+    let mut digest = Sha256::new();
+    digest.update(serialized);
+    if request.legacy_android_tv {
+        digest.update(b"android_tv");
+    }
+    let hash: [u8; 32] = digest.finalize().into();
     let scope = App::scoped_key(&lease.principal);
     if let Some(entry) = previous_request(
         &app,
@@ -1930,7 +1946,7 @@ async fn start_mode(
             output: handover::Output::new(),
             cast_token: casting.then(|| cast::issue(&app.gateway_playbacks, &id)),
             cast_hls_fmp4: casting
-                && cast::receiver(&request.client, false).is_some()
+                && cast::receiver(&request.client, false, false).is_some()
                 && !(input.live && request.subtitle_track.is_some()),
             requested_position: if input.live { 0.0 } else { request.position },
             state: Mutex::new(StateData {
@@ -2097,6 +2113,7 @@ async fn prepare(
         Platform::Desktop | Platform::Android | Platform::AndroidTv
     );
     let roku = matches!(request.client.platform, Platform::Roku);
+    let inspected_tv = request.inspected_tv_delivery();
     let mut destination = if direct && source.live {
         app.direct_probe
             .validate_direct_url(&source.url, &source.headers, allow_http, || {
@@ -2208,7 +2225,7 @@ async fn prepare(
         .await?;
         validate_entry(&app, &entry).await?;
         let requires_audio = source.required_audio_index.is_some() && request.audio_track.is_none();
-        let can_inspect_mp4 = if roku {
+        let can_inspect_mp4 = if inspected_tv {
             source.headers.is_empty() && url::Url::parse(gateway_url).is_ok_and(|url| {
                 let path = url.path().to_ascii_lowercase();
                 let extension = path.rsplit_once('.').map(|(_, extension)| extension);
@@ -2221,11 +2238,11 @@ async fn prepare(
                 Some("mkv" | "avi" | "webm" | "ts" | "m2ts" | "hls")
             )
         };
-        let native_mp4_candidate = ((matches!(
-            request.client.platform,
-            Platform::Android | Platform::AndroidTv | Platform::Desktop
-        ) && request.client.can_play_direct)
-            || request.client.containers.iter().any(|c| c == "mp4"))
+        let implicit_mp4_support = !inspected_tv
+            && request.client.can_play_direct
+            && matches!(request.client.platform, Platform::Android | Platform::Desktop);
+        let native_mp4_candidate = !matches!(request.client.platform, Platform::Vizio)
+            && (implicit_mp4_support || request.client.containers.iter().any(|c| c == "mp4"))
             && can_inspect_mp4
             && source.required_audio_index.is_none()
             && request.conversion == Conversion::Auto
@@ -2235,7 +2252,7 @@ async fn prepare(
             && !source.live
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
-        let capabilities = if roku || requires_audio || native_mp4_candidate {
+        let capabilities = if inspected_tv || requires_audio || native_mp4_candidate {
             Some(
                 app.gateway_client
                     .cached_capabilities(
@@ -2260,14 +2277,38 @@ async fn prepare(
         if requires_audio && !capabilities.as_ref().is_some_and(|caps|caps.required_audio_index) {
             return Err(Error::Code("delivery_unsupported"));
         }
-        let stereo_aac = roku && capabilities.as_ref().is_some_and(|caps| caps.stereo_aac);
-        let legacy_roku = roku && !stereo_aac;
-        let native_mp4 = !legacy_roku && native_mp4_candidate
-            && capabilities.as_ref().is_some_and(|caps| caps.protocols.iter().any(|p| p == "native_mp4"));
+        let stereo_aac = inspected_tv && capabilities.as_ref().is_some_and(|caps| caps.stereo_aac);
+        let legacy_tv_gateway = inspected_tv && !stereo_aac;
         let demuxed_audio = wants_demuxed_audio
             && capabilities
                 .as_ref()
                 .is_some_and(|caps| caps.demuxed_receiver_audio);
+        let allow_hls_ts_receiver = inspected_tv
+            && capabilities.as_ref().is_some_and(|caps| caps.receiver_hls_ts);
+        let receiver = cast::receiver(&request.client, demuxed_audio, allow_hls_ts_receiver);
+        let native_mp4 = !legacy_tv_gateway
+            && native_mp4_candidate
+            && (!inspected_tv || receiver.is_some())
+            && capabilities.as_ref().is_some_and(|caps| caps.protocols.iter().any(|p| p == "native_mp4"));
+        let audio_only = inspected_tv && request.conversion == Conversion::Audio;
+        if audio_only && (!stereo_aac || receiver.is_none()) {
+            return Err(Error::Code("delivery_unsupported"));
+        }
+        let supports_h264_encode = !inspected_tv || cast::supports_h264_encode(&request.client);
+        let (conversion, max_width, max_height) = if inspected_tv && receiver.is_none() {
+            let conversion = if request.conversion == Conversion::AudioVideo {
+                Conversion::AudioVideo
+            } else {
+                Conversion::Video
+            };
+            let (width, height) = cast::bounded_h264_dimensions(&request.client);
+            (conversion, width, height)
+        } else {
+            (request.conversion, request.client.max_width, request.client.max_height)
+        };
+        if !supports_h264_encode && matches!(conversion, Conversion::Video | Conversion::AudioVideo) {
+            return Err(Error::Code("delivery_unsupported"));
+        }
         if source.requires_torrent_gateway {
             entry.state.lock().unwrap().preparing_gateway = Some(GatewayPreparation {
                 target: target.clone(),
@@ -2281,17 +2322,17 @@ async fn prepare(
         if source.requires_torrent_gateway && !source.trackers.is_empty() {
             input["trackers"] = json!(source.trackers);
         }
-        let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off || request.profile_subtitles_off},"position_seconds":request.position});
+        let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":max_width,"max_height":max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off || request.profile_subtitles_off},"position_seconds":request.position});
         if stereo_aac {
             body["output"]["audio_policy"] = json!("stereo_aac");
-        } else if legacy_roku {
+        } else if legacy_tv_gateway {
             body["output"]["audio_codecs"] = json!(["aac"]);
-            body["output"]["conversion"] = json!(match request.conversion {
+            body["output"]["conversion"] = json!(match conversion {
                 Conversion::Auto | Conversion::Audio => Conversion::Audio,
                 Conversion::Video | Conversion::AudioVideo => Conversion::AudioVideo,
             });
         }
-        if let Some(receiver) = cast::receiver(&request.client, demuxed_audio) {
+        if let Some(receiver) = receiver {
             body["output"]["receiver"] = receiver;
         }
         if request.foreign_subtitles && capabilities.as_ref().is_some_and(|caps| caps.subtitle_mode) {
@@ -2326,24 +2367,22 @@ async fn prepare(
         })
         .await?;
         let mut remote = protocol::Session::parse(value)?;
-        let mut cleanup = Cleanup {
-            remote: Remote {
-                output: entry.output.clone(),
-                client_frame_ack,
-                target: target.clone(),
-                viewer: remote.id.clone(),
-                client: app.gateway_client.clone(),
-                expires_at: remote.expires_at,
-            },
-            armed: true,
-        };
+        let viewer = remote.id.clone();
+        let mut cleanup = Cleanup(Some(Remote {
+            output: entry.output.clone(),
+            client_frame_ack,
+            target: target.clone(),
+            viewer: viewer.clone(),
+            client: app.gateway_client.clone(),
+            expires_at: remote.expires_at,
+        }));
         {
             let mut state = entry.state.lock().unwrap();
             if entry.cancelled.load(Ordering::Acquire) {
                 return Err(Error::Code("playback_expired"));
             }
             state.viewer_lease = viewer_lease.renewing(remote.renew_after_seconds);
-            state.remote = Some(cleanup.remote.clone());
+            state.remote = cleanup.0.take();
         }
         loop {
             validate_entry(&app, &entry).await?;
@@ -2363,21 +2402,26 @@ async fn prepare(
                     &target.gateway.endpoint,
                     target.key.expose(),
                     reqwest::Method::GET,
-                    &format!("v1/sessions/{}", cleanup.remote.viewer),
+                    &format!("v1/sessions/{viewer}"),
                     None,
                     None,
                     Duration::from_secs(5),
                 )
                 .await?;
             remote = protocol::Session::parse(value)?;
-            if remote.id != cleanup.remote.viewer {
+            if remote.id != viewer {
                 return Err(Error::Code("gateway_protocol_invalid"));
             }
         }
         let delivery = remote
             .delivery_for(&target.gateway.endpoint,native_mp4)?
             .ok_or(Error::Code("gateway_protocol_invalid"))?;
-        cleanup.armed = false;
+        let playback = remote.playback.as_ref().ok_or(Error::Code("gateway_protocol_invalid"))?;
+        if (!supports_h264_encode && playback.video_mode == "encode")
+            || (audio_only && (playback.video_mode != "copy" || playback.audio_mode != "encode"))
+        {
+            return Err(Error::Code("delivery_unsupported"));
+        }
         delivery
     };
     delivery["live"] = json!(entry.live);

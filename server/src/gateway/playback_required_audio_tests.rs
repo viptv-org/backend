@@ -2,12 +2,15 @@ use super::*;
 
 #[tokio::test]
 async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway() {
-    for (supports, explicit, old_gateway) in [
-        (true, None, false),
-        (false, None, false),
-        (true, Some(3), false),
-        (false, None, true),
-        (false, Some(3), true),
+    for (platform, supports, explicit, old_gateway) in [
+        ("android", true, None, false),
+        ("android", false, None, false),
+        ("android", true, Some(3), false),
+        ("android", false, None, true),
+        ("android", false, Some(3), true),
+        ("android_tv", true, None, false),
+        ("android_tv", true, None, true),
+        ("android_tv", true, Some(3), true),
     ] {
         let (app, peer) = setup().await;
         let source = source(&app);
@@ -18,9 +21,13 @@ async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway(
             .unwrap()
             .required_audio_index = Some(1);
         gateway(&app, "first", 0);
-        peer.mode
-            .store(if old_gateway { 11 } else { 9 }, Ordering::SeqCst);
-        let mut input = body(&source, "required_audio", "android");
+        let mode = match (old_gateway, platform) {
+            (true, _) => 11,
+            (false, "android_tv") => MPEG_TS_RECEIVER_CAPABILITY,
+            (false, _) => 9,
+        };
+        peer.mode.store(mode, Ordering::SeqCst);
+        let mut input = body(&source, "required_audio", platform);
         input["client"]["supports_required_audio_index"] = json!(supports);
         if let Some(index) = explicit {
             input["audio_track"] = json!(index);
@@ -42,7 +49,7 @@ async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway(
                 peer.outputs.lock().unwrap().is_empty(),
                 "old gateway must not silently drop the requirement"
             );
-        } else if supports && explicit.is_none() {
+        } else if platform == "android" && supports && explicit.is_none() {
             assert_eq!(ready["delivery"]["kind"], "direct");
             assert_eq!(ready["delivery"]["required_audio_index"], 1);
             assert!(peer.outputs.lock().unwrap().is_empty());
@@ -58,6 +65,13 @@ async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway(
             );
             let outputs = peer.outputs.lock().unwrap();
             assert_eq!(outputs[0]["protocol"], "hls");
+            if platform == "android_tv" {
+                if old_gateway {
+                    assert_eq!(outputs[0]["conversion"], "audio_video");
+                } else {
+                    assert_eq!(outputs[0]["audio_policy"], "stereo_aac");
+                }
+            }
             if let Some(index) = explicit {
                 assert_eq!(outputs[0]["audio_track"], index);
                 assert!(
