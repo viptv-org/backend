@@ -177,6 +177,41 @@ async fn desktop_admission_requires_local_delivery_or_negotiated_torrent() {
         assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn desktop_direct_tracks_are_available_for_local_discovery_only_during_the_lease() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = live_source_fixture(&app).await;
+    let mut input = body(&source, "desktop-direct-live-tracks", "desktop");
+    input["prepare"] = json!(true);
+    let token = "member-token-1";
+    let (status, start) = request(&app, token, "POST", "/api/playback", input).await;
+    assert_eq!(status, StatusCode::CREATED, "{start}");
+    assert_eq!(start["plan"]["kind"], "direct");
+    assert_eq!(start["actions"]["tracks"], false);
+    let id = start["id"].as_str().unwrap();
+    let path = format!("/api/playback/{id}");
+    assert_eq!(promote(&app, id, Value::Null).await.0, StatusCode::ACCEPTED);
+    let ready = settled(&app, id).await;
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["actions"]["tracks"], true);
+    assert_eq!(ready["actions"]["subtitle_style"], false);
+    assert!(ready["delivery"].get("audio_tracks").is_none());
+    assert!(ready["delivery"].get("subtitle_tracks").is_none());
+
+    let heartbeat = format!("{path}/heartbeat");
+    let (status, renewed) = request(&app, token, "POST", &heartbeat, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    assert_eq!(renewed["actions"]["tracks"], true);
+    let (status, _) = request(&app, "member-token-2", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(request(&app, token, "DELETE", &path, Value::Null).await.0, StatusCode::OK);
+    let (_, released) = request(&app, token, "GET", &path, Value::Null).await;
+    assert_eq!(released["actions"]["tracks"], false);
+    assert!(peer.events().is_empty());
+}
+
 #[tokio::test]
 async fn roku_release_hints_never_authorize_uninspected_direct_audio() {
     for audio in [vec![], vec!["aac", "dts"], vec!["dts", "aac"], vec!["eac3"]] {

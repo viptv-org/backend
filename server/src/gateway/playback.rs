@@ -377,6 +377,7 @@ impl StateData {
 }
 struct Entry {
     live: bool,
+    local_desktop: bool,
     caption_style: bool,
     next_episode_button: bool,
     id: String,
@@ -1911,6 +1912,7 @@ async fn start_mode(
         };
         let entry = Arc::new(Entry {
             live: input.live,
+            local_desktop: request.local_desktop(),
             caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos | Platform::Roku | Platform::CastReceiver),
             next_episode_button,
             id: id.clone(),
