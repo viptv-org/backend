@@ -306,13 +306,34 @@ function reportProgress(lease, ended) {
   }).catch(() => {});
 }
 
+function castColor(value) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!/^#[0-9a-fA-F]+$/.test(trimmed)) return undefined;
+  if (trimmed.length === 7) return `${trimmed}FF`.toUpperCase();
+  if (trimmed.length === 9) {
+    const hex = trimmed.slice(1).toUpperCase();
+    return `#${hex.slice(2)}${hex.slice(0, 2)}`;
+  }
+  return undefined;
+}
+
 function textStyle(appearance) {
   if (!appearance || !cast.framework.messages.TextTrackStyle) return null;
   const style = new cast.framework.messages.TextTrackStyle();
-  const color = (value) => (typeof value === "string" && /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(value) ? value : undefined);
   if (Number.isFinite(appearance.font_scale)) style.fontScale = Math.min(Math.max(appearance.font_scale, 0.5), 2);
-  style.foregroundColor = color(appearance.text_color);
-  style.backgroundColor = color(appearance.background_color);
+  style.foregroundColor = castColor(appearance.text_color);
+  const background = castColor(appearance.background_color);
+  style.backgroundColor = background;
+  const hasBox = background !== undefined && background.slice(7, 9) !== "00";
+  const rawEdge = typeof appearance.edge_style === "string" ? appearance.edge_style.trim().toLowerCase() : "";
+  const edge = rawEdge === "outline" || rawEdge === "shadow" || rawEdge === "none"
+    ? rawEdge
+    : hasBox ? "none" : "outline";
+  const edges = cast.framework.messages.TextTrackEdgeType || {};
+  style.edgeType = edge === "outline" ? edges.OUTLINE : edge === "shadow" ? edges.DROP_SHADOW : edges.NONE;
+  if (edge !== "none") style.edgeColor = "#000000FF";
+  // Cast TextTrackStyle has no vertical position field, so subtitle_lift is not drawn on the receiver.
   return style;
 }
 

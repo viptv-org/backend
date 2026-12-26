@@ -23,6 +23,14 @@ const fetchOverrides = new Map();
 let scheduledHeartbeat = null;
 let customListener = null;
 let loadInterceptor = null;
+const appliedStyles = [];
+function TextTrackStyle() {
+  this.fontScale = undefined;
+  this.foregroundColor = undefined;
+  this.backgroundColor = undefined;
+  this.edgeType = undefined;
+  this.edgeColor = undefined;
+}
 const framework = {
   CastReceiverContext: {
     getInstance: () => ({
@@ -41,13 +49,18 @@ const framework = {
   CastReceiverOptions: function () {},
   system: { EventType: { SENDER_CONNECTED: "connected", SHUTDOWN: "shutdown" }, MessageType: { JSON: "json" } },
   events: { EventType: { PLAYER_LOAD_COMPLETE: "loaded", PLAYING: "playing", PAUSE: "pause", MEDIA_FINISHED: "finished", ERROR: "error" }, EndedReason: { INTERRUPTED: "interrupted", END_OF_STREAM: "end" } },
-  messages: { MessageType: { LOAD: "LOAD" }, HlsSegmentFormat: { FMP4: "fmp4", TS: "ts" }, HlsVideoSegmentFormat: { FMP4: "fmp4", TS: "ts" }, StreamType: { LIVE: "live" }, ErrorType: {}, ErrorReason: {}, ErrorData: function () {} },
+  messages: {
+    TextTrackStyle: TextTrackStyle,
+    TextTrackEdgeType: { NONE: "NONE", OUTLINE: "OUTLINE", DROP_SHADOW: "DROP_SHADOW" },
+    MessageType: { LOAD: "LOAD" }, HlsSegmentFormat: { FMP4: "fmp4", TS: "ts" }, HlsVideoSegmentFormat: { FMP4: "fmp4", TS: "ts" },
+    StreamType: { LIVE: "live" }, ErrorType: {}, ErrorReason: {}, ErrorData: function () {},
+  },
 };
 const player = {
   setMessageInterceptor: (_, interceptor) => { loadInterceptor = interceptor; },
   addEventListener: (type, listener) => { listeners[type] = listener; },
   stop() {},
-  getTextTracksManager: () => ({ setTextTrackStyle() {} }),
+  getTextTracksManager: () => ({ setTextTrackStyle(style) { appliedStyles.push(style); } }),
   getCurrentTimeSec: () => 600,
   getDurationSec: () => 600,
 };
@@ -171,6 +184,65 @@ const progress = fetches
   .pop();
 assert.ok(progress, "progress PUT was not sent");
 assert.equal(progress.record.position_millis, (600 + 120) * 1000);
+
+let styleLease = 0;
+function styledAppearance(appearance) {
+  appliedStyles.length = 0;
+  styleLease++;
+  loadInterceptor({ media: { contentUrl: `https://gateway.example/base/media/viewer_style_${styleLease}/pgm_fixture/index.m3u8`, customData: {
+    playback_id: `lease-style-${styleLease}`, cast_token: `token-style-${styleLease}`, card: { title: "Styled" }, profile: { name: "Sam" },
+    ...(appearance === undefined ? {} : { subtitle_appearance: appearance }),
+  } } });
+  listeners.playing();
+  return appliedStyles.at(-1);
+}
+
+const modern = styledAppearance({ font_scale: 1.25, text_color: "#FFE16B", background_color: "#BF000000", edge_style: "shadow", lift: 20 });
+assert.equal(modern.fontScale, 1.25);
+assert.equal(modern.foregroundColor, "#FFE16BFF");
+assert.equal(modern.backgroundColor, "#000000BF");
+assert.equal(modern.edgeType, "DROP_SHADOW");
+assert.equal(modern.edgeColor, "#000000FF");
+assert.ok(!("lift" in modern), "the receiver does not claim a position the Cast style cannot draw");
+
+const modernOutline = styledAppearance({ text_color: "#7AE0EC", background_color: "#00000000", edge_style: "outline" });
+assert.equal(modernOutline.foregroundColor, "#7AE0ECFF");
+assert.equal(modernOutline.backgroundColor, "#00000000");
+assert.equal(modernOutline.edgeType, "OUTLINE");
+assert.equal(modernOutline.edgeColor, "#000000FF");
+
+const modernNone = styledAppearance({ background_color: "#80000000", edge_style: "none" });
+assert.equal(modernNone.backgroundColor, "#00000080");
+assert.equal(modernNone.edgeType, "NONE");
+assert.equal(modernNone.edgeColor, undefined);
+
+const autoBox = styledAppearance({ background_color: "#80000000", edge_style: "auto" });
+assert.equal(autoBox.backgroundColor, "#00000080");
+assert.equal(autoBox.edgeType, "NONE");
+
+const oldSenderOutline = styledAppearance({ font_scale: 1, text_color: "#FFFFFF", background_color: "#00000000" });
+assert.equal(oldSenderOutline.fontScale, 1);
+assert.equal(oldSenderOutline.foregroundColor, "#FFFFFFFF");
+assert.equal(oldSenderOutline.backgroundColor, "#00000000");
+assert.equal(oldSenderOutline.edgeType, "OUTLINE");
+assert.equal(oldSenderOutline.edgeColor, "#000000FF");
+
+const oldSenderBox = styledAppearance({ font_scale: 1, text_color: "#FFFFFF", background_color: "#000000" });
+assert.equal(oldSenderBox.backgroundColor, "#000000FF");
+assert.equal(oldSenderBox.edgeType, "NONE");
+assert.equal(oldSenderBox.edgeColor, undefined);
+
+const oldSenderDark = styledAppearance({ font_scale: 1, text_color: "#FFFFFF", background_color: "#BF000000" });
+assert.equal(oldSenderDark.backgroundColor, "#000000BF");
+assert.equal(oldSenderDark.edgeType, "NONE");
+
+const oldSenderInvalid = styledAppearance({ font_scale: 1, text_color: "not-a-colour", background_color: "#12345", edge_style: "glow" });
+assert.equal(oldSenderInvalid.foregroundColor, undefined);
+assert.equal(oldSenderInvalid.backgroundColor, undefined);
+assert.equal(oldSenderInvalid.edgeType, "OUTLINE");
+
+const noAppearance = styledAppearance(undefined);
+assert.equal(noAppearance, undefined);
 
 (async () => {
   fetchOverrides.set("/api/playback/lease-7/first-frame", { ok: true, timeline_offset_seconds: 180 });
