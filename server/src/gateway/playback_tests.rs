@@ -318,10 +318,25 @@ async fn tv_rejects_h264_encode_above_its_decoder_level() {
             assert_eq!(ready["error_code"], "delivery_unsupported", "{ready}");
             assert!(ready["delivery"].is_null(), "{ready}");
         }
-        let outputs = peer.outputs.lock().unwrap();
-        assert_eq!(!outputs.is_empty(), starts_gateway);
-        if starts_gateway {
-            assert_eq!(outputs[0]["receiver"]["video"][0]["max_level"], 31);
+        {
+            let outputs = peer.outputs.lock().unwrap();
+            assert_eq!(!outputs.is_empty(), starts_gateway);
+            if starts_gateway {
+                assert_eq!(outputs[0]["receiver"]["video"][0]["max_level"], 31);
+            }
+        }
+        if mode == MPEG_TS_RECEIVER_VIDEO_ENCODE {
+            peer.mode.store(MPEG_TS_RECEIVER_CAPABILITY, Ordering::SeqCst);
+            let retry = body(&source, "tv-reject-retry", "webos");
+            let (status, retry) = request(&app, "member-token-1", "POST", "/api/playback", retry).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
+            let retry_id = retry["id"].as_str().unwrap();
+            assert_eq!(settled(&app, retry_id).await["status"], "ready");
+            let (status, _) = request(
+                &app, "member-token-1", "DELETE", &format!("/api/playback/{retry_id}"), Value::Null,
+            ).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(peer.events(), ["create:viewer_1", "delete:viewer_1", "create:viewer_2", "delete:viewer_2"]);
         }
     }
 }

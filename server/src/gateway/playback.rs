@@ -961,10 +961,7 @@ async fn cancel_gateway_preparation(entry: &Arc<Entry>) {
             .await;
     }
 }
-struct Cleanup {
-    remote: Remote,
-    armed: bool,
-}
+struct Cleanup(Option<Remote>);
 
 async fn control_body(
     request: axum::extract::Request,
@@ -1419,8 +1416,7 @@ pub(crate) async fn cancel_request(
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if self.armed {
-            let remote = self.remote.clone();
+        if let Some(remote) = self.0.take() {
             tokio::spawn(async move {
                 release_remote(&remote).await;
             });
@@ -2371,24 +2367,22 @@ async fn prepare(
         })
         .await?;
         let mut remote = protocol::Session::parse(value)?;
-        let mut cleanup = Cleanup {
-            remote: Remote {
-                output: entry.output.clone(),
-                client_frame_ack,
-                target: target.clone(),
-                viewer: remote.id.clone(),
-                client: app.gateway_client.clone(),
-                expires_at: remote.expires_at,
-            },
-            armed: true,
-        };
+        let viewer = remote.id.clone();
+        let mut cleanup = Cleanup(Some(Remote {
+            output: entry.output.clone(),
+            client_frame_ack,
+            target: target.clone(),
+            viewer: viewer.clone(),
+            client: app.gateway_client.clone(),
+            expires_at: remote.expires_at,
+        }));
         {
             let mut state = entry.state.lock().unwrap();
             if entry.cancelled.load(Ordering::Acquire) {
                 return Err(Error::Code("playback_expired"));
             }
             state.viewer_lease = viewer_lease.renewing(remote.renew_after_seconds);
-            state.remote = Some(cleanup.remote.clone());
+            state.remote = cleanup.0.take();
         }
         loop {
             validate_entry(&app, &entry).await?;
@@ -2408,26 +2402,26 @@ async fn prepare(
                     &target.gateway.endpoint,
                     target.key.expose(),
                     reqwest::Method::GET,
-                    &format!("v1/sessions/{}", cleanup.remote.viewer),
+                    &format!("v1/sessions/{viewer}"),
                     None,
                     None,
                     Duration::from_secs(5),
                 )
                 .await?;
             remote = protocol::Session::parse(value)?;
-            if remote.id != cleanup.remote.viewer {
+            if remote.id != viewer {
                 return Err(Error::Code("gateway_protocol_invalid"));
             }
         }
         let delivery = remote
             .delivery_for(&target.gateway.endpoint,native_mp4)?
             .ok_or(Error::Code("gateway_protocol_invalid"))?;
-        if (!supports_h264_encode && delivery["video_mode"] == "encode")
-            || (audio_only && (delivery["video_mode"] != "copy" || delivery["audio_mode"] != "encode"))
+        let playback = remote.playback.as_ref().ok_or(Error::Code("gateway_protocol_invalid"))?;
+        if (!supports_h264_encode && playback.video_mode == "encode")
+            || (audio_only && (playback.video_mode != "copy" || playback.audio_mode != "encode"))
         {
             return Err(Error::Code("delivery_unsupported"));
         }
-        cleanup.armed = false;
         delivery
     };
     delivery["live"] = json!(entry.live);
