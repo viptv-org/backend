@@ -1540,18 +1540,22 @@ async fn v2_profile_preferences_are_scoped_snapshots_without_quality_clamping() 
     assert_eq!(repeated["id"], id);
     assert_eq!(repeated["delivery"]["preferences"]["audio_language"], "ja");
     gateway(&app, "first", 0);
-    let managed = body(&source, "profile_new", "roku");
-    let (status, admission) =
-        request(&app, "member-token-1", "POST", "/api/playback", managed).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(
-        settled(&app, admission["id"].as_str().unwrap()).await["status"],
-        "ready"
-    );
-    let output = peer.outputs.lock().unwrap()[0].clone();
-    assert_eq!(output["preferred_audio_language"], "de");
-    assert_eq!(output["preferred_subtitle_language"], "es");
-    assert_eq!(output["max_height"], 2160);
+    for (platform, width, height) in [("android", 3840, 2160), ("roku", 1920, 1080)] {
+        let mut managed = body(&source, &format!("profile_new_{platform}"), platform);
+        managed["force_gateway"] = json!(true);
+        let (status, admission) =
+            request(&app, "member-token-1", "POST", "/api/playback", managed).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            settled(&app, admission["id"].as_str().unwrap()).await["status"],
+            "ready"
+        );
+        let output = peer.outputs.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(output["preferred_audio_language"], "de");
+        assert_eq!(output["preferred_subtitle_language"], "es");
+        assert_eq!(output["max_width"], width, "{platform}: {output}");
+        assert_eq!(output["max_height"], height, "{platform}: {output}");
+    }
     let mut off = body(&source, "profile_off", "roku");
     off["subtitles_off"] = json!(true);
     off["preferred_audio_language"] = json!("it");
@@ -1560,7 +1564,7 @@ async fn v2_profile_preferences_are_scoped_snapshots_without_quality_clamping() 
         settled(&app, admission["id"].as_str().unwrap()).await["status"],
         "ready"
     );
-    let output = peer.outputs.lock().unwrap()[1].clone();
+    let output = peer.outputs.lock().unwrap().last().cloned().unwrap();
     assert_eq!(output["preferred_audio_language"], "it");
     assert!(output["preferred_subtitle_language"].is_null());
 }
