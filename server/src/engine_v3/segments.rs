@@ -31,7 +31,8 @@ const MAX_CROSSWALK_CANDIDATES: usize = 4;
 const SHOW_NAMESPACES: [&str; 3] = ["tvdb", "tmdb", "imdb"];
 const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const NO_DATA: Duration = Duration::from_secs(60 * 60);
-const BACKOFF: Duration = Duration::from_secs(60);
+const BACKOFF: Duration = Duration::from_secs(40);
+const THEINTRODB_UNLISTED: &str = "Failed to resolve episode mapping";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Segment {
@@ -132,10 +133,15 @@ impl End {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unfinished;
+
+type Found = Result<Vec<Segment>, Unfinished>;
+
 #[derive(Clone)]
 struct Cached {
-    segments: Option<Vec<Segment>>,
-    expires: Instant,
+    found: Found,
+    expires: tokio::time::Instant,
 }
 
 enum Fetched {
@@ -153,6 +159,7 @@ pub(crate) struct Target {
     pub(crate) tvdb: Option<u64>,
     pub(crate) tmdb: Option<u64>,
     pub(crate) imdb: Option<String>,
+    pub(crate) unplaced: bool,
 }
 
 struct Adapter {
@@ -178,26 +185,26 @@ impl Adapter {
         }
     }
 
-    fn cached(&self, key: &str) -> Option<Vec<Segment>> {
+    fn cached(&self, key: &str) -> Option<Found> {
         let cache = self.cache.lock().ok()?;
         let entry = cache.get(key)?;
-        (entry.expires > Instant::now()).then(|| entry.segments.clone().unwrap_or_default())
+        (entry.expires > tokio::time::Instant::now()).then(|| entry.found.clone())
     }
 
-    fn remember(&self, key: String, segments: Option<Vec<Segment>>, ttl: Duration) {
+    fn remember(&self, key: String, found: Found, ttl: Duration) {
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
         if cache.len() >= MAX_CACHED {
-            let now = Instant::now();
+            let now = tokio::time::Instant::now();
             cache.retain(|_, entry| entry.expires > now);
         }
         if cache.len() < MAX_CACHED {
             cache.insert(
                 key,
                 Cached {
-                    segments,
-                    expires: Instant::now() + ttl,
+                    found,
+                    expires: tokio::time::Instant::now() + ttl,
                 },
             );
         }
@@ -209,31 +216,34 @@ impl Adapter {
         key: &str,
         url: String,
         parse: fn(&Value) -> Vec<Segment>,
-    ) -> Vec<Segment> {
+    ) -> Found {
         if !self.enabled {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        if let Some(segments) = self.cached(key) {
-            return segments;
+        if let Some(found) = self.cached(key) {
+            return found;
         }
-        let (segments, ttl) = match self.exchange(client.get(url), MAX_RESPONSE).await {
-            Fetched::Document(document) => (Some(parse(&document)), FRESH),
-            Fetched::None => (None, NO_DATA),
-            Fetched::Failed => (None, BACKOFF),
+        let (found, ttl) = match self.exchange(client.get(url), MAX_RESPONSE).await {
+            Fetched::Document(document) => (Ok(parse(&document)), FRESH),
+            Fetched::None => (Ok(Vec::new()), NO_DATA),
+            Fetched::Failed => (Err(Unfinished), BACKOFF),
         };
-        self.remember(key.to_owned(), segments.clone(), ttl);
-        segments.unwrap_or_default()
+        self.remember(key.to_owned(), found.clone(), ttl);
+        found
     }
 
-    async fn graphql(&self, client: &reqwest::Client, query: &str, variables: Value) -> Fetched {
+    async fn graphql(&self, client: &reqwest::Client, query: &str, variables: Value) -> Option<Value> {
         if !self.enabled {
-            return Fetched::Failed;
+            return None;
         }
         let request = client
             .post(self.base.trim_end_matches('/'))
             .header("X-Client-ID", self.client_id.as_str())
             .json(&json!({"query": query, "variables": variables}));
-        self.exchange(request, MAX_GRAPHQL_RESPONSE).await
+        match self.exchange(request, MAX_GRAPHQL_RESPONSE).await {
+            Fetched::Document(document) if document["errors"].is_null() => Some(document),
+            _ => None,
+        }
     }
 
     async fn exchange(&self, request: reqwest::RequestBuilder, max_response: usize) -> Fetched {
@@ -260,7 +270,8 @@ impl Adapter {
                 Ok(document) => Fetched::Document(document),
                 Err(_) => Fetched::Failed,
             },
-            404 => Fetched::None,
+            400 | 404 => Fetched::None,
+            500 if serde_json::from_slice::<Value>(&body).is_ok_and(|answer| answer["error"] == THEINTRODB_UNLISTED) => Fetched::None,
             _ => Fetched::Failed,
         }
     }
@@ -322,7 +333,9 @@ impl Service {
 
     #[cfg(test)]
     pub(crate) async fn lookup(&self, target: &Target, length_ms: Option<u64>) -> Vec<Segment> {
-        self.lookup_until(tokio::time::Instant::now() + BUDGET, target, length_ms).await
+        self.lookup_until(tokio::time::Instant::now() + BUDGET, target, length_ms)
+            .await
+            .unwrap_or_default()
     }
 
     async fn lookup_until(
@@ -330,23 +343,37 @@ impl Service {
         deadline: tokio::time::Instant,
         target: &Target,
         length_ms: Option<u64>,
-    ) -> Vec<Segment> {
+    ) -> Found {
         let (aniskip, animeskip, theintrodb, skipdb) = tokio::join!(
             tokio::time::timeout_at(deadline, self.aniskip_lookup(target)),
             tokio::time::timeout_at(deadline, self.animeskip_lookup(target)),
             tokio::time::timeout_at(deadline, self.theintrodb_lookup(target)),
             tokio::time::timeout_at(deadline, self.skipdb_lookup(target))
         );
-        let rows = [aniskip, animeskip, theintrodb, skipdb].map(Result::unwrap_or_default).concat();
-        choose(rows, length_ms)
+        let found = [aniskip, animeskip, theintrodb, skipdb].map(|found| found.unwrap_or(Err(Unfinished)));
+        let unfinished = found.iter().any(Result::is_err) || (target.unplaced && self.lacks_ids(target));
+        let segments = choose(found.into_iter().flatten().flatten().collect(), length_ms);
+        if segments.is_empty() && unfinished {
+            return Err(Unfinished);
+        }
+        Ok(segments)
     }
 
-    async fn aniskip_lookup(&self, target: &Target) -> Vec<Segment> {
+    fn lacks_ids(&self, target: &Target) -> bool {
+        let release = target.release_episode.is_some();
+        let show = target.tvdb.is_some() || target.tmdb.is_some() || target.imdb.is_some();
+        (self.aniskip.enabled && !(release && target.mal.is_some()))
+            || (self.animeskip.enabled && !(release && target.anilist.is_some()))
+            || (self.theintrodb.enabled && !show)
+            || (self.skipdb.enabled && target.imdb.is_none())
+    }
+
+    async fn aniskip_lookup(&self, target: &Target) -> Found {
         let (Some(mal), Some(episode)) = (target.mal, target.release_episode) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if mal == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let url = format!(
             "{}/v2/skip-times/{mal}/{episode}?types[]=op&types[]=ed&types[]=mixed-op&types[]=mixed-ed&types[]=recap&episodeLength=0",
@@ -357,12 +384,12 @@ impl Service {
             .await
     }
 
-    async fn animeskip_lookup(&self, target: &Target) -> Vec<Segment> {
+    async fn animeskip_lookup(&self, target: &Target) -> Found {
         if !self.animeskip.enabled {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(anilist) = target.anilist else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let key = format!(
             "animeskip:{anilist}:{}:{}:{}",
@@ -370,18 +397,18 @@ impl Service {
             target.episode,
             target.release_episode.map(|episode| episode.to_string()).unwrap_or_default()
         );
-        if let Some(segments) = self.animeskip.cached(&key) {
-            return segments;
+        if let Some(found) = self.animeskip.cached(&key) {
+            return found;
         }
-        let (segments, ttl) = tokio::time::timeout(REQUEST_TIMEOUT, self.animeskip_episode(anilist, target))
+        let (found, ttl) = tokio::time::timeout(REQUEST_TIMEOUT, self.animeskip_episode(anilist, target))
             .await
-            .unwrap_or((None, BACKOFF));
-        self.animeskip.remember(key, segments.clone(), ttl);
-        segments.unwrap_or_default()
+            .unwrap_or((Err(Unfinished), BACKOFF));
+        self.animeskip.remember(key, found.clone(), ttl);
+        found
     }
 
-    async fn animeskip_episode(&self, anilist: u64, target: &Target) -> (Option<Vec<Segment>>, Duration) {
-        let shows = match self
+    async fn animeskip_episode(&self, anilist: u64, target: &Target) -> (Found, Duration) {
+        let Some(shows) = self
             .animeskip
             .graphql(
                 &self.client,
@@ -389,32 +416,28 @@ impl Service {
                 json!({"serviceId": anilist.to_string()}),
             )
             .await
-        {
-            Fetched::Document(document) => document,
-            Fetched::None => return (None, NO_DATA),
-            Fetched::Failed => return (None, BACKOFF),
+        else {
+            return (Err(Unfinished), BACKOFF);
         };
         let Some(show) = animeskip_show_for(&shows, anilist) else {
-            return (None, NO_DATA);
+            return (Ok(Vec::new()), NO_DATA);
         };
-        let episodes = match self
+        let Some(episodes) = self
             .animeskip
             .graphql(&self.client, ANIMESKIP_EPISODES_QUERY, json!({"showId": show}))
             .await
-        {
-            Fetched::Document(document) => document,
-            Fetched::None => return (None, NO_DATA),
-            Fetched::Failed => return (None, BACKOFF),
+        else {
+            return (Err(Unfinished), BACKOFF);
         };
         match animeskip_segments(&episodes, target) {
-            Some(segments) => (Some(segments), FRESH),
-            None => (None, NO_DATA),
+            Some(segments) => (Ok(segments), FRESH),
+            None => (Ok(Vec::new()), NO_DATA),
         }
     }
 
-    async fn theintrodb_lookup(&self, target: &Target) -> Vec<Segment> {
+    async fn theintrodb_lookup(&self, target: &Target) -> Found {
         let Some(season) = target.season else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let (field, value, key) = if let Some(tvdb) = target.tvdb {
             ("tvdb_id", tvdb.to_string(), format!("tvdb:{tvdb}"))
@@ -423,7 +446,7 @@ impl Service {
         } else if let Some(imdb) = &target.imdb {
             ("imdb_id", imdb.clone(), format!("imdb:{imdb}"))
         } else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let url = format!(
             "{}/media?{field}={value}&season={season}&episode={}",
@@ -440,9 +463,9 @@ impl Service {
             .await
     }
 
-    async fn skipdb_lookup(&self, target: &Target) -> Vec<Segment> {
+    async fn skipdb_lookup(&self, target: &Target) -> Found {
         let (Some(season), Some(imdb)) = (target.season, target.imdb.as_ref()) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let url = format!(
             "{}/api/segments?imdb_id={imdb}&season={season}&episode={}",
@@ -689,6 +712,7 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
     let ids = ids_of(card);
     let known = app.cross_ids.known().await;
     let cross = known.resolve(&ids);
+    let mut unplaced = known.is_missing_for(&ids);
 
     let mut release_episode = None;
     let mut mal = cross.mal.or_else(|| id_u64(&ids, "mal"));
@@ -703,6 +727,7 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
     if let Some(release) = &release {
         let app = app.clone().with_lease(lease.clone());
         let placed = tokio::time::timeout_at(placed_by, super::anime_show::resolve(&app, release)).await;
+        unplaced |= placed.is_err();
         if let Ok(Some(show)) = placed {
             release_episode = show
                 .release_episode(shown)
@@ -715,6 +740,7 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
         let show = if parent.is_empty() { own } else { parent };
         let entries = known.anime_entries(show);
         let placed = tokio::time::timeout_at(placed_by, crosswalk(app, lease, &entries, show, shown)).await;
+        unplaced |= placed.is_err();
         if let Ok(Some(crosswalk)) = placed {
             mal = Some(crosswalk.mal);
             anilist = crosswalk.anilist;
@@ -737,6 +763,7 @@ pub(crate) async fn target(app: &App, lease: &ResourceLease, card: &Card) -> Opt
         tvdb,
         tmdb,
         imdb,
+        unplaced,
     })
 }
 
@@ -859,20 +886,25 @@ pub(crate) fn empty() -> Value {
     json!({"segments":[]})
 }
 
-pub(crate) async fn answer(app: &App, lease: &ResourceLease, card: Option<&Card>, length_ms: Option<u64>) -> Value {
+pub(crate) async fn answer(
+    app: &App,
+    lease: &ResourceLease,
+    card: Option<&Card>,
+    length_ms: Option<u64>,
+) -> Result<Value, Unfinished> {
     let deadline = tokio::time::Instant::now() + BUDGET;
     let Some(card) = card else {
-        return empty();
+        return Ok(empty());
     };
     let Some(target) = target(app, lease, card).await else {
-        return empty();
+        return Ok(empty());
     };
     let segments: Vec<Segment> = app
         .segments
         .lookup_until(deadline, &target, length_ms)
-        .await
+        .await?
         .into_iter()
         .map(|segment| segment.ending_with(length_ms))
         .collect();
-    json!({"segments": segments})
+    Ok(json!({"segments": segments}))
 }

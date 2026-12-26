@@ -200,6 +200,7 @@ pub(crate) fn details(code: &str) -> (StatusCode, &'static str) {
             "download_rate_limited" => (StatusCode::TOO_MANY_REQUESTS, "Too many downloads were started. Wait a while before starting more."),
             "invalid_segments_request" => (StatusCode::BAD_REQUEST, "This skip segment request is invalid."),
             "segments_rate_limited" => (StatusCode::TOO_MANY_REQUESTS, "Too many skip segment lookups. Wait a while before trying again."),
+            "segments_unfinished" => (StatusCode::SERVICE_UNAVAILABLE, "The skip times could not be looked up in time. Try again shortly."),
             "gateway_already_configured" => (StatusCode::CONFLICT, "This gateway and namespace are already configured in your account. Edit the existing connection."),
             "gateway_checks_busy" => (StatusCode::SERVICE_UNAVAILABLE, "Gateway checks are busy. Try again shortly."),
             "invalid_gateway_configuration" => (StatusCode::BAD_REQUEST, "Check the gateway name, namespace and priority."),
