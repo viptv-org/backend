@@ -737,6 +737,10 @@ async fn phone_subtitle_values_select_on_tv_and_older_clients_still_get_a_full_p
     for control in page.as_array().unwrap() {
         assert!(ids.insert(control["id"].as_str().unwrap().to_owned()));
         assert!(!control["label"].as_str().unwrap().is_empty());
+        if control["kind"] == "calibration" {
+            assert!(control["min"].is_number() && control["max"].is_number());
+            continue;
+        }
         let choices = control["choices"].as_array().unwrap();
         assert!(!choices.is_empty());
         for choice in choices {
