@@ -127,22 +127,49 @@ async fn gateway_resume_reports_applied_source_clock_and_renew_retains_delivery(
 
 #[tokio::test]
 async fn native_mp4_is_capability_negotiated_and_preserves_one_native_seek() {
-    let (app,peer)=setup().await;gateway(&app,"first",0);peer.mode.store(9,Ordering::SeqCst);
-    let source=source(&app);
-    for (index,platform,expected) in [(0,"android","mp4"),(1,"android_tv","mp4"),(2,"web","hls"),(3,"roku","hls"),(4,"roku","mp4")] {
-        let mut input=body(&source,&format!("native_mp4_{index}"),platform);input["force_gateway"]=json!(true);input["position"]=json!(48.6);
-        if platform == "roku" && expected == "mp4" {
-            input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 0);
+    peer.mode.store(9, Ordering::SeqCst);
+    let source = source(&app);
+    let mp4 = &["hls_fmp4", "mp4"][..];
+    for (index, (platform, containers, force_gateway, expected, stereo)) in [
+        ("android", &[][..], true, "mp4", false),
+        ("android_tv", &[][..], false, "mp4", true),
+        ("android_tv", &["hls_ts"][..], false, "hls", true),
+        ("web", &[][..], true, "hls", false),
+        ("roku", &[][..], false, "hls", true),
+        ("roku", mp4, false, "mp4", true),
+        ("tizen", mp4, true, "mp4", true),
+        ("webos", mp4, true, "mp4", true),
+        ("vizio", mp4, true, "hls", true),
+    ].into_iter().enumerate() {
+        let mut input = body(&source, &format!("native_mp4_{index}"), platform);
+        input["force_gateway"] = json!(force_gateway);
+        input["position"] = json!(48.6);
+        if !containers.is_empty() {
+            input["client"]["containers"] = json!(containers);
             input["client"]["video"] = json!([{"codec":"h264","max_height":1080,"max_level":41}]);
         }
-        let (_,created)=request(&app,"member-token-1","POST","/api/playback",input).await;
-        let ready=settled(&app,created["id"].as_str().unwrap()).await;
-        assert_eq!(ready["delivery"]["format"],expected,"{ready}");
-        assert_eq!(ready["delivery"]["position"],if expected=="mp4"{48.6}else{0.0});
-        assert_eq!(ready["delivery"]["timeline_offset_seconds"],if expected=="mp4"{0.0}else{48.6});
+        let prepare = platform == "webos";
+        if prepare {
+            input["prepare"] = json!(true);
+            app.streams.lock().unwrap().get_mut(&source).unwrap().media_facts.container = Some("mkv".into());
+        }
+        let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, if prepare { StatusCode::CREATED } else { StatusCode::ACCEPTED }, "{platform}: {created}");
+        let id = created["id"].as_str().unwrap();
+        if prepare {
+            assert_eq!(created["plan"]["kind"], "gateway");
+            assert_eq!(peer.outputs.lock().unwrap().len(), index);
+            assert_eq!(promote(&app, id, Value::Null).await.0, StatusCode::ACCEPTED);
+        }
+        let ready = settled(&app, id).await;
+        assert_eq!(ready["delivery"]["format"], expected, "{platform}: {ready}");
+        assert_eq!(ready["delivery"]["position"], if expected == "mp4" { 48.6 } else { 0.0 });
+        assert_eq!(ready["delivery"]["timeline_offset_seconds"], if expected == "mp4" { 0.0 } else { 48.6 });
         let outputs = peer.outputs.lock().unwrap();
-        assert_eq!(outputs[index]["protocol"],if expected=="mp4"{"native_mp4"}else{"hls"});
-        assert_eq!(outputs[index]["audio_policy"], if platform == "roku" { json!("stereo_aac") } else { Value::Null });
+        assert_eq!(outputs[index]["protocol"], if expected == "mp4" { "native_mp4" } else { "hls" });
+        assert_eq!(outputs[index]["audio_policy"], if stereo { json!("stereo_aac") } else { Value::Null });
     }
 }
 
@@ -197,7 +224,7 @@ async fn subtitles_off_and_audio_language_allow_direct_play_and_web_mp4_unlocks_
 }
 
 #[tokio::test]
-async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams() {
+async fn tizen_release_codec_and_hdr_claims_require_inspection() {
     let (app, peer) = setup().await;
     let _ = source(&app);
     let scoped = app.clone().with_lease(lease());
@@ -243,26 +270,8 @@ async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams(
         "movie",
     );
     assert!(err.is_none(), "{err:?}");
-    let mut app = app;
-    app.direct_probe = std::sync::Arc::new(
-        crate::gateway::direct_probe::Probe::fixture_with_containers(
-            [
-                "https://source.fixture.invalid/avc-eac3.mp4",
-                "https://source.fixture.invalid/dv-p5.mp4",
-            ]
-            .into_iter()
-            .map(|url| {
-                (
-                    url.to_owned(),
-                    crate::gateway::direct_probe::SniffedContainer::Mp4,
-                )
-            })
-            .collect(),
-        ),
-    );
     let id_of = |idx: usize| streams[idx]["id"].as_str().unwrap().to_owned();
 
-    // Tizen with MKV container + h264/hevc + aac/ac3/eac3 (NO dts/truehd, NO dolby_vision):
     let tizen_req = |stream_id: &str, req_id: &str| {
         json!({
             "request_id": req_id,
@@ -284,12 +293,12 @@ async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams(
         })
     };
 
-    // DTS, TrueHD, Hi10P, and DV-only (without dolby_vision in client.video[].hdr) MUST require gateway.
     for (idx, req_id) in [
         (0, "tizen_dts"),
         (1, "tizen_truehd"),
         (4, "tizen_hi10p"),
         (5, "tizen_dv_p5"),
+        (6, "tizen_avc_eac3"),
     ] {
         let (status, resp) = request(
             &app,
@@ -317,28 +326,12 @@ async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams(
         assert_eq!(resp["error_code"], "gateway_required", "{req_id}: {resp}");
     }
 
-    // Compatible H.264 (avc) + EAC3 (DDP5.1) stream IS Direct Play eligible on Tizen!
-    let (status, ok_tizen) = request(
-        &app,
-        "member-token-1",
-        "POST",
-        "/api/playback",
-        tizen_req(&id_of(6), "tizen_avc_eac3"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{ok_tizen}");
-    let ready = settled(&app, ok_tizen["id"].as_str().unwrap()).await;
-    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    let mut dv_capable = tizen_req(&id_of(5), "tizen_dv_supported");
+    dv_capable["client"]["video"][1]["hdr"] = json!(["hdr10", "dolby_vision"]);
+    let (status, response) = request(&app, "member-token-1", "POST", "/api/playback", dv_capable).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["error_code"], "gateway_required", "{response}");
 
-    // DV-only stream IS Direct Play eligible when client declares dolby_vision in video[].hdr + matching audio.
-    let mut dv_ok_req = tizen_req(&id_of(5), "tizen_dv_supported");
-    dv_ok_req["client"]["video"][1]["hdr"] = json!(["hdr10", "dolby_vision"]);
-    let (status, ok_dv) = request(&app, "member-token-1", "POST", "/api/playback", dv_ok_req).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{ok_dv}");
-    let ready = settled(&app, ok_dv["id"].as_str().unwrap()).await;
-    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
-
-    // With a gateway enabled, Tizen DTS falls through to Gateway instead of failing direct on TV.
     gateway(&app, "first", 0);
     let (status, gw_dts) = request(
         &app,
@@ -351,7 +344,7 @@ async fn direct_play_rejects_incompatible_audio_video_hi10p_and_dv_only_streams(
     assert_eq!(status, StatusCode::ACCEPTED, "{gw_dts}");
     let ready = settled(&app, gw_dts["id"].as_str().unwrap()).await;
     assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
-    assert_eq!(peer.outputs.lock().unwrap().len(), 1);
+    assert_eq!(peer.outputs.lock().unwrap()[0]["audio_policy"], "stereo_aac");
 }
 
 #[tokio::test]
@@ -472,7 +465,7 @@ async fn direct_play_gates_primary_audio_resolution_ten_bit_and_hdr() {
 
     let client = |video: Value, hdr_mode: Option<&str>| {
         let mut client = json!({
-            "platform": "tizen",
+            "platform": "web",
             "can_play_direct": true,
             "max_width": 3840,
             "max_height": 2160,

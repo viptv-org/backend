@@ -936,14 +936,14 @@ async fn direct_https_delivery_keeps_the_original_url_only_for_ip_pinned_non_res
 }
 
 #[tokio::test]
-async fn unknown_sniffed_container_blocks_browser_and_roku_but_allows_desktop_and_android() {
+async fn unknown_container_requires_inspection_on_tvs_and_browser() {
     let (app, peer) = setup().await;
     gateway(&app, "first", 1);
     let source = register_fixture_source(
         &app,
         json!({"url": "https://source.fixture.invalid/opaque-no-extension", "name": "Opaque"}),
     );
-    for platform in ["roku", "web"] {
+    for platform in ["roku", "android_tv", "tizen", "webos", "web"] {
         let start = admit(
             &app,
             json!({
@@ -964,9 +964,9 @@ async fn unknown_sniffed_container_blocks_browser_and_roku_but_allows_desktop_an
         assert_eq!(ready["status"], "ready", "{platform}: {ready}");
         assert_eq!(ready["delivery"]["kind"], "gateway", "{platform}: {ready}");
     }
-    assert_eq!(peer.outputs.lock().unwrap().len(), 2);
+    assert_eq!(peer.outputs.lock().unwrap().len(), 5);
 
-    for platform in ["desktop", "android", "android_tv"] {
+    for platform in ["desktop", "android"] {
         let start = admit(
             &app,
             json!({
@@ -987,7 +987,7 @@ async fn unknown_sniffed_container_blocks_browser_and_roku_but_allows_desktop_an
         assert_eq!(ready["status"], "ready", "{platform}: {ready}");
         assert_eq!(ready["delivery"]["kind"], "direct", "{platform}: {ready}");
     }
-    assert_eq!(peer.outputs.lock().unwrap().len(), 2);
+    assert_eq!(peer.outputs.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
