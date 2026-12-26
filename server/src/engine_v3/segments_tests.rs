@@ -1,6 +1,6 @@
 use super::anime_show_tests::stack;
 use super::segments::{
-    animeskip_segments, answer, choose, parse, parse_skipdb, parse_theintrodb, target, Service, Target,
+    animeskip_segments, animeskip_show_for, answer, choose, parse, parse_skipdb, parse_theintrodb, target, Service, Target,
 };
 use crate::{auth, test_support::StoppedClock, ResourceLease};
 use axum::{
@@ -673,6 +673,40 @@ async fn a_split_cour_show_episode_reaches_the_cour_whose_season_and_episode_lis
     stack_task.abort();
 }
 
+fn animeskip_listed(id: &str, service: &str, url: &str) -> Value {
+    json!({"id":id,"deletedAt":null,"externalLinks":[{"service":service,"url":url}]})
+}
+
+#[test]
+fn an_animeskip_show_is_used_only_when_its_anilist_link_names_the_anime_asked_for() {
+    let other = animeskip_listed("other", "anilist.co", "https://anilist.co/anime/9104578");
+    let mut deleted = animeskip_listed("deleted", "anilist.co", "https://anilist.co/anime/104578");
+    deleted["deletedAt"] = json!("2026-01-01T00:00:00Z");
+    for (service, url, used) in [
+        ("anilist.co", "https://anilist.co/anime/104578", true),
+        ("ANILIST", "https://anilist.co/anime/104578", true),
+        ("anilist.co", "https://anilist.co/anime/104578/", true),
+        ("anilist.co", "https://anilist.co/anime/104578/A-Made-Up-Show?tab=staff#top", true),
+        ("anilist.co", "https://anilist.co/anime/1045781", false),
+        ("anilist.co", "https://anilist.co/anime/10457", false),
+        ("anilist.co", "https://anilist.co/manga/104578", false),
+        ("anilist.co", "https://anilist.co/manga/1/anime/104578", false),
+        ("anilist.co", "https://anilist.co.example/anime/104578", false),
+        ("anilist.co", "anime/104578", false),
+        ("example.com", "https://anilist.co/anime/104578", false),
+    ] {
+        let shows = [other.clone(), deleted.clone(), animeskip_listed("asked-for", service, url)];
+        let document = json!({"data":{"findShowsByExternalId":shows}});
+        assert_eq!(
+            animeskip_show_for(&document, 104578).as_deref(),
+            used.then_some("asked-for"),
+            "{service} {url}"
+        );
+    }
+    let unlinked = json!({"data":{"findShowsByExternalId":[{"id":"unlinked","deletedAt":null,"externalLinks":[]},{"id":"unlinked","deletedAt":null}]}});
+    assert_eq!(animeskip_show_for(&unlinked, 104578), None);
+}
+
 async fn animeskip_source(episodes: Value) -> Source {
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();
@@ -695,7 +729,7 @@ async fn animeskip_source(episodes: Value) -> Source {
                         let query = body["query"].as_str().unwrap();
                         let data = if query.contains("findShowsByExternalId") {
                             assert_eq!(body["variables"]["serviceId"], "104578");
-                            json!({"findShowsByExternalId":[{"id":"show-1","deletedAt":null}]})
+                            json!({"findShowsByExternalId":[animeskip_listed("show-1", "anilist.co", "https://anilist.co/anime/104578")]})
                         } else {
                             assert!(query.contains("findEpisodesByShowId"), "{query}");
                             assert_eq!(body["variables"]["showId"], "show-1");
