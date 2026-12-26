@@ -280,7 +280,7 @@ impl<'de> serde::de::Visitor<'de> for MappingVisitor<'_> {
 pub(crate) struct Service {
     client: reqwest::Client,
     base: String,
-    mapping: Mutex<Option<(Instant, Arc<Mapping>)>>,
+    mapping: Mutex<Option<(tokio::time::Instant, Arc<Mapping>)>>,
 }
 
 impl Service {
@@ -358,7 +358,7 @@ impl Service {
         match self.fetch().await {
             Some(mapping) => {
                 if let Ok(mut guard) = self.mapping.lock() {
-                    *guard = Some((Instant::now(), mapping.clone()));
+                    *guard = Some((tokio::time::Instant::now(), mapping.clone()));
                 }
                 Some(mapping)
             }
