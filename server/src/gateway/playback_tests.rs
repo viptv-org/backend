@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+const NATIVE_MP4_WITHOUT_STEREO_AAC: usize = 20;
+
 struct Peer {
     frames: Arc<Mutex<Vec<String>>>,
     captions: Arc<Mutex<Vec<Value>>>,
@@ -252,10 +254,10 @@ async fn roku_release_hints_never_authorize_uninspected_direct_audio() {
 #[tokio::test]
 async fn roku_audio_recovery_preserves_track_selection_and_clock_across_gateway_versions() {
     for (mode, conversion, expected) in [
-        (20, "auto", "audio"),
-        (20, "audio", "audio"),
-        (20, "video", "audio_video"),
-        (20, "audio_video", "audio_video"),
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "auto", "audio"),
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "audio", "audio"),
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "video", "audio_video"),
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "audio_video", "audio_video"),
         (0, "audio", "audio"),
         (0, "audio_video", "audio_video"),
     ] {
@@ -285,7 +287,7 @@ async fn roku_audio_recovery_preserves_track_selection_and_clock_across_gateway_
         assert_eq!(output["audio_track"], 3);
         assert_eq!(output["subtitle_track"], 5);
         assert_eq!(output["audio_language"], "fr");
-        if mode == 20 {
+        if mode == NATIVE_MP4_WITHOUT_STEREO_AAC {
             assert_eq!(output["audio_codecs"], json!(["aac"]));
             assert!(output.get("audio_policy").is_none());
         } else {
@@ -294,6 +296,42 @@ async fn roku_audio_recovery_preserves_track_selection_and_clock_across_gateway_
         }
     }
 }
+
+#[tokio::test]
+async fn roku_inspects_headerless_vod_without_using_card_container_hints() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    peer.mode.store(9, Ordering::SeqCst);
+    for (index, url, header, card_container, protocol, format) in [
+        (0, "https://source.fixture.invalid/movie", None, "mkv", "native_mp4", "mp4"),
+        (1, "https://source.fixture.invalid/movie.mp4", Some("Bearer fixture"), "mp4", "hls", "hls"),
+        (2, "https://source.fixture.invalid/movie.M3U8?query=fixture", None, "mp4", "hls", "hls"),
+    ] {
+        let source = source(&app);
+        {
+            let mut streams = app.streams.lock().unwrap();
+            let stream = streams.get_mut(&source).unwrap();
+            stream.url = url.into();
+            stream.media_facts.container = Some(card_container.into());
+            if let Some(header) = header {
+                stream.headers.insert("authorization".into(), header.into());
+            }
+        }
+        let mut input = body(&source, &format!("roku-inspect-container-{index}"), "roku");
+        input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+        input["client"]["video"] = json!([{"codec":"h264","max_height":1080,"max_level":41}]);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+        assert_eq!(ready["delivery"]["format"], format, "{url}: {ready}");
+        assert_eq!(peer.outputs.lock().unwrap()[index]["protocol"], protocol);
+        assert_eq!(peer.inputs.lock().unwrap()[index]["headers"]["authorization"], json!(header));
+        assert!(ready["delivery"].get("headers").is_none());
+    }
+    assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+}
+
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();
@@ -673,7 +711,7 @@ async fn setup() -> (App, Peer) {
             if state.load(Ordering::SeqCst) == 3 {
                 waiting.notified().await;
             }
-            let native_mp4=matches!(state.load(Ordering::SeqCst), 9 | 20) && value["output"]["protocol"]=="native_mp4";
+            let native_mp4=matches!(state.load(Ordering::SeqCst), 9 | NATIVE_MP4_WITHOUT_STEREO_AAC) && value["output"]["protocol"]=="native_mp4";
             let position = value["position_seconds"].clone();
             let mut value = remote(&id);
             if state.load(Ordering::SeqCst)==10 {value["external_captions"]=json!(["srt"]);}
@@ -690,8 +728,8 @@ async fn setup() -> (App, Peer) {
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
-        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if matches!(mode.load(Ordering::SeqCst),9|20){json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
-        if !matches!(mode.load(Ordering::SeqCst),11|20) {value["stereo_aac"]=json!(true);}
+        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if matches!(mode.load(Ordering::SeqCst),9|NATIVE_MP4_WITHOUT_STEREO_AAC){json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        if !matches!(mode.load(Ordering::SeqCst),11|NATIVE_MP4_WITHOUT_STEREO_AAC) {value["stereo_aac"]=json!(true);}
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)

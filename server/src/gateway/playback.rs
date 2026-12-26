@@ -2208,17 +2208,25 @@ async fn prepare(
         .await?;
         validate_entry(&app, &entry).await?;
         let requires_audio = source.required_audio_index.is_some() && request.audio_track.is_none();
-        let known_non_mp4 = sniffed_non_mp4
-            || matches!(
+        let can_inspect_mp4 = if roku {
+            source.headers.is_empty() && url::Url::parse(gateway_url).is_ok_and(|url| {
+                let path = url.path().to_ascii_lowercase();
+                let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+                matches!(url.scheme(), "http" | "https")
+                    && !matches!(extension, Some("m3u" | "m3u8" | "rar"))
+            })
+        } else {
+            !sniffed_non_mp4 && !matches!(
                 source.media_facts.container.as_deref(),
                 Some("mkv" | "avi" | "webm" | "ts" | "m2ts" | "hls")
-            );
+            )
+        };
         let native_mp4_candidate = ((matches!(
             request.client.platform,
             Platform::Android | Platform::AndroidTv | Platform::Desktop
         ) && request.client.can_play_direct)
             || request.client.containers.iter().any(|c| c == "mp4"))
-            && !known_non_mp4
+            && can_inspect_mp4
             && source.required_audio_index.is_none()
             && request.conversion == Conversion::Auto
             && !source.live

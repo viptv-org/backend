@@ -199,9 +199,10 @@ Roku and Vizio playback require an authorized gateway. On Roku, release hints
 and container probes lack the selected-track and decoder evidence needed for
 automatic direct playback. A gateway advertising `stereo_aac` receives
 `output.audio_policy = "stereo_aac"` along with the client's decoder and
-receiver facts. It can serve an inspected original MP4 when the client and
-gateway advertise support, or prepare HLS with compatible video copied and
-stereo AAC encoded as needed. An older gateway receives HLS with AAC as its
+receiver facts. It can serve an inspected original MP4 for headerless VOD when
+the client and gateway advertise support. Playlist URLs and sources with custom
+headers use HLS. The gateway copies compatible video and encodes stereo AAC
+as needed. An older gateway receives HLS with AAC as its
 only audio codec and `conversion` set to `audio`, or `audio_video` if the
 request also requires video conversion. Explicit track indices, language and
 position continue to apply to both gateway variants.
