@@ -308,7 +308,7 @@ impl Known {
 }
 
 #[derive(Default)]
-struct Copy {
+struct Latest {
     mapping: Option<Arc<Mapping>>,
     downloading: bool,
     next: Option<tokio::time::Instant>,
@@ -317,7 +317,7 @@ struct Copy {
 pub(crate) struct Service {
     client: reqwest::Client,
     base: String,
-    copy: tokio::sync::watch::Sender<Copy>,
+    latest: tokio::sync::watch::Sender<Latest>,
 }
 
 impl Service {
@@ -337,7 +337,7 @@ impl Service {
                 .build()
                 .map_err(|_| "Fribb mapping HTTP client unavailable")?,
             base,
-            copy: tokio::sync::watch::Sender::new(Copy::default()),
+            latest: tokio::sync::watch::Sender::new(Latest::default()),
         })
     }
 
@@ -359,18 +359,18 @@ impl Service {
 
     pub(crate) async fn known(self: &Arc<Self>) -> Known {
         self.refresh();
-        let mut copy = self.copy.subscribe();
-        let settled = copy.wait_for(|copy| copy.mapping.is_some() || !copy.downloading);
+        let mut latest = self.latest.subscribe();
+        let settled = latest.wait_for(|latest| latest.mapping.is_some() || !latest.downloading);
         Known(match tokio::time::timeout(WAIT, settled).await {
-            Ok(Ok(copy)) => copy.mapping.clone(),
+            Ok(Ok(latest)) => latest.mapping.clone(),
             _ => None,
         })
     }
 
     fn refresh(self: &Arc<Self>) {
-        let due = self.copy.send_if_modified(|copy| {
-            let due = !copy.downloading && copy.next.is_none_or(|next| next <= tokio::time::Instant::now());
-            copy.downloading |= due;
+        let due = self.latest.send_if_modified(|latest| {
+            let due = !latest.downloading && latest.next.is_none_or(|next| next <= tokio::time::Instant::now());
+            latest.downloading |= due;
             due
         });
         if !due {
@@ -380,9 +380,9 @@ impl Service {
         tokio::spawn(async move {
             let mapping = service.fetch().await;
             let pause = if mapping.is_some() { REFRESH } else { RETRY };
-            service.copy.send_modify(|copy| {
-                *copy = Copy {
-                    mapping: mapping.map(Arc::new).or(copy.mapping.take()),
+            service.latest.send_modify(|latest| {
+                *latest = Latest {
+                    mapping: mapping.map(Arc::new).or(latest.mapping.take()),
                     downloading: false,
                     next: Some(tokio::time::Instant::now() + pause),
                 };
