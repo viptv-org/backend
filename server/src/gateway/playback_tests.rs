@@ -68,6 +68,155 @@ fn body(source: &str, id: &str, platform: &str) -> Value {
     json!({"request_id":id,"stream_id":source,"client":{"platform":platform,"can_play_direct":true,"max_width":3840,"max_height":2160,"video_codecs":["h264"],"audio_codecs":["aac"]},"position":0})
 }
 #[tokio::test]
+async fn timing_release_survives_fresh_grants_for_the_same_input() {
+    let (app, _peer) = setup().await;
+    source(&app);
+    gateway(&app, "first", 0);
+    let scoped = app.clone().with_lease(lease());
+    let first = json!({"url":"https://source.fixture.invalid/first.mp4","name":"Same label"});
+    let other = json!({"url":"https://source.fixture.invalid/other.mp4","name":"Same label"});
+    let (cards, error) = scoped.register("addon:1", vec![first.clone(), first, other], "movie");
+    assert!(error.is_none(), "{error:?}");
+    assert_ne!(cards[0]["id"], cards[1]["id"]);
+    assert_eq!(cards[0]["source_fingerprint"], cards[2]["source_fingerprint"]);
+
+    let mut releases = Vec::new();
+    for (index, card) in cards.iter().enumerate() {
+        let mut input = body(card["id"].as_str().unwrap(), &format!("timing-release-{index}"), "android");
+        input["position"] = json!(index as f64 * 24.5);
+        input["prepare"] = json!(index == 1);
+        input["force_gateway"] = json!(index == 1);
+        let (status, admitted) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        let id = admitted["id"].as_str().unwrap();
+        if index == 1 {
+            assert_eq!(status, StatusCode::CREATED, "{admitted}");
+            assert!(admitted["delivery"].is_null());
+            assert_eq!(promote(&app, id, Value::Null).await.0, StatusCode::ACCEPTED);
+        } else {
+            assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+        }
+        let ready = settled(&app, id).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        assert_eq!(ready["delivery"]["kind"], if index == 1 { "gateway" } else { "direct" });
+        let release = ready["delivery"]["timing_release"].as_str().expect("ready input has release evidence");
+        assert_eq!(release.len(), 64);
+        assert!(release.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        releases.push(release.to_owned());
+    }
+    assert_eq!(releases[0], releases[1]);
+    assert_ne!(releases[0], releases[2]);
+}
+
+#[tokio::test]
+async fn timing_release_separates_profiles_suppliers_and_credentials() {
+    let (app, _peer) = setup().await;
+    source(&app);
+    gateway(&app, "first", 0);
+    app.db.lock().unwrap().execute_batch(
+        "INSERT INTO profiles(id,name,avatar_seed,presentation_complete) VALUES(2,'Other','two',1);
+         INSERT INTO profile_owners VALUES(2,1,0);
+         INSERT INTO auth_profiles VALUES(1,2);
+         INSERT INTO addons(id,name,manifest_url,enabled,manifest,account_id)
+             VALUES(2,'Other','https://second.fixture.invalid/manifest.json',1,'{}',1);",
+    ).unwrap();
+    crate::test_support::encrypt_fixture_sources(&app);
+    let mut releases = std::collections::HashSet::new();
+    for (index, (profile, supplier, authorization)) in [
+        (1, "addon:1", "Bearer a"),
+        (1, "addon:1", "Bearer b"),
+        (1, "addon:2", "Bearer a"),
+        (2, "addon:1", "Bearer a"),
+    ].into_iter().enumerate() {
+        app.db.lock().unwrap().execute(
+            "UPDATE auth_sessions SET profile_id=?1 WHERE id='s1'",
+            [profile],
+        ).unwrap();
+        let mut scope = lease();
+        let auth::Principal::Account { profile_id, .. } = &mut scope.principal;
+        *profile_id = Some(profile);
+        let (cards, error) = app.clone().with_lease(scope).register(supplier, vec![json!({
+            "url":"https://source.fixture.invalid/same.mp4",
+            "name":"Same label",
+            "behaviorHints":{"proxyHeaders":{"request":{"Authorization":authorization}}}
+        })], "movie");
+        assert!(error.is_none(), "{error:?}");
+        let source = cards[0]["id"].as_str().unwrap();
+        let (status, admitted) = request(
+            &app, "member-token-1", "POST", "/api/playback",
+            body(source, &format!("timing-scope-{index}"), "roku"),
+        ).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+        let id = admitted["id"].as_str().unwrap();
+        let ready = settled(&app, id).await;
+        assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+        let release = ready["delivery"]["timing_release"].as_str().unwrap();
+        assert!(releases.insert(release.to_owned()), "{profile} {supplier}: reused release");
+        let (status, renewed) = heartbeat(&app, id).await;
+        assert_eq!(status, StatusCode::OK, "{renewed}");
+        assert_eq!(renewed["delivery"]["timing_release"], release);
+    }
+}
+
+#[tokio::test]
+async fn timing_release_omits_unproven_inputs_and_unkeyed_playback() {
+    let (mut app, _peer) = setup().await;
+    let direct = source(&app);
+    gateway(&app, "first", 0);
+    let (cards, error) = app.clone().with_lease(lease()).register("addon:1", vec![
+        json!({"url":"https://source.fixture.invalid/resolve/item","name":"Resolver"}),
+        json!({"infoHash":"1".repeat(40),"name":"Unknown torrent file"}),
+        json!({"infoHash":"1".repeat(40),"fileIdx":0,"name":"First file"}),
+        json!({"infoHash":"1".repeat(40),"fileIdx":1,"name":"Second file"}),
+    ], "movie");
+    assert!(error.is_none(), "{error:?}");
+    let mut proven = Vec::new();
+    for (index, card) in cards.iter().enumerate() {
+        let input = body(card["id"].as_str().unwrap(), &format!("timing-evidence-{index}"), "roku");
+        let (status, admitted) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+        let ready = settled(&app, admitted["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        if index < 2 {
+            assert!(ready["delivery"].get("timing_release").is_none(), "{ready}");
+        } else {
+            proven.push(ready["delivery"]["timing_release"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_ne!(proven[0], proven[1]);
+
+    app.secret_vault = None;
+    let input = body(&direct, "timing-unkeyed", "android");
+    let (status, admitted) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+    let ready = settled(&app, admitted["id"].as_str().unwrap()).await;
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert!(ready["delivery"].get("timing_release").is_none(), "{ready}");
+}
+
+#[tokio::test]
+async fn timing_release_follows_the_resolved_direct_input() {
+    let (mut app, _peer) = setup().await;
+    let source = source(&app);
+    let mut releases = Vec::new();
+    for (index, target) in [
+        "https://source.fixture.invalid/first.mp4",
+        "https://source.fixture.invalid/second.mp4",
+    ].into_iter().enumerate() {
+        app.direct_probe = Arc::new(crate::gateway::direct_probe::Probe::fixture_with_mapping(
+            Default::default(),
+            [("http://source.fixture.invalid/movie.mp4".into(), target.into())].into(),
+        ));
+        let input = body(&source, &format!("timing-redirect-{index}"), "android");
+        let (status, admitted) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+        let ready = settled(&app, admitted["id"].as_str().unwrap()).await;
+        assert_eq!(ready["delivery"]["url"], target, "{ready}");
+        releases.push(ready["delivery"]["timing_release"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(releases[0], releases[1]);
+}
+
+#[tokio::test]
 async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
     for audio in ["dts", "flac", "truehd"] {
         let (app, peer) = setup().await;
@@ -576,6 +725,7 @@ async fn ready_live_admission_records_exact_profile_history_once_for_both_delive
         let ready = settled(&app, id).await;
         assert_eq!(ready["status"], "ready");
         assert_eq!(ready["delivery"]["kind"], delivery);
+        assert!(ready["delivery"].get("timing_release").is_none(), "{ready}");
         let saved = || {
             app.db
                 .lock()

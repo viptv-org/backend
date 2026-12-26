@@ -143,10 +143,13 @@ async fn cast_token_reaches_only_its_own_lease_controls_and_is_revoked_on_releas
     let id = cast["id"].as_str().unwrap();
     let other_id = other["id"].as_str().unwrap();
     let token = cast["cast_token"].as_str().unwrap();
-    settled(&app, id).await;
+    let ready = settled(&app, id).await;
+    assert_eq!(ready["status"], "ready");
+    assert!(ready["delivery"].get("timing_release").is_none(), "{ready}");
     let (status, renewed) = cast_call(&app, token, "POST", &format!("/api/playback/{id}/heartbeat"), None).await;
     assert_eq!(status, StatusCode::OK, "{renewed}");
     assert_eq!(renewed["status"], "ready");
+    assert!(renewed["delivery"].get("timing_release").is_none(), "{renewed}");
     let (status, frame) = cast_call(&app, token, "POST", &format!("/api/playback/{id}/first-frame"), Some("{}")).await;
     assert_eq!(status, StatusCode::OK, "{frame}");
     for (method, path, body) in [

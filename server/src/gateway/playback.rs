@@ -790,6 +790,39 @@ async fn source(app: &App, lease: &ResourceLease, id: String) -> Result<Source, 
     .await
     .map_err(|_| Error::Code("provider_storage_unavailable"))?
 }
+fn timing_release(
+    app: &App,
+    entry: &Entry,
+    source: &Source,
+    observed_input: Option<(&str, &BTreeMap<String, String>)>,
+) -> Option<String> {
+    if entry.live
+        || entry.cast_token.is_some()
+        || (source.requires_torrent_gateway
+            && (source.file_index.is_none() || source.info_hash.is_none()))
+    {
+        return None;
+    }
+    let redirected = observed_input
+        .filter(|(url, headers)| *url != source.url || *headers != &source.headers);
+    if is_addon_resolver_url(&source.url) && !redirected.is_some_and(|(url, _)| url != source.url) {
+        return None;
+    }
+    let scope = &entry.lease.principal;
+    let key = app.secret_vault.as_ref()?.derived_key("playback-timing-release-v1");
+    let evidence = serde_json::to_vec(&(
+        scope.account_id()?,
+        scope.profile_id()?,
+        &source.proof.producer,
+        source.proof.configuration,
+        &source.proof.kind,
+        &source.proof.media_id,
+        source.identity,
+        redirected,
+    )).ok()?;
+    Some(ring::hmac::sign(&key, &evidence).as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 fn response(entry: &Entry) -> Value {
     response_with(entry, None)
 }
@@ -2167,7 +2200,7 @@ async fn prepare(
     if request.local_desktop() && destination.is_none() {
         return Err(Error::Code("delivery_unsupported"));
     }
-    let mut delivery = if let Some(destination) = destination {
+    let mut delivery = if let Some(destination) = &destination {
         if let Some(provider) = source.provider_id {
             let permit = app
                 .providers
@@ -2176,7 +2209,7 @@ async fn prepare(
                 .map_err(ApiError::from)?;
             *entry.permit.lock().unwrap() = Some(permit);
         }
-        let direct_url = direct_delivery_url(&source, &destination, request.client.platform);
+        let direct_url = direct_delivery_url(&source, destination, request.client.platform);
         let audio_pref = request
             .audio_language
             .as_deref()
@@ -2424,6 +2457,16 @@ async fn prepare(
         }
         delivery
     };
+    if request.client.native_torrent.is_none()
+        && destination.as_ref().is_none_or(|destination| delivery["url"] == destination.url)
+    {
+        let observed_input = destination.as_ref()
+            .map(|destination| (destination.url.as_str(), &destination.headers))
+            .or_else(|| resolved_gateway_url.as_deref().map(|url| (url, &source.headers)));
+        if let Some(release) = timing_release(&app, &entry, &source, observed_input) {
+            delivery["timing_release"] = json!(release);
+        }
+    }
     delivery["live"] = json!(entry.live);
     if delivery["external_subtitles_supported"] == true && !entry.live
         && entry.proof.media_id.is_some() && matches!(entry.proof.kind.as_str(), "movie" | "series") {
