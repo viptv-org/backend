@@ -2250,7 +2250,10 @@ async fn prepare(
         if requires_audio && !capabilities.as_ref().is_some_and(|caps|caps.required_audio_index) {
             return Err(Error::Code("delivery_unsupported"));
         }
-        let native_mp4 = native_mp4_candidate && capabilities.as_ref().is_some_and(|caps|caps.protocols.iter().any(|p|p=="native_mp4"));
+        let stereo_aac = roku && capabilities.as_ref().is_some_and(|caps| caps.stereo_aac);
+        let legacy_roku = roku && !stereo_aac;
+        let native_mp4 = !legacy_roku && native_mp4_candidate
+            && capabilities.as_ref().is_some_and(|caps| caps.protocols.iter().any(|p| p == "native_mp4"));
         let demuxed_audio = wants_demuxed_audio
             && capabilities
                 .as_ref()
@@ -2269,8 +2272,14 @@ async fn prepare(
             input["trackers"] = json!(source.trackers);
         }
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off || request.profile_subtitles_off},"position_seconds":request.position});
-        if roku && capabilities.as_ref().is_some_and(|caps| caps.stereo_aac) {
+        if stereo_aac {
             body["output"]["audio_policy"] = json!("stereo_aac");
+        } else if legacy_roku {
+            body["output"]["audio_codecs"] = json!(["aac"]);
+            body["output"]["conversion"] = json!(match request.conversion {
+                Conversion::Auto | Conversion::Audio => Conversion::Audio,
+                Conversion::Video | Conversion::AudioVideo => Conversion::AudioVideo,
+            });
         }
         if let Some(receiver) = cast::receiver(&request.client, demuxed_audio) {
             body["output"]["receiver"] = receiver;

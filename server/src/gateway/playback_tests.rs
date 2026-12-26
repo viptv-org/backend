@@ -211,6 +211,39 @@ async fn roku_release_hints_never_authorize_uninspected_direct_audio() {
         }
     }
 }
+#[tokio::test]
+async fn roku_legacy_gateway_keeps_audio_recovery_safe_and_preserves_selection_and_clock() {
+    for (conversion, expected) in [("auto", "audio"), ("audio", "audio"), ("video", "audio_video"), ("audio_video", "audio_video")] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        peer.mode.store(20, Ordering::SeqCst);
+        let source = source(&app);
+        app.streams.lock().unwrap().get_mut(&source).unwrap().url = "https://source.fixture.invalid/movie.mp4".into();
+        let mut input = body(&source, "roku-legacy-recovery", "roku");
+        input["conversion"] = json!(conversion);
+        input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+        input["client"]["video"] = json!([{"codec":"h264","max_height":1080}]);
+        input["client"]["audio_codecs"] = json!(["aac", "ac3", "eac3"]);
+        input["audio_track"] = json!(3);
+        input["subtitle_track"] = json!(5);
+        input["audio_language"] = json!("fr");
+        input["position"] = json!(84.5);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        assert_eq!(ready["delivery"]["timeline_offset_seconds"], 84.5);
+        let outputs = peer.outputs.lock().unwrap();
+        let output = &outputs[0];
+        assert_eq!(output["protocol"], "hls");
+        assert_eq!(output["conversion"], expected, "{conversion}: {output}");
+        assert_eq!(output["audio_codecs"], json!(["aac"]));
+        assert_eq!(output["audio_track"], 3);
+        assert_eq!(output["subtitle_track"], 5);
+        assert_eq!(output["audio_language"], "fr");
+        assert!(output.get("audio_policy").is_none());
+    }
+}
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();
@@ -591,7 +624,7 @@ async fn setup() -> (App, Peer) {
             if state.load(Ordering::SeqCst) == 3 {
                 waiting.notified().await;
             }
-            let native_mp4=state.load(Ordering::SeqCst)==9 && value["output"]["protocol"]=="native_mp4";
+            let native_mp4=matches!(state.load(Ordering::SeqCst), 9 | 20) && value["output"]["protocol"]=="native_mp4";
             let position = value["position_seconds"].clone();
             let mut value = remote(&id);
             if state.load(Ordering::SeqCst)==10 {value["external_captions"]=json!(["srt"]);}
@@ -608,8 +641,8 @@ async fn setup() -> (App, Peer) {
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
-        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
-        value["stereo_aac"]=json!(mode.load(Ordering::SeqCst)!=11);
+        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if matches!(mode.load(Ordering::SeqCst),9|20){json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        if !matches!(mode.load(Ordering::SeqCst),11|20) {value["stereo_aac"]=json!(true);}
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)
