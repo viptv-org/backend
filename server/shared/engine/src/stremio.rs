@@ -2,7 +2,7 @@
 mod manifest;
 mod browse;
 pub use browse::{
-    CatalogQuery, ExtraValues, catalog_controls, catalog_extras, catalog_page, catalog_pageable,
+    CatalogQuery, ExtraValues, catalog_controls, catalog_entries, catalog_extras, catalog_pageable,
     discovery_plan, discovery_urls,
 };
 mod media;

@@ -1,6 +1,7 @@
 //! Shared option negotiation for local and server catalog consumers.
 use crate::{
     Error,
+    presentation::Card,
     query::{Choice, ControlKind, QueryControl},
 };
 use serde_json::Value;
@@ -62,37 +63,31 @@ pub fn catalog_controls(catalog: &Value) -> Vec<QueryControl> {
         .collect()
 }
 
-pub fn catalog_page(
+/// Each entry comes with the `skip` that continues after it. `whole_list` is the
+/// answer of a catalog without `skip` support: it starts at 0 for every `skip`.
+pub fn catalog_entries(
     raw: &str,
     provider: &str,
     skip: u32,
-    pageable: bool,
-) -> Result<crate::presentation::CatalogPage, Error> {
-    if raw.len() > 2 * 1024 * 1024 || skip > 10_000 {
+    whole_list: bool,
+) -> Result<impl Iterator<Item = (u32, Option<Card>)>, Error> {
+    if raw.len() > 2 * 1024 * 1024 {
         return Err(Error::InvalidQuery);
     }
-    let value: Value = serde_json::from_str(raw).map_err(|_| Error::InvalidQuery)?;
-    let values = value["metas"].as_array().ok_or(Error::InvalidQuery)?;
-    if values.len() > 200 {
+    let mut value: Value = serde_json::from_str(raw).map_err(|_| Error::InvalidQuery)?;
+    let Some(Value::Array(entries)) = value.get_mut("metas").map(Value::take) else {
         return Err(Error::InvalidQuery);
-    }
-    let mut cards = Vec::new();
+    };
+    let first = if whole_list { 0 } else { skip };
     let mut seen = std::collections::HashSet::new();
-    for chunk in values.chunks(24) {
-        for card in super::cards(&serde_json::json!({"metas":chunk}).to_string(), provider)? {
-            if seen.insert((card.identity.kind.clone(), card.identity.id.clone())) {
-                cards.push(card);
-            }
-        }
-    }
-    let next = u64::from(skip) + values.len() as u64;
-    let more = pageable && !values.is_empty() && next <= 10_000;
-    Ok(crate::presentation::CatalogPage {
-        cards,
-        next_cursor: more.then(|| next.to_string()),
-        complete: !more,
-        failures: vec![],
-    })
+    Ok((first + 1..)
+        .zip(entries)
+        .map(move |(next, entry)| {
+            let card = super::media::card(&entry, provider)
+                .filter(|card| seen.insert((card.identity.kind.clone(), card.identity.id.clone())));
+            (next, card)
+        })
+        .filter(move |(next, _)| *next > skip))
 }
 pub fn catalog_pageable(catalog: &Value) -> bool {
     catalog_extras(catalog).iter().any(|e| e.name == "skip")

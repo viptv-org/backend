@@ -26,6 +26,19 @@ pub enum HdrPreference {
     Prefer,
     Avoid,
 }
+/// What separates subtitle text from the picture. `auto` is an outline without
+/// a background box and nothing with one.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleEdge {
+    #[default]
+    Auto,
+    Outline,
+    Shadow,
+    None,
+}
+/// Highest `subtitle_lift`, in percent of the player's height.
+pub const MAX_SUBTITLE_LIFT: u8 = 40;
 /// UI text scale. `default` is the designed size; small/large are fixed steps.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -109,6 +122,9 @@ pub struct ProfilePreferences {
     pub subtitle_font_scale: f64,
     pub subtitle_text_color: String,
     pub subtitle_background_color: String,
+    pub subtitle_edge_style: SubtitleEdge,
+    /// Percent of the player's height subtitles sit above their usual place.
+    pub subtitle_lift: u8,
     pub hdr_preference: HdrPreference,
     /// Show the Next episode action during credits; never auto-plays.
     pub next_episode_button: bool,
@@ -142,6 +158,10 @@ struct StoredPreferences {
     #[serde(default = "default_background")]
     subtitle_background_color: String,
     #[serde(default)]
+    subtitle_edge_style: SubtitleEdge,
+    #[serde(default)]
+    subtitle_lift: u8,
+    #[serde(default)]
     hdr_preference: HdrPreference,
     #[serde(default = "default_next_episode_button")]
     next_episode_button: bool,
@@ -171,6 +191,8 @@ impl From<StoredPreferences> for ProfilePreferences {
             subtitle_font_scale: value.subtitle_font_scale,
             subtitle_text_color: value.subtitle_text_color,
             subtitle_background_color: value.subtitle_background_color,
+            subtitle_edge_style: value.subtitle_edge_style,
+            subtitle_lift: value.subtitle_lift,
             hdr_preference: value.hdr_preference,
             next_episode_button: value.next_episode_button,
             skip_intros: value.skip_intros || value.skip_credits.is_none(),
@@ -192,6 +214,8 @@ impl Default for ProfilePreferences {
             subtitle_font_scale: 1.0,
             subtitle_text_color: default_text(),
             subtitle_background_color: default_background(),
+            subtitle_edge_style: SubtitleEdge::Auto,
+            subtitle_lift: 0,
             hdr_preference: HdrPreference::Any,
             next_episode_button: true,
             skip_intros: true,
@@ -254,7 +278,8 @@ impl ProfilePreferences {
     /// Parse a full replacement. A client that only knows on/off sends no
     /// `subtitle_mode`; keep an existing `foreign` while subtitles stay on.
     /// A client that sends no `skip_credits` keeps the stored credits choice
-    /// and its own `skip_intros`.
+    /// and its own `skip_intros`. A client that sends no `subtitle_edge_style`
+    /// or `subtitle_lift` keeps the stored one.
     pub fn from_update(
         value: serde_json::Value,
         previous: &ProfilePreferences,
@@ -263,12 +288,20 @@ impl ProfilePreferences {
             .get("subtitle_mode")
             .is_some_and(|mode| !mode.is_null());
         let predates_credits = value.get("skip_credits").is_none_or(|v| v.is_null());
+        let predates_edge = value.get("subtitle_edge_style").is_none();
+        let predates_lift = value.get("subtitle_lift").is_none();
         let sent_intros = value.get("skip_intros").and_then(serde_json::Value::as_bool);
         let mut preferences: Self =
             serde_json::from_value(value).map_err(|_| Error::InvalidQuery)?;
         if predates_credits {
             preferences.skip_credits = previous.skip_credits;
             preferences.skip_intros = sent_intros.unwrap_or(previous.skip_intros);
+        }
+        if predates_edge {
+            preferences.subtitle_edge_style = previous.subtitle_edge_style;
+        }
+        if predates_lift {
+            preferences.subtitle_lift = previous.subtitle_lift;
         }
         if !sent_mode
             && preferences.subtitles_enabled
@@ -283,6 +316,7 @@ impl ProfilePreferences {
             || !(0.5..=2.0).contains(&self.subtitle_font_scale)
             || !color(&self.subtitle_text_color, false)
             || !color(&self.subtitle_background_color, true)
+            || self.subtitle_lift > MAX_SUBTITLE_LIFT
             || self.subtitles_enabled != (self.subtitle_mode != SubtitleMode::Never)
             || self
                 .preferred_audio_language
