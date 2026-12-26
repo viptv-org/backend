@@ -7,8 +7,11 @@ const BASE: &str = concat!(
     "/anime-list-full.json"
 );
 const BASE_VARIABLE: &str = "VIPTV_FRIBB_BASE";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(3);
+const STALLED: Duration = Duration::from_secs(10);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
+const RETRY: Duration = Duration::from_secs(60);
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 const SHOW_NAMESPACES: [&str; 3] = ["tvdb", "tmdb", "imdb"];
 
@@ -277,10 +280,44 @@ impl<'de> serde::de::Visitor<'de> for MappingVisitor<'_> {
     }
 }
 
+pub(crate) struct Known(Option<Arc<Mapping>>);
+
+impl Known {
+    pub(crate) fn resolve(&self, ids: &[ExternalId]) -> CrossIds {
+        let mut cross = CrossIds::default();
+        for id in ids {
+            cross.add(id);
+        }
+        let Some(mapping) = &self.0 else {
+            return cross;
+        };
+        for id in ids {
+            if let Some(entry) = mapping.lookup(id) {
+                cross.merge(entry);
+            }
+        }
+        cross
+    }
+
+    pub(crate) fn anime_entries(&self, ids: &[ExternalId]) -> Vec<AnimeEntry> {
+        self.0
+            .as_ref()
+            .map(|mapping| mapping.anime_entries(ids))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct Copy {
+    mapping: Option<Arc<Mapping>>,
+    downloading: bool,
+    next: Option<tokio::time::Instant>,
+}
+
 pub(crate) struct Service {
     client: reqwest::Client,
     base: String,
-    mapping: Mutex<Option<(tokio::time::Instant, Arc<Mapping>)>>,
+    copy: tokio::sync::watch::Sender<Copy>,
 }
 
 impl Service {
@@ -294,12 +331,13 @@ impl Service {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(3))
-                .timeout(REQUEST_TIMEOUT)
+                .read_timeout(STALLED)
+                .timeout(DOWNLOAD_TIMEOUT)
                 .user_agent(concat!("VIPTV/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map_err(|_| "Fribb mapping HTTP client unavailable")?,
             base,
-            mapping: Mutex::new(None),
+            copy: tokio::sync::watch::Sender::new(Copy::default()),
         })
     }
 
@@ -315,77 +353,55 @@ impl Service {
         })
     }
 
-    pub(crate) async fn resolve(&self, ids: &[ExternalId]) -> CrossIds {
-        let mut cross = CrossIds::default();
-        for id in ids {
-            cross.add(id);
+    pub(crate) async fn resolve(self: &Arc<Self>, ids: &[ExternalId]) -> CrossIds {
+        self.known().await.resolve(ids)
+    }
+
+    pub(crate) async fn known(self: &Arc<Self>) -> Known {
+        self.refresh();
+        let mut copy = self.copy.subscribe();
+        let settled = copy.wait_for(|copy| copy.mapping.is_some() || !copy.downloading);
+        Known(match tokio::time::timeout(WAIT, settled).await {
+            Ok(Ok(copy)) => copy.mapping.clone(),
+            _ => None,
+        })
+    }
+
+    fn refresh(self: &Arc<Self>) {
+        let due = self.copy.send_if_modified(|copy| {
+            let due = !copy.downloading && copy.next.is_none_or(|next| next <= tokio::time::Instant::now());
+            copy.downloading |= due;
+            due
+        });
+        if !due {
+            return;
         }
-        let Some(mapping) = self.mapping().await else {
-            return cross;
-        };
-        for id in ids {
-            if let Some(entry) = mapping.lookup(id) {
-                cross.merge(entry);
-            }
-        }
-        cross
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mapping = service.fetch().await;
+            let pause = if mapping.is_some() { REFRESH } else { RETRY };
+            service.copy.send_modify(|copy| {
+                *copy = Copy {
+                    mapping: mapping.map(Arc::new).or(copy.mapping.take()),
+                    downloading: false,
+                    next: Some(tokio::time::Instant::now() + pause),
+                };
+            });
+        });
     }
 
-    pub(crate) async fn anime_entries(&self, ids: &[ExternalId]) -> Vec<AnimeEntry> {
-        self.mapping()
-            .await
-            .map(|mapping| mapping.anime_entries(ids))
-            .unwrap_or_default()
-    }
-
-    async fn mapping(&self) -> Option<Arc<Mapping>> {
-        if let Some(mapping) = self.cached() {
-            return Some(mapping);
-        }
-        self.refresh().await
-    }
-
-    fn cached(&self) -> Option<Arc<Mapping>> {
-        let guard = self.mapping.lock().ok()?;
-        guard
-            .as_ref()
-            .filter(|(created, _)| created.elapsed() < REFRESH)
-            .map(|(_, mapping)| mapping.clone())
-    }
-
-    async fn refresh(&self) -> Option<Arc<Mapping>> {
-        let stale = self.stale();
-        match self.fetch().await {
-            Some(mapping) => {
-                if let Ok(mut guard) = self.mapping.lock() {
-                    *guard = Some((tokio::time::Instant::now(), mapping.clone()));
-                }
-                Some(mapping)
-            }
-            None => stale,
-        }
-    }
-
-    fn stale(&self) -> Option<Arc<Mapping>> {
-        self.mapping
-            .lock()
-            .ok()?
-            .as_ref()
-            .map(|(_, mapping)| mapping.clone())
-    }
-
-    async fn fetch(&self) -> Option<Arc<Mapping>> {
-        let response = self.client.get(&self.base).send().await.ok()?;
+    async fn fetch(&self) -> Option<Mapping> {
+        let mut response = self.client.get(&self.base).send().await.ok()?;
         if response.status().as_u16() != 200 {
             return None;
         }
-        let body = tokio::time::timeout(REQUEST_TIMEOUT, response.bytes())
-            .await
-            .ok()?
-            .ok()?;
-        if body.len() > MAX_RESPONSE {
-            return None;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > MAX_RESPONSE {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
         }
-        Mapping::parse(&body).map(Arc::new)
+        Mapping::parse(&body)
     }
 }
