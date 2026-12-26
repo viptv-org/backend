@@ -355,6 +355,29 @@ fn another_title(one: &Card, other: &Card) -> bool {
 pub(super) fn rated_for_adults(db: &Connection, account: Option<i64>, policy: &str) -> Result<bool, ApiError> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM kids_origin_media m WHERE m.account_id=?1 AND m.policy_key IN(SELECT ?2 UNION ALL SELECT parent_key FROM kids_origin_media WHERE account_id=?1 AND policy_key=?2) AND m.age>=18)",params![account,policy],|r|r.get(0)).map_err(db_error)
 }
+fn imdb_title_rated_for_adults(
+    db: &Connection,
+    p: &auth::Principal,
+    card: &Card,
+    versions: &[Version],
+) -> Result<bool, ApiError> {
+    let mut named = HashSet::new();
+    for card in std::iter::once(card.clone()).chain(same_title(versions, card).map(|(_, stored)| stored)) {
+        let mut title = card.clone();
+        if let Some(parent) = title.parent_identity.take() {
+            title.identity = parent;
+        }
+        named.extend([&card, &title].map(named_identity).into_iter().filter(names_title).map(|named| (named.kind, named.id)));
+    }
+    for (kind, id) in named {
+        let policy = json!(["shared", kind, id]).to_string();
+        let (title, root) = legacy_verdicts(db, p, &[(kind, id)])?;
+        if is_adult(title) || is_adult(root) || rated_for_adults(db, p.account_id(), &policy)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 struct Ratings {
     versions: Vec<Version>,
     parents: Vec<Version>,
@@ -385,7 +408,9 @@ fn ratings(
         (Some(one), Some(other)) => Some(stricter(one, other)),
         (one, other) => one.or(other),
     };
-    let adult = [title, series, legacy_root].into_iter().any(is_adult) || rated_for_adults(db, account, policy)?;
+    let adult = [title, series, legacy_root].into_iter().any(is_adult)
+        || rated_for_adults(db, account, policy)?
+        || claims_simkl_id(card) && imdb_title_rated_for_adults(db, p, card, &versions)?;
     Ok(Ratings { versions, parents, shared, title, series, legacy_title, legacy_root, adult })
 }
 fn permitted(
@@ -556,6 +581,21 @@ pub(crate) fn listed_blocked(db: &Connection, account: i64, profile: i64, listed
         }
     }
     super::blocked::title_blocked(db, account, profile, kind, id)
+}
+pub(super) fn entries_blocked(db: &Connection, account: i64, profile: i64, kind: &str, id: &str) -> Result<bool, ApiError> {
+    if !id.starts_with("simkl:") {
+        return Ok(false);
+    }
+    let rows = db
+        .prepare_cached("SELECT card FROM kids_origin_media WHERE current=1 AND account_id=?1 AND kind=?2 AND lookup_id=?3")
+        .and_then(|mut q| q.query_map(params![account, kind, id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>())
+        .map_err(db_error)?;
+    for card in rows.iter().filter_map(|raw| serde_json::from_str::<Card>(raw).ok()).filter(claims_simkl_id) {
+        if super::blocked::card_blocked(db, Some(account), profile, &card, None)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 pub(crate) fn lookup_db(
     db: &Connection,
