@@ -231,21 +231,25 @@ file's length when the delivery names one after `start_ms`, else ten minutes
 after `start_ms`, which can lie past the end of the file. An intro or recap
 without an end is dropped.
 
-The array is empty when no source knows the episode, when the item is not a series
-episode, or when the lookup fails. An empty answer is normal and never blocks
-playback. An answer takes at most 7 seconds and leaves out a source that is still
-busy by then. The route reads the playback's own item and follows the existing
-playback authorization, lease and error contract; live playback answers with no
-segments.
+The array is empty when every source that was asked doesn't know the episode, when
+no source is on or has an id to ask with, or when the item is not a series episode.
+An empty answer is final. An answer takes at most 7 seconds and leaves out a source
+that failed or is still busy by then. When nothing was found and something was left
+out, the answer is `503 segments_unfinished`: ask again after a pause. Left out also
+means an id or episode number that a source needs and that the id mapping or the
+release layout could not give in time. None of these answers blocks playback. The
+route reads the playback's own item and follows the existing playback authorization,
+lease and error contract; live playback answers with no segments.
 
 POST /api/segments answers the same shape for a title played without a playback
 session, such as a downloaded file. The body is `{"card": <Card>}`, the card the
 client plays, capped at 64 KiB with no other fields; external ids must be short
 tokens of letters, digits and `_ - . :`. It needs a profile session (401
-without a session, 403 without a profile), allows 120 lookups per profile per
+without a session, 403 without a profile), allows 600 lookups per profile per
 hour (`429 segments_rate_limited`), and answers `400 invalid_segments_request`
-for a malformed body. Lookups, caches and the empty-answer rules are the
-playback route's.
+for a malformed body. Lookups, caches and the rules for empty and unfinished
+answers are the playback route's, so a client keeps the times it has stored when
+the answer is not a 200.
 
 POST /api/resume answers the session profile's saved position for one card
 without starting playback, for a downloaded file that plays before the next
@@ -269,9 +273,12 @@ its last third. The length is the playing file's when the delivery names one, el
 the longest that AniSkip states or any row reaches; an intro or recap is judged
 only when a file or AniSkip states it. SkipDB's data is ODbL 1.0: an app that shows
 it credits SkipDB, and the server keeps it only in the answer cache.
-Cached answers live 24 hours on a hit, one hour on no data and 60
-seconds after a failure; each source spaces its upstream requests to a
-deployment-bound rate cap. Each source is off unless the operator sets
+Cached answers live 24 hours on a hit and one hour on no data; TheIntroDB's 500
+for an episode outside its own numbering counts as no data. A failure is
+remembered for 40 seconds and stays a failure, not an empty answer; the pause is
+shorter than the 45 seconds an app waits before its last try. Each source spaces
+its upstream requests to a deployment-bound rate cap. Each source is off unless
+the operator sets
 `VIPTV_ANISKIP=1`, `VIPTV_ANIMESKIP=1`, `VIPTV_THEINTRODB=1` or
 `VIPTV_SKIPDB=1`; the `_BASE` spelling of each (`VIPTV_ANISKIP_BASE`,
 `VIPTV_ANIMESKIP_BASE`, `VIPTV_THEINTRODB_BASE`, `VIPTV_SKIPDB_BASE`)
@@ -291,7 +298,7 @@ TVDB, TMDB and IMDb ids through a pinned, daily-refreshed Fribb anime-lists
 mapping (`VIPTV_FRIBB_BASE` overrides the origin), so the TVDB- and IMDb-keyed
 sources can answer it. The mapping downloads in the background: a request waits
 at most 3 seconds for the first copy, an old copy answers until the next one has
-arrived, and a failed download is tried again after a minute. Episode numbering
+arrived, and a failed download is tried again after 15 seconds. Episode numbering
 comes from the resolved release layout. For a show opened without an anime id
 whose release has no episode list, it comes from the season and episode offset in
 that mapping. An episode whose mapping is missing or ambiguous has no release

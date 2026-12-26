@@ -1,10 +1,16 @@
 use super::*;
-use crate::engine_v3::segments::answer;
+use crate::engine_v3::segments::{answer, Unfinished};
 use viptv_engine::{identity::ExternalId, presentation::Card};
 
 const BODY_LIMIT: usize = 64 * 1024;
-const LOOKUPS_PER_HOUR: u32 = 120;
+const LOOKUPS_PER_HOUR: u32 = 600;
 const MAX_IDS: usize = 32;
+
+impl From<Unfinished> for Error {
+    fn from(_: Unfinished) -> Self {
+        Self::Code("segments_unfinished")
+    }
+}
 
 pub(crate) async fn segments(
     State(app): State<App>,
@@ -18,7 +24,7 @@ pub(crate) async fn segments(
         .metadata_proof
         .as_ref()
         .map(|proof| proof.card.clone());
-    Ok(Json(answer(&app, &lease, card.as_ref(), length_ms(&entry)).await))
+    Ok(Json(answer(&app, &lease, card.as_ref(), length_ms(&entry)).await?))
 }
 
 fn length_ms(entry: &Entry) -> Option<u64> {
@@ -64,7 +70,7 @@ pub(crate) async fn by_title(
     if !plausible_ids(&request.card) {
         return Err(Error::Code("invalid_segments_request"));
     }
-    Ok(Json(answer(&app, &lease, Some(&request.card), None).await))
+    Ok(Json(answer(&app, &lease, Some(&request.card), None).await?))
 }
 
 fn plausible_ids(card: &Card) -> bool {

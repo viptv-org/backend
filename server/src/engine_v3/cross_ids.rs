@@ -11,9 +11,10 @@ const WAIT: Duration = Duration::from_secs(3);
 const STALLED: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
-const RETRY: Duration = Duration::from_secs(60);
+const RETRY: Duration = Duration::from_secs(15);
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 const SHOW_NAMESPACES: [&str; 3] = ["tvdb", "tmdb", "imdb"];
+const ANIME_NAMESPACES: [&str; 5] = ["anidb", "mal", "anilist", "kitsu", "simkl"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CrossIds {
@@ -297,6 +298,14 @@ impl Known {
             }
         }
         cross
+    }
+
+    pub(crate) fn is_missing_for(&self, ids: &[ExternalId]) -> bool {
+        self.0.is_none()
+            && ids.iter().any(|id| {
+                let namespace = id.namespace.as_str();
+                SHOW_NAMESPACES.contains(&namespace) || ANIME_NAMESPACES.contains(&namespace)
+            })
     }
 
     pub(crate) fn anime_entries(&self, ids: &[ExternalId]) -> Vec<AnimeEntry> {
