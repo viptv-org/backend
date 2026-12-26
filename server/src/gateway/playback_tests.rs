@@ -177,6 +177,40 @@ async fn desktop_admission_requires_local_delivery_or_negotiated_torrent() {
         assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
     }
 }
+#[tokio::test]
+async fn roku_release_hints_never_authorize_uninspected_direct_audio() {
+    for audio in [vec![], vec!["aac", "dts"], vec!["dts", "aac"], vec!["eac3"]] {
+        for modern in [false, true] {
+            let (app, peer) = setup().await;
+            gateway(&app, "first", 1);
+            let source = source(&app);
+            {
+                let mut streams = app.streams.lock().unwrap();
+                let source = streams.get_mut(&source).unwrap();
+                source.url = "https://source.fixture.invalid/clean.mp4".into();
+                source.media_facts = crate::app_state::StreamMediaFacts {
+                    video_codec: Some("h264".into()),
+                    audio_codecs: audio.iter().map(|codec| (*codec).into()).collect(),
+                    container: Some("mp4".into()),
+                    height: Some(1080),
+                    ..Default::default()
+                };
+            }
+            let mut input = body(&source, "roku-inspected-audio", "roku");
+            input["client"]["audio_codecs"] = json!(["aac", "eac3"]);
+            if modern {
+                input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+                input["client"]["video"] = json!([{"codec":"h264","max_height":1080,"max_level":41}]);
+            }
+            let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+            let ready = settled(&app, start["id"].as_str().unwrap()).await;
+            assert_eq!(ready["delivery"]["kind"], "gateway", "{audio:?} {modern}: {ready}");
+            assert_eq!(peer.outputs.lock().unwrap()[0]["audio_policy"], "stereo_aac");
+            assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+        }
+    }
+}
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();
@@ -575,6 +609,7 @@ async fn setup() -> (App, Peer) {
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
         let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        value["stereo_aac"]=json!(mode.load(Ordering::SeqCst)!=11);
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)

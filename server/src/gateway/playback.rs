@@ -1690,6 +1690,7 @@ fn direct_eligible(source: &Source, request: &Start) -> bool {
     !source.requires_torrent_gateway
         && request.client.can_play_direct
         && !matches!(request.client.platform, Platform::Vizio)
+        && (request.purpose == Purpose::Download || !matches!(request.client.platform, Platform::Roku))
         && (!matches!(
             request.client.platform,
             Platform::Web | Platform::Webos | Platform::Roku | Platform::Ios
@@ -2093,6 +2094,7 @@ async fn prepare(
         request.client.platform,
         Platform::Desktop | Platform::Android | Platform::AndroidTv
     );
+    let roku = matches!(request.client.platform, Platform::Roku);
     let mut destination = if direct && source.live {
         app.direct_probe
             .validate_direct_url(&source.url, &source.headers, allow_http, || {
@@ -2223,7 +2225,7 @@ async fn prepare(
             && !source.live
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
-        let capabilities = if requires_audio || native_mp4_candidate || wants_demuxed_audio {
+        let capabilities = if roku || requires_audio || native_mp4_candidate || wants_demuxed_audio {
             Some(
                 app.gateway_client
                     .cached_capabilities(
@@ -2267,6 +2269,9 @@ async fn prepare(
             input["trackers"] = json!(source.trackers);
         }
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off || request.profile_subtitles_off},"position_seconds":request.position});
+        if roku && capabilities.as_ref().is_some_and(|caps| caps.stereo_aac) {
+            body["output"]["audio_policy"] = json!("stereo_aac");
+        }
         if let Some(receiver) = cast::receiver(&request.client, demuxed_audio) {
             body["output"]["receiver"] = receiver;
         }

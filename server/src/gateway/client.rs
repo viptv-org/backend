@@ -93,6 +93,8 @@ pub(crate) struct Capabilities {
     #[serde(default)]
     pub demuxed_receiver_audio: bool,
     #[serde(default)]
+    pub stereo_aac: bool,
+    #[serde(default)]
     pub subtitle_mode: bool,
     pub protocols: Vec<String>,
     pub namespaces: Vec<String>,
