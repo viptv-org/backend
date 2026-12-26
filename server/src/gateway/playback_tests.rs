@@ -146,6 +146,37 @@ async fn desktop_unavailable_sources_never_allocate_gateway_on_start_or_promotio
         assert!(peer.inputs.lock().unwrap().is_empty());
     }
 }
+#[tokio::test]
+async fn desktop_admission_requires_local_delivery_or_negotiated_torrent() {
+    for (scenario, expected) in [
+        ("no-direct", "delivery_unsupported"),
+        ("required-audio", "delivery_unsupported"),
+        ("torrent", "source_format_unsupported"),
+    ] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        let source = source(&app);
+        let mut input = body(&source, "desktop-local-required", "desktop");
+        input["prepare"] = json!(true);
+        match scenario {
+            "no-direct" => input["client"]["can_play_direct"] = json!(false),
+            "required-audio" => app.streams.lock().unwrap().get_mut(&source).unwrap().required_audio_index = Some(1),
+            "torrent" => {
+                let mut streams = app.streams.lock().unwrap();
+                let source = streams.get_mut(&source).unwrap();
+                source.url = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into();
+                source.info_hash = Some("1".repeat(40));
+                source.requires_torrent_gateway = true;
+            }
+            _ => unreachable!(),
+        }
+        let (status, error) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{scenario}: {error}");
+        assert_eq!(error["error_code"], expected);
+        assert!(peer.events().is_empty());
+        assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+    }
+}
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();

@@ -1787,6 +1787,13 @@ async fn start_mode(
     }
     let direct = direct_eligible(&input, &request);
     let native_candidate = native_candidate(&app, &lease, &input, &request);
+    if request.local_desktop() && !direct && !native_candidate {
+        return Err(Error::Code(if input.requires_torrent_gateway {
+            "source_format_unsupported"
+        } else {
+            "delivery_unsupported"
+        }));
+    }
     if input.requires_torrent_gateway
         && request
             .client
