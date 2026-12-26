@@ -361,10 +361,11 @@ impl Service {
         self.refresh();
         let mut latest = self.latest.subscribe();
         let settled = latest.wait_for(|latest| latest.mapping.is_some() || !latest.downloading);
-        Known(match tokio::time::timeout(WAIT, settled).await {
+        let mapping = match tokio::time::timeout(WAIT, settled).await {
             Ok(Ok(latest)) => latest.mapping.clone(),
             _ => None,
-        })
+        };
+        Known(mapping)
     }
 
     fn refresh(self: &Arc<Self>) {
