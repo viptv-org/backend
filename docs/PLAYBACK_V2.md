@@ -280,7 +280,8 @@ endpoint that only answers with an `X-Client-ID`; `VIPTV_ANIMESKIP_CLIENT_ID`
 sets it and defaults to the shared public client id the project publishes, which
 is limited to 60 requests per minute, so a deployment should register its own.
 It finds shows by the start of an id, so only a show whose AniList link names the
-exact id is used, and an episode that it files under another season is left out.
+exact id is used. An episode that it files under another season counts only when
+its absolute number is the release's episode number.
 Its timestamps mark only where a section starts, so an interval ends at the next
 timestamp, spans longer than ten minutes are dropped rather than guessed, credits
 with no later timestamp are open-ended, and its mixed and preview markers
