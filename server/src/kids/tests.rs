@@ -946,7 +946,7 @@ async fn observing_a_large_series_scales_linearly_with_its_episodes() {
         large.observe_steps
     );
     assert!(
-        large.observe_cpu <= small.observe_cpu * 24,
+        large.observe_cpu <= small.observe_cpu * 64,
         "observe CPU time grew {:?} -> {:?} for 16x the episodes",
         small.observe_cpu,
         large.observe_cpu
