@@ -72,6 +72,7 @@ async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
         {
             let mut streams = app.streams.lock().unwrap();
             let source = streams.get_mut(&source).unwrap();
+            source.required_audio_index = Some(1);
             source.media_facts = crate::app_state::StreamMediaFacts {
                 video_codec: Some("hevc".into()),
                 video_ten_bit: true,
@@ -83,6 +84,7 @@ async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
             };
         }
         let mut input = body(&source, "desktop-local-codecs", "desktop");
+        input["client"]["supports_required_audio_index"] = json!(true);
         input["client"]["hdr_mode"] = json!("off");
         input["position"] = json!(31.5);
         let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
@@ -91,6 +93,7 @@ async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
         assert_eq!(ready["status"], "ready", "{ready}");
         assert_eq!(ready["delivery"]["kind"], "direct", "{audio}: {ready}");
         assert_eq!(ready["delivery"]["position"], 31.5);
+        assert_eq!(ready["delivery"]["required_audio_index"], 1);
         assert!(peer.events().is_empty());
         assert!(peer.inputs.lock().unwrap().is_empty());
     }
@@ -247,14 +250,21 @@ async fn roku_release_hints_never_authorize_uninspected_direct_audio() {
     }
 }
 #[tokio::test]
-async fn roku_legacy_gateway_keeps_audio_recovery_safe_and_preserves_selection_and_clock() {
-    for (conversion, expected) in [("auto", "audio"), ("audio", "audio"), ("video", "audio_video"), ("audio_video", "audio_video")] {
+async fn roku_audio_recovery_preserves_track_selection_and_clock_across_gateway_versions() {
+    for (mode, conversion, expected) in [
+        (20, "auto", "audio"),
+        (20, "audio", "audio"),
+        (20, "video", "audio_video"),
+        (20, "audio_video", "audio_video"),
+        (0, "audio", "audio"),
+        (0, "audio_video", "audio_video"),
+    ] {
         let (app, peer) = setup().await;
         gateway(&app, "first", 1);
-        peer.mode.store(20, Ordering::SeqCst);
+        peer.mode.store(mode, Ordering::SeqCst);
         let source = source(&app);
         app.streams.lock().unwrap().get_mut(&source).unwrap().url = "https://source.fixture.invalid/movie.mp4".into();
-        let mut input = body(&source, "roku-legacy-recovery", "roku");
+        let mut input = body(&source, "roku-audio-recovery", "roku");
         input["conversion"] = json!(conversion);
         input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
         input["client"]["video"] = json!([{"codec":"h264","max_height":1080}]);
@@ -272,11 +282,16 @@ async fn roku_legacy_gateway_keeps_audio_recovery_safe_and_preserves_selection_a
         let output = &outputs[0];
         assert_eq!(output["protocol"], "hls");
         assert_eq!(output["conversion"], expected, "{conversion}: {output}");
-        assert_eq!(output["audio_codecs"], json!(["aac"]));
         assert_eq!(output["audio_track"], 3);
         assert_eq!(output["subtitle_track"], 5);
         assert_eq!(output["audio_language"], "fr");
-        assert!(output.get("audio_policy").is_none());
+        if mode == 20 {
+            assert_eq!(output["audio_codecs"], json!(["aac"]));
+            assert!(output.get("audio_policy").is_none());
+        } else {
+            assert_eq!(output["audio_codecs"], json!(["aac", "ac3", "eac3"]));
+            assert_eq!(output["audio_policy"], "stereo_aac");
+        }
     }
 }
 async fn live_source_fixture(app: &App) -> String {
@@ -427,7 +442,6 @@ async fn live_admission_defaults_to_direct_on_native_and_gateway_when_forced_wit
         ("android", false, "direct"),
         ("desktop", false, "direct"),
         ("android", true, "gateway"),
-        ("desktop", true, "gateway"),
         ("roku", false, "gateway"),
     ] {
         let (app, peer) = setup().await;
@@ -812,7 +826,19 @@ async fn addon_torrent_playback_forwards_file_selection_and_rechecks_gateway_aff
         discovery["events"][0]["streams"][0]["source_fingerprint"],
         discovery["events"][0]["streams"][1]["source_fingerprint"]
     );
-    for platform in ["android", "desktop", "web"] {
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        body(first, "torrent-desktop", "desktop"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{rejected}");
+    assert_eq!(rejected["error_code"], "source_format_unsupported");
+    assert!(peer.inputs.lock().unwrap().is_empty());
+
+    for platform in ["android", "web"] {
         let (status, start) = request(
             &app,
             "member-token-1",
@@ -2975,8 +3001,9 @@ async fn gateway_fallback_returns_delivery_unsupported_when_h264_or_aac_omitted(
 }
 
 #[tokio::test]
-async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
+async fn roku_live_https_without_media_evidence_is_inspected() {
     let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
     let source = live_source_fixture(&app).await;
     app.streams
         .lock()
@@ -2990,7 +3017,7 @@ async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
         "POST",
         "/api/playback",
         json!({
-            "request_id": "roku-live-direct-https",
+            "request_id": "roku-live-inspected-https",
             "stream_id": source,
             "client": {
                 "platform": "roku",
@@ -3006,13 +3033,17 @@ async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
     assert_eq!(status, StatusCode::ACCEPTED, "{start}");
     let ready = settled(&app, start["id"].as_str().unwrap()).await;
     assert_eq!(ready["status"], "ready", "{ready}");
-    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+    assert_eq!(ready["delivery"]["live"], true);
     assert_eq!(
-        ready["delivery"]["url"],
+        peer.inputs.lock().unwrap()[0]["url"],
         "https://fixture.invalid/live.m3u8",
         "{ready}"
     );
-    assert!(peer.outputs.lock().unwrap().is_empty());
+    let outputs = peer.outputs.lock().unwrap();
+    assert_eq!(outputs[0]["protocol"], "hls");
+    assert_eq!(outputs[0]["audio_policy"], "stereo_aac");
+    assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -225,6 +225,11 @@ pub(crate) struct Start {
     #[serde(default)]
     subtitles_off: bool,
 }
+impl Start {
+    fn local_desktop(&self) -> bool {
+        self.purpose == Purpose::Playback && matches!(self.client.platform, Platform::Desktop)
+    }
+}
 #[derive(Clone)]
 struct Proof {
     metadata_proof:Option<crate::engine_v3::origins::MetadataProof>,
@@ -251,11 +256,6 @@ struct Source {
     live: bool,
     provider_id: Option<i64>,
     identity: [u8; 32],
-}
-impl Start {
-    fn local_desktop(&self) -> bool {
-        self.purpose == Purpose::Playback && matches!(self.client.platform, Platform::Desktop)
-    }
 }
 #[derive(Clone)]
 struct Remote {
@@ -2223,11 +2223,11 @@ async fn prepare(
             && request.conversion == Conversion::Auto
             && !source.live
             && !source.requires_torrent_gateway;
-        let wants_demuxed_audio = matches!(request.client.platform, Platform::Roku)
+        let wants_demuxed_audio = roku
             && !source.live
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
-        let capabilities = if roku || requires_audio || native_mp4_candidate || wants_demuxed_audio {
+        let capabilities = if roku || requires_audio || native_mp4_candidate {
             Some(
                 app.gateway_client
                     .cached_capabilities(
