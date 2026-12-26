@@ -35,14 +35,14 @@ Codec lists use canonical families, not MIME codec strings. Track indices are
 absolute input indices. Live playback starts at zero.
 
 Optional `conversion` is `auto` (default), `audio`, `video`, or `audio_video`.
-Explicit conversion, track indices, `audio_language` or `subtitles_off` require
-an authorized gateway even on a direct-capable native client. Optional
-`preferred_audio_language` and `preferred_subtitle_language` travel to gateway
-planning or, for native direct delivery, its preferences metadata. Language tags
-are bounded to 35 ASCII alphanumeric/hyphen characters. `subtitles_off` conflicts
-with a subtitle index/preference and is rejected rather than silently ignored.
-The full choice participates in idempotency; changing it requires a new request
-ID. This extension requires a matching updated gateway and client contract.
+Non-`auto` conversion and absolute track indices select managed playback on
+supported clients. Desktop playback returns `invalid_playback_request` for
+non-`auto` conversion, non-null track indices or `force_gateway: true`. The
+desktop decoder discovers and selects its own tracks. `audio_language`,
+`preferred_audio_language`, `preferred_subtitle_language` and `subtitles_off`
+travel to gateway planning or direct-delivery preferences. Language tags allow
+up to 35 ASCII alphanumeric or hyphen characters. A subtitle index or preference
+conflicts with `subtitles_off`. Changes to these choices require a new request ID.
 
 New admissions snapshot the authenticated selected profile's stored audio and
 enabled subtitle languages, unless explicitly overridden. Subtitle-off and an
@@ -59,10 +59,12 @@ does not establish actual device track qualification.
 
 The initial 202 response includes the backend playback id, status, expires_at
 and renewal interval. Poll GET /api/playback/:id until ready or terminal.
-When ready, delivery.kind is direct or gateway. Direct delivery includes the
-original URL/required headers; this deliberately discloses them to an authorized
-device. Gateway delivery contains an absolute URL under the registered gateway
-origin/path prefix, without an integration key or arbitrary upstream JSON.
+When ready, `delivery.kind` is `direct`, `gateway` or `native_torrent`. Direct
+delivery includes the authorized source URL and required headers. A ready,
+source-bound desktop direct lease exposes `actions.tracks` for local discovery
+before the decoder has reported track lists. Gateway delivery uses a viewer URL
+under the registered gateway origin and path prefix. The backend keeps the
+integration credentials. Native torrent delivery carries a negotiated grant.
 
 POST /api/playback/:id/heartbeat renews the viewer. Direct/gateway clients may
 send no body, `{}` or `{"buffering":{...}}`; native torrent heartbeat sends no
@@ -187,12 +189,29 @@ playable via v2. Arbitrary source URLs are not accepted in playback requests.
 Retired WARP/embedded-egress headers fail explicitly instead of being forwarded
 or silently bypassed; migrate the source's routing configuration first.
 
-Roku and Vizio always require an authorized gateway, even if a client falsely
-claims direct capability. Other clients reporting direct capability use direct
-delivery unless force_gateway is set. Browser and webOS HTML direct delivery additionally need
-HTTPS and no custom upstream headers. HTTP IPTV remains supported for native
-delivery and as gateway input. No gateway means an early gateway_required error
-for a device/source that requires it—not an attempt at embedded transcoding.
+Ordinary desktop playback uses authorized direct delivery or a negotiated
+native torrent grant. Source grants, egress checks, required audio index
+support, profile policy and provider connection limits still apply. Desktop
+codec and display adaptation happen in the local decoder. A missing local
+route returns `delivery_unsupported` or `source_format_unsupported`.
+
+Roku and Vizio playback require an authorized gateway. On Roku, release hints
+and container probes lack the selected-track and decoder evidence needed for
+automatic direct playback. A gateway advertising `stereo_aac` receives
+`output.audio_policy = "stereo_aac"` along with the client's decoder and
+receiver facts. It can serve an inspected original MP4 for headerless VOD when
+the client and gateway advertise support. Playlist URLs and sources with custom
+headers use HLS. The gateway copies compatible video and encodes stereo AAC
+as needed. An older gateway receives HLS with AAC as its
+only audio codec and `conversion` set to `audio`, or `audio_video` if the
+request also requires video conversion. Explicit track indices, language and
+position continue to apply to both gateway variants.
+
+Other direct-capable clients use direct delivery when the source and request
+qualify. Browser and webOS HTML direct delivery requires HTTPS and empty
+upstream headers. HTTP IPTV remains supported for native delivery and gateway
+input. A device or source that requires a gateway receives `gateway_required`
+when none is configured. Casting uses a separate cast receiver request.
 
 For managed playback, a currently authorized active session for the same account
 and source establishes gateway affinity. That precedes priority/capacity ranking.

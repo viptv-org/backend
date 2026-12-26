@@ -104,6 +104,8 @@ pub(super) fn actions(entry: &Entry, state: &StateData) -> Value {
         .as_ref()
         .is_some_and(|d| d["subtitles_supported"] == true);
     let external = state.delivery.as_ref().is_some_and(|d| d["provider_subtitles_version"] == 1);
+    let local_tracks = entry.local_desktop
+        && state.delivery.as_ref().is_some_and(|delivery| delivery["kind"] == "direct");
     json!({
         "pause":ready && !entry.live,
         "seek":ready && !entry.live,
@@ -111,7 +113,7 @@ pub(super) fn actions(entry: &Entry, state: &StateData) -> Value {
         "change_source":ready && bound(&entry.proof),
         "episodes":ready && !entry.live && episode,
         "next_episode":ready && !entry.live && episode && entry.next_episode_button,
-        "tracks":ready && bound(&entry.proof) && (selectable("audio_tracks") || selectable("subtitle_tracks") || subtitles || external),
+        "tracks":ready && bound(&entry.proof) && (local_tracks || selectable("audio_tracks") || selectable("subtitle_tracks") || subtitles || external),
         "subtitle_style":ready && bound(&entry.proof) && (subtitles || external) && entry.caption_style,
         "report_progress":!entry.live && matches!(entry.proof.kind.as_str(),"movie"|"series")
     })

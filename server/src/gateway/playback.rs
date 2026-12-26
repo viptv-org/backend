@@ -225,6 +225,11 @@ pub(crate) struct Start {
     #[serde(default)]
     subtitles_off: bool,
 }
+impl Start {
+    fn local_desktop(&self) -> bool {
+        self.purpose == Purpose::Playback && matches!(self.client.platform, Platform::Desktop)
+    }
+}
 #[derive(Clone)]
 struct Proof {
     metadata_proof:Option<crate::engine_v3::origins::MetadataProof>,
@@ -372,6 +377,7 @@ impl StateData {
 }
 struct Entry {
     live: bool,
+    local_desktop: bool,
     caption_style: bool,
     next_episode_button: bool,
     id: String,
@@ -1530,6 +1536,14 @@ async fn choose(
     .map_err(|_| Error::Code("gateway_unavailable"))?
 }
 fn validate(request: &Start) -> Result<(), Error> {
+    if request.local_desktop()
+        && (request.force_gateway
+            || request.conversion != Conversion::Auto
+            || request.audio_track.is_some()
+            || request.subtitle_track.is_some())
+    {
+        return Err(Error::Code("invalid_playback_request"));
+    }
     if request.prepare && (request.replace_source.is_some() || request.decoder_start) {
         return Err(Error::Code("invalid_playback_request"));
     }
@@ -1677,6 +1691,7 @@ fn direct_eligible(source: &Source, request: &Start) -> bool {
     !source.requires_torrent_gateway
         && request.client.can_play_direct
         && !matches!(request.client.platform, Platform::Vizio)
+        && (request.purpose == Purpose::Download || !matches!(request.client.platform, Platform::Roku))
         && (!matches!(
             request.client.platform,
             Platform::Web | Platform::Webos | Platform::Roku | Platform::Ios
@@ -1686,7 +1701,7 @@ fn direct_eligible(source: &Source, request: &Start) -> bool {
         && request.conversion == Conversion::Auto
         && request.audio_track.is_none()
         && request.subtitle_track.is_none()
-        && direct_codecs_compatible(&source.media_facts, &request.client)
+        && (request.local_desktop() || direct_codecs_compatible(&source.media_facts, &request.client))
 }
 pub(crate) async fn start(
     State(app): State<App>,
@@ -1774,6 +1789,13 @@ async fn start_mode(
     }
     let direct = direct_eligible(&input, &request);
     let native_candidate = native_candidate(&app, &lease, &input, &request);
+    if request.local_desktop() && !direct && !native_candidate {
+        return Err(Error::Code(if input.requires_torrent_gateway {
+            "source_format_unsupported"
+        } else {
+            "delivery_unsupported"
+        }));
+    }
     if input.requires_torrent_gateway
         && request
             .client
@@ -1890,6 +1912,7 @@ async fn start_mode(
         };
         let entry = Arc::new(Entry {
             live: input.live,
+            local_desktop: request.local_desktop(),
             caption_style: matches!(request.client.platform, Platform::Web | Platform::Vizio | Platform::Webos | Platform::Roku | Platform::CastReceiver),
             next_episode_button,
             id: id.clone(),
@@ -2073,6 +2096,7 @@ async fn prepare(
         request.client.platform,
         Platform::Desktop | Platform::Android | Platform::AndroidTv
     );
+    let roku = matches!(request.client.platform, Platform::Roku);
     let mut destination = if direct && source.live {
         app.direct_probe
             .validate_direct_url(&source.url, &source.headers, allow_http, || {
@@ -2122,6 +2146,9 @@ async fn prepare(
             sniffed_non_mp4 = true;
             destination = None;
         }
+    }
+    if request.local_desktop() && destination.is_none() {
+        return Err(Error::Code("delivery_unsupported"));
     }
     let mut delivery = if let Some(destination) = destination {
         if let Some(provider) = source.provider_id {
@@ -2181,26 +2208,34 @@ async fn prepare(
         .await?;
         validate_entry(&app, &entry).await?;
         let requires_audio = source.required_audio_index.is_some() && request.audio_track.is_none();
-        let known_non_mp4 = sniffed_non_mp4
-            || matches!(
+        let can_inspect_mp4 = if roku {
+            source.headers.is_empty() && url::Url::parse(gateway_url).is_ok_and(|url| {
+                let path = url.path().to_ascii_lowercase();
+                let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+                matches!(url.scheme(), "http" | "https")
+                    && !matches!(extension, Some("m3u" | "m3u8" | "rar"))
+            })
+        } else {
+            !sniffed_non_mp4 && !matches!(
                 source.media_facts.container.as_deref(),
                 Some("mkv" | "avi" | "webm" | "ts" | "m2ts" | "hls")
-            );
+            )
+        };
         let native_mp4_candidate = ((matches!(
             request.client.platform,
             Platform::Android | Platform::AndroidTv | Platform::Desktop
         ) && request.client.can_play_direct)
             || request.client.containers.iter().any(|c| c == "mp4"))
-            && !known_non_mp4
+            && can_inspect_mp4
             && source.required_audio_index.is_none()
             && request.conversion == Conversion::Auto
             && !source.live
             && !source.requires_torrent_gateway;
-        let wants_demuxed_audio = matches!(request.client.platform, Platform::Roku)
+        let wants_demuxed_audio = roku
             && !source.live
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
-        let capabilities = if requires_audio || native_mp4_candidate || wants_demuxed_audio {
+        let capabilities = if roku || requires_audio || native_mp4_candidate {
             Some(
                 app.gateway_client
                     .cached_capabilities(
@@ -2225,7 +2260,10 @@ async fn prepare(
         if requires_audio && !capabilities.as_ref().is_some_and(|caps|caps.required_audio_index) {
             return Err(Error::Code("delivery_unsupported"));
         }
-        let native_mp4 = native_mp4_candidate && capabilities.as_ref().is_some_and(|caps|caps.protocols.iter().any(|p|p=="native_mp4"));
+        let stereo_aac = roku && capabilities.as_ref().is_some_and(|caps| caps.stereo_aac);
+        let legacy_roku = roku && !stereo_aac;
+        let native_mp4 = !legacy_roku && native_mp4_candidate
+            && capabilities.as_ref().is_some_and(|caps| caps.protocols.iter().any(|p| p == "native_mp4"));
         let demuxed_audio = wants_demuxed_audio
             && capabilities
                 .as_ref()
@@ -2244,6 +2282,15 @@ async fn prepare(
             input["trackers"] = json!(source.trackers);
         }
         let mut body = json!({"namespace":target.gateway.namespace,"input":input,"output":{"protocol":if native_mp4 {"native_mp4"} else {"hls"},"video_codecs":request.client.video_codecs,"audio_codecs":request.client.audio_codecs,"max_width":request.client.max_width,"max_height":request.client.max_height,"audio_track":request.audio_track,"subtitle_track":request.subtitle_track,"conversion":request.conversion,"audio_language":request.audio_language,"preferred_audio_language":request.preferred_audio_language,"preferred_subtitle_language":request.preferred_subtitle_language,"subtitles_off":request.subtitles_off || request.profile_subtitles_off},"position_seconds":request.position});
+        if stereo_aac {
+            body["output"]["audio_policy"] = json!("stereo_aac");
+        } else if legacy_roku {
+            body["output"]["audio_codecs"] = json!(["aac"]);
+            body["output"]["conversion"] = json!(match request.conversion {
+                Conversion::Auto | Conversion::Audio => Conversion::Audio,
+                Conversion::Video | Conversion::AudioVideo => Conversion::AudioVideo,
+            });
+        }
         if let Some(receiver) = cast::receiver(&request.client, demuxed_audio) {
             body["output"]["receiver"] = receiver;
         }

@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+const NATIVE_MP4_WITHOUT_STEREO_AAC: usize = 20;
+
 struct Peer {
     frames: Arc<Mutex<Vec<String>>>,
     captions: Arc<Mutex<Vec<Value>>>,
@@ -63,6 +65,273 @@ fn source(app: &App) -> String {
 fn body(source: &str, id: &str, platform: &str) -> Value {
     json!({"request_id":id,"stream_id":source,"client":{"platform":platform,"can_play_direct":true,"max_width":3840,"max_height":2160,"video_codecs":["h264"],"audio_codecs":["aac"]},"position":0})
 }
+#[tokio::test]
+async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
+    for audio in ["dts", "flac", "truehd"] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        let source = source(&app);
+        {
+            let mut streams = app.streams.lock().unwrap();
+            let source = streams.get_mut(&source).unwrap();
+            source.required_audio_index = Some(1);
+            source.media_facts = crate::app_state::StreamMediaFacts {
+                video_codec: Some("hevc".into()),
+                video_ten_bit: true,
+                dv_only: true,
+                audio_codecs: vec![audio.into()],
+                container: Some("mkv".into()),
+                height: Some(4320),
+                hdr_formats: vec!["hdr10".into()],
+            };
+        }
+        let mut input = body(&source, "desktop-local-codecs", "desktop");
+        input["client"]["supports_required_audio_index"] = json!(true);
+        input["client"]["hdr_mode"] = json!("off");
+        input["position"] = json!(31.5);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        assert_eq!(ready["delivery"]["kind"], "direct", "{audio}: {ready}");
+        assert_eq!(ready["delivery"]["position"], 31.5);
+        assert_eq!(ready["delivery"]["required_audio_index"], 1);
+        assert!(peer.events().is_empty());
+        assert!(peer.inputs.lock().unwrap().is_empty());
+    }
+}
+#[tokio::test]
+async fn desktop_conflicting_server_work_is_rejected_before_preparation() {
+    for endpoint in ["/api/playback", "/api/playback-decoder-start"] {
+        for (field, value) in [
+            ("force_gateway", json!(true)),
+            ("conversion", json!("audio")),
+            ("conversion", json!("video")),
+            ("conversion", json!("audio_video")),
+            ("audio_track", json!(2)),
+            ("subtitle_track", json!(3)),
+        ] {
+            let (app, peer) = setup().await;
+            gateway(&app, "first", 1);
+            let source = source(&app);
+            let mut input = body(&source, "desktop-conflict", "desktop");
+            input[field] = value;
+            let (status, error) = request(&app, "member-token-1", "POST", endpoint, input).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint} {field}: {error}");
+            assert_eq!(error["error_code"], "invalid_playback_request");
+            assert!(peer.events().is_empty());
+            assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+#[tokio::test]
+async fn desktop_unavailable_sources_never_allocate_gateway_on_start_or_promotion() {
+    for prepare in [false, true] {
+        let (mut app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        app.direct_probe = Arc::new(crate::gateway::direct_probe::Probe::default());
+        let source = source(&app);
+        app.streams.lock().unwrap().get_mut(&source).unwrap().url = "http://127.0.0.1/private.mp4".into();
+        let mut input = body(&source, "desktop-unavailable", "desktop");
+        input["prepare"] = json!(prepare);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, if prepare { StatusCode::CREATED } else { StatusCode::ACCEPTED }, "{start}");
+        let id = start["id"].as_str().unwrap();
+        if prepare {
+            assert_eq!(start["plan"]["kind"], "direct");
+            assert!(peer.events().is_empty());
+            let (status, promoted) = promote(&app, id, Value::Null).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{promoted}");
+        }
+        let failed = settled(&app, id).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["error_code"], "delivery_unsupported", "{failed}");
+        assert!(failed["delivery"].is_null());
+        assert!(peer.events().is_empty());
+        assert!(peer.inputs.lock().unwrap().is_empty());
+    }
+}
+#[tokio::test]
+async fn desktop_admission_requires_local_delivery_or_negotiated_torrent() {
+    for (scenario, expected) in [
+        ("no-direct", "delivery_unsupported"),
+        ("required-audio", "delivery_unsupported"),
+        ("torrent", "source_format_unsupported"),
+    ] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        let source = source(&app);
+        let mut input = body(&source, "desktop-local-required", "desktop");
+        input["prepare"] = json!(true);
+        match scenario {
+            "no-direct" => input["client"]["can_play_direct"] = json!(false),
+            "required-audio" => app.streams.lock().unwrap().get_mut(&source).unwrap().required_audio_index = Some(1),
+            "torrent" => {
+                let mut streams = app.streams.lock().unwrap();
+                let source = streams.get_mut(&source).unwrap();
+                source.url = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into();
+                source.info_hash = Some("1".repeat(40));
+                source.requires_torrent_gateway = true;
+            }
+            _ => unreachable!(),
+        }
+        let (status, error) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{scenario}: {error}");
+        assert_eq!(error["error_code"], expected);
+        assert!(peer.events().is_empty());
+        assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn desktop_direct_tracks_are_available_for_local_discovery_only_during_the_lease() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = live_source_fixture(&app).await;
+    let mut input = body(&source, "desktop-direct-live-tracks", "desktop");
+    input["prepare"] = json!(true);
+    let token = "member-token-1";
+    let (status, start) = request(&app, token, "POST", "/api/playback", input).await;
+    assert_eq!(status, StatusCode::CREATED, "{start}");
+    assert_eq!(start["plan"]["kind"], "direct");
+    assert_eq!(start["actions"]["tracks"], false);
+    let id = start["id"].as_str().unwrap();
+    let path = format!("/api/playback/{id}");
+    assert_eq!(promote(&app, id, Value::Null).await.0, StatusCode::ACCEPTED);
+    let ready = settled(&app, id).await;
+    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["actions"]["tracks"], true);
+    assert_eq!(ready["actions"]["subtitle_style"], false);
+    assert!(ready["delivery"].get("audio_tracks").is_none());
+    assert!(ready["delivery"].get("subtitle_tracks").is_none());
+
+    let heartbeat = format!("{path}/heartbeat");
+    let (status, renewed) = request(&app, token, "POST", &heartbeat, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    assert_eq!(renewed["actions"]["tracks"], true);
+    let (status, _) = request(&app, "member-token-2", "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(request(&app, token, "DELETE", &path, Value::Null).await.0, StatusCode::OK);
+    let (_, released) = request(&app, token, "GET", &path, Value::Null).await;
+    assert_eq!(released["actions"]["tracks"], false);
+    assert!(peer.events().is_empty());
+}
+
+#[tokio::test]
+async fn roku_release_hints_never_authorize_uninspected_direct_audio() {
+    for audio in [vec![], vec!["aac", "dts"], vec!["dts", "aac"], vec!["eac3"]] {
+        for modern in [false, true] {
+            let (app, peer) = setup().await;
+            gateway(&app, "first", 1);
+            let source = source(&app);
+            {
+                let mut streams = app.streams.lock().unwrap();
+                let source = streams.get_mut(&source).unwrap();
+                source.url = "https://source.fixture.invalid/clean.mp4".into();
+                source.media_facts = crate::app_state::StreamMediaFacts {
+                    video_codec: Some("h264".into()),
+                    audio_codecs: audio.iter().map(|codec| (*codec).into()).collect(),
+                    container: Some("mp4".into()),
+                    height: Some(1080),
+                    ..Default::default()
+                };
+            }
+            let mut input = body(&source, "roku-inspected-audio", "roku");
+            input["client"]["audio_codecs"] = json!(["aac", "eac3"]);
+            if modern {
+                input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+                input["client"]["video"] = json!([{"codec":"h264","max_height":1080,"max_level":41}]);
+            }
+            let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+            let ready = settled(&app, start["id"].as_str().unwrap()).await;
+            assert_eq!(ready["delivery"]["kind"], "gateway", "{audio:?} {modern}: {ready}");
+            assert_eq!(peer.outputs.lock().unwrap()[0]["audio_policy"], "stereo_aac");
+            assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+#[tokio::test]
+async fn roku_audio_recovery_preserves_track_selection_and_clock_across_gateway_versions() {
+    for (mode, conversion, expected) in [
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "auto", "audio"),
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "audio", "audio"),
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "video", "audio_video"),
+        (NATIVE_MP4_WITHOUT_STEREO_AAC, "audio_video", "audio_video"),
+        (0, "audio", "audio"),
+        (0, "audio_video", "audio_video"),
+    ] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        peer.mode.store(mode, Ordering::SeqCst);
+        let source = source(&app);
+        app.streams.lock().unwrap().get_mut(&source).unwrap().url = "https://source.fixture.invalid/movie.mp4".into();
+        let mut input = body(&source, "roku-audio-recovery", "roku");
+        input["conversion"] = json!(conversion);
+        input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+        input["client"]["video"] = json!([{"codec":"h264","max_height":1080}]);
+        input["client"]["audio_codecs"] = json!(["aac", "ac3", "eac3"]);
+        input["audio_track"] = json!(3);
+        input["subtitle_track"] = json!(5);
+        input["audio_language"] = json!("fr");
+        input["position"] = json!(84.5);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        assert_eq!(ready["delivery"]["timeline_offset_seconds"], 84.5);
+        let outputs = peer.outputs.lock().unwrap();
+        let output = &outputs[0];
+        assert_eq!(output["protocol"], "hls");
+        assert_eq!(output["conversion"], expected, "{conversion}: {output}");
+        assert_eq!(output["audio_track"], 3);
+        assert_eq!(output["subtitle_track"], 5);
+        assert_eq!(output["audio_language"], "fr");
+        if mode == NATIVE_MP4_WITHOUT_STEREO_AAC {
+            assert_eq!(output["audio_codecs"], json!(["aac"]));
+            assert!(output.get("audio_policy").is_none());
+        } else {
+            assert_eq!(output["audio_codecs"], json!(["aac", "ac3", "eac3"]));
+            assert_eq!(output["audio_policy"], "stereo_aac");
+        }
+    }
+}
+
+#[tokio::test]
+async fn roku_inspects_headerless_vod_without_using_card_container_hints() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    peer.mode.store(9, Ordering::SeqCst);
+    for (index, url, header, card_container, protocol, format) in [
+        (0, "https://source.fixture.invalid/movie", None, "mkv", "native_mp4", "mp4"),
+        (1, "https://source.fixture.invalid/movie.mp4", Some("Bearer fixture"), "mp4", "hls", "hls"),
+        (2, "https://source.fixture.invalid/movie.M3U8?query=fixture", None, "mp4", "hls", "hls"),
+    ] {
+        let source = source(&app);
+        {
+            let mut streams = app.streams.lock().unwrap();
+            let stream = streams.get_mut(&source).unwrap();
+            stream.url = url.into();
+            stream.media_facts.container = Some(card_container.into());
+            if let Some(header) = header {
+                stream.headers.insert("authorization".into(), header.into());
+            }
+        }
+        let mut input = body(&source, &format!("roku-inspect-container-{index}"), "roku");
+        input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+        input["client"]["video"] = json!([{"codec":"h264","max_height":1080,"max_level":41}]);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+        assert_eq!(ready["delivery"]["format"], format, "{url}: {ready}");
+        assert_eq!(peer.outputs.lock().unwrap()[index]["protocol"], protocol);
+        assert_eq!(peer.inputs.lock().unwrap()[index]["headers"]["authorization"], json!(header));
+        assert!(ready["delivery"].get("headers").is_none());
+    }
+    assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+}
+
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();
@@ -211,7 +480,6 @@ async fn live_admission_defaults_to_direct_on_native_and_gateway_when_forced_wit
         ("android", false, "direct"),
         ("desktop", false, "direct"),
         ("android", true, "gateway"),
-        ("desktop", true, "gateway"),
         ("roku", false, "gateway"),
     ] {
         let (app, peer) = setup().await;
@@ -443,7 +711,7 @@ async fn setup() -> (App, Peer) {
             if state.load(Ordering::SeqCst) == 3 {
                 waiting.notified().await;
             }
-            let native_mp4=state.load(Ordering::SeqCst)==9 && value["output"]["protocol"]=="native_mp4";
+            let native_mp4=matches!(state.load(Ordering::SeqCst), 9 | NATIVE_MP4_WITHOUT_STEREO_AAC) && value["output"]["protocol"]=="native_mp4";
             let position = value["position_seconds"].clone();
             let mut value = remote(&id);
             if state.load(Ordering::SeqCst)==10 {value["external_captions"]=json!(["srt"]);}
@@ -460,7 +728,8 @@ async fn setup() -> (App, Peer) {
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
-        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if mode.load(Ordering::SeqCst)==9{json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if matches!(mode.load(Ordering::SeqCst),9|NATIVE_MP4_WITHOUT_STEREO_AAC){json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
+        if !matches!(mode.load(Ordering::SeqCst),11|NATIVE_MP4_WITHOUT_STEREO_AAC) {value["stereo_aac"]=json!(true);}
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
         Json(value)
@@ -595,7 +864,19 @@ async fn addon_torrent_playback_forwards_file_selection_and_rechecks_gateway_aff
         discovery["events"][0]["streams"][0]["source_fingerprint"],
         discovery["events"][0]["streams"][1]["source_fingerprint"]
     );
-    for platform in ["android", "desktop", "web"] {
+    let (status, rejected) = request(
+        &app,
+        "member-token-1",
+        "POST",
+        "/api/playback",
+        body(first, "torrent-desktop", "desktop"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{rejected}");
+    assert_eq!(rejected["error_code"], "source_format_unsupported");
+    assert!(peer.inputs.lock().unwrap().is_empty());
+
+    for platform in ["android", "web"] {
         let (status, start) = request(
             &app,
             "member-token-1",
@@ -2758,8 +3039,9 @@ async fn gateway_fallback_returns_delivery_unsupported_when_h264_or_aac_omitted(
 }
 
 #[tokio::test]
-async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
+async fn roku_live_https_without_media_evidence_is_inspected() {
     let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
     let source = live_source_fixture(&app).await;
     app.streams
         .lock()
@@ -2773,7 +3055,7 @@ async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
         "POST",
         "/api/playback",
         json!({
-            "request_id": "roku-live-direct-https",
+            "request_id": "roku-live-inspected-https",
             "stream_id": source,
             "client": {
                 "platform": "roku",
@@ -2789,13 +3071,17 @@ async fn roku_live_https_direct_play_is_not_blocked_by_an_unprobed_container() {
     assert_eq!(status, StatusCode::ACCEPTED, "{start}");
     let ready = settled(&app, start["id"].as_str().unwrap()).await;
     assert_eq!(ready["status"], "ready", "{ready}");
-    assert_eq!(ready["delivery"]["kind"], "direct", "{ready}");
+    assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
+    assert_eq!(ready["delivery"]["live"], true);
     assert_eq!(
-        ready["delivery"]["url"],
+        peer.inputs.lock().unwrap()[0]["url"],
         "https://fixture.invalid/live.m3u8",
         "{ready}"
     );
-    assert!(peer.outputs.lock().unwrap().is_empty());
+    let outputs = peer.outputs.lock().unwrap();
+    assert_eq!(outputs[0]["protocol"], "hls");
+    assert_eq!(outputs[0]["audio_policy"], "stereo_aac");
+    assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
