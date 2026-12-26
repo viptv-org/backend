@@ -58,6 +58,8 @@ struct ReceiverPayload<'a> {
     video: Vec<ReceiverVideoPayload<'a>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     demuxed_audio: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hls_ts_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     eac3_channels: Option<u32>,
 }
@@ -72,8 +74,8 @@ struct ReceiverVideoPayload<'a> {
     max_level: Option<u32>,
     ten_bit: bool,
     hdr: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    hdr_formats: &'a Vec<String>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    hdr_formats: &'a [String],
 }
 
 pub(super) fn default_platform() -> Platform {
@@ -192,8 +194,19 @@ pub(super) fn supports_dolby_vision(client: &Facts) -> bool {
     })
 }
 
-pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
-    if client.video.is_empty() || !client.containers.iter().any(|c| c == "hls_fmp4") {
+pub(super) fn bounded_h264_dimensions(client: &Facts) -> (u32, u32) {
+    let (width, height) = client
+        .video
+        .iter()
+        .find(|fact| fact.codec == "h264")
+        .map(|fact| derived_dimensions(std::slice::from_ref(fact)))
+        .unwrap_or((1920, 1080));
+    (client.max_width.min(width).min(1920), client.max_height.min(height).min(1080))
+}
+
+pub(super) fn receiver(client: &Facts, demuxed_audio: bool, allow_hls_ts: bool) -> Option<Value> {
+    let hls_ts_only = client.video.is_empty() || !client.containers.iter().any(|c| c == "hls_fmp4");
+    if hls_ts_only && !allow_hls_ts {
         return None;
     }
     let ten_bit = client.video.iter().any(|fact| fact.ten_bit);
@@ -201,7 +214,7 @@ pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
         .video
         .iter()
         .any(|fact| fact.ten_bit && !fact.hdr.is_empty());
-    let video = client
+    let mut video: Vec<_> = client
         .video
         .iter()
         .map(|fact| ReceiverVideoPayload {
@@ -214,6 +227,18 @@ pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
             hdr_formats: &fact.hdr,
         })
         .collect();
+    if video.is_empty() {
+        let (width, height) = bounded_h264_dimensions(client);
+        video.push(ReceiverVideoPayload {
+            codec: "h264",
+            max_width: Some(width),
+            max_height: height,
+            max_level: Some(41),
+            ten_bit: false,
+            hdr: false,
+            hdr_formats: &[],
+        });
+    }
     let eac3_channels = client
         .eac3_channels
         .filter(|channels| (1..=8).contains(channels));
@@ -221,7 +246,8 @@ pub(super) fn receiver(client: &Facts, demuxed_audio: bool) -> Option<Value> {
         ten_bit,
         hdr,
         video,
-        demuxed_audio,
+        demuxed_audio: demuxed_audio && !hls_ts_only,
+        hls_ts_only,
         eac3_channels,
     })
     .ok()

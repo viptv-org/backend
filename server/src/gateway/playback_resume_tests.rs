@@ -126,7 +126,7 @@ async fn gateway_resume_reports_applied_source_clock_and_renew_retains_delivery(
 }
 
 #[tokio::test]
-async fn native_mp4_is_capability_negotiated_and_preserves_one_native_seek() {
+async fn negotiated_native_mp4_keeps_the_requested_client_position() {
     let (app, peer) = setup().await;
     gateway(&app, "first", 0);
     peer.mode.store(9, Ordering::SeqCst);
@@ -134,13 +134,13 @@ async fn native_mp4_is_capability_negotiated_and_preserves_one_native_seek() {
     let mp4 = &["hls_fmp4", "mp4"][..];
     for (index, (platform, containers, force_gateway, expected, stereo)) in [
         ("android", &[][..], true, "mp4", false),
-        ("android_tv", &[][..], false, "mp4", true),
+        ("android_tv", &[][..], false, "hls", true),
+        ("android_tv", mp4, false, "mp4", true),
         ("android_tv", &["hls_ts"][..], false, "hls", true),
         ("web", &[][..], true, "hls", false),
         ("roku", &[][..], false, "hls", true),
         ("roku", mp4, false, "mp4", true),
         ("tizen", mp4, true, "mp4", true),
-        ("webos", mp4, true, "mp4", true),
         ("vizio", mp4, true, "hls", true),
     ].into_iter().enumerate() {
         let mut input = body(&source, &format!("native_mp4_{index}"), platform);
@@ -150,19 +150,12 @@ async fn native_mp4_is_capability_negotiated_and_preserves_one_native_seek() {
             input["client"]["containers"] = json!(containers);
             input["client"]["video"] = json!([{"codec":"h264","max_height":1080,"max_level":41}]);
         }
-        let prepare = platform == "webos";
-        if prepare {
-            input["prepare"] = json!(true);
-            app.streams.lock().unwrap().get_mut(&source).unwrap().media_facts.container = Some("mkv".into());
+        if platform == "tizen" || platform == "vizio" {
+            input["client"]["can_play_direct"] = json!(false);
         }
         let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
-        assert_eq!(status, if prepare { StatusCode::CREATED } else { StatusCode::ACCEPTED }, "{platform}: {created}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{platform}: {created}");
         let id = created["id"].as_str().unwrap();
-        if prepare {
-            assert_eq!(created["plan"]["kind"], "gateway");
-            assert_eq!(peer.outputs.lock().unwrap().len(), index);
-            assert_eq!(promote(&app, id, Value::Null).await.0, StatusCode::ACCEPTED);
-        }
         let ready = settled(&app, id).await;
         assert_eq!(ready["delivery"]["format"], expected, "{platform}: {ready}");
         assert_eq!(ready["delivery"]["position"], if expected == "mp4" { 48.6 } else { 0.0 });
@@ -171,6 +164,30 @@ async fn native_mp4_is_capability_negotiated_and_preserves_one_native_seek() {
         assert_eq!(outputs[index]["protocol"], if expected == "mp4" { "native_mp4" } else { "hls" });
         assert_eq!(outputs[index]["audio_policy"], if stereo { json!("stereo_aac") } else { Value::Null });
     }
+}
+
+#[tokio::test]
+async fn prepared_webos_playback_waits_until_promotion_for_media_inspection() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 0);
+    peer.mode.store(9, Ordering::SeqCst);
+    let source = source(&app);
+    app.streams.lock().unwrap().get_mut(&source).unwrap().media_facts.container = Some("mkv".into());
+    let mut input = body(&source, "prepared-webos", "webos");
+    input["prepare"] = json!(true);
+    input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+    input["client"]["video"] = json!([{"codec":"h264","max_height":1080,"max_level":41}]);
+    let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["plan"]["kind"], "gateway");
+    assert!(peer.outputs.lock().unwrap().is_empty());
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(promote(&app, id, Value::Null).await.0, StatusCode::ACCEPTED);
+    let ready = settled(&app, id).await;
+    assert_eq!(ready["delivery"]["format"], "mp4", "{ready}");
+    let outputs = peer.outputs.lock().unwrap();
+    assert_eq!(outputs[0]["protocol"], "native_mp4");
+    assert_eq!(outputs[0]["audio_policy"], "stereo_aac");
 }
 
 #[tokio::test]
