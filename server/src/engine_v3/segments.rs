@@ -7,7 +7,7 @@ const ANISKIP_BASE: &str = "https://api.aniskip.com";
 const ANIMESKIP_BASE: &str = "https://api.anime-skip.com/graphql";
 pub(crate) const ANIMESKIP_CLIENT_ID: &str = "ZGfO0sMF3eCwLYf8yMSCJjlynwNGRXWE";
 const THEINTRODB_BASE: &str = "https://api.theintrodb.org/v4";
-const SKIPDB_BASE: &str = "https://skipdb.tv";
+pub(crate) const SKIPDB_BASE: &str = "https://api.skipdb.tv";
 const ANIMESKIP_SHOWS_QUERY: &str = "query Shows($serviceId: String!) { findShowsByExternalId(service: ANILIST, serviceId: $serviceId) { id deletedAt externalLinks { service url } } }";
 const ANIMESKIP_EPISODES_QUERY: &str = "query Episodes($showId: ID!) { findEpisodesByShowId(showId: $showId) { season number absoluteNumber deletedAt timestamps { at type { name } } } }";
 const RELEASE_NAMESPACES: [&str; 4] = ["mal", "kitsu", "anilist", "anidb"];
@@ -39,6 +39,8 @@ pub(crate) struct Segment {
     pub(crate) mixed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) open_ended: bool,
+    #[serde(skip)]
+    stated_length_ms: Option<u64>,
 }
 
 impl Segment {
@@ -54,7 +56,19 @@ impl Segment {
             end_ms,
             mixed: false,
             open_ended,
+            stated_length_ms: None,
         })
+    }
+
+    fn latest_ms(&self) -> u64 {
+        if self.open_ended { self.start_ms } else { self.end_ms }
+    }
+
+    fn fits(&self, length: &Length) -> bool {
+        match self.kind {
+            "credits" => self.start_ms * 5 >= length.ms * 3,
+            _ => !length.stated || self.start_ms * 3 <= length.ms * 2,
+        }
     }
 
     fn ending_with(self, length_ms: Option<u64>) -> Self {
@@ -66,6 +80,39 @@ impl Segment {
             _ => self,
         }
     }
+}
+
+struct Length {
+    ms: u64,
+    stated: bool,
+}
+
+impl Length {
+    fn of(rows: &[Segment], file_ms: Option<u64>) -> Self {
+        if let Some(ms) = file_ms {
+            return Self { ms, stated: true };
+        }
+        let stated = rows.iter().filter_map(|row| row.stated_length_ms).max();
+        let latest = rows.iter().map(Segment::latest_ms).max();
+        Self {
+            ms: stated.max(latest).unwrap_or(0),
+            stated: stated.is_some(),
+        }
+    }
+}
+
+pub(crate) fn choose(rows: Vec<Segment>, file_ms: Option<u64>) -> Vec<Segment> {
+    let length = Length::of(&rows, file_ms);
+    let mut chosen: Vec<Segment> = Vec::new();
+    for row in rows.into_iter().filter(|row| row.fits(&length)) {
+        match chosen.iter_mut().find(|existing| existing.kind == row.kind) {
+            Some(existing) if existing.open_ended && !row.open_ended => *existing = row,
+            Some(_) => {}
+            None => chosen.push(row),
+        }
+    }
+    chosen.sort_by_key(|segment| segment.start_ms);
+    chosen
 }
 
 enum End {
@@ -270,30 +317,15 @@ impl Service {
         }
     }
 
-    pub(crate) async fn lookup(&self, target: &Target) -> Vec<Segment> {
+    pub(crate) async fn lookup(&self, target: &Target, length_ms: Option<u64>) -> Vec<Segment> {
         let (aniskip, animeskip, theintrodb, skipdb) = tokio::join!(
             self.aniskip_lookup(target),
             self.animeskip_lookup(target),
             self.theintrodb_lookup(target),
             self.skipdb_lookup(target)
         );
-        let mut merged: Vec<Segment> = Vec::new();
-        self.merge(&mut merged, aniskip);
-        self.merge(&mut merged, animeskip);
-        self.merge(&mut merged, theintrodb);
-        self.merge(&mut merged, skipdb);
-        merged.sort_by_key(|segment| segment.start_ms);
-        merged
-    }
-
-    fn merge(&self, merged: &mut Vec<Segment>, incoming: Vec<Segment>) {
-        for segment in incoming {
-            match merged.iter_mut().find(|existing| existing.kind == segment.kind) {
-                Some(existing) if existing.open_ended && !segment.open_ended => *existing = segment,
-                Some(_) => {}
-                None => merged.push(segment),
-            }
-        }
+        let rows = [aniskip, animeskip, theintrodb, skipdb].concat();
+        choose(rows, length_ms)
     }
 
     async fn aniskip_lookup(&self, target: &Target) -> Vec<Segment> {
@@ -446,37 +478,34 @@ pub(crate) fn parse(document: &Value) -> Vec<Segment> {
         let Some(segment) = Segment::new(kind, start_ms, End::At(end_ms)) else {
             continue;
         };
-        let segment = Segment { mixed, ..segment };
-        match segments.iter_mut().find(|existing| existing.kind == kind) {
-            Some(existing) if existing.mixed && !mixed => *existing = segment,
-            Some(_) => {}
-            None => segments.push(segment),
-        }
+        segments.push(Segment {
+            mixed,
+            stated_length_ms: seconds_ms(&result["episodeLength"]).filter(|length| *length > 0),
+            ..segment
+        });
     }
-    segments.sort_by_key(|segment| segment.start_ms);
+    segments.sort_by_key(|segment| segment.mixed);
     segments
 }
 
 pub(crate) fn parse_theintrodb(document: &Value) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
     for (field, kind) in [("intro", "intro"), ("recap", "recap"), ("credits", "credits")] {
-        let Some(segment) = introdb_segment(&document[field], kind) else {
-            continue;
-        };
-        segments.push(segment);
+        segments.extend(introdb_rows(&document[field], kind));
     }
-    segments.sort_by_key(|segment| segment.start_ms);
     segments
 }
 
-fn introdb_segment(list: &Value, kind: &'static str) -> Option<Segment> {
-    list.as_array().into_iter().flatten().take(MAX_RESULTS).find_map(|row| {
+fn introdb_rows(list: &Value, kind: &'static str) -> Vec<Segment> {
+    let rows = list.as_array().into_iter().flatten().take(MAX_RESULTS);
+    rows.filter_map(|row| {
         let start_ms = match &row["start_ms"] {
             Value::Null => 0,
             value => milliseconds_ms(value)?,
         };
         Segment::new(kind, start_ms, End::milliseconds(&row["end_ms"])?)
     })
+    .collect()
 }
 
 pub(crate) fn parse_skipdb(document: &Value) -> Vec<Segment> {
@@ -491,7 +520,6 @@ pub(crate) fn parse_skipdb(document: &Value) -> Vec<Segment> {
         };
         segments.extend(Segment::new(kind, start_ms, end));
     }
-    segments.sort_by_key(|segment| segment.start_ms);
     segments
 }
 
@@ -606,9 +634,6 @@ fn animeskip_timestamps(timestamps: &Value) -> Vec<Segment> {
             Some((end_ms, _)) => End::At(*end_ms),
             None => End::Open,
         };
-        if segments.iter().any(|segment| segment.kind == *kind) {
-            continue;
-        }
         segments.extend(Segment::new(kind, *start_ms, end));
     }
     segments
@@ -621,10 +646,8 @@ fn seconds_ms(value: &Value) -> Option<u64> {
 }
 
 fn milliseconds_ms(value: &Value) -> Option<u64> {
-    let Some(millis) = value.as_u64().or_else(|| value.as_f64().map(|s| s.round() as u64)) else {
-        return None;
-    };
-    (millis as f64 <= MAX_MILLISECONDS).then_some(millis)
+    let millis = value.as_f64()?;
+    (0.0..=MAX_MILLISECONDS).contains(&millis).then(|| millis.round() as u64)
 }
 
 fn release(ids: &[ExternalId]) -> Option<MediaIdentity> {
@@ -854,7 +877,7 @@ pub(crate) async fn answer(app: &App, lease: &ResourceLease, card: Option<&Card>
     };
     let segments: Vec<Segment> = app
         .segments
-        .lookup(&target)
+        .lookup(&target, length_ms)
         .await
         .into_iter()
         .map(|segment| segment.ending_with(length_ms))
