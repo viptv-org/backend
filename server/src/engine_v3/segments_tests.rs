@@ -1,6 +1,6 @@
 use super::anime_show_tests::stack;
 use super::segments::{
-    animeskip_segments, animeskip_show_for, answer, choose, parse, parse_skipdb, parse_theintrodb, target, Service, Target,
+    animeskip_segments, animeskip_shows_for, answer, choose, parse, parse_skipdb, parse_theintrodb, target, Service, Target,
 };
 use crate::{auth, test_support::StoppedClock, ResourceLease};
 use axum::{
@@ -706,13 +706,20 @@ fn an_animeskip_show_is_used_only_when_its_anilist_link_names_the_anime_asked_fo
         let shows = [other.clone(), deleted.clone(), animeskip_listed("asked-for", service, url)];
         let document = json!({"data":{"findShowsByExternalId":shows}});
         assert_eq!(
-            animeskip_show_for(&document, 104578).as_deref(),
-            used.then_some("asked-for"),
+            animeskip_shows_for(&document, 104578),
+            if used { vec!["asked-for".to_owned()] } else { Vec::new() },
             "{service} {url}"
         );
     }
     let unlinked = json!({"data":{"findShowsByExternalId":[{"id":"unlinked","deletedAt":null,"externalLinks":[]},{"id":"unlinked","deletedAt":null}]}});
-    assert_eq!(animeskip_show_for(&unlinked, 104578), None);
+    assert_eq!(animeskip_shows_for(&unlinked, 104578), Vec::<String>::new());
+    let first = animeskip_listed("first", "anilist.co", "https://anilist.co/anime/104578");
+    let repeated = animeskip_listed("first", "anilist.co", "https://anilist.co/anime/104578");
+    let second = animeskip_listed("second", "anilist.co", "https://anilist.co/anime/104578");
+    let third = animeskip_listed("third", "anilist.co", "https://anilist.co/anime/104578");
+    let fourth = animeskip_listed("fourth", "anilist.co", "https://anilist.co/anime/104578");
+    let document = json!({"data":{"findShowsByExternalId":[first, repeated, second, third, fourth]}});
+    assert_eq!(animeskip_shows_for(&document, 104578), vec!["first", "second", "third"]);
 }
 
 async fn animeskip_source(episodes: Value) -> Source {
@@ -763,6 +770,62 @@ async fn animeskip_source(episodes: Value) -> Source {
         reads,
         task,
     }
+}
+
+async fn animeskip_shows_source(
+    shows: Value,
+    episodes: Value,
+) -> (Source, Arc<std::sync::Mutex<Vec<String>>>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = asked.clone();
+    let routes = Router::new()
+        .route(
+            "/graphql",
+            post(move |body: String| {
+                let count = count.clone();
+                let recorded = recorded.clone();
+                let shows = shows.clone();
+                let episodes = episodes.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let body: Value = serde_json::from_str(&body).unwrap();
+                    let query = body["query"].as_str().unwrap();
+                    let data = if query.contains("findShowsByExternalId") {
+                        json!({"findShowsByExternalId": shows})
+                    } else {
+                        assert!(query.contains("findEpisodesByShowId"), "{query}");
+                        let show = body["variables"]["showId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        recorded.lock().unwrap().push(show.clone());
+                        let rows = episodes.get(show.as_str()).cloned().unwrap_or_else(|| json!([]));
+                        json!({"findEpisodesByShowId": rows})
+                    };
+                    (StatusCode::OK, axum::Json(json!({"data": data})))
+                }
+            }),
+        )
+        .fallback(|method: axum::http::Method| async move {
+            if method.is_safe() {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    (
+        Source {
+            base: format!("http://{address}/graphql"),
+            reads,
+            task,
+        },
+        asked,
+    )
 }
 
 async fn attack_on_titan_fribb() -> Source {
@@ -1096,6 +1159,91 @@ async fn the_animeskip_adapter_asks_the_anilist_show_and_serves_the_episode() {
         unplaced: false,
     };
     assert!(service.lookup(&unknown, None).await.is_empty());
+    assert_eq!(source.reads.load(Ordering::SeqCst), 4);
+}
+
+fn animeskip_duplicate_shows() -> Value {
+    json!([
+        animeskip_listed("show-empty", "anilist.co", "https://anilist.co/anime/104578"),
+        animeskip_listed("show-times", "anilist.co", "https://anilist.co/anime/104578")
+    ])
+}
+
+fn animeskip_known_segments() -> Value {
+    json!([
+        {"kind":"recap","start_ms":0,"end_ms":24500},
+        {"kind":"intro","start_ms":90000,"end_ms":180000},
+        {"kind":"credits","start_ms":1290000,"end_ms":1350000}
+    ])
+}
+
+#[tokio::test]
+async fn animeskip_tries_the_next_show_when_the_first_lists_no_episodes() {
+    let (source, asked) = animeskip_shows_source(
+        animeskip_duplicate_shows(),
+        json!({"show-times": animeskip_episodes()}),
+    )
+    .await;
+    let service = Service::fixture(None, Some(&source.base), None, None);
+    assert_eq!(
+        serde_json::to_value(service.lookup(&animeskip_target(), None).await).unwrap(),
+        animeskip_known_segments()
+    );
+    assert_eq!(*asked.lock().unwrap(), vec!["show-empty".to_string(), "show-times".to_string()]);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn animeskip_tries_the_next_show_when_the_first_episode_has_no_times() {
+    let silent = json!([
+        {"season":"1","number":"10","absoluteNumber":"10","deletedAt":null,"timestamps":[]}
+    ]);
+    let (source, asked) = animeskip_shows_source(
+        animeskip_duplicate_shows(),
+        json!({"show-empty": silent, "show-times": animeskip_episodes()}),
+    )
+    .await;
+    let service = Service::fixture(None, Some(&source.base), None, None);
+    assert_eq!(
+        serde_json::to_value(service.lookup(&animeskip_target(), None).await).unwrap(),
+        animeskip_known_segments()
+    );
+    assert_eq!(*asked.lock().unwrap(), vec!["show-empty".to_string(), "show-times".to_string()]);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn animeskip_keeps_the_first_show_that_has_the_episode() {
+    let (source, asked) = animeskip_shows_source(
+        animeskip_duplicate_shows(),
+        json!({"show-empty": animeskip_episodes(), "show-times": animeskip_episodes()}),
+    )
+    .await;
+    let service = Service::fixture(None, Some(&source.base), None, None);
+    assert_eq!(
+        serde_json::to_value(service.lookup(&animeskip_target(), None).await).unwrap(),
+        animeskip_known_segments()
+    );
+    assert_eq!(*asked.lock().unwrap(), vec!["show-empty".to_string()]);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn animeskip_tries_three_shows_at_most_and_caches_the_miss() {
+    let shows = json!([
+        animeskip_listed("show-1", "anilist.co", "https://anilist.co/anime/104578"),
+        animeskip_listed("show-2", "anilist.co", "https://anilist.co/anime/104578"),
+        animeskip_listed("show-3", "anilist.co", "https://anilist.co/anime/104578"),
+        animeskip_listed("show-4", "anilist.co", "https://anilist.co/anime/104578")
+    ]);
+    let (source, asked) =
+        animeskip_shows_source(shows, json!({"show-4": animeskip_episodes()})).await;
+    let service = Service::fixture(None, Some(&source.base), None, None);
+    assert!(service.lookup(&animeskip_target(), None).await.is_empty());
+    assert_eq!(*asked.lock().unwrap(), vec!["show-1".to_string(), "show-2".to_string(), "show-3".to_string()]);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 4);
+    assert!(service.lookup(&animeskip_target(), None).await.is_empty());
+    assert_eq!(*asked.lock().unwrap(), vec!["show-1".to_string(), "show-2".to_string(), "show-3".to_string()]);
     assert_eq!(source.reads.load(Ordering::SeqCst), 4);
 }
 
