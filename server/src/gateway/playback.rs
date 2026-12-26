@@ -1535,6 +1535,14 @@ async fn choose(
     .map_err(|_| Error::Code("gateway_unavailable"))?
 }
 fn validate(request: &Start) -> Result<(), Error> {
+    if request.local_desktop()
+        && (request.force_gateway
+            || request.conversion != Conversion::Auto
+            || request.audio_track.is_some()
+            || request.subtitle_track.is_some())
+    {
+        return Err(Error::Code("invalid_playback_request"));
+    }
     if request.prepare && (request.replace_source.is_some() || request.decoder_start) {
         return Err(Error::Code("invalid_playback_request"));
     }

@@ -95,6 +95,30 @@ async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
         assert!(peer.inputs.lock().unwrap().is_empty());
     }
 }
+#[tokio::test]
+async fn desktop_conflicting_server_work_is_rejected_before_preparation() {
+    for endpoint in ["/api/playback", "/api/playback-decoder-start"] {
+        for (field, value) in [
+            ("force_gateway", json!(true)),
+            ("conversion", json!("audio")),
+            ("conversion", json!("video")),
+            ("conversion", json!("audio_video")),
+            ("audio_track", json!(2)),
+            ("subtitle_track", json!(3)),
+        ] {
+            let (app, peer) = setup().await;
+            gateway(&app, "first", 1);
+            let source = source(&app);
+            let mut input = body(&source, "desktop-conflict", "desktop");
+            input[field] = value;
+            let (status, error) = request(&app, "member-token-1", "POST", endpoint, input).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint} {field}: {error}");
+            assert_eq!(error["error_code"], "invalid_playback_request");
+            assert!(peer.events().is_empty());
+            assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+        }
+    }
+}
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();
