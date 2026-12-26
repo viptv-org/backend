@@ -1092,3 +1092,26 @@ async fn roku_receiver_forwards_eac3_channels_to_gateway() {
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0]["receiver"]["eac3_channels"], 8);
 }
+
+#[tokio::test]
+async fn cast_delivery_sends_translated_legacy_subtitle_values() {
+    let (app, _peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = source(&app);
+    let (_, defaults) = request(&app, "member-token-1", "GET", "/api/profiles/1/preferences", Value::Null).await;
+    let mut legacy = defaults["preferences"].clone();
+    legacy["subtitle_background_color"] = json!("#000000CC");
+    legacy["subtitle_text_color"] = json!("#F5C542");
+    legacy["subtitle_font_scale"] = json!(0.8);
+    assert_eq!(
+        request(&app, "member-token-1", "PUT", "/api/profiles/1/preferences", json!({"revision": 0, "preferences": legacy})).await.0,
+        StatusCode::OK
+    );
+    let start = admit(&app, cast_body(&source, "cast-legacy-look", json!([{"codec":"h264","max_height":1080}]), json!(["aac"]))).await;
+    let ready = settled(&app, start["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(
+        ready["delivery"]["subtitle_appearance"],
+        json!({"font_scale": 0.75, "text_color": "#FFE16B", "background_color": "#BF000000", "edge_style": "auto", "lift": 0})
+    );
+}

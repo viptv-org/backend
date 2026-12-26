@@ -1227,6 +1227,29 @@ async fn v3_profile_preferences_reach_gateway_and_decoder_without_rewriting_retr
 }
 
 #[tokio::test]
+async fn legacy_tv_subtitle_values_reach_playback_delivery_as_the_new_ones() {
+    let (app, _peer) = setup().await;
+    let source = source(&app);
+    gateway(&app, "first", 0);
+    let (_, defaults) = request(&app, "member-token-1", "GET", "/api/profiles/1/preferences", Value::Null).await;
+    let mut legacy = defaults["preferences"].clone();
+    legacy["subtitle_background_color"] = json!("#000000CC");
+    legacy["subtitle_text_color"] = json!("#F5C542");
+    legacy["subtitle_font_scale"] = json!(0.8);
+    assert_eq!(
+        request(&app, "member-token-1", "PUT", "/api/profiles/1/preferences", json!({"revision": 0, "preferences": legacy})).await.0,
+        StatusCode::OK
+    );
+    let (_, admission) = request(&app, "member-token-1", "POST", "/api/playback", body(&source, "legacy_subtitle_look", "roku")).await;
+    let ready = settled(&app, admission["id"].as_str().unwrap()).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(
+        ready["delivery"]["subtitle_appearance"],
+        json!({"font_scale": 0.75, "text_color": "#FFE16B", "background_color": "#BF000000", "edge_style": "auto", "lift": 0})
+    );
+}
+
+#[tokio::test]
 async fn never_subtitle_mode_keeps_direct_play_and_turns_subtitles_off_on_gateways() {
     let (app, peer) = setup().await;
     let scoped = app.clone().with_lease(lease());

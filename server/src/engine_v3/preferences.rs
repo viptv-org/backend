@@ -25,20 +25,42 @@ pub(crate) async fn get(
     super::viewing_presentation::preference_controls(&mut value);
     Ok(axum::Json(value))
 }
+/// The old TV controls' values, translated on read so a stored profile selects the new rows.
+pub(crate) fn translate_legacy_subtitle_style(preferences: &mut ProfilePreferences) {
+    if preferences.subtitle_background_color.eq_ignore_ascii_case("#000000CC") {
+        preferences.subtitle_background_color = "#BF000000".into();
+    } else if preferences.subtitle_background_color.eq_ignore_ascii_case("#000000") {
+        preferences.subtitle_background_color = "#FF000000".into();
+    }
+    if preferences.subtitle_text_color.eq_ignore_ascii_case("#F5C542") {
+        preferences.subtitle_text_color = "#FFE16B".into();
+    }
+    if (preferences.subtitle_font_scale - 0.8).abs() < 1e-9 {
+        preferences.subtitle_font_scale = 0.75;
+    }
+}
 pub(crate) fn read(db: &Connection, account: i64, profile: i64) -> Result<PreferencesSnapshot, ApiError> {
     let row:Option<(u64,String)>=db.query_row("SELECT revision,value FROM engine_profile_preferences WHERE account_id=?1 AND profile_id=?2",params![account,profile],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
     match row {
-        Some((revision, value)) => Ok(PreferencesSnapshot {
-            revision,
-            preferences: serde_json::from_str(&value)
-                .map_err(|_| ApiError::from("Preferences unavailable"))?,
-            display: DisplayPreferences::default(),
-        }),
-        None => Ok(PreferencesSnapshot {
-            revision: 0,
-            preferences: inherited(db, profile)?,
-            display: DisplayPreferences::default(),
-        }),
+        Some((revision, value)) => {
+            let mut preferences: ProfilePreferences = serde_json::from_str(&value)
+                .map_err(|_| ApiError::from("Preferences unavailable"))?;
+            translate_legacy_subtitle_style(&mut preferences);
+            Ok(PreferencesSnapshot {
+                revision,
+                preferences,
+                display: DisplayPreferences::default(),
+            })
+        }
+        None => {
+            let mut preferences = inherited(db, profile)?;
+            translate_legacy_subtitle_style(&mut preferences);
+            Ok(PreferencesSnapshot {
+                revision: 0,
+                preferences,
+                display: DisplayPreferences::default(),
+            })
+        }
     }
 }
 pub(crate) fn read_display(

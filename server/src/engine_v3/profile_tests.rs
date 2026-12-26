@@ -773,6 +773,146 @@ async fn phone_subtitle_values_select_on_tv_and_older_clients_still_get_a_full_p
     );
 }
 
+fn selected_choice_label(controls: &Value, id: &str, value: &Value) -> Option<String> {
+    controls
+        .as_array()?
+        .iter()
+        .find(|control| control["id"] == id)?
+        ["choices"]
+        .as_array()?
+        .iter()
+        .find(|choice| choice["value"] == *value)?["label"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+#[tokio::test]
+async fn legacy_tv_subtitle_values_read_as_the_new_ones_without_rewriting_storage() {
+    let app = fixture();
+    let path = "/api/profiles/1/preferences";
+    let stored = || -> Value {
+        let db = app.db.lock().unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT value FROM engine_profile_preferences WHERE profile_id=1 AND account_id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    let (status, defaults) = request(&app, "member-token-1", "GET", path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{defaults}");
+    let save = |revision: u64, preferences: Value| {
+        let app = &app;
+        async move {
+            let (status, body) = request(
+                app,
+                "member-token-1",
+                "PUT",
+                path,
+                json!({"revision": revision, "preferences": preferences}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+
+    let mut legacy = defaults["preferences"].clone();
+    legacy["subtitle_background_color"] = json!("#000000CC");
+    legacy["subtitle_text_color"] = json!("#F5C542");
+    legacy["subtitle_font_scale"] = json!(0.8);
+    let saved = save(0, legacy).await;
+    assert_eq!(stored()["subtitle_background_color"], "#000000CC");
+    assert_eq!(stored()["subtitle_text_color"], "#F5C542");
+    assert_eq!(stored()["subtitle_font_scale"], 0.8);
+
+    let (status, read) = request(&app, "member-token-1", "GET", path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["revision"], saved["revision"]);
+    assert_eq!(read["preferences"]["subtitle_background_color"], "#BF000000");
+    assert_eq!(read["preferences"]["subtitle_text_color"], "#FFE16B");
+    assert_eq!(read["preferences"]["subtitle_font_scale"], 0.75);
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_background_color", &read["preferences"]["subtitle_background_color"]).as_deref(),
+        Some("75%")
+    );
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_text_color", &read["preferences"]["subtitle_text_color"]).as_deref(),
+        Some("Yellow")
+    );
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_font_scale", &read["preferences"]["subtitle_font_scale"]).as_deref(),
+        Some("Small")
+    );
+    assert_eq!(stored()["subtitle_background_color"], "#000000CC");
+    assert_eq!(stored()["subtitle_text_color"], "#F5C542");
+    assert_eq!(stored()["subtitle_font_scale"], 0.8);
+
+    let next = save(read["revision"].as_u64().unwrap(), read["preferences"].clone()).await;
+    assert_eq!(stored()["subtitle_background_color"], "#BF000000");
+    assert_eq!(stored()["subtitle_text_color"], "#FFE16B");
+    assert_eq!(stored()["subtitle_font_scale"], 0.75);
+
+    let mut black = next["preferences"].clone();
+    black["subtitle_background_color"] = json!("#000000");
+    let black_saved = save(next["revision"].as_u64().unwrap(), black).await;
+    let (_, read) = request(&app, "member-token-1", "GET", path, Value::Null).await;
+    assert_eq!(read["preferences"]["subtitle_background_color"], "#FF000000");
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_background_color", &read["preferences"]["subtitle_background_color"]).as_deref(),
+        Some("100%")
+    );
+    assert_eq!(stored()["subtitle_background_color"], "#000000");
+
+    let mut other = black_saved["preferences"].clone();
+    other["subtitle_background_color"] = json!("#80000000");
+    other["subtitle_text_color"] = json!("#7AE0EC");
+    other["subtitle_font_scale"] = json!(1.25);
+    other["subtitle_edge_style"] = json!("shadow");
+    other["subtitle_lift"] = json!(20);
+    let other_saved = save(black_saved["revision"].as_u64().unwrap(), other).await;
+    let (_, read) = request(&app, "member-token-1", "GET", path, Value::Null).await;
+    assert_eq!(read["preferences"]["subtitle_background_color"], "#80000000");
+    assert_eq!(read["preferences"]["subtitle_text_color"], "#7AE0EC");
+    assert_eq!(read["preferences"]["subtitle_font_scale"], 1.25);
+    assert_eq!(read["preferences"]["subtitle_edge_style"], "shadow");
+    assert_eq!(read["preferences"]["subtitle_lift"], 20);
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_background_color", &read["preferences"]["subtitle_background_color"]).as_deref(),
+        Some("50%")
+    );
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_text_color", &read["preferences"]["subtitle_text_color"]).as_deref(),
+        Some("Blue")
+    );
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_font_scale", &read["preferences"]["subtitle_font_scale"]).as_deref(),
+        Some("Large")
+    );
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_edge_style", &read["preferences"]["subtitle_edge_style"]).as_deref(),
+        Some("Shadow")
+    );
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_lift", &read["preferences"]["subtitle_lift"]).as_deref(),
+        Some("High")
+    );
+
+    let mut custom = other_saved["preferences"].clone();
+    custom["subtitle_text_color"] = json!("#123456");
+    let custom_saved = save(other_saved["revision"].as_u64().unwrap(), custom).await;
+    let (_, read) = request(&app, "member-token-1", "GET", path, Value::Null).await;
+    assert_eq!(read["preferences"]["subtitle_text_color"], "#123456");
+    assert_eq!(
+        selected_choice_label(&read["controls"], "subtitle_text_color", &read["preferences"]["subtitle_text_color"]),
+        None
+    );
+    assert_eq!(stored()["subtitle_text_color"], "#123456");
+    assert_eq!(custom_saved["preferences"]["subtitle_text_color"], "#123456");
+}
+
 fn profile_card(list: &Value, id: &str) -> Value {
     list["profiles"]
         .as_array()
