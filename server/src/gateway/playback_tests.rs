@@ -68,6 +68,43 @@ fn body(source: &str, id: &str, platform: &str) -> Value {
     json!({"request_id":id,"stream_id":source,"client":{"platform":platform,"can_play_direct":true,"max_width":3840,"max_height":2160,"video_codecs":["h264"],"audio_codecs":["aac"]},"position":0})
 }
 #[tokio::test]
+async fn timing_release_survives_fresh_grants_for_the_same_input() {
+    let (app, _peer) = setup().await;
+    source(&app);
+    let scoped = app.clone().with_lease(lease());
+    let first = json!({"url":"https://source.fixture.invalid/first.mp4","name":"Same label"});
+    let other = json!({"url":"https://source.fixture.invalid/other.mp4","name":"Same label"});
+    let (cards, error) = scoped.register("addon:1", vec![first.clone(), first, other], "movie");
+    assert!(error.is_none(), "{error:?}");
+    assert_ne!(cards[0]["id"], cards[1]["id"]);
+    assert_eq!(cards[0]["source_fingerprint"], cards[2]["source_fingerprint"]);
+
+    let mut releases = Vec::new();
+    for (index, card) in cards.iter().enumerate() {
+        let mut input = body(card["id"].as_str().unwrap(), &format!("timing-release-{index}"), "android");
+        input["position"] = json!(index as f64 * 24.5);
+        input["prepare"] = json!(index == 1);
+        let (status, admitted) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        let id = admitted["id"].as_str().unwrap();
+        if index == 1 {
+            assert_eq!(status, StatusCode::CREATED, "{admitted}");
+            assert!(admitted["delivery"].is_null());
+            assert_eq!(promote(&app, id, Value::Null).await.0, StatusCode::ACCEPTED);
+        } else {
+            assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+        }
+        let ready = settled(&app, id).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        let release = ready["delivery"]["timing_release"].as_str().expect("ready input has release evidence");
+        assert_eq!(release.len(), 64);
+        assert!(release.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        releases.push(release.to_owned());
+    }
+    assert_eq!(releases[0], releases[1]);
+    assert_ne!(releases[0], releases[2]);
+}
+
+#[tokio::test]
 async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
     for audio in ["dts", "flac", "truehd"] {
         let (app, peer) = setup().await;
