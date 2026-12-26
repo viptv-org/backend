@@ -10,6 +10,7 @@ const THEINTRODB_BASE: &str = "https://api.theintrodb.org/v4";
 pub(crate) const SKIPDB_BASE: &str = "https://api.skipdb.tv";
 const ANIMESKIP_SHOWS_QUERY: &str = "query Shows($serviceId: String!) { findShowsByExternalId(service: ANILIST, serviceId: $serviceId) { id deletedAt externalLinks { service url } } }";
 const ANIMESKIP_EPISODES_QUERY: &str = "query Episodes($showId: ID!) { findEpisodesByShowId(showId: $showId) { season number absoluteNumber deletedAt timestamps { at type { name } } } }";
+const ANILIST_HOST: &str = "anilist.co";
 const RELEASE_NAMESPACES: [&str; 4] = ["mal", "kitsu", "anilist", "anidb"];
 const BUDGET: Duration = Duration::from_secs(7);
 const PLACING: Duration = Duration::from_secs(5);
@@ -393,7 +394,7 @@ impl Service {
             Fetched::None => return (None, NO_DATA),
             Fetched::Failed => return (None, BACKOFF),
         };
-        let Some(show) = animeskip_show_for(&shows, Some(anilist)) else {
+        let Some(show) = animeskip_show_for(&shows, anilist) else {
             return (None, NO_DATA);
         };
         let episodes = match self
@@ -537,52 +538,31 @@ pub(crate) fn parse_skipdb(document: &Value) -> Vec<Segment> {
     segments
 }
 
-pub(crate) fn animeskip_show(document: &Value) -> Option<String> {
-    animeskip_show_for(document, None)
-}
-
-pub(crate) fn animeskip_show_for(document: &Value, anilist: Option<u64>) -> Option<String> {
-    let shows = document["data"]["findShowsByExternalId"].as_array()?;
-    let live: Vec<&Value> = shows
+pub(crate) fn animeskip_show_for(document: &Value, anilist: u64) -> Option<String> {
+    document["data"]["findShowsByExternalId"]
+        .as_array()?
         .iter()
         .filter(|show| show["deletedAt"].is_null())
-        .collect();
-    if let Some(target_id) = anilist {
-        let has_links = live
-            .iter()
-            .any(|show| show["externalLinks"].as_array().is_some());
-        if has_links {
-            let suffix = format!("/anime/{target_id}");
-            return live
-                .into_iter()
-                .find(|show| {
-                    show["externalLinks"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|link| {
-                            let is_anilist = link["service"]
-                                .as_str()
-                                .is_none_or(|service| service.eq_ignore_ascii_case("ANILIST"));
-                            is_anilist
-                                && link["url"].as_str().is_some_and(|url| {
-                                    url.split_once(&suffix).is_some_and(|(_, tail)| {
-                                        tail.is_empty()
-                                            || tail.starts_with('/')
-                                            || tail.starts_with('?')
-                                            || tail.starts_with('#')
-                                    })
-                                })
-                        })
-                })
-                .and_then(|show| show["id"].as_str())
-                .map(str::to_owned);
-        }
-    }
-    live.into_iter()
-        .next()
+        .find(|show| {
+            let links = show["externalLinks"].as_array();
+            links.into_iter().flatten().any(|link| links_to_anime(link, anilist))
+        })
         .and_then(|show| show["id"].as_str())
         .map(str::to_owned)
+}
+
+fn links_to_anime(link: &Value, anilist: u64) -> bool {
+    let from_anilist = link["service"].as_str().is_some_and(|service| {
+        service.eq_ignore_ascii_case(ANILIST_HOST) || service.eq_ignore_ascii_case("ANILIST")
+    });
+    let Some(url) = link["url"].as_str().and_then(|url| url::Url::parse(url).ok()) else {
+        return false;
+    };
+    let mut path = url.path_segments().into_iter().flatten();
+    from_anilist
+        && url.host_str() == Some(ANILIST_HOST)
+        && path.next() == Some("anime")
+        && path.next().and_then(|id| id.parse().ok()) == Some(anilist)
 }
 
 pub(crate) fn animeskip_segments(document: &Value, target: &Target) -> Option<Vec<Segment>> {
@@ -593,29 +573,25 @@ pub(crate) fn animeskip_segments(document: &Value, target: &Target) -> Option<Ve
 }
 
 fn animeskip_episode<'a>(episodes: &'a [Value], target: &Target) -> Option<&'a Value> {
-    let live = |episode: &&Value| episode["deletedAt"].is_null();
-    if let Some(release) = target.release_episode.map(|episode| episode.to_string()) {
-        if let Some(episode) = episodes
-            .iter()
-            .filter(live)
-            .find(|episode| episode["absoluteNumber"].as_str() == Some(release.as_str()))
-        {
-            return Some(episode);
-        }
-        if let Some(episode) = episodes
-            .iter()
-            .filter(live)
-            .find(|episode| episode["number"].as_str() == Some(release.as_str()))
-        {
-            return Some(episode);
-        }
-    }
-    let season = target.season?.to_string();
-    let number = target.episode.to_string();
-    episodes.iter().filter(live).find(|episode| {
-        episode["season"].as_str() == Some(season.as_str())
-            && episode["number"].as_str() == Some(number.as_str())
-    })
+    let release = target.release_episode.map(|episode| episode.to_string());
+    let season = target.season.map(|season| season.to_string());
+    let number = Some(target.episode.to_string());
+    let says = |value: &Value, wanted: &Option<String>| wanted.is_some() && value.as_str() == wanted.as_deref();
+    let find = |wanted: &dyn Fn(&Value) -> bool| {
+        episodes.iter().find(|episode| {
+            episode["deletedAt"].is_null()
+                && episode["timestamps"].as_array().is_some_and(|timestamps| !timestamps.is_empty())
+                && wanted(episode)
+        })
+    };
+    find(&|episode| says(&episode["season"], &season) && says(&episode["number"], &number))
+        .or_else(|| find(&|episode| says(&episode["absoluteNumber"], &release)))
+        .or_else(|| {
+            find(&|episode| {
+                (episode["season"].is_null() || says(&episode["season"], &season))
+                    && says(&episode["number"], &release)
+            })
+        })
 }
 
 fn animeskip_timestamps(timestamps: &Value) -> Vec<Segment> {
