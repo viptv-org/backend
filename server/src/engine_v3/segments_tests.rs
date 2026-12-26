@@ -941,14 +941,14 @@ fn animeskip_timestamps_end_at_the_next_timestamp_and_ignore_unknown_types() {
         None
     );
     let runaway = json!({"data":{"findEpisodesByShowId":[
-        {"season":"1","number":"10","deletedAt":null,"timestamps":[
+        {"season":"3","number":"10","deletedAt":null,"timestamps":[
             {"at":90.0,"type":{"name":"Intro"}},
             {"at":900.0,"type":{"name":"Canon"}}
         ]}
     ]}});
     assert_eq!(animeskip_segments(&runaway, &animeskip_target()), None);
     let deleted = json!({"data":{"findEpisodesByShowId":[
-        {"season":"1","number":"10","deletedAt":"2024-01-01T00:00:00Z","timestamps":[
+        {"season":"3","number":"10","deletedAt":"2024-01-01T00:00:00Z","timestamps":[
             {"at":90.0,"type":{"name":"Intro"}},
             {"at":180.0,"type":{"name":"Canon"}}
         ]}
@@ -1023,6 +1023,39 @@ fn animeskip_falls_back_to_the_season_coordinates_when_no_release_episode_is_kno
         imdb: None,
     };
     assert_eq!(animeskip_segments(&document, &missing), None);
+}
+
+#[test]
+fn an_animeskip_show_that_lists_several_seasons_answers_only_for_the_one_that_plays() {
+    let listed = |season: Value, number: &str, at: u64| {
+        json!({"season":season,"number":number,"absoluteNumber":null,"deletedAt":null,"timestamps":[
+            {"at":at,"type":{"name":"Intro"}},
+            {"at":at + 90,"type":{"name":"Canon"}}
+        ]})
+    };
+    let mut counted = listed(json!("66"), "3", 80);
+    counted["absoluteNumber"] = json!("8");
+    let mut empty = listed(json!("1"), "20", 0);
+    empty["timestamps"] = json!([]);
+    let second_half = Target {
+        season: Some(1),
+        episode: 20,
+        release_episode: Some(8),
+        ..animeskip_target()
+    };
+    let other = listed(json!("2"), "8", 20);
+    for (name, episodes, start_ms) in [
+        ("the season's own number", [other.clone(), listed(json!("1"), "8", 10), listed(json!("1"), "20", 50)], Some(50_000)),
+        ("a count over all seasons", [counted, other.clone(), listed(json!("1"), "20", 50)], Some(50_000)),
+        ("an entry without times first", [other.clone(), empty, listed(json!("1"), "20", 50)], Some(50_000)),
+        ("the release's number", [other.clone(), listed(json!("1"), "8", 10), listed(json!("1"), "9", 60)], Some(10_000)),
+        ("no season", [other.clone(), listed(Value::Null, "8", 30), listed(Value::Null, "9", 60)], Some(30_000)),
+        ("other seasons", [other, listed(json!("66"), "8", 40), listed(json!("66"), "20", 70)], None),
+    ] {
+        let document = json!({"data":{"findEpisodesByShowId":episodes}});
+        let found = animeskip_segments(&document, &second_half).map(|segments| segments[0].start_ms);
+        assert_eq!(found, start_ms, "{name}");
+    }
 }
 
 #[tokio::test]
