@@ -1551,6 +1551,189 @@ async fn an_episode_that_takes_too_long_to_place_keeps_the_times_its_own_ids_fin
     stack_task.abort();
 }
 
+async fn answering(status: StatusCode, body: Value) -> Source {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let routes = Router::new()
+        .route(
+            "/source/*asked",
+            get(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                async move { (status, axum::Json(body)) }
+            }),
+        )
+        .fallback(|| async { StatusCode::OK });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/source", listener.local_addr().unwrap());
+    let task = crate::test_support::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    Source { base, reads, task }
+}
+
+async fn asked_once(app: &crate::App, card: &Card) -> (StatusCode, Value) {
+    let (status, value) = by_title(app, Some("member-token-1"), title_body(card)).await;
+    let code = value["error_code"].clone();
+    (status, if code.is_null() { value } else { code })
+}
+
+fn nothing() -> (StatusCode, Value) {
+    (StatusCode::OK, json!({"segments":[]}))
+}
+
+fn unfinished() -> (StatusCode, Value) {
+    (StatusCode::SERVICE_UNAVAILABLE, json!("segments_unfinished"))
+}
+
+fn theintrodb_intro() -> Value {
+    json!({"intro":[{"start_ms":90000,"end_ms":180000}]})
+}
+
+#[tokio::test]
+async fn an_empty_lookup_is_final_only_when_every_source_that_was_asked_answered() {
+    let (mut app, stack_task) = stack().await;
+    let fribb = fribb(json!([])).await;
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    let unknown = || (StatusCode::NOT_FOUND, json!({"error":"no submissions for this media"}));
+    let failed = |status| (status, json!({"error":"made up"}));
+    for (name, theintrodb, skipdb, expected) in [
+        ("nobody knows it", unknown(), (StatusCode::OK, json!({"segments":{"intro":null}})), nothing()),
+        ("one is broken", failed(StatusCode::INTERNAL_SERVER_ERROR), unknown(), unfinished()),
+        ("one is over its limit", unknown(), failed(StatusCode::TOO_MANY_REQUESTS), unfinished()),
+        ("one refuses the server", unknown(), failed(StatusCode::FORBIDDEN), unfinished()),
+        ("one answers and one is broken", (StatusCode::OK, theintrodb_intro()), failed(StatusCode::BAD_GATEWAY), (StatusCode::OK, an_intro())),
+        (
+            "the only row can't be right and one is broken",
+            (StatusCode::OK, json!({"credits":[{"start_ms":1000,"end_ms":900000}]})),
+            failed(StatusCode::BAD_GATEWAY),
+            unfinished(),
+        ),
+        ("one can't read the id", failed(StatusCode::BAD_REQUEST), unknown(), nothing()),
+        (
+            "one doesn't list the episode",
+            (StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Failed to resolve episode mapping"})),
+            unknown(),
+            nothing(),
+        ),
+    ] {
+        let theintrodb = answering(theintrodb.0, theintrodb.1).await;
+        let skipdb = answering(skipdb.0, skipdb.1).await;
+        app.segments = Arc::new(Service::fixture(None, None, Some(&theintrodb.base), Some(&skipdb.base)));
+        assert_eq!(asked_once(&app, &twin_cour_card(1)).await, expected, "{name}");
+        assert_eq!(asked_once(&app, &twin_cour_card(1)).await, expected, "{name}, remembered");
+        for source in [theintrodb, skipdb] {
+            assert_eq!(source.reads.load(Ordering::SeqCst), 1, "{name}");
+        }
+    }
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn a_source_that_is_off_or_has_no_id_to_ask_with_leaves_an_empty_lookup_final() {
+    let (mut app, stack_task) = stack().await;
+    let broken = answering(StatusCode::BAD_GATEWAY, Value::Null).await;
+    let on = Some(broken.base.as_str());
+    let mapping = super::cross_ids_tests::held().await;
+    mapping.answer(StatusCode::BAD_GATEWAY, 1, 1);
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&mapping.base));
+    let mut movie = twin_cour_card(1);
+    movie.identity.episode = None;
+    let opaque = show_episode_card("made-up:1", json!([{"namespace":"made-up","value":"1"}]), 1, 1);
+    for (name, sources, card) in [
+        ("every source off", Service::fixture(None, None, None, None), twin_cour_card(1)),
+        ("a movie", Service::fixture(on, on, on, on), movie),
+        ("ids nobody can use", Service::fixture(on, on, on, on), opaque),
+    ] {
+        app.segments = Arc::new(sources);
+        assert_eq!(asked_once(&app, &card).await, nothing(), "{name}");
+    }
+    let fribb = fribb(json!([])).await;
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    app.segments = Arc::new(Service::fixture(on, on, None, on));
+    let only_tvdb = show_episode_card("tvdb:79900", json!([{"namespace":"tvdb","value":"79900"}]), 1, 1);
+    assert_eq!(asked_once(&app, &only_tvdb).await, nothing());
+    assert_eq!(broken.reads.load(Ordering::SeqCst), 0);
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn an_empty_lookup_that_needed_the_id_mapping_is_unfinished_until_the_mapping_is_there() {
+    let (mut app, stack_task) = stack().await;
+    let mapping = super::cross_ids_tests::held().await;
+    let theintrodb = answering(StatusCode::OK, theintrodb_intro()).await;
+    app.segments = Arc::new(Service::fixture(None, None, Some(&theintrodb.base), None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&mapping.base));
+    let card = show_episode_card("mal:99011", json!([{"namespace":"mal","value":"99011"}]), 1, 1);
+    mapping.answer(StatusCode::BAD_GATEWAY, 99011, 79900);
+    assert_eq!(asked_once(&app, &card).await, unfinished());
+    assert_eq!(theintrodb.reads.load(Ordering::SeqCst), 0);
+    let clock = StoppedClock::new();
+    clock.pass(Duration::from_secs(2 + 5 + 15)).await;
+    mapping.answer(StatusCode::OK, 99011, 79900);
+    assert_eq!(asked_once(&app, &card).await, (StatusCode::OK, an_intro()));
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn an_episode_that_took_too_long_to_place_is_unfinished_when_a_source_needed_its_number() {
+    for (aniskip_on, expected) in [(true, unfinished()), (false, nothing())] {
+        let (mut app, stack_task) = stack().await;
+        let fribb = fribb(json!([unlisted_cour(99011, json!({"season":{"tvdb":1}}))])).await;
+        let simkl = super::cross_ids_tests::held().await;
+        let unknown = answering(StatusCode::NOT_FOUND, Value::Null).await;
+        let aniskip = aniskip_on.then_some(unknown.base.as_str());
+        app.segments = Arc::new(Service::fixture(aniskip, None, Some(&unknown.base), None));
+        app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+        app.simkl = Arc::new(crate::simkl::Service::fixture(&simkl.base));
+        let asked = {
+            let app = app.clone();
+            crate::test_support::spawn(async move { asked_once(&app, &twin_cour_card(1)).await })
+        };
+        simkl.started().await;
+        let clock = StoppedClock::new();
+        clock.pass(Duration::from_secs(5)).await;
+        assert_eq!(asked.await.unwrap(), expected, "AniSkip on: {aniskip_on}");
+        assert_eq!(unknown.reads.load(Ordering::SeqCst), 1);
+        stack_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_remembered_failure_is_no_answer_and_is_over_when_an_app_asks_for_the_last_time() {
+    let (mut app, stack_task) = stack().await;
+    let fribb = fribb(json!([])).await;
+    let theintrodb = super::cross_ids_tests::held().await;
+    app.segments = Arc::new(Service::fixture(None, None, Some(&theintrodb.base), None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    let card = twin_cour_card(1);
+    let clock = StoppedClock::new();
+    theintrodb.reply(StatusCode::BAD_GATEWAY, String::new());
+    for _ in 0..2 {
+        assert_eq!(asked_once(&app, &card).await, unfinished());
+    }
+    assert_eq!(theintrodb.downloads(), 1);
+    clock.pass(Duration::from_secs(45)).await;
+    theintrodb.reply(StatusCode::OK, theintrodb_intro().to_string());
+    assert_eq!(asked_once(&app, &card).await, (StatusCode::OK, an_intro()));
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn an_error_from_animeskip_is_not_an_answer() {
+    let (mut app, stack_task) = stack().await;
+    let fribb = fribb(json!([])).await;
+    let mut animeskip = slow_animeskip().await;
+    app.segments = Arc::new(Service::fixture(None, Some(&animeskip.source.base), None, None));
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&fribb.base));
+    let asked = {
+        let app = app.clone();
+        crate::test_support::spawn(async move { asked_once(&app, &episode_card(3, 22)).await })
+    };
+    let shows = animeskip.asked.recv().await.unwrap();
+    shows.send(json!({"errors":[{"message":"made up"}],"data":null})).unwrap();
+    assert_eq!(asked.await.unwrap(), unfinished());
+    stack_task.abort();
+}
+
 struct SlowAnimeSkip {
     source: Source,
     asked: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Value>>,
@@ -1659,10 +1842,11 @@ async fn title_lookups_beyond_the_hourly_allowance_are_refused() {
     let mut movie = episode_card(3, 22);
     movie.identity.episode = None;
     let body = title_body(&movie);
-    for _ in 0..120 {
-        let (status, value) = by_title(&app, Some("member-token-1"), body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{value}");
+    for _ in 1..600 {
+        assert!(app.segment_lookup_limits.admit("1:1", std::time::Instant::now()));
     }
+    let (status, value) = by_title(&app, Some("member-token-1"), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
     let (status, value) = by_title(&app, Some("member-token-1"), body).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(value["error_code"], "segments_rate_limited");

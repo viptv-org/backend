@@ -77,14 +77,12 @@ async fn segments_require_an_active_authorized_playback() {
     assert_eq!(value["error_code"], "playback_expired");
 }
 
-async fn outro_without_an_end(start_ms: u64) -> (String, tokio::task::JoinHandle<()>) {
+async fn theintrodb(status: StatusCode, body: Value) -> (String, tokio::task::JoinHandle<()>) {
     let routes = Router::new()
         .route("/", axum::routing::get(|| async { Json(json!([])) }))
         .route(
             "/media",
-            axum::routing::get(move || async move {
-                Json(json!({"credits":[{"start_ms":start_ms,"end_ms":null}]}))
-            }),
+            axum::routing::get(move || async move { (status, Json(body)) }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -118,7 +116,8 @@ async fn an_outro_without_an_end_lasts_to_the_end_of_the_file_when_its_length_is
     ] {
         let (mut app, _peer) = setup().await;
         gateway(&app, "first", 0);
-        let (base, task) = outro_without_an_end(start_ms).await;
+        let outro = json!({"credits":[{"start_ms":start_ms,"end_ms":null}]});
+        let (base, task) = theintrodb(StatusCode::OK, outro).await;
         app.cross_ids = Arc::new(crate::engine_v3::cross_ids::Service::fixture(&base));
         app.segments = Arc::new(crate::engine_v3::segments::Service::fixture(None, None, Some(&base), None));
         let source = source(&app);
@@ -147,6 +146,42 @@ async fn an_outro_without_an_end_lasts_to_the_end_of_the_file_when_its_length_is
             json!({"segments":[{"kind":"credits","start_ms":start_ms,"end_ms":end_ms,"open_ended":true}]}),
             "{platform}"
         );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_playback_learns_whether_its_empty_answer_is_final() {
+    for (upstream, status, answer) in [
+        (StatusCode::NOT_FOUND, StatusCode::OK, json!({"segments":[]})),
+        (StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE, json!("segments_unfinished")),
+    ] {
+        let (mut app, _peer) = setup().await;
+        gateway(&app, "first", 0);
+        let (base, task) = theintrodb(upstream, Value::Null).await;
+        app.cross_ids = Arc::new(crate::engine_v3::cross_ids::Service::fixture(&base));
+        app.segments = Arc::new(crate::engine_v3::segments::Service::fixture(None, None, Some(&base), None));
+        let source = source(&app);
+        name_the_source(&app, &source);
+        let (_, admission) = request(
+            &app,
+            "member-token-1",
+            "POST",
+            "/api/playback",
+            body(&source, "unfinished-segments", "roku"),
+        )
+        .await;
+        let ready = settled(&app, admission["id"].as_str().unwrap_or_else(|| panic!("admission: {admission}"))).await;
+        let (answered, value) = request(
+            &app,
+            "member-token-1",
+            "GET",
+            &format!("/api/playback/{}/segments", ready["id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+        let code = value["error_code"].clone();
+        assert_eq!((answered, if code.is_null() { value } else { code }), (status, answer), "{upstream}");
         task.abort();
     }
 }

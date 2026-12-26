@@ -179,12 +179,15 @@ impl Held {
         self.started.notified().await;
     }
 
-    fn answer(&self, status: StatusCode, mal: u64, tvdb: u64) {
-        let body = format!(r#"[{{"type":"TV","mal_id":{mal},"tvdb_id":{tvdb}}}]"#);
+    pub(super) fn reply(&self, status: StatusCode, body: String) {
         self.answers.send((status, body)).unwrap();
     }
 
-    fn downloads(&self) -> usize {
+    pub(super) fn answer(&self, status: StatusCode, mal: u64, tvdb: u64) {
+        self.reply(status, format!(r#"[{{"type":"TV","mal_id":{mal},"tvdb_id":{tvdb}}}]"#));
+    }
+
+    pub(super) fn downloads(&self) -> usize {
         self.downloads.load(Ordering::SeqCst)
     }
 }
@@ -308,12 +311,12 @@ async fn a_failed_download_is_not_repeated_by_every_request() {
 }
 
 #[tokio::test]
-async fn a_failed_download_is_tried_again_after_a_pause() {
+async fn a_failed_download_is_tried_again_by_the_time_an_app_has_asked_four_times() {
     let mapping = held().await;
     let service = Arc::new(Service::fixture(&mapping.base));
     mapping.answer(StatusCode::BAD_GATEWAY, 101, 201);
     assert_eq!(tvdb(&service, "101").await, None);
-    StoppedClock::new().pass(Duration::from_secs(60)).await;
+    StoppedClock::new().pass(Duration::from_secs(2 + 5 + 15)).await;
     mapping.answer(StatusCode::OK, 101, 201);
     assert_eq!(tvdb(&service, "101").await, Some(201));
     assert_eq!(mapping.downloads(), 2);
