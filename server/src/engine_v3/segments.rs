@@ -28,6 +28,7 @@ const MAX_INFERRED_MS: u64 = 600_000;
 const OPEN_ENDED_MS: u64 = 600_000;
 const MAX_CACHED: usize = 4096;
 const MAX_CROSSWALK_CANDIDATES: usize = 4;
+const MAX_ANIMESKIP_SHOWS: usize = 3;
 const SHOW_NAMESPACES: [&str; 3] = ["tvdb", "tmdb", "imdb"];
 const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const NO_DATA: Duration = Duration::from_secs(60 * 60);
@@ -419,20 +420,23 @@ impl Service {
         else {
             return (Err(Unfinished), BACKOFF);
         };
-        let Some(show) = animeskip_show_for(&shows, anilist) else {
+        let shows = animeskip_shows_for(&shows, anilist);
+        if shows.is_empty() {
             return (Ok(Vec::new()), NO_DATA);
-        };
-        let Some(episodes) = self
-            .animeskip
-            .graphql(&self.client, ANIMESKIP_EPISODES_QUERY, json!({"showId": show}))
-            .await
-        else {
-            return (Err(Unfinished), BACKOFF);
-        };
-        match animeskip_segments(&episodes, target) {
-            Some(segments) => (Ok(segments), FRESH),
-            None => (Ok(Vec::new()), NO_DATA),
         }
+        for show in shows {
+            let Some(episodes) = self
+                .animeskip
+                .graphql(&self.client, ANIMESKIP_EPISODES_QUERY, json!({"showId": show}))
+                .await
+            else {
+                return (Err(Unfinished), BACKOFF);
+            };
+            if let Some(segments) = animeskip_segments(&episodes, target) {
+                return (Ok(segments), FRESH);
+            }
+        }
+        (Ok(Vec::new()), NO_DATA)
     }
 
     async fn theintrodb_lookup(&self, target: &Target) -> Found {
@@ -561,17 +565,36 @@ pub(crate) fn parse_skipdb(document: &Value) -> Vec<Segment> {
     segments
 }
 
-pub(crate) fn animeskip_show_for(document: &Value, anilist: u64) -> Option<String> {
-    document["data"]["findShowsByExternalId"]
-        .as_array()?
-        .iter()
-        .filter(|show| show["deletedAt"].is_null())
-        .find(|show| {
-            let links = show["externalLinks"].as_array();
-            links.into_iter().flatten().any(|link| links_to_anime(link, anilist))
-        })
-        .and_then(|show| show["id"].as_str())
-        .map(str::to_owned)
+pub(crate) fn animeskip_shows_for(document: &Value, anilist: u64) -> Vec<String> {
+    let mut shows: Vec<String> = Vec::new();
+    for show in document["data"]["findShowsByExternalId"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if !show["deletedAt"].is_null() {
+            continue;
+        }
+        let links = show["externalLinks"].as_array();
+        if !links
+            .into_iter()
+            .flatten()
+            .any(|link| links_to_anime(link, anilist))
+        {
+            continue;
+        }
+        let Some(id) = show["id"].as_str() else {
+            continue;
+        };
+        if shows.iter().any(|seen| seen == id) {
+            continue;
+        }
+        shows.push(id.to_owned());
+        if shows.len() == MAX_ANIMESKIP_SHOWS {
+            break;
+        }
+    }
+    shows
 }
 
 fn links_to_anime(link: &Value, anilist: u64) -> bool {
