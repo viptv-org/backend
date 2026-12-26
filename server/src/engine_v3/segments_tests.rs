@@ -1421,7 +1421,7 @@ fn an_intro() -> Value {
 }
 
 #[tokio::test]
-async fn a_hanging_id_mapping_leaves_the_times_that_do_not_need_it() {
+async fn a_hanging_id_mapping_leaves_the_times_that_arrive_without_it() {
     let (mut app, stack_task) = stack().await;
     let mapping = super::cross_ids_tests::held().await;
     let theintrodb = segments_fake("/media", json!({"intro":[{"start_ms":90000,"end_ms":180000}]})).await;
@@ -1431,6 +1431,34 @@ async fn a_hanging_id_mapping_leaves_the_times_that_do_not_need_it() {
     let asked = asked(&app, twin_cour_card(1));
     mapping.started().await;
     clock.pass(Duration::from_secs(3)).await;
+    assert_eq!(asked.await.unwrap(), (StatusCode::OK, an_intro()));
+    stack_task.abort();
+}
+
+#[tokio::test]
+async fn a_hanging_id_mapping_and_a_hanging_source_still_leave_what_is_known_in_time() {
+    let (mut app, stack_task) = stack().await;
+    let mapping = super::cross_ids_tests::held().await;
+    let theintrodb = segments_fake("/media", json!({"intro":[{"start_ms":90000,"end_ms":180000}]})).await;
+    let skipdb = super::cross_ids_tests::held().await;
+    let service = Service::fixture(None, None, Some(&theintrodb.base), Some(&skipdb.base));
+    let known = Target {
+        season: Some(1),
+        episode: 1,
+        mal: None,
+        anilist: None,
+        release_episode: None,
+        tvdb: Some(79900),
+        tmdb: None,
+        imdb: None,
+    };
+    assert_eq!(json!({"segments": service.lookup(&known, None).await}), an_intro());
+    app.segments = Arc::new(service);
+    app.cross_ids = Arc::new(super::cross_ids::Service::fixture(&mapping.base));
+    let clock = StoppedClock::new();
+    let asked = asked(&app, twin_cour_card(1));
+    mapping.started().await;
+    clock.pass(Duration::from_secs(7)).await;
     assert_eq!(asked.await.unwrap(), (StatusCode::OK, an_intro()));
     stack_task.abort();
 }
