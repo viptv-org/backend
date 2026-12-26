@@ -76,7 +76,8 @@ async fn source(rows: Value) -> Source {
     }
 }
 
-async fn fribb(body: Value) -> Source {
+async fn fribb(mut body: Value) -> Source {
+    body.as_array_mut().unwrap().push(json!({"type":"TV","mal_id":99999,"tvdb_id":79999}));
     let routes = Router::new()
         .route("/", get(move || async move { (StatusCode::OK, axum::Json(body.clone())) }))
         .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
