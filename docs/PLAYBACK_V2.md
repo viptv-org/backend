@@ -66,6 +66,10 @@ before the decoder has reported track lists. Gateway delivery uses a viewer URL
 under the registered gateway origin and path prefix. The backend keeps the
 integration credentials. Native torrent delivery carries a negotiated grant.
 
+An eligible ready on-demand delivery can include `timing_release`, a 64-character
+lowercase hex identifier scoped to the account, profile, supplier and authorized
+input. Media that changes at the same input address can retain this identifier.
+
 POST /api/playback/:id/heartbeat renews the viewer. Direct/gateway clients may
 send no body, `{}` or `{"buffering":{...}}`; native torrent heartbeat sends no
 body or `{"buffering":{...}}`. Any other top-level field is refused and bodies
