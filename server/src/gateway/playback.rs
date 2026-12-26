@@ -252,6 +252,11 @@ struct Source {
     provider_id: Option<i64>,
     identity: [u8; 32],
 }
+impl Start {
+    fn local_desktop(&self) -> bool {
+        self.purpose == Purpose::Playback && matches!(self.client.platform, Platform::Desktop)
+    }
+}
 #[derive(Clone)]
 struct Remote {
     output: handover::Output,
@@ -1686,7 +1691,7 @@ fn direct_eligible(source: &Source, request: &Start) -> bool {
         && request.conversion == Conversion::Auto
         && request.audio_track.is_none()
         && request.subtitle_track.is_none()
-        && direct_codecs_compatible(&source.media_facts, &request.client)
+        && (request.local_desktop() || direct_codecs_compatible(&source.media_facts, &request.client))
 }
 pub(crate) async fn start(
     State(app): State<App>,

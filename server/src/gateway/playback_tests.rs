@@ -63,6 +63,38 @@ fn source(app: &App) -> String {
 fn body(source: &str, id: &str, platform: &str) -> Value {
     json!({"request_id":id,"stream_id":source,"client":{"platform":platform,"can_play_direct":true,"max_width":3840,"max_height":2160,"video_codecs":["h264"],"audio_codecs":["aac"]},"position":0})
 }
+#[tokio::test]
+async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
+    for audio in ["dts", "flac", "truehd"] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        let source = source(&app);
+        {
+            let mut streams = app.streams.lock().unwrap();
+            let source = streams.get_mut(&source).unwrap();
+            source.media_facts = crate::app_state::StreamMediaFacts {
+                video_codec: Some("hevc".into()),
+                video_ten_bit: true,
+                dv_only: true,
+                audio_codecs: vec![audio.into()],
+                container: Some("mkv".into()),
+                height: Some(4320),
+                hdr_formats: vec!["hdr10".into()],
+            };
+        }
+        let mut input = body(&source, "desktop-local-codecs", "desktop");
+        input["client"]["hdr_mode"] = json!("off");
+        input["position"] = json!(31.5);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        assert_eq!(ready["delivery"]["kind"], "direct", "{audio}: {ready}");
+        assert_eq!(ready["delivery"]["position"], 31.5);
+        assert!(peer.events().is_empty());
+        assert!(peer.inputs.lock().unwrap().is_empty());
+    }
+}
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();
