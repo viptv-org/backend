@@ -288,10 +288,11 @@ TVDB, TMDB and IMDb ids through a pinned, daily-refreshed Fribb anime-lists
 mapping (`VIPTV_FRIBB_BASE` overrides the origin), so the TVDB- and IMDb-keyed
 sources can answer it. The mapping downloads in the background: a request waits
 at most 3 seconds for the first copy, an old copy answers until the next one has
-arrived, and a failed download is tried again after a minute. Episode numbering comes from the resolved release layout.
-For a show opened without an anime id whose release has no episode list, it comes
-from the season and episode offset in that mapping. An episode whose mapping is
-missing or ambiguous has no release number, so AniSkip isn't asked.
+arrived, and a failed download is tried again after a minute. Episode numbering
+comes from the resolved release layout. For a show opened without an anime id
+whose release has no episode list, it comes from the season and episode offset in
+that mapping. An episode whose mapping is missing or ambiguous has no release
+number, so AniSkip isn't asked.
 
 ## Evidence and limitations
 
