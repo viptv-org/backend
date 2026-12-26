@@ -203,7 +203,8 @@ pub(crate) async fn set(
             )
             .map_err(db_error)?;
         }
-        let blocked = title_blocked(&tx, account, profile, &request.kind, &request.id)?;
+        let blocked = title_blocked(&tx, account, profile, &request.kind, &request.id)?
+            || super::scoped::entries_blocked(&tx, account, profile, &request.kind, &request.id)?;
         tx.execute("INSERT INTO kids_profiles(profile_id,revision) VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET revision=revision+1",[profile]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         Ok(axum::Json(json!({"blocked":blocked})))
