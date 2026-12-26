@@ -119,6 +119,33 @@ async fn desktop_conflicting_server_work_is_rejected_before_preparation() {
         }
     }
 }
+#[tokio::test]
+async fn desktop_unavailable_sources_never_allocate_gateway_on_start_or_promotion() {
+    for prepare in [false, true] {
+        let (mut app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        app.direct_probe = Arc::new(crate::gateway::direct_probe::Probe::default());
+        let source = source(&app);
+        app.streams.lock().unwrap().get_mut(&source).unwrap().url = "http://127.0.0.1/private.mp4".into();
+        let mut input = body(&source, "desktop-unavailable", "desktop");
+        input["prepare"] = json!(prepare);
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, if prepare { StatusCode::CREATED } else { StatusCode::ACCEPTED }, "{start}");
+        let id = start["id"].as_str().unwrap();
+        if prepare {
+            assert_eq!(start["plan"]["kind"], "direct");
+            assert!(peer.events().is_empty());
+            let (status, promoted) = promote(&app, id, Value::Null).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{promoted}");
+        }
+        let failed = settled(&app, id).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["error_code"], "delivery_unsupported", "{failed}");
+        assert!(failed["delivery"].is_null());
+        assert!(peer.events().is_empty());
+        assert!(peer.inputs.lock().unwrap().is_empty());
+    }
+}
 async fn live_source_fixture(app: &App) -> String {
     {
         let db = app.db.lock().unwrap();

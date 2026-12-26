@@ -2136,6 +2136,9 @@ async fn prepare(
             destination = None;
         }
     }
+    if request.local_desktop() && destination.is_none() {
+        return Err(Error::Code("delivery_unsupported"));
+    }
     let mut delivery = if let Some(destination) = destination {
         if let Some(provider) = source.provider_id {
             let permit = app
