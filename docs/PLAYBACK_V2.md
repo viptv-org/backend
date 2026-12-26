@@ -233,7 +233,8 @@ without an end is dropped.
 
 The array is empty when no source knows the episode, when the item is not a series
 episode, or when the lookup fails. An empty answer is normal and never blocks
-playback. The route reads the playback's own item and follows the existing
+playback. An answer takes at most 7 seconds and leaves out a source that is still
+busy by then. The route reads the playback's own item and follows the existing
 playback authorization, lease and error contract; live playback answers with no
 segments.
 
@@ -285,7 +286,9 @@ contribute nothing. A
 release that carries only a MAL, AniDB, AniList or Kitsu id is resolved to its
 TVDB, TMDB and IMDb ids through a pinned, daily-refreshed Fribb anime-lists
 mapping (`VIPTV_FRIBB_BASE` overrides the origin), so the TVDB- and IMDb-keyed
-sources can answer it. Episode numbering comes from the resolved release layout.
+sources can answer it. The mapping downloads in the background: a request waits
+at most 3 seconds for the first copy, an old copy answers until the next one has
+arrived, and a failed download is tried again after a minute. Episode numbering comes from the resolved release layout.
 For a show opened without an anime id whose release has no episode list, it comes
 from the season and episode offset in that mapping. An episode whose mapping is
 missing or ambiguous has no release number, so AniSkip isn't asked.
