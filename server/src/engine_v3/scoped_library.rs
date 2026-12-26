@@ -1714,15 +1714,36 @@ pub(crate) fn unhide_db(db: &Connection, profile: i64, key: &Key) -> rusqlite::R
     }
 }
 
-pub(crate) fn resume_db(
+fn refusal_reason(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        status if status.is_server_error() => "unavailable",
+        _ => "refused",
+    }
+}
+
+pub(crate) fn resume_refused(
+    error: ApiError,
+    lookup: Option<&Key>,
+) -> ApiError {
+    let tag = lookup
+        .map(|key| crate::gateway::diagnostics::record_tag(&key.0, &key.1, &key.2))
+        .unwrap_or_default();
+    crate::gateway::diagnostics::resume(refusal_reason(error.0), 0.0, "", &tag);
+    error
+}
+
+fn resume_logged(
     db: &Connection,
-    app: &App,
     profile: i64,
     card: &Card,
-) -> Result<f64, ApiError> {
-    validate_current(db, app, profile, card)?;
+    lookup: impl FnOnce() -> Result<ResumeOutcome, ApiError>,
+) -> Result<ResumeOutcome, ApiError> {
     let tag = |key: &Key| crate::gateway::diagnostics::record_tag(&key.0, &key.1, &key.2);
-    match resume_outcome_db(db, profile, card) {
+    match lookup() {
         Ok(outcome) => {
             crate::gateway::diagnostics::resume(
                 outcome.reason,
@@ -1730,16 +1751,26 @@ pub(crate) fn resume_db(
                 &outcome.record.as_ref().map(tag).unwrap_or_default(),
                 &tag(&outcome.lookup),
             );
-            Ok(outcome.position)
+            Ok(outcome)
         }
-        Err(error) => {
-            if error.0 == StatusCode::CONFLICT {
-                let lookup = stored_key_db(db, profile, card).ok();
-                crate::gateway::diagnostics::resume("conflict", 0.0, "", &lookup.as_ref().map(tag).unwrap_or_default());
-            }
-            Err(error)
-        }
+        Err(error) => Err(resume_refused(
+            error,
+            stored_key_db(db, profile, card).ok().as_ref(),
+        )),
     }
+}
+
+pub(crate) fn resume_db(
+    db: &Connection,
+    app: &App,
+    profile: i64,
+    card: &Card,
+) -> Result<f64, ApiError> {
+    let outcome = resume_logged(db, profile, card, || {
+        validate_current(db, app, profile, card)?;
+        resume_outcome_db(db, profile, card)
+    })?;
+    Ok(outcome.position)
 }
 
 pub(crate) struct ResumeOutcome {
@@ -1799,15 +1830,17 @@ pub(crate) fn resume_outcome_checked_db(
     profile: i64,
     card: &Card,
 ) -> Result<ResumeOutcome, ApiError> {
-    if card.metadata_origin.is_some() {
-        validate_current(db, app, profile, card)?;
-    } else {
-        app.require_profile(db, profile)?;
-        let lease = app.request_lease();
-        lease.validate(db)?;
-        kids::scoped::require_card_db(db, &lease.principal, card)?;
-    }
-    resume_outcome_db(db, profile, card)
+    resume_logged(db, profile, card, || {
+        if card.metadata_origin.is_some() {
+            validate_current(db, app, profile, card)?;
+        } else {
+            app.require_profile(db, profile)?;
+            let lease = app.request_lease();
+            lease.validate(db)?;
+            kids::scoped::require_card_db(db, &lease.principal, card)?;
+        }
+        resume_outcome_db(db, profile, card)
+    })
 }
 
 /// The keys an episode's state can be under, the show's first.

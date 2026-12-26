@@ -25,24 +25,33 @@ pub(crate) async fn lookup(
         ..
     } = lease.principal.clone()
     else {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            crate::MSG_PROFILE_REQUIRED.into(),
+        return Err(super::scoped_library::resume_refused(
+            ApiError(
+                StatusCode::FORBIDDEN,
+                crate::MSG_PROFILE_REQUIRED.into(),
+            ),
+            None,
         ));
     };
     if !app
         .resume_lookup_limits
         .admit(&format!("{account_id}:{profile}"), Instant::now())
     {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            crate::MSG_RESUME_RATE_LIMITED.into(),
+        return Err(super::scoped_library::resume_refused(
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                crate::MSG_RESUME_RATE_LIMITED.into(),
+            ),
+            None,
         ));
     }
     let db = app.db.lock().map_err(|_| {
-        ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Database unavailable".into(),
+        super::scoped_library::resume_refused(
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Database unavailable".into(),
+            ),
+            None,
         )
     })?;
     let scoped = app.clone().with_lease(lease);

@@ -110,6 +110,197 @@ async fn progress_write_and_resume_lookup_log_matching_record_tags_and_reasons_w
     for private in ["private-episode", "Fixture", "UNTRUSTED"] {
         assert!(!logs.contains(private), "{private} leaked: {logs}");
     }
+    assert_eq!(logs.matches("Playback resume resolved").count(), 1, "{logs}");
+    task.abort();
+}
+fn resume_key_tag(key: &Key) -> String {
+    crate::gateway::diagnostics::record_tag(&key.0, &key.1, &key.2)
+}
+fn resume_log_lines(logs: &str) -> Vec<&str> {
+    logs.lines()
+        .filter(|line| line.contains("Playback resume resolved"))
+        .collect()
+}
+async fn resume_request(
+    app: &App,
+    subscriber: &tracing::Dispatch,
+    card: &Value,
+) -> (StatusCode, Value) {
+    use tracing::instrument::WithSubscriber;
+    request(app, "member-token-1", "POST", "/api/resume", json!({"card": card}))
+        .with_subscriber(subscriber.clone())
+        .await
+}
+fn assert_resume_log(captured: &crate::test_support::CapturedLogs, fact: &str) -> String {
+    let logs = captured.text();
+    let lines = resume_log_lines(&logs);
+    assert_eq!(lines.len(), 1, "{logs}");
+    let line = lines[0].to_owned();
+    assert!(line.contains(fact), "missing {fact} in {line}");
+    for private in [
+        "private-lookup",
+        "Fixture",
+        "UNTRUSTED",
+        "tt7654321",
+        "tt999",
+        "addon:999",
+    ] {
+        assert!(!logs.contains(private), "{private} leaked: {logs}");
+    }
+    line
+}
+#[tokio::test]
+async fn resume_lookup_logs_found_once_with_tags_and_without_ids() {
+    let (app, task, _) = stack().await;
+    let paused = detail(&app, 101, "private-lookup-paused").await;
+    progress(&app, &paused, 41000).await;
+    let card: Card = serde_json::from_value(paused.clone()).unwrap();
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, value) = resume_request(&app, &subscriber, &paused).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["reason"], "found");
+    assert_eq!(value["position_seconds"], 41.0);
+    let db = app.db.lock().unwrap();
+    let key = stored_key_db(&db, 1, &card).unwrap();
+    drop(db);
+    let line = assert_resume_log(&captured, "resume_reason=\"found\"");
+    assert!(line.contains("resume_position_seconds=41"), "{line}");
+    let fact = format!("lookup_tag=\"{}\"", resume_key_tag(&key));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    let fact = format!("record_tag=\"{}\"", resume_key_tag(&key));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    task.abort();
+}
+#[tokio::test]
+async fn resume_lookup_logs_not_resumable_once_with_tags_and_without_ids() {
+    let (app, task, _) = stack().await;
+    let finished = detail(&app, 101, "private-lookup-finished").await;
+    progress(&app, &finished, 99000).await;
+    let card: Card = serde_json::from_value(finished.clone()).unwrap();
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, value) = resume_request(&app, &subscriber, &finished).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["reason"], "not_resumable");
+    assert_eq!(value["position_seconds"], 0.0);
+    let db = app.db.lock().unwrap();
+    let key = stored_key_db(&db, 1, &card).unwrap();
+    drop(db);
+    let line = assert_resume_log(&captured, "resume_reason=\"not_resumable\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    let fact = format!("lookup_tag=\"{}\"", resume_key_tag(&key));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    let fact = format!("record_tag=\"{}\"", resume_key_tag(&key));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    task.abort();
+}
+#[tokio::test]
+async fn resume_lookup_logs_no_record_once_with_tags_and_without_ids() {
+    let (app, task, _) = stack().await;
+    let untouched = detail(&app, 101, "private-lookup-untouched").await;
+    let card: Card = serde_json::from_value(untouched.clone()).unwrap();
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, value) = resume_request(&app, &subscriber, &untouched).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["reason"], "no_record");
+    assert_eq!(value["position_seconds"], 0.0);
+    let db = app.db.lock().unwrap();
+    let key = stored_key_db(&db, 1, &card).unwrap();
+    drop(db);
+    let line = assert_resume_log(&captured, "resume_reason=\"no_record\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    assert!(line.contains("record_tag=\"\""), "{line}");
+    let fact = format!("lookup_tag=\"{}\"", resume_key_tag(&key));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    task.abort();
+}
+#[tokio::test]
+async fn resume_lookup_logs_key_mismatch_once_with_tags_and_without_ids() {
+    let (app, task, _) = stack().await;
+    let origin = origins::for_provider_db(&app.db.lock().unwrap(), 1, "addon:101")
+        .unwrap()
+        .unwrap();
+    let card = json!({"identity":{"kind":"movie","id":"private-lookup-opaque","ids":[{"namespace":"imdb","value":"tt7654321"}]},"metadata_origin":origin,"provider_id":"addon:101","title":"UNTRUSTED presentation","badges":[]});
+    let parsed: Card = serde_json::from_value(card.clone()).unwrap();
+    let db = app.db.lock().unwrap();
+    let desired = stored_key_db(&db, 1, &parsed).unwrap();
+    let raw = raw_key(&parsed).unwrap();
+    assert_ne!(raw, desired);
+    let value = json!({"identity":{"kind":"movie","id":"private-lookup-opaque","ids":[]},"metadata_origin":origin,"provider_id":"addon:101","title":"UNTRUSTED presentation","poster":null,"landscape":null,"position_millis":30000,"duration_millis":100000,"updated_at_millis":0,"completed_at_millis":null}).to_string();
+    db.execute("INSERT INTO engine_scoped_records(profile_id,record_kind,identity_scope,kind,identity_id,lookup_origin,lookup_id,lookup_identity,value,added_at_millis,updated_at_millis,verified) VALUES(1,'playback',?1,?2,?3,?4,?5,?6,?7,NULL,0,1)",params![raw.0,raw.1,raw.2,raw.0,"elsewhere","{}",value]).unwrap();
+    drop(db);
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, response) = resume_request(&app, &subscriber, &card).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["reason"], "key_mismatch");
+    assert_eq!(response["position_seconds"], 0.0);
+    let line = assert_resume_log(&captured, "resume_reason=\"key_mismatch\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    let fact = format!("lookup_tag=\"{}\"", resume_key_tag(&desired));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    let fact = format!("record_tag=\"{}\"", resume_key_tag(&raw));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    task.abort();
+}
+#[tokio::test]
+async fn resume_lookup_logs_conflict_once_with_tags_and_without_ids() {
+    let (app, task, _) = stack().await;
+    let origin = origins::for_provider_db(&app.db.lock().unwrap(), 1, "addon:101")
+        .unwrap()
+        .unwrap();
+    let card = json!({"identity":{"kind":"movie","id":"private-lookup-conflict","ids":[]},"metadata_origin":origin,"provider_id":"addon:101","title":"UNTRUSTED presentation","badges":[]});
+    let parsed: Card = serde_json::from_value(card.clone()).unwrap();
+    let db = app.db.lock().unwrap();
+    let desired = stored_key_db(&db, 1, &parsed).unwrap();
+    let value = json!({"identity":{"kind":"movie","id":"private-lookup-conflict","ids":[{"namespace":"imdb","value":"tt999"}]},"metadata_origin":origin,"provider_id":"addon:101","title":"UNTRUSTED presentation","poster":null,"landscape":null,"position_millis":30000,"duration_millis":100000,"updated_at_millis":0,"completed_at_millis":null}).to_string();
+    db.execute("INSERT INTO engine_scoped_records(profile_id,record_kind,identity_scope,kind,identity_id,lookup_origin,lookup_id,lookup_identity,value,added_at_millis,updated_at_millis,verified) VALUES(1,'playback',?1,?2,?3,?4,?5,?6,?7,NULL,0,1)",params![desired.0,desired.1,desired.2,desired.0,"private-lookup-conflict","{}",value]).unwrap();
+    drop(db);
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, _) = resume_request(&app, &subscriber, &card).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let line = assert_resume_log(&captured, "resume_reason=\"conflict\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    assert!(line.contains("record_tag=\"\""), "{line}");
+    let fact = format!("lookup_tag=\"{}\"", resume_key_tag(&desired));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    task.abort();
+}
+#[tokio::test]
+async fn resume_lookup_logs_refusal_once_with_tags_and_without_ids() {
+    let (app, task, _) = stack().await;
+    let mut refused = detail(&app, 101, "private-lookup-refused").await;
+    refused["metadata_origin"]["connection_id"] = json!("addon:999");
+    let card: Card = serde_json::from_value(refused.clone()).unwrap();
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, _) = resume_request(&app, &subscriber, &refused).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let db = app.db.lock().unwrap();
+    let key = stored_key_db(&db, 1, &card).unwrap();
+    drop(db);
+    let line = assert_resume_log(&captured, "resume_reason=\"forbidden\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    assert!(line.contains("record_tag=\"\""), "{line}");
+    let fact = format!("lookup_tag=\"{}\"", resume_key_tag(&key));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
+    task.abort();
+}
+#[tokio::test]
+async fn resume_db_logs_validation_refusal_once_without_ids() {
+    let (app, task, _) = stack().await;
+    let mut refused = detail(&app, 101, "private-lookup-refused").await;
+    refused["metadata_origin"]["connection_id"] = json!("addon:999");
+    let card: Card = serde_json::from_value(refused).unwrap();
+    let owned = profile_app(&app);
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let db = app.db.lock().unwrap();
+    let key = stored_key_db(&db, 1, &card).unwrap();
+    let error = tracing::dispatcher::with_default(&subscriber, || resume_db(&db, &owned, 1, &card).unwrap_err());
+    drop(db);
+    assert_eq!(error.0, StatusCode::FORBIDDEN);
+    let line = assert_resume_log(&captured, "resume_reason=\"forbidden\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    assert!(line.contains("record_tag=\"\""), "{line}");
+    let fact = format!("lookup_tag=\"{}\"", resume_key_tag(&key));
+    assert!(line.contains(&fact), "missing {fact} in {line}");
     task.abort();
 }
 #[tokio::test]
@@ -1427,12 +1618,36 @@ async fn resume_endpoint_returns_saved_position_and_reason_without_ids() {
 }
 
 #[tokio::test]
+async fn resume_lookup_logs_rate_limit_refusal_once_without_ids() {
+    let (app, task, _) = stack().await;
+    let card = json!({"identity":{"kind":"movie","id":"private-lookup-rate","ids":[]},"provider_id":"stremio","title":"UNTRUSTED presentation","badges":[]});
+    for _ in 0..120 {
+        assert!(app.resume_lookup_limits.admit("1:1", std::time::Instant::now()));
+    }
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, _) = resume_request(&app, &subscriber, &card).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let line = assert_resume_log(&captured, "resume_reason=\"rate_limited\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    assert!(line.contains("record_tag=\"\""), "{line}");
+    assert!(line.contains("lookup_tag=\"\""), "{line}");
+    task.abort();
+}
+
+#[tokio::test]
 async fn resume_endpoint_requires_a_profile() {
+    use tracing::instrument::WithSubscriber;
     let (app, task, _) = stack().await;
     let card = json!({"identity":{"kind":"movie","id":"tt1","ids":[]},"provider_id":"stremio","title":"T","badges":[]});
-    let (status, value) =
-        request(&app, "member-token-2", "POST", "/api/resume", json!({"card": card})).await;
+    let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+    let (status, value) = request(&app, "member-token-2", "POST", "/api/resume", json!({"card": card}))
+        .with_subscriber(subscriber.clone())
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
     assert_eq!(value["error_code"], "profile_required");
+    let line = assert_resume_log(&captured, "resume_reason=\"forbidden\"");
+    assert!(line.contains("resume_position_seconds=0"), "{line}");
+    assert!(line.contains("record_tag=\"\""), "{line}");
+    assert!(line.contains("lookup_tag=\"\""), "{line}");
     task.abort();
 }
