@@ -10,6 +10,7 @@ use std::sync::{
 
 mod corrected_removals;
 mod names;
+mod played_again;
 mod unknown_length;
 
 const DAY: u64 = 86_400_000;
@@ -1021,20 +1022,21 @@ async fn set_hidden(app: &App, input: Value) -> Value {
 }
 
 #[tokio::test]
-async fn a_removed_series_stays_removed_in_either_store_until_a_new_episode_is_out() {
+async fn a_removed_series_returns_from_either_store_when_its_next_episode_is_played() {
     for scoped in [true, false] {
         let show = show(season(2)).await;
         let app = &show.app;
-        let context = format!("replayed scoped={scoped}");
+        let context = format!("scoped={scoped}");
         finish(app, &chapter(app, false, 1, 1).await).await;
         releases::wait(app, 1).await;
         let entry = entries(app).await[0].clone();
         set_hidden(app, removal(&entry["card"], true)).await;
-        play(app, &chapter(app, scoped, 1, 2).await, 50_000, false).await;
         assert!(entries(app).await.is_empty(), "{context}");
+        play(app, &chapter(app, scoped, 1, 2).await, 50_000, false).await;
+        assert_resumes(app, "tt100:1:2", 50_000, &context).await;
         finish(app, &chapter(app, scoped, 1, 2).await).await;
         releases::wait(app, 1).await;
-        assert!(entries(app).await.is_empty(), "{context}");
+        assert_offers_nothing(app, "tt100:1:2", "CaughtUp", &context).await;
         pass(app, DAY);
         show.episodes.lock().unwrap().push((1, 3, now() - 60 * MINUTE));
         app.addons.forget_responses();
