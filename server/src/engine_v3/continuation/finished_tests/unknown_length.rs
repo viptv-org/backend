@@ -352,7 +352,8 @@ async fn an_unwatched_episode_starts_at_the_beginning_whether_its_length_is_know
                         assert_eq!((&entry["card"]["identity"]["id"], &entry["status"]), (&json!("tt100:1:1"), &json!("Resume")), "{context}: {entry}");
                         assert_eq!(entry["card"]["progress"], 0.0, "{context}: {entry}");
                         for surface in surfaces(app).await {
-                            assert_eq!(surface.card["progress"], 0.0, "{context}, {}: {}", surface.name, surface.card);
+                            let start = if matches!(surface.name, "bootstrap" | "home") { json!(0.0) } else { Value::Null };
+                            assert_eq!(surface.card["progress"], start, "{context}, {}: {}", surface.name, surface.card);
                         }
                     }
                 }
