@@ -322,3 +322,41 @@ async fn the_resume_lookup_says_when_the_title_was_last_played_or_marked() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_unwatched_episode_starts_at_the_beginning_whether_its_length_is_known_or_not() {
+    for length in [0, LENGTH] {
+        for scoped in [true, false] {
+            for (before, position, ended) in [("unplayed", 0, false), ("half-watched", 300_000, false), ("finished", 1_200_000, true)] {
+                for batch in [false, true] {
+                    let show = show(season(3)).await;
+                    let app = &show.app;
+                    let context = format!("length {length}, scoped={scoped}, {before}, batch={batch}");
+                    let card = chapter(app, scoped, 1, 1).await;
+                    if position > 0 {
+                        play_for(app, &card, position, length, ended, 0).await;
+                    }
+                    let number = json!({"id":"tt100:1:1","season":1,"episode":1,"duration":length / 1000});
+                    let mut item = json!({"id":"tt100","type":"series","series_id":"tt100","name":"Fixture Show","action":"unwatched"});
+                    if batch {
+                        item["episodes"] = json!([number]);
+                    } else {
+                        item.as_object_mut().unwrap().extend(number.as_object().unwrap().clone());
+                    }
+                    call(app, "PUT", "/api/profiles/1/progress/correct", item).await;
+                    for elapsed in [0, DAY] {
+                        pass(app, elapsed);
+                        let entries = entries(app).await;
+                        assert_eq!(entries.len(), 1, "{context}: {entries:?}");
+                        let entry = &entries[0];
+                        assert_eq!((&entry["card"]["identity"]["id"], &entry["status"]), (&json!("tt100:1:1"), &json!("Resume")), "{context}: {entry}");
+                        assert_eq!(entry["card"]["progress"], 0.0, "{context}: {entry}");
+                        for surface in surfaces(app).await {
+                            assert_eq!(surface.card["progress"], 0.0, "{context}, {}: {}", surface.name, surface.card);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
