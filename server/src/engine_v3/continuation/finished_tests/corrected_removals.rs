@@ -1,14 +1,14 @@
 use super::*;
 
-const CORRECTIONS: [(&str, bool); 5] =
+pub(super) const CORRECTIONS: [(&str, bool); 5] =
     [("watched", false), ("unwatched", false), ("position", false), ("watched", true), ("unwatched", true)];
 
-fn title_of(card: &Value) -> String {
+pub(super) fn title_of(card: &Value) -> String {
     let title = if card["parent_identity"].is_null() { &card["identity"] } else { &card["parent_identity"] };
     title["id"].as_str().unwrap().to_owned()
 }
 
-async fn correct(app: &App, card: &Value, action: &str, batch: bool) {
+pub(super) async fn correct(app: &App, card: &Value, action: &str, batch: bool) {
     let identity = &card["identity"];
     let number = json!({"id":identity["id"],"season":identity["episode"]["season"],"episode":identity["episode"]["episode"],"duration":100});
     let mut item = if batch {
@@ -29,11 +29,11 @@ async fn correct(app: &App, card: &Value, action: &str, batch: bool) {
     call(app, "PUT", "/api/profiles/1/progress/correct", item).await;
 }
 
-async fn offered(app: &App) -> std::collections::BTreeSet<String> {
+pub(super) async fn offered(app: &App) -> std::collections::BTreeSet<String> {
     all(app, "continue").await.iter().map(|entry| title_of(&entry["card"])).collect()
 }
 
-async fn remove(app: &App, title: &str, context: &str) {
+pub(super) async fn remove(app: &App, title: &str, context: &str) {
     let entries = all(app, "continue").await;
     let entry = entries
         .iter()

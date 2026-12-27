@@ -8,6 +8,7 @@ use std::sync::{
     Mutex,
 };
 
+mod corrected_private;
 mod corrected_removals;
 mod names;
 mod unknown_length;
