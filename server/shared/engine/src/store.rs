@@ -45,7 +45,10 @@ impl Store {
         Ok(Self { db })
     }
     pub fn profile(&self, scope: &Scope) -> Result<Option<ProfileConfiguration>, Error> {
-        let value: Option<String> = self.db.query_row("SELECT value FROM engine_profiles WHERE connection=?1 AND account=?2 AND profile=?3", params![scope.connection_id, scope.account_id, scope.profile_id], |r| r.get(0)).optional().map_err(|_| Error::Storage)?;
+        Self::read_profile(&self.db, scope)
+    }
+    fn read_profile(db: &Connection, scope: &Scope) -> Result<Option<ProfileConfiguration>, Error> {
+        let value: Option<String> = db.query_row("SELECT value FROM engine_profiles WHERE connection=?1 AND account=?2 AND profile=?3", params![scope.connection_id, scope.account_id, scope.profile_id], |r| r.get(0)).optional().map_err(|_| Error::Storage)?;
         value
             .map(|v| serde_json::from_str(&v).map_err(|_| Error::Storage))
             .transpose()
@@ -80,19 +83,27 @@ impl Store {
         expected_revision: Option<u64>,
     ) -> Result<(), Error> {
         let tx = self.db.transaction().map_err(|_| Error::Storage)?;
+        Self::write_profile(&tx, profile, expected_revision)?;
+        tx.commit().map_err(|_| Error::Storage)
+    }
+    fn write_profile(
+        db: &Connection,
+        profile: &ProfileConfiguration,
+        expected_revision: Option<u64>,
+    ) -> Result<(), Error> {
         let s = &profile.scope;
-        let current: Option<u64> = tx.query_row("SELECT revision FROM engine_profiles WHERE connection=?1 AND account=?2 AND profile=?3", params![s.connection_id,s.account_id,s.profile_id], |r| r.get(0)).optional().map_err(|_| Error::Storage)?;
+        let current: Option<u64> = db.query_row("SELECT revision FROM engine_profiles WHERE connection=?1 AND account=?2 AND profile=?3", params![s.connection_id,s.account_id,s.profile_id], |r| r.get(0)).optional().map_err(|_| Error::Storage)?;
         if current != expected_revision
             || current.is_some_and(|r| s.revision != r + 1)
-            || (current.is_none() && s.revision != Self::initial_profile_revision(&tx, s)?)
+            || (current.is_none() && s.revision != Self::initial_profile_revision(db, s)?)
         {
             return Err(Error::Conflict);
         }
         let mut normalized = profile.clone();
         normalized.normalize_browsing_plugin();
         let json = serde_json::to_string(&normalized).map_err(|_| Error::Storage)?;
-        tx.execute("INSERT INTO engine_profiles VALUES(?1,?2,?3,?4,?5) ON CONFLICT(connection,account,profile) DO UPDATE SET revision=excluded.revision,value=excluded.value",params![s.connection_id,s.account_id,s.profile_id,s.revision,json]).map_err(|_| Error::Storage)?;
-        tx.commit().map_err(|_| Error::Storage)
+        db.execute("INSERT INTO engine_profiles VALUES(?1,?2,?3,?4,?5) ON CONFLICT(connection,account,profile) DO UPDATE SET revision=excluded.revision,value=excluded.value",params![s.connection_id,s.account_id,s.profile_id,s.revision,json]).map_err(|_| Error::Storage)?;
+        Ok(())
     }
     pub fn observe(&self, scope: &Scope, event_id: &str, value: &str) -> Result<bool, Error> {
         if event_id.is_empty() || event_id.len() > 128 || value.len() > 65536 {

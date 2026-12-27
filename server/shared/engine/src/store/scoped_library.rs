@@ -86,7 +86,9 @@ impl LookupRecord for PlaybackRecord {
         self.parent_identity = card.parent_identity.clone();
         self.metadata_origin = card.metadata_origin.clone();
         self.provider_id = card.provider_id.clone();
-        self.title = card.title.clone();
+        if self.series_title().is_none() {
+            self.title = card.title.clone();
+        }
         self.poster = card.poster.clone();
         self.landscape = card.landscape.clone();
         self.presentation = Some(card);
@@ -625,6 +627,7 @@ impl Store {
         &mut self,
         scope: &Scope,
         card: &Card,
+        series_title: Option<&str>,
         position: u64,
         duration: u64,
         at: u64,
@@ -632,7 +635,7 @@ impl Store {
         if card.metadata_origin.is_none() {
             return self.record_playback(scope, card, position, duration, at);
         }
-        self.record_scoped_playback(scope, card, position, duration, at, true)
+        self.record_scoped_playback(scope, card, position, duration, at, true, series_title)
     }
     pub(super) fn record_scoped_playback(
         &mut self,
@@ -642,6 +645,7 @@ impl Store {
         duration: u64,
         at: u64,
         verified: bool,
+        series_title: Option<&str>,
     ) -> Result<(), Error> {
         self.library_scope(scope, true)?;
         if !matches!(card.identity.kind.as_str(), "movie" | "series")
@@ -721,6 +725,9 @@ impl Store {
         presentation.logo = super::playback::public_art(presentation.logo.as_deref());
         presentation.progress = None;
         presentation.added_at_millis = None;
+        let (title, episode_title) =
+            crate::playback::saved_titles(card, series_title, previous.as_ref());
+        presentation.title = episode_title;
         let count = match &previous {
             None => Some(u64::from(completed)),
             Some(old) => old.times_watched.map(|count| {
@@ -737,7 +744,7 @@ impl Store {
             identity: presentation.identity.clone(),
             parent_identity: presentation.parent_identity.clone(),
             provider_id: presentation.provider_id.clone(),
-            title: presentation.title.clone(),
+            title,
             poster: presentation.poster.clone(),
             landscape: presentation.landscape.clone(),
             presentation: Some(presentation),
@@ -966,16 +973,16 @@ mod tests {
         assert_eq!(saved[0].identity.id, "private-b");
         assert_eq!(saved[0].metadata_origin.as_ref(), Some(&b));
         store
-            .record_playback_verified(&scope, &ca, 10, 100, 10)
+            .record_playback_verified(&scope, &ca, None, 10, 100, 10)
             .unwrap();
         store
-            .record_playback_verified(&scope, &ca, 100, 100, 20)
+            .record_playback_verified(&scope, &ca, None, 100, 100, 20)
             .unwrap();
         store
-            .record_playback_verified(&scope, &cb, 10, 100, 30)
+            .record_playback_verified(&scope, &cb, None, 10, 100, 30)
             .unwrap();
         store
-            .record_playback_verified(&scope, &cb, 100, 100, 40)
+            .record_playback_verified(&scope, &cb, None, 100, 100, 40)
             .unwrap();
         assert_eq!(store.history(&scope, 100).unwrap().len(), 1);
         let restored_a = store.playback_for_origin(&scope, &ca).unwrap().unwrap();
@@ -1080,12 +1087,12 @@ mod tests {
         let old = card(Some(&a), "same", "Aliased", Some("tt1234567"));
         store.save_favorite_verified(&scope, &old).unwrap();
         store
-            .record_playback_verified(&scope, &old, 100, 100, 10)
+            .record_playback_verified(&scope, &old, None, 100, 100, 10)
             .unwrap();
         let fresh = card(Some(&a), "same", "Now private", None);
         store.save_favorite_verified(&scope, &fresh).unwrap();
         store
-            .record_playback_verified(&scope, &fresh, 20, 100, 20)
+            .record_playback_verified(&scope, &fresh, None, 20, 100, 20)
             .unwrap();
         assert_eq!(store.favorites(&scope, 0, 100).unwrap().cards.len(), 2);
         assert_eq!(store.history(&scope, 100).unwrap().len(), 2);
@@ -1121,7 +1128,7 @@ mod tests {
             Err(Error::Conflict)
         ));
         assert!(matches!(
-            store.record_playback_verified(&scope, &conflicting, 10, 100, 40),
+            store.record_playback_verified(&scope, &conflicting, None, 10, 100, 40),
             Err(Error::Conflict)
         ));
         assert!(
@@ -1140,7 +1147,7 @@ mod tests {
         store.record_playback(&scope, &old, 100, 100, 10).unwrap();
         store.save_favorite_verified(&scope, &fresh).unwrap();
         store
-            .record_playback_verified(&scope, &fresh, 20, 100, 20)
+            .record_playback_verified(&scope, &fresh, None, 20, 100, 20)
             .unwrap();
         assert_eq!(store.favorites(&scope, 0, 100).unwrap().cards.len(), 2);
         assert_eq!(store.history(&scope, 100).unwrap().len(), 2);
@@ -1261,7 +1268,7 @@ mod tests {
         at: u64,
     ) -> Result<(), Error> {
         if verified {
-            store.record_playback_verified(scope, card, position, duration, at)
+            store.record_playback_verified(scope, card, None, position, duration, at)
         } else {
             store.record_playback(scope, card, position, duration, at)
         }

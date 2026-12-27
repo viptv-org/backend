@@ -82,9 +82,10 @@ async fn a_place_saved_without_a_length_comes_back_on_every_page() {
                 assert_resumes(app, id, 300_000, &context).await;
                 assert_place(app, &card, 300.0, &context).await;
             }
+            releases::wait(app, 1).await;
             let entry = entries(app).await.remove(0);
             assert_eq!(entry["card"]["progress"], Value::Null, "{context}: {entry}");
-            assert_eq!(entry["card"]["subtitle"], if number == 0 { Value::Null } else { json!("S1 E1") }, "{context}: {entry}");
+            assert_eq!(entry["card"]["subtitle"], if number == 0 { Value::Null } else { json!("S1 E1 · Chapter 1") }, "{context}: {entry}");
             for surface in surfaces(app).await {
                 assert_eq!(surface.card["progress"], Value::Null, "{context}, {}: {}", surface.name, surface.card);
                 assert!(!surface.card.to_string().contains(" left"), "{context}, {}: {}", surface.name, surface.card);

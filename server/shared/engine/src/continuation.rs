@@ -286,6 +286,41 @@ pub fn new_episodes(
     })
 }
 
+pub fn episode_caption(
+    identity: &MediaIdentity,
+    episode_title: Option<&str>,
+    series_title: &str,
+) -> Option<String> {
+    let named = episode_title
+        .filter(|title| !title.is_empty() && *title != identity.id && *title != series_title);
+    match (crate::playback::episode_coordinates(identity), named) {
+        (Some(at), Some(name)) => Some(format!("{at} · {name}")),
+        (at, name) => at.or(name.map(str::to_owned)),
+    }
+}
+
+/// Names an episode's card in Continue Watching. A finished one keeps no second line: the client
+/// draws what is watched and what comes next.
+pub fn name_card(
+    card: &mut Card,
+    status: &ContinuationStatus,
+    series_title: Option<&str>,
+    episode_title: Option<&str>,
+) {
+    if card.identity.episode.is_none() {
+        return;
+    }
+    if let Some(title) = series_title.filter(|title| !title.is_empty()) {
+        card.title = title.to_owned();
+    }
+    card.subtitle = match status {
+        ContinuationStatus::Resume | ContinuationStatus::Next => {
+            episode_caption(&card.identity, episode_title, &card.title)
+        }
+        _ => None,
+    };
+}
+
 /// The compact card label for `count` new episodes: "+1", "+2", ...
 pub fn new_episodes_badge(count: u32) -> String {
     format!("+{}", count.max(1))

@@ -213,7 +213,7 @@ pub fn enrich_card(original: &Card, metadata: &Card) -> Card {
     }
     card.metadata = metadata.metadata.clone().or(card.metadata);
     card.category = metadata.category.clone().or(card.category);
-    if card.subtitle.is_none() {
+    if card.subtitle.is_none() && original.parent_identity.is_none() {
         card.subtitle = metadata.subtitle.clone();
     }
     card
