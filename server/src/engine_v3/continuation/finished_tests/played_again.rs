@@ -1,4 +1,4 @@
-use super::corrected_removals::{correct, offered, remove, title_of, CORRECTIONS};
+use super::corrected_removals::{correct, correct_to, offered, remove, title_of, CORRECTIONS};
 use super::*;
 
 const HOUR: u64 = 60 * MINUTE;
@@ -236,4 +236,115 @@ async fn playing_one_title_again_leaves_the_others_removed() {
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(title_of(&entries[0]["card"]), "opaque");
     assert_eq!(entries[0]["card"]["metadata_origin"], second["metadata_origin"]);
+}
+
+type Correction = (&'static str, bool, u64);
+
+async fn mark(app: &App, card: &Value, (action, batch, place): Correction) {
+    correct_to(app, card, action, batch, LENGTH / 1000, place / 1000).await;
+}
+
+async fn place_in_history(app: &App, card: &Value) -> f64 {
+    let rows = all(app, "history").await;
+    let row = rows.iter().find(|row| row["card"]["identity"]["id"] == card["identity"]["id"]);
+    row.unwrap_or_else(|| panic!("{rows:?}"))["position"].as_f64().unwrap()
+}
+
+#[tokio::test]
+async fn a_removed_title_played_right_after_a_correction_returns() {
+    for (title, scoped, film_only) in TITLES {
+        for (action, batch) in CORRECTIONS {
+            if batch && film_only {
+                continue;
+            }
+            let show = show(season(3)).await;
+            let app = &show.app;
+            let context = format!("{title} scoped={scoped}, {action}, batch={batch}");
+            let card = half_watched(app, title, scoped, film_only).await;
+            pass(app, HOUR);
+            remove(app, title, &context).await;
+            pass(app, HOUR);
+            let start = if action == "position" { 30 * MINUTE } else { 0 };
+            mark(app, &card, (action, batch, start)).await;
+            pass(app, 3_000);
+            for save in 1..=12 {
+                pass(app, 15_000);
+                at(app, &card, start + save * 15_000).await;
+                if action != "watched" || save == 12 {
+                    assert_eq!(offered(app).await, [title.to_owned()].into(), "{context}, save {save}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_title_corrected_while_it_is_still_playing_stays_removed() {
+    let corrections: [&[Correction]; 9] = [
+        &[("watched", false, 0)],
+        &[("unwatched", false, 0)],
+        &[("watched", true, 0)],
+        &[("unwatched", true, 0)],
+        &[("position", false, 30 * MINUTE)],
+        &[("position", false, 5 * MINUTE)],
+        &[("position", false, PLACE + 15_000)],
+        &[("position", false, PLACE + 20_000)],
+        &[("watched", false, 0), ("position", false, PLACE + 15_000)],
+    ];
+    for (title, scoped, film_only) in TITLES {
+        for corrected in corrections {
+            if film_only && corrected[0].1 {
+                continue;
+            }
+            let show = show(season(3)).await;
+            let app = &show.app;
+            let context = format!("{title} scoped={scoped}, {corrected:?}");
+            let card = half_watched(app, title, scoped, film_only).await;
+            remove(app, title, &context).await;
+            pass(app, 10_000);
+            at(app, &card, PLACE + 10_000).await;
+            for correction in corrected {
+                mark(app, &card, *correction).await;
+            }
+            assert_eq!(offered(app).await, Default::default(), "{context}");
+            for save in 2..=6 {
+                pass(app, 10_000);
+                at(app, &card, PLACE + save * 10_000).await;
+                assert_eq!(offered(app).await, Default::default(), "{context}, save {save}");
+            }
+            pass(app, DAY);
+            at(app, &card, PLACE + 5 * MINUTE).await;
+            assert_eq!(offered(app).await, [title.to_owned()].into(), "{context}, played again");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_title_corrected_while_it_is_paused_stays_removed_until_it_goes_on() {
+    for (title, scoped, film_only) in TITLES {
+        for (correction, place) in [
+            (("watched", false, 0), LENGTH),
+            (("unwatched", false, 0), 0),
+            (("position", false, 30 * MINUTE), 30 * MINUTE),
+            (("position", false, 5 * MINUTE), 5 * MINUTE),
+        ] {
+            let show = show(season(3)).await;
+            let app = &show.app;
+            let context = format!("{title} scoped={scoped}, {correction:?}");
+            let card = half_watched(app, title, scoped, film_only).await;
+            remove(app, title, &context).await;
+            for save in 1..=6 {
+                pass(app, 20_000);
+                at(app, &card, PLACE).await;
+                assert_eq!(offered(app).await, Default::default(), "{context}, still paused at save {save}");
+                if save == 3 {
+                    mark(app, &card, correction).await;
+                }
+            }
+            assert_eq!(place_in_history(app, &card).await, place as f64 / 1000.0, "{context}");
+            pass(app, 20_000);
+            at(app, &card, PLACE + 20_000).await;
+            assert_eq!(offered(app).await, [title.to_owned()].into(), "{context}");
+        }
+    }
 }
