@@ -269,6 +269,12 @@ pub(crate) async fn verified_card(
     app: &App,
     expected: &viptv_engine::presentation::Card,
 ) -> Result<viptv_engine::presentation::Card, ApiError> {
+    verified_title(app, expected).await.map(|(card, _)| card)
+}
+async fn verified_title(
+    app: &App,
+    expected: &viptv_engine::presentation::Card,
+) -> Result<(viptv_engine::presentation::Card, Option<String>), ApiError> {
     expected
         .validate_library()
         .map_err(|_| ApiError::from("Invalid metadata expectation"))?;
@@ -313,6 +319,7 @@ pub(crate) async fn verified_card(
         .map_err(|_| ApiError::from("Metadata timed out"))??;
         let detail: viptv_engine::presentation::DetailSnapshot =
             serde_json::from_value(value).map_err(|_| ApiError::from("Metadata unavailable"))?;
+        let series = expected.identity.episode.as_ref().map(|_| detail.item.title.clone());
         let candidate = if expected.identity.episode.is_none() {
             Some(detail.item)
         } else {
@@ -323,7 +330,7 @@ pub(crate) async fn verified_card(
         };
         if let Some(card) = candidate {
             check_expected(Some(&counted_like(expected, &card)), &card)?;
-            return Ok(card);
+            return Ok((card, series));
         }
         if detail.next_cursor.is_none() {
             break;
@@ -386,13 +393,14 @@ pub(crate) async fn persistence_card(
         return Ok(MetadataEvidence::Unverified(expected.clone()));
     }
     let captured = MetadataProof::capture(app, expected.clone())?;
-    let result = verified_card(app, expected).await;
+    let result = verified_title(app, expected).await;
     super::configuration::validate_revision(app, profile, config.scope.revision)?;
     selectors(app, None, None, Some(origin))?;
     match result {
-        Ok(card) => {
+        Ok((card, series_title)) => {
             let proof = MetadataProof {
                 card: card.clone(),
+                series_title,
                 configuration: captured.configuration,
                 profile: captured.profile,
                 profile_revision: captured.profile_revision,
@@ -422,6 +430,7 @@ pub(crate) async fn persistence_card(
 #[derive(Clone)]
 pub(crate) struct MetadataProof {
     pub card: viptv_engine::presentation::Card,
+    pub series_title: Option<String>,
     pub configuration: Option<[u8; 32]>,
     profile: i64,
     profile_revision: u64,
@@ -433,9 +442,10 @@ impl MetadataProof {
         expected: &viptv_engine::presentation::Card,
     ) -> Result<Self, ApiError> {
         let captured = Self::capture(app, expected.clone())?;
-        let card = verified_card(app, expected).await?;
+        let (card, series_title) = verified_title(app, expected).await?;
         let proof = Self {
             card,
+            series_title,
             configuration: captured.configuration,
             profile: captured.profile,
             profile_revision: captured.profile_revision,
@@ -545,6 +555,7 @@ impl MetadataProof {
             .collect::<Result<Vec<_>, ApiError>>()?;
         Ok(Self {
             card,
+            series_title: None,
             configuration,
             profile,
             profile_revision,

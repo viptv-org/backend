@@ -73,6 +73,8 @@ pub struct HistoryEntry {
     pub card: Card,
     pub updated_at_millis: u64,
     pub completed_at_millis: Option<u64>,
+    #[serde(default)]
+    pub resume_active: bool,
 }
 
 impl From<&PlaybackRecord> for HistoryEntry {
@@ -81,6 +83,7 @@ impl From<&PlaybackRecord> for HistoryEntry {
             card: record.card(),
             updated_at_millis: record.updated_at_millis,
             completed_at_millis: record.completed_at_millis,
+            resume_active: record.can_resume(),
         }
     }
 }
@@ -126,6 +129,15 @@ impl PlaybackRecord {
         card.added_at_millis = None;
         card
     }
+    /// The record's own title is the show's name; its presentation carries the episode's.
+    pub fn series_title(&self) -> Option<&str> {
+        self.identity.episode.as_ref()?;
+        (self.episode_title() != Some(self.title.as_str())).then_some(self.title.as_str())
+    }
+    pub fn episode_title(&self) -> Option<&str> {
+        self.identity.episode.as_ref()?;
+        self.presentation.as_ref().map(|card| card.title.as_str())
+    }
     pub fn can_resume(&self) -> bool {
         self.position_millis > 0
             && if self.duration_millis > 0 {
@@ -150,6 +162,37 @@ impl PlaybackRecord {
     }
 }
 
+/// `(show, episode)`. A player started from a card named after its show sends no episode name.
+pub fn saved_titles(
+    card: &Card,
+    series_title: Option<&str>,
+    old: Option<&PlaybackRecord>,
+) -> (String, String) {
+    if card.identity.episode.is_none() {
+        return (card.title.clone(), card.title.clone());
+    }
+    let series = series_title
+        .filter(|title| !title.is_empty())
+        .or_else(|| old.and_then(PlaybackRecord::series_title))
+        .unwrap_or(&card.title);
+    let episode = old
+        .filter(|_| card.title == series)
+        .and_then(PlaybackRecord::episode_title)
+        .unwrap_or(&card.title);
+    (series.to_owned(), episode.to_owned())
+}
+
+pub fn episode_coordinates(identity: &MediaIdentity) -> Option<String> {
+    identity
+        .episode
+        .as_ref()
+        .filter(|_| identity.kind == "series")
+        .map(|episode| match episode.season {
+            Some(season) => format!("S{season} E{}", episode.episode),
+            None => format!("E{}", episode.episode),
+        })
+}
+
 /// Captions use typed episode coordinates, never provider identifier or title parsing.
 pub fn resume_caption(identity: &MediaIdentity, remaining_millis: Option<u64>) -> Option<String> {
     let remaining = remaining_millis.map(|millis| {
@@ -159,15 +202,7 @@ pub fn resume_caption(identity: &MediaIdentity, remaining_millis: Option<u64>) -
             format!("{}m left", millis.div_ceil(60000))
         }
     });
-    let episode = identity
-        .episode
-        .as_ref()
-        .filter(|_| identity.kind == "series")
-        .map(|episode| match episode.season {
-            Some(season) => format!("S{season} E{}", episode.episode),
-            None => format!("E{}", episode.episode),
-        });
-    match (episode, remaining) {
+    match (episode_coordinates(identity), remaining) {
         (Some(episode), Some(remaining)) => Some(format!("{episode} · {remaining}")),
         (episode, remaining) => episode.or(remaining),
     }

@@ -174,20 +174,11 @@ pub(crate) fn snapshot(
                 if prepared.identity.id == card.identity.id
                     && prepared.identity.episode == card.identity.episode
                 {
-                    card.subtitle =
-                        super::releases::caption(&card.identity, &prepared.title, &record.title);
+                    card.title = prepared.title;
                 }
             }
         }
         super::art::fill(&db, &facts, profile, restricted, &mut card)?;
-        crate::simkl::imports::enrich(&db, profile, &mut card)?;
-        super::super::source_integrations::merge_cached_with_db(
-            app,
-            lease,
-            configuration_revision,
-            &db,
-            std::slice::from_mut(&mut card),
-        );
         entries.push((
             order,
             ContinuationEntry {
@@ -262,9 +253,6 @@ pub(crate) fn snapshot(
             entry.card.direct_play = true;
         }
         mark_finished(entry);
-        if entry.status == ContinuationStatus::Resume {
-            entry.card.subtitle = super::super::viewing_action::episode_caption(&entry.card);
-        }
     }
     entries.sort_by(|(a_order, a), (b_order, b)| {
         b_order
@@ -276,12 +264,25 @@ pub(crate) fn snapshot(
         (offset as usize + (limit as usize) < total).then(|| (offset + limit).to_string());
     let revision =
         configuration_revision.saturating_add(super::super::history::revision(&db, profile)?);
-    let entries = entries
+    let mut entries = entries
         .into_iter()
         .skip(offset as usize)
         .take(limit as usize)
         .map(|(_, entry)| entry)
         .collect::<Vec<_>>();
+    for entry in &mut entries {
+        name(&facts, entry)?;
+        if entry.record.metadata_origin.is_none() {
+            crate::simkl::imports::enrich(&db, profile, &mut entry.card)?;
+        }
+        super::super::source_integrations::merge_cached_with_db(
+            app,
+            lease,
+            configuration_revision,
+            &db,
+            std::slice::from_mut(&mut entry.card),
+        );
+    }
     drop(db);
     Ok(ContinuationPage {
         scope: super::super::scope(lease, profile, configuration_revision),
@@ -346,6 +347,29 @@ fn attribute(
         .clone()
         .unwrap_or_else(|| origin.provider_id.clone());
     card.metadata_origin = Some(origin);
+    Ok(())
+}
+
+fn name(facts: &super::releases::Facts, entry: &mut ContinuationEntry) -> Result<(), ApiError> {
+    if entry.card.identity.episode.is_none() {
+        if entry.status == ContinuationStatus::Resume {
+            entry.card.subtitle = None;
+        }
+        return Ok(());
+    }
+    let known = facts.names(&entry.record, &entry.card.identity)?;
+    let own = if entry.card.identity.id == entry.record.identity.id {
+        entry.record.episode_title()
+    } else {
+        Some(entry.card.title.as_str())
+    }
+    .map(str::to_owned);
+    name_card(
+        &mut entry.card,
+        &entry.status,
+        known.series.as_deref().or(entry.record.series_title()),
+        known.episode.or(own).as_deref(),
+    );
     Ok(())
 }
 

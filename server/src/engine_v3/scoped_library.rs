@@ -412,7 +412,9 @@ impl Lookup for PlaybackRecord {
         self.parent_identity = c.parent_identity.clone();
         self.metadata_origin = c.metadata_origin.clone();
         self.provider_id = c.provider_id.clone();
-        self.title = c.title.clone();
+        if self.series_title().is_none() {
+            self.title = c.title.clone();
+        }
         self.poster = c.poster.clone();
         self.landscape = c.landscape.clone();
         self.presentation = Some(c);
@@ -830,6 +832,13 @@ pub(crate) fn record_db(
         }
     }
     super::art::fill(&mut c);
+    let series_title = match e {
+        origins::MetadataEvidence::Verified(_, proof) => proof.series_title.as_deref(),
+        origins::MetadataEvidence::Unverified(_) => record.series_title(),
+    };
+    let (title, episode_title) =
+        viptv_engine::playback::saved_titles(card, series_title, prior.as_ref().map(|prior| &prior.value));
+    c.title = episode_title;
     let count = match &prior {
         None => Some(u64::from(completed)),
         Some(old) => old.value.times_watched.map(|n| {
@@ -850,7 +859,7 @@ pub(crate) fn record_db(
         parent_identity: c.parent_identity.clone(),
         metadata_origin: c.metadata_origin.clone(),
         provider_id: c.provider_id.clone(),
-        title: c.title.clone(),
+        title,
         poster: c.poster.clone(),
         landscape: c.landscape.clone(),
         presentation: Some(c.clone()),
@@ -1394,7 +1403,9 @@ pub(crate) fn anchors(titles: &Titles, playing_since: u64) -> Vec<PlaybackRecord
         .values()
         .filter_map(|records| series_point(records))
         .filter(|saved| match standing(&saved.value) {
-            Some(ContinuationStatus::Resume) => saved.updated >= playing_since,
+            Some(ContinuationStatus::Resume) => {
+                saved.updated >= playing_since || saved.value.series_title().is_none()
+            }
             status => status.is_some(),
         })
         .map(|saved| saved.value.clone())

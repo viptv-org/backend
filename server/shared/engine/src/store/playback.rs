@@ -52,6 +52,7 @@ impl Store {
                 duration_millis,
                 now_millis,
                 false,
+                None,
             );
         }
         let profile = self.profile(scope)?.ok_or(Error::Forbidden)?;
@@ -95,6 +96,8 @@ impl Store {
         presentation.logo = public_art(card.logo.as_deref());
         presentation.progress = None;
         presentation.added_at_millis = None;
+        let (title, episode_title) = crate::playback::saved_titles(card, None, old.as_ref());
+        presentation.title = episode_title;
         let times_watched = match &old {
             None => Some(u64::from(completed)),
             Some(old) => old.times_watched.map(|count| {
@@ -112,7 +115,7 @@ impl Store {
             identity: card.identity.clone(),
             parent_identity: card.parent_identity.clone(),
             provider_id: card.provider_id.clone(),
-            title: card.title.clone(),
+            title,
             poster: public_art(card.poster.as_deref()),
             landscape: public_art(card.landscape.as_deref()),
             position_millis,

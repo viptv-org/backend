@@ -124,8 +124,10 @@ impl Store {
         self.save_profile(&profile, Some(previous))
     }
     pub fn connections(&self, account: &str) -> Result<Vec<IntegrationConnection>, Error> {
-        let mut query = self
-            .db
+        Self::read_connections(&self.db, account)
+    }
+    fn read_connections(db: &Connection, account: &str) -> Result<Vec<IntegrationConnection>, Error> {
+        let mut query = db
             .prepare("SELECT value FROM engine_connections WHERE account=?1 ORDER BY sort_order,id LIMIT 64")
             .map_err(|_| Error::Storage)?;
         let rows = query
@@ -143,6 +145,16 @@ impl Store {
         profile_id: &str,
         connection: &IntegrationConnection,
     ) -> Result<(), Error> {
+        let tx = self.db.transaction().map_err(|_| Error::Storage)?;
+        Self::write_connection(&tx, profile_id, connection)?;
+        tx.commit().map_err(|_| Error::Storage)
+    }
+
+    pub(super) fn write_connection(
+        db: &Connection,
+        profile_id: &str,
+        connection: &IntegrationConnection,
+    ) -> Result<(), Error> {
         if connection.account_id != "local"
             || !((connection.id.starts_with("addon:") && connection.plugin_id == "stremio")
                 || ((connection.plugin_id == "vsources"
@@ -155,7 +167,7 @@ impl Store {
         {
             return Err(Error::InvalidQuery);
         }
-        if self.connections("local")?.len() >= 32 {
+        if Self::read_connections(db, "local")?.len() >= 32 {
             return Err(Error::InvalidQuery);
         }
         let scope = Scope {
@@ -164,19 +176,13 @@ impl Store {
             profile_id: profile_id.into(),
             revision: 0,
         };
-        let mut profile = self.profile(&scope)?.ok_or(Error::Forbidden)?;
-        let prior = profile.scope.revision;
-        profile.scope.revision = prior.checked_add(1).ok_or(Error::Conflict)?;
+        let mut profile = Self::read_profile(db, &scope)?.ok_or(Error::Forbidden)?;
+        profile.scope.revision = profile.scope.revision.checked_add(1).ok_or(Error::Conflict)?;
         profile.assignments.push(ProfileAssignment {
             connection_id: connection.id.clone(),
             enabled: connection.capabilities.clone(),
         });
-        let tx = self.db.transaction().map_err(|_| Error::Storage)?;
-        let current:u64=tx.query_row("SELECT revision FROM engine_profiles WHERE connection='local' AND account='local' AND profile=?1",[profile_id],|r|r.get(0)).map_err(|_|Error::Storage)?;
-        if current != prior {
-            return Err(Error::Conflict);
-        }
-        tx.execute(
+        db.execute(
             "INSERT INTO engine_connections(id,account,value,sort_order) VALUES(?1,'local',?2,(SELECT COALESCE(MAX(sort_order),-1)+1 FROM engine_connections WHERE account='local'))",
             params![
                 connection.id,
@@ -184,8 +190,8 @@ impl Store {
             ],
         )
         .map_err(|_| Error::Storage)?;
-        tx.execute("UPDATE engine_profiles SET revision=?2,value=?3 WHERE connection='local' AND account='local' AND profile=?1",params![profile_id,profile.scope.revision,serde_json::to_string(&profile).map_err(|_|Error::Storage)?]).map_err(|_|Error::Storage)?;
-        tx.commit().map_err(|_| Error::Storage)
+        db.execute("UPDATE engine_profiles SET revision=?2,value=?3 WHERE connection='local' AND account='local' AND profile=?1",params![profile_id,profile.scope.revision,serde_json::to_string(&profile).map_err(|_|Error::Storage)?]).map_err(|_|Error::Storage)?;
+        Ok(())
     }
 }
 

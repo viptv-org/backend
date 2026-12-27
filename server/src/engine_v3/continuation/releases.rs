@@ -44,6 +44,8 @@ struct Document {
     addon_revision: String,
     episodes: Vec<Stored>,
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
     landscape: Option<String>,
     #[serde(default)]
     origin: Option<MetadataOrigin>,
@@ -163,6 +165,7 @@ fn store_db(
                 }
             })
             .collect(),
+        title: Some(learned.parent.title.clone()),
         landscape: learned.parent.landscape.clone(),
         origin: learned.origin.cloned(),
     };
@@ -349,6 +352,7 @@ struct Known {
     addon_revision: String,
     episodes: Vec<EpisodeAvailability>,
     complete: Vec<bool>,
+    title: Option<String>,
     landscape: Option<String>,
     origin: Option<MetadataOrigin>,
 }
@@ -385,6 +389,7 @@ impl Known {
             addon_revision: document.addon_revision,
             episodes,
             complete,
+            title: document.title,
             landscape: document.landscape,
             origin,
         })
@@ -423,6 +428,12 @@ impl Known {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Names {
+    pub series: Option<String>,
+    pub episode: Option<String>,
+}
+
 struct Row {
     from: String,
     checked_at: i64,
@@ -451,7 +462,7 @@ fn row_db(db: &Connection, profile: i64, key: &str) -> Result<Option<Row>, ApiEr
     }))
 }
 
-type Told = Vec<(String, Option<u64>, Option<bool>, bool)>;
+type Told = (Option<String>, Vec<(String, Option<u64>, Option<bool>, bool)>);
 
 pub(crate) struct Facts<'a> {
     db: &'a Connection,
@@ -589,13 +600,38 @@ impl<'a> Facts<'a> {
             .or_else(|| known.landscape.clone()))
     }
 
+    pub(super) fn names(
+        &self,
+        record: &PlaybackRecord,
+        episode: &MediaIdentity,
+    ) -> Result<Names, ApiError> {
+        let Some(key) = anchor_key(record)? else {
+            return Ok(Names::default());
+        };
+        let row = self.row(&key)?;
+        let Some(known) = row.as_ref().and_then(|row| row.known.as_ref()).filter(|known| {
+            self.lease.principal.account_id() == Some(known.account_id) && known.answers(record)
+        }) else {
+            return Ok(Names::default());
+        };
+        let listed = known.episodes.iter().find(|entry| entry.card.identity.id == episode.id);
+        let parent = |identity: &Option<MediaIdentity>| identity.as_ref().map(|parent| parent.id.clone());
+        Ok(Names {
+            // A season's page stands in for its show under another id and another name.
+            series: known.title.clone().filter(|_| {
+                listed.is_some_and(|entry| parent(&entry.card.parent_identity) == parent(&record.parent_identity))
+            }),
+            episode: listed.map(|entry| entry.card.title.clone()),
+        })
+    }
+
     fn told(&self, key: &str, at_millis: Option<u64>) -> Result<Option<Told>, ApiError> {
         let Some(row) = self.row(key)? else {
             return Ok(None);
         };
         let at = at_millis.unwrap_or((row.checked_at.max(0) as u64).saturating_mul(1000));
         Ok(row.known.as_ref().filter(|known| self.usable(known)).map(|known| {
-            known
+            let episodes = known
                 .episodes
                 .iter()
                 .map(|entry| {
@@ -610,8 +646,17 @@ impl<'a> Facts<'a> {
                         released,
                     )
                 })
-                .collect()
+                .collect();
+            (known.title.clone(), episodes)
         }))
+    }
+
+    fn titled(&self, key: &str) -> Result<bool, ApiError> {
+        Ok(self
+            .row(key)?
+            .as_ref()
+            .and_then(|row| row.known.as_ref())
+            .is_some_and(|known| known.title.is_some()))
     }
 
     fn due(&self, key: &str, anchor: &PlaybackRecord, now: i64) -> Result<bool, ApiError> {
@@ -623,30 +668,10 @@ impl<'a> Facts<'a> {
             || row.failures == 0
                 && known.is_some_and(|known| {
                     !self.current(known)
+                        || known.title.is_none()
                         || anchor.metadata_origin.is_some() && !known.answers(anchor)
                 })
             || row.from != anchor.identity.id && !known.is_some_and(|known| known.ready(anchor)))
-    }
-}
-
-pub(crate) fn caption(
-    identity: &MediaIdentity,
-    episode_title: &str,
-    series_title: &str,
-) -> Option<String> {
-    let coordinates = identity.episode.as_ref().map(|c| {
-        let episode = format!("E{}", c.episode);
-        c.season
-            .map_or(episode.clone(), |season| format!("S{season} {episode}"))
-    });
-    let named = (!episode_title.is_empty()
-        && episode_title != identity.id
-        && episode_title != series_title)
-        .then(|| episode_title.to_owned());
-    match (coordinates, named) {
-        (Some(at), Some(name)) => Some(format!("{at} · {name}")),
-        (Some(at), None) => Some(at),
-        (None, name) => name,
     }
 }
 
@@ -657,8 +682,6 @@ pub(crate) fn present(found: &UpNext, anchor: &PlaybackRecord, verified: Option<
     if card.metadata_origin.is_none() {
         card.metadata_origin = found.origin.clone();
     }
-    let episode_title = std::mem::replace(&mut card.title, anchor.title.clone());
-    card.subtitle = caption(&card.identity, &episode_title, &anchor.title);
     if anchor.poster.is_some() {
         card.poster = anchor.poster.clone();
     }
@@ -889,7 +912,8 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
         if candidates.len() >= BATCH {
             break;
         }
-        if !facts.due(&key, &anchor, now)? {
+        let paused = anchor.can_resume() && anchor.updated_at_millis < playing_since;
+        if !facts.due(&key, &anchor, now)? || paused && facts.titled(&key)? {
             continue;
         }
         db.execute("INSERT INTO continuation_releases(profile_id,series_id,from_id,checked_at,document,next_check_at,failures) VALUES(?1,?2,?3,?4,NULL,?5,0) ON CONFLICT(profile_id,series_id) DO UPDATE SET failures=CASE WHEN continuation_releases.from_id=excluded.from_id THEN continuation_releases.failures ELSE 0 END,from_id=excluded.from_id,next_check_at=excluded.next_check_at",params![profile,key,anchor.identity.id,now,now+CLAIM_SECS]).map_err(db_error)?;
