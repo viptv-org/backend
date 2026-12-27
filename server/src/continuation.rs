@@ -158,6 +158,15 @@ fn removals(db: &Connection, profile: i64, scope: &str, kind: &str, title: &str)
         .collect()
 }
 
+pub(crate) fn hidden_since(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<Option<u64>> {
+    let mut since = None;
+    for title in crate::simkl::key::aliases(kind, title) {
+        let hidden = removals(db, profile, "shared", kind, &title)?.into_iter().filter(|removal| removal.hidden);
+        since = since.max(hidden.map(|removal| removal.at_millis).max());
+    }
+    Ok(since)
+}
+
 /// The titles with a removal, their scope, and whether the scoped store holds one for them.
 pub(crate) fn removed_titles(db: &Connection, profile: i64, kind: &str) -> rusqlite::Result<Vec<(String, String, bool)>> {
     db.prepare("SELECT scope,title,MAX(scoped) FROM (SELECT 'shared' AS scope,title_id AS title,0 AS scoped FROM queue_hidden_times WHERE profile_id=?1 AND type=?2 UNION ALL SELECT identity_scope,identity_id,1 FROM engine_scoped_queue_hidden_times WHERE profile_id=?1 AND kind=?2) GROUP BY scope,title ORDER BY title,scope")?

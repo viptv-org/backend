@@ -1,5 +1,5 @@
 use super::anime_show::{anime_season, Places, TvdbEpisode};
-use super::continuation::releases;
+use super::continuation::{releases, replay};
 use super::*;
 use std::collections::{hash_map::Entry as Slot, BTreeMap, HashMap, HashSet};
 use viptv_engine::{
@@ -77,6 +77,9 @@ pub(crate) fn late_time(reported: u64) -> Option<u64> {
 }
 pub(crate) fn event_time(reported: u64) -> u64 {
     late_time(reported).unwrap_or_else(now)
+}
+pub(crate) fn observed_time(reported: u64) -> u64 {
+    if reported >= EARLIEST_EVENT_MILLIS { reported.min(now()) } else { now() }
 }
 pub(crate) fn shared_title(kind: &str, id: &str) -> Option<Key> {
     let title = viptv_engine::identity::MediaIdentity {
@@ -879,6 +882,14 @@ pub(crate) fn record_db(
     if prior.is_none() && count_db(db, profile, "playback")? >= 50000 {
         return Err("History exceeds its bounded item limit".into());
     }
+    let saved = Saved { key, value, added: None, updated, verified: verified || old.as_ref().is_some_and(|old| old.verified) };
+    let queued = parent_key(&saved)?.unwrap_or_else(|| saved.key.clone());
+    let save = replay::Save { observed_at: observed_time(record.updated_at_millis), position_millis: position, completed };
+    let removal = replay::Removal::read(db, app, profile, (queued, title_identity(&saved)), prior.as_ref(), save)?;
+    if matches!(removal, replay::Removal::Untouched) {
+        return Ok(Recorded::Title);
+    }
+    let Saved { key, value, verified: known, .. } = saved;
     if let Some(old) = old
         .as_ref()
         .filter(|o| verified && o.key != key && (!o.verified || promotable_simkl(card, &o.key)))
@@ -896,8 +907,9 @@ pub(crate) fn record_db(
         &stored,
         None,
         updated,
-        verified || old.is_some_and(|o| o.verified),
+        known,
     )?;
+    removal.settle(db, app, profile, updated)?;
     Ok(Recorded::Title)
 }
 pub(super) fn past_watch_db(db: &Connection, profile: i64, key: &Key, at: u64) -> Result<(), ApiError> {
@@ -906,6 +918,15 @@ pub(super) fn past_watch_db(db: &Connection, profile: i64, key: &Key, at: u64) -
         db.execute("UPDATE engine_watch_counts SET count=1 WHERE profile_id=?1 AND type=?2 AND id=?3 AND count=0",params![profile,key.1,key.2]).map_err(db_error)?;
     }
     Ok(())
+}
+pub(crate) fn last_save_db(
+    db: &Connection,
+    profile: i64,
+    kind: &str,
+    id: &str,
+) -> Result<Option<Saved<PlaybackRecord>>, ApiError> {
+    let key = Key("shared".into(), kind.into(), id.into());
+    Ok(legacy_playback_key(db, profile, &key)?.or(by_key(db, profile, "playback", &key)?))
 }
 pub(crate) fn settle_progress_db(
     db: &Connection,
@@ -1298,6 +1319,12 @@ fn removed_db(db: &Connection, profile: i64) -> Result<HashMap<Key, releases::Re
         .map_err(db_error)?;
     Ok(rows)
 }
+pub(crate) fn hidden_since_db(db: &Connection, profile: i64, key: &Key) -> Result<Option<u64>, ApiError> {
+    if matches!(key.0.as_str(), "legacy" | "shared") {
+        return crate::continuation::hidden_since(db, profile, &key.1, &key.2).map_err(db_error);
+    }
+    Ok(removed_db(db, profile)?.remove(key).filter(|removed| removed.hidden).map(|removed| removed.at_millis))
+}
 pub(crate) type Titles = BTreeMap<Key, Vec<Saved<PlaybackRecord>>>;
 
 pub(crate) fn queue_key(record: &PlaybackRecord, title: &str) -> Key {
@@ -1376,6 +1403,33 @@ pub(crate) fn dropped_db(
         .collect())
 }
 
+pub(crate) fn all_dropped_db(db: &Connection, app: &App, profile: i64) -> Result<HashSet<Key>, ApiError> {
+    let titles = titles_db(db, app, profile)?;
+    let queue = crate::continuation::queue_items(db, profile, 0, 50000, true)?;
+    dropped_db(db, profile, queue["items"].as_array().map_or(&[][..], Vec::as_slice), &titles)
+}
+
+pub(crate) fn keep_dropped_db(
+    db: &Connection,
+    app: &App,
+    profile: i64,
+    dropped: &HashSet<Key>,
+    changed_at: u64,
+) -> Result<(), ApiError> {
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let removed_at = now().max(changed_at);
+    for key in dropped.difference(&all_dropped_db(db, app, profile)?) {
+        match key.0.as_str() {
+            "legacy" | "shared" => crate::continuation::hide_at(db, profile, &key.1, &key.2, removed_at),
+            _ => set_removal_db(db, profile, key, removed_at, true),
+        }
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn keep_removed_db(
     db: &Connection,
     app: &App,
@@ -1384,19 +1438,7 @@ pub(crate) fn keep_removed_db(
     dropped: &HashSet<Key>,
     corrected_at: u64,
 ) -> Result<(), ApiError> {
-    if !dropped.is_empty() {
-        let titles = titles_db(db, app, profile)?;
-        let queue = crate::continuation::queue_items(db, profile, 0, 50000, true)?;
-        let still = dropped_db(db, profile, queue["items"].as_array().map_or(&[][..], Vec::as_slice), &titles)?;
-        let removed_at = now().max(corrected_at);
-        for key in dropped.difference(&still) {
-            match key.0.as_str() {
-                "legacy" | "shared" => crate::continuation::hide_at(db, profile, &key.1, &key.2, removed_at),
-                _ => set_removal_db(db, profile, key, removed_at, true),
-            }
-            .map_err(db_error)?;
-        }
-    }
+    keep_dropped_db(db, app, profile, dropped, corrected_at)?;
     let own: Option<u64> = db
         .query_row(
             "SELECT MAX(t.removed_at_millis) FROM engine_scoped_queue_hidden h JOIN engine_scoped_queue_hidden_times t USING(profile_id,identity_scope,kind,identity_id) WHERE h.profile_id=?1 AND h.identity_scope!='shared' AND h.kind=?2 AND h.identity_id=?3",

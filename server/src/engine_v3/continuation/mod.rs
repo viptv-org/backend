@@ -6,6 +6,7 @@ mod metadata;
 mod next;
 mod page;
 pub(crate) mod releases;
+pub(crate) mod replay;
 use release_millis as clock;
 mod visibility;
 pub(crate) use next::resolve;
