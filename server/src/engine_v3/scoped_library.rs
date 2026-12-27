@@ -1826,6 +1826,7 @@ pub(crate) fn resume_db(
 pub(crate) struct ResumeOutcome {
     pub position: f64,
     pub reason: &'static str,
+    pub saved_at_millis: Option<u64>,
     pub record: Option<Key>,
     pub lookup: Key,
 }
@@ -1865,13 +1866,16 @@ pub(crate) fn resume_outcome_db(
             }
         }
     }
+    let saved_at_millis = prior
+        .as_ref()
+        .map(|saved| saved.value.updated_at_millis.max(saved.value.completed_at_millis.unwrap_or(0)));
     let (position, reason, record) = match prior {
         Some(saved) if saved.value.can_resume() => (saved.value.position_millis as f64 / 1000.0, "found", Some(saved.key)),
         Some(saved) => (0.0, "not_resumable", Some(saved.key)),
         None if mismatch.is_some() => (0.0, "key_mismatch", mismatch),
         None => (0.0, "no_record", None),
     };
-    Ok(ResumeOutcome { position, reason, record, lookup: desired })
+    Ok(ResumeOutcome { position, reason, saved_at_millis, record, lookup: desired })
 }
 
 pub(crate) fn resume_outcome_checked_db(

@@ -2,8 +2,16 @@ use super::*;
 
 const LENGTH: u64 = 2_400_000;
 
+async fn lookup(app: &App, card: &Value) -> Value {
+    let shown = match card["identity"]["episode"]["episode"].as_u64() {
+        Some(number) => chapter(app, true, 1, number as u32).await,
+        None => film(app, card["identity"]["id"].as_str().unwrap()).await,
+    };
+    call(app, "POST", "/api/resume", json!({"card":shown})).await
+}
+
 async fn place(app: &App, card: &Value) -> (f64, String) {
-    let found = call(app, "POST", "/api/resume", json!({"card":card})).await;
+    let found = lookup(app, card).await;
     (found["position_seconds"].as_f64().unwrap(), found["reason"].as_str().unwrap().to_owned())
 }
 
@@ -236,6 +244,31 @@ async fn a_stored_finish_without_a_length_stays_finished_and_a_stored_place_beco
         } else {
             assert_resumes(app, "tt200", 1_200_000, "a rewatch").await;
             assert_place(app, &card, 1_200.0, "a rewatch").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_resume_lookup_says_when_the_title_was_last_played_or_marked() {
+    let start = now();
+    for scoped in [true, false] {
+        for (name, number) in film_or_episode() {
+            let show = show(season(3)).await;
+            let app = &show.app;
+            let context = format!("scoped={scoped}, {name}");
+            let card = title(app, scoped, number).await;
+            assert_eq!(lookup(app, &card).await["saved_at_millis"], Value::Null, "{context}");
+            for (position, length, ended, reason, minutes_ago) in [(300_000, 0, false, "found", 60), (LENGTH, LENGTH, true, "not_resumable", 30)] {
+                let at = start - minutes_ago * MINUTE;
+                play_for(app, &card, position, length, ended, at).await;
+                let found = lookup(app, &card).await;
+                assert_eq!(found["reason"], reason, "{context}: {found}");
+                assert_eq!(found["saved_at_millis"].as_u64().unwrap() / 1000, at / 1000, "{context}: {found}");
+            }
+            mark_watched(app, &card).await;
+            let found = lookup(app, &card).await;
+            assert_eq!(found["reason"], "not_resumable", "{context}: {found}");
+            assert!(found["saved_at_millis"].as_u64().unwrap() / 1000 >= start / 1000, "{context}: {found}");
         }
     }
 }

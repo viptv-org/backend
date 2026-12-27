@@ -277,11 +277,13 @@ the answer is not a 200.
 POST /api/resume answers the session profile's saved position for one card
 without starting playback, for a downloaded file that plays before the next
 history sync. The body is `{"card": <Card>}`. It returns
-`{"position_seconds": <number>, "reason": <string>}` with the same lookup, 95 %
-completion rule and reason codes as playback start: `found`, `not_resumable`,
-`key_mismatch` or `no_record`. It needs a profile session (401 without a
-session, 403 without a profile), allows 120 lookups per profile per hour
-(`429 resume_rate_limited`), and never logs ids or titles.
+`{"position_seconds": <number>, "reason": <string>, "saved_at_millis": <number|null>}`
+with the same lookup, completion rule and reason codes as playback start:
+`found`, `not_resumable`, `key_mismatch` or `no_record`. `saved_at_millis` is when
+the found record was last played, finished or corrected, so a client can keep a
+newer place of its own when the answer is `not_resumable`. It needs a profile
+session (401 without a session, 403 without a profile), allows 120 lookups per
+profile per hour (`429 resume_rate_limited`), and never logs ids or titles.
 
 The server always returns the segments it knows: the profile's "Skip intros and
 recaps" preference is applied by the client, which also uses `credits.start_ms`
