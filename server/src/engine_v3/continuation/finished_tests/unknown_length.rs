@@ -223,6 +223,55 @@ async fn a_title_that_ends_without_a_length_is_finished_and_starts_again_from_wh
 }
 
 #[tokio::test]
+async fn a_title_that_ends_with_a_length_is_finished_wherever_it_stopped() {
+    for scoped in [true, false] {
+        for (name, number) in film_or_episode() {
+            for position in [LENGTH / 100, LENGTH * 88 / 100] {
+                for watched in [false, true] {
+                    let show = show(season(3)).await;
+                    let app = &show.app;
+                    let context = format!("scoped={scoped}, {name}, ended at {position}, watched before {watched}");
+                    let card = title(app, scoped, number).await;
+                    if watched {
+                        play_for(app, &card, LENGTH, LENGTH, true, 0).await;
+                        assert_over(app, &card, &format!("{context}, the first time")).await;
+                        pass(app, 6 * MINUTE);
+                    }
+                    play_for(app, &card, position, LENGTH, true, 0).await;
+                    assert_over(app, &card, &context).await;
+                    pass(app, 6 * MINUTE);
+                    assert_over(app, &card, &format!("{context}, later")).await;
+                    assert_eq!(crate::engine_v3::rewatch::known_length(position, LENGTH, 0, true), (LENGTH, LENGTH), "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rewatch_keeps_the_time_of_the_first_finish() {
+    let show = show(season(3)).await;
+    let app = &show.app;
+    let card = film(app, "tt200").await;
+    play_for(app, &card, 1_200_000, 0, true, 0).await;
+    let first = i64::try_from(now() - DAY).unwrap();
+    app.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',?1)", [first])
+        .unwrap();
+    play_for(app, &card, 600_000, 0, false, 0).await;
+    assert_resumes(app, "tt200", 600_000, "a rewatch").await;
+    let kept: i64 = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT json_extract(value,'$.completed_at_millis') FROM engine_scoped_records", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, first);
+}
+
+#[tokio::test]
 async fn a_stored_finish_without_a_length_stays_finished_and_a_stored_place_becomes_resumable() {
     for finished in [true, false] {
         let show = show(season(3)).await;

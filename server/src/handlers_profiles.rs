@@ -338,11 +338,11 @@ pub(crate) async fn save_progress(
     {
         return Ok(false);
     }
-    if duration == 0 {
+    if ended || duration == 0 {
         let stored = engine_v3::scoped_library::saved_length_db(&db, profile, kind, id)?;
         let (position, duration) = engine_v3::rewatch::known_length(position, duration, stored, ended);
         (p, d) = (position as f64 / 1000.0, duration as f64 / 1000.0);
-        if ended {
+        if ended && duration == 0 {
             context["watched_override"] = json!(true);
         }
     }

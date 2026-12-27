@@ -23,6 +23,7 @@ pub(super) struct Row {
     saved: Saved<PlaybackRecord>,
     completed: bool,
     corrected_at: Option<u64>,
+    finished_at: Option<u64>,
     context: Value,
 }
 
@@ -45,6 +46,7 @@ impl Row {
             return Ok(Some(Self {
                 completed: scoped_library::finished(&raw.value, &record),
                 corrected_at: None,
+                finished_at: raw.value["completed_at_millis"].as_u64(),
                 context: Value::Null,
                 saved: Saved {
                     key: raw.key,
@@ -72,6 +74,7 @@ impl Row {
                 &context,
             ),
             corrected_at: context["progress_corrected_at"].as_u64(),
+            finished_at: saved.value.completed_at_millis,
             context,
             saved,
         }))
@@ -186,7 +189,7 @@ pub(super) fn episode(
             )
             .map_err(db_error)?;
         }
-        if let Some(finished) = lost.saved.value.completed_at_millis {
+        if let Some(finished) = lost.finished_at {
             if !rewatch::corrected_since(db, profile, "series", to, finished)? {
                 scoped_library::past_watch_db(db, profile, &key(to), finished)?;
             }

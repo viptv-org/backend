@@ -18,8 +18,11 @@ pub(crate) fn short_open(
 }
 
 pub(crate) fn known_length(position_millis: u64, duration_millis: u64, stored_millis: u64, ended: bool) -> (u64, u64) {
-    if !ended || duration_millis > 0 {
+    if !ended {
         return (position_millis, kept_length(position_millis, duration_millis, stored_millis));
+    }
+    if duration_millis > 0 {
+        return (duration_millis, duration_millis);
     }
     if stored_millis > 0 && position_millis <= stored_millis.saturating_add(PAST_LENGTH_MILLIS) {
         return (stored_millis, stored_millis);

@@ -751,13 +751,10 @@ pub(crate) fn record_db(
     let (card, verified) = evidence(db, app, profile, e)?;
     let mut duration = record.duration_millis;
     let mut position = record.position_millis;
-    if ended && duration > 0 {
-        position = duration;
-    }
     viptv_engine::continuation::validate_identity(&card.identity).map_err(|_| invalid())?;
     if position > 604800000
         || duration > 604800000
-        || (duration > 0 && position > duration.saturating_add(PAST_LENGTH_MILLIS))
+        || (!ended && duration > 0 && position > duration.saturating_add(PAST_LENGTH_MILLIS))
     {
         return Err(invalid());
     }
@@ -812,8 +809,8 @@ pub(crate) fn record_db(
         prior.as_ref().map_or(0, |prior| prior.value.duration_millis),
         ended,
     );
-    let prior_completed: Option<bool> = if let Some(prior) = &prior {
-        db.query_row("SELECT json_extract(value,'$._current_completed') FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope=?2 AND kind=?3 AND identity_id=?4",params![profile,prior.key.0,prior.key.1,prior.key.2],|r|r.get(0)).optional().map_err(db_error)?.flatten()
+    let stored_finish: Option<(Option<bool>, Option<u64>)> = if let Some(prior) = &prior {
+        db.query_row("SELECT json_extract(value,'$._current_completed'),json_extract(value,'$.completed_at_millis') FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope=?2 AND kind=?3 AND identity_id=?4",params![profile,prior.key.0,prior.key.1,prior.key.2],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?
     } else {
         None
     };
@@ -837,7 +834,7 @@ pub(crate) fn record_db(
         None => Some(u64::from(completed)),
         Some(old) => old.value.times_watched.map(|n| {
             if completed
-                && !prior_completed.unwrap_or(viptv_engine::playback::reached_completion(
+                && !stored_finish.and_then(|(completed, _)| completed).unwrap_or(viptv_engine::playback::reached_completion(
                     old.value.position_millis,
                     old.value.duration_millis,
                 ))
@@ -863,7 +860,10 @@ pub(crate) fn record_db(
         completed_at_millis: if completed {
             Some(at)
         } else {
-            prior.as_ref().and_then(|o| o.value.completed_at_millis)
+            match stored_finish {
+                Some((_, finished_at)) => finished_at,
+                None => prior.as_ref().and_then(|o| o.value.completed_at_millis),
+            }
         },
         times_watched: count,
     };
