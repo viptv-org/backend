@@ -114,8 +114,8 @@ async fn a_series_given_up_in_the_middle_stays_away_when_it_is_corrected_after_a
             play(app, &second, 50_000, false).await;
             releases::wait(app, 1).await;
             remove(app, series, &context).await;
-            pass(app, 2 * DAY);
-            show.episodes.lock().unwrap().push((1, 3, now() - 60 * MINUTE));
+            pass(app, 4 * DAY);
+            show.episodes.lock().unwrap().push((1, 3, now() - 3 * DAY));
             load_home(app).await;
             assert_eq!(offered(app).await, Default::default(), "{context}");
             correct(app, &second, action, batch).await;
