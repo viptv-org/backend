@@ -1,9 +1,9 @@
 {
   "repository": "https://github.com/viptv-org/core",
-  "revision": "088947f0b211906e3659fb99e0d193783bdc80c7",
+  "revision": "f049ff6a7d88f6973813ae489506953ae12b94fe",
   "path": "crates/viptv-engine",
   "manifest_transform": "viptv-provider path ../../provider",
-  "archive_sha256": "dbbc3cb124e32b52a7bc64fbdaa1b683d2d876bd0d59995f2053462603410dae",
+  "archive_sha256": "ec451dda7739e2e0b9223723839de07477c5d616963b5214b09bb326b081b34d",
   "files": {
     "Cargo.toml": "d5e9426a6c1f172936b2f5783a6a4d2ce9ab2de11f9fa187e8d36947bb64d6d0",
     "src/capabilities.rs": "36ab25a45978a0d328b26a2cbc68f5429f1f04c073f9ee181d562133e12ffe3f",
