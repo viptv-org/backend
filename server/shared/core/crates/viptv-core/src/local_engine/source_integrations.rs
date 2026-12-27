@@ -22,10 +22,57 @@ struct JobState {
     error: Option<String>,
     phase: &'static str,
 }
+#[cfg(feature = "vsources-runtime")]
+fn finish_with_error(job: &Job, code: &str, error: &str) {
+    let mut state = job.state.lock().unwrap();
+    let seq = state.events.len() + 1;
+    state.events.push(json!({
+        "seq": seq,
+        "sources": [],
+        "error_code": code,
+        "error": error
+    }));
+    state.error = Some(code.to_owned());
+    state.done = true;
+}
 impl LocalEngine {
     pub(super) fn source_key(&self, profile: &str, id: &str) -> String {
         format!("{}:source:{profile}:{id}", self.namespace)
     }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VsourcesUpdate {
+    #[serde(default)]
+    tmdb_api_key: Option<String>,
+    #[serde(default)]
+    providers: Vec<String>,
+}
+#[cfg(feature = "vsources-runtime")]
+fn check_tmdb_key(base: Option<String>, key: &str) -> Result<(), CoreError> {
+    use viptv_engine::tmdb_key::{Checker, Verdict};
+    if base.is_none() {
+        return Ok(());
+    }
+    let key = key.to_owned();
+    let result = std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let checker = Checker::new(base).map_err(|_| CoreError::TmdbUnavailable)?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| CoreError::TmdbUnavailable)?;
+                match runtime.block_on(checker.check(&key)) {
+                    Verdict::Accepted => Ok(()),
+                    Verdict::Rejected => Err(CoreError::TmdbKeyRejected),
+                    Verdict::Unreachable => Err(CoreError::TmdbUnavailable),
+                }
+            })
+            .join()
+            .map_err(|_| CoreError::TmdbUnavailable)?
+    });
+    result
 }
 #[uniffi::export]
 impl LocalEngine {
@@ -55,10 +102,42 @@ impl LocalEngine {
             .into_iter()
             .filter(|c| c.private_profile_id.as_deref() == Some(&profile))
             .collect::<Vec<_>>();
-        let mut schemas = vec![vsources_schema(
+        let vsources = vsources_schema(
             configured,
             connection.as_ref().map(|c| c.id.clone()),
-        )];
+        );
+        #[cfg(feature = "vsources-runtime")]
+        let vsources = {
+            let mut vsources = vsources;
+            if let Some(connection) = connection.as_ref() {
+                if let Ok(Some(raw)) = self.secrets.get(self.source_key(&profile, &connection.id)) {
+                    if let Ok(saved) = serde_json::from_str::<VsourcesConfiguration>(&raw) {
+                        let active_providers: Vec<String> = if !saved.providers.is_empty() {
+                            saved.providers.clone()
+                        } else {
+                            viptv_engine::vsources_runtime::engine(
+                                &saved,
+                                Arc::new(viptv_engine::vsources_runtime::ScopedFetcher::new(
+                                    Arc::new(|| false),
+                                )),
+                            )
+                            .map(|engine| {
+                                engine
+                                    .providers()
+                                    .iter()
+                                    .map(|provider| provider.id.to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                        };
+                        vsources.saved_provider_count = Some(active_providers.len() as u32);
+                        vsources.saved_providers = active_providers;
+                    }
+                }
+            }
+            vsources
+        };
+        let mut schemas = vec![vsources];
         for plugin in ["xtream", "m3u"] {
             let connection = connections.iter().find(|c| c.plugin_id == plugin);
             schemas.push(viptv_engine::source_integration::live_schema(
@@ -82,22 +161,75 @@ impl LocalEngine {
         }
         let value: serde_json::Value =
             serde_json::from_str(&configuration_json).map_err(|_| CoreError::InvalidInput)?;
+        let mut stored_value = value.clone();
         match plugin_id.as_str() {
             "vsources" => {
                 if !cfg!(feature = "vsources-runtime") {
                     return Err(CoreError::InvalidInput);
                 }
-                let config: VsourcesConfiguration =
+                let requested: VsourcesUpdate =
                     serde_json::from_value(value.clone()).map_err(|_| CoreError::InvalidInput)?;
-                config.validate().map_err(|_| CoreError::InvalidInput)?;
+                let new_key = requested.tmdb_api_key.filter(|key| !key.trim().is_empty());
+                let has_new_key = new_key.is_some();
+                let existing_id = {
+                    let store = self.store.lock().map_err(|_| CoreError::Bridge)?;
+                    store
+                        .profile(&local_scope(&profile))
+                        .map_err(|_| CoreError::Bridge)?
+                        .ok_or(CoreError::InvalidInput)?;
+                    store
+                        .connections("local")
+                        .map_err(|_| CoreError::Bridge)?
+                        .into_iter()
+                        .find(|c| {
+                            c.plugin_id == "vsources"
+                                && c.private_profile_id.as_deref() == Some(&profile)
+                        })
+                        .map(|c| c.id)
+                };
+                let tmdb_api_key = match new_key {
+                    Some(key) => key,
+                    None => {
+                        let Some(id) = existing_id.as_ref() else {
+                            return Err(CoreError::InvalidInput);
+                        };
+                        let raw = self
+                            .secrets
+                            .get(self.source_key(&profile, id))?
+                            .ok_or(CoreError::InvalidInput)?;
+                        serde_json::from_str::<VsourcesConfiguration>(&raw)
+                            .map_err(|_| CoreError::InvalidInput)?
+                            .tmdb_api_key
+                    }
+                };
+                let credentials = VsourcesConfiguration {
+                    tmdb_api_key,
+                    providers: requested.providers,
+                };
+                credentials
+                    .validate()
+                    .map_err(|_| CoreError::InvalidInput)?;
                 #[cfg(feature = "vsources-runtime")]
-                viptv_engine::vsources_runtime::engine(
-                    &config,
-                    Arc::new(viptv_engine::vsources_runtime::ScopedFetcher::new(
-                        Arc::new(|| false),
-                    )),
-                )
-                .map_err(|_| CoreError::InvalidInput)?;
+                {
+                    viptv_engine::vsources_runtime::engine(
+                        &credentials,
+                        Arc::new(viptv_engine::vsources_runtime::ScopedFetcher::new(
+                            Arc::new(|| false),
+                        )),
+                    )
+                    .map_err(|_| CoreError::InvalidInput)?;
+                    if has_new_key {
+                        let base = self
+                            .tmdb_base
+                            .lock()
+                            .map_err(|_| CoreError::Bridge)?
+                            .clone();
+                        check_tmdb_key(base, &credentials.tmdb_api_key)?;
+                    }
+                }
+                #[cfg(not(feature = "vsources-runtime"))]
+                let _ = has_new_key;
+                stored_value = serde_json::to_value(&credentials).map_err(|_| CoreError::Bridge)?;
             }
             "m3u" => {
                 if !cfg!(feature = "live-runtime") {
@@ -164,7 +296,7 @@ impl LocalEngine {
         let old = self.secrets.get(key.clone())?;
         self.secrets.put(
             key.clone(),
-            serde_json::to_string(&value).map_err(|_| CoreError::Bridge)?,
+            serde_json::to_string(&stored_value).map_err(|_| CoreError::Bridge)?,
         )?;
         let saved = if existing.is_some() {
             store.replace_source_connection(&profile, revision, &connection)
@@ -357,12 +489,6 @@ impl LocalEngine {
         card.validate_library()
             .map_err(|_| CoreError::InvalidInput)?;
         let (verified_scope, card) = self.verified_source_card(&profile, &card)?;
-        let media = viptv_engine::vsources_runtime::media_ref(
-            &card.identity,
-            card.parent_identity.as_ref(),
-            &[],
-        )
-        .map_err(|_| CoreError::InvalidInput)?;
         let store = self.store.lock().map_err(|_| CoreError::Bridge)?;
         let selected = store
             .profile(&local_scope(&profile))
@@ -384,17 +510,37 @@ impl LocalEngine {
                     })
             })
             .ok_or(CoreError::InvalidInput)?;
-        let raw = self
-            .secrets
-            .get(self.source_key(&profile, &connection.id))?
-            .ok_or(CoreError::Bridge)?;
-        let config: VsourcesConfiguration =
-            serde_json::from_str(&raw).map_err(|_| CoreError::Bridge)?;
         if let Some(origin) = card.metadata_origin.as_ref() {
             store
                 .validate_metadata_origin(&selected.scope, origin)
                 .map_err(|_| CoreError::InvalidInput)?;
         }
+        let config = self
+            .secrets
+            .get(self.source_key(&profile, &connection.id))
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<VsourcesConfiguration>(&raw).ok());
+        let Some(config) = config else {
+            let scope = selected.scope.clone();
+            drop(store);
+            let (id, job) = self.admit_integration_job_with_origin(
+                scope,
+                card.metadata_origin.clone(),
+            )?;
+            finish_with_error(
+                &job,
+                "vsources_unavailable",
+                &CoreError::VsourcesUnavailable.to_string(),
+            );
+            return Ok(json!({"id":id}).to_string());
+        };
+        let media = viptv_engine::vsources_runtime::media_ref(
+            &card.identity,
+            card.parent_identity.as_ref(),
+            &[],
+        )
+        .map_err(|_| CoreError::InvalidInput)?;
         let preferences = store
             .preferences(&selected.scope)
             .map_err(|_| CoreError::Bridge)?
@@ -575,10 +721,14 @@ impl LocalEngine {
                     .map_err(|_| ())
                 })
             });
-            let mut state = job.state.lock().unwrap();
-            state.done = true;
             if result.is_err() {
-                state.error = Some("source_unavailable".into());
+                finish_with_error(
+                    &job,
+                    "vsources_unavailable",
+                    &CoreError::VsourcesUnavailable.to_string(),
+                );
+            } else {
+                job.state.lock().unwrap().done = true;
             }
         });
         Ok(json!({"id":id}).to_string())
@@ -601,6 +751,325 @@ mod tests {
             self.0.lock().unwrap().remove(&k);
             Ok(())
         }
+    }
+    #[cfg(feature = "vsources-runtime")]
+    struct FakeTmdb {
+        base: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    #[cfg(feature = "vsources-runtime")]
+    impl FakeTmdb {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_seen = seen.clone();
+            let thread_stop = stop.clone();
+            let thread = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        continue;
+                    }
+                    let target = request_line.split_whitespace().nth(1).unwrap_or("");
+                    let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
+                    let key = url::form_urlencoded::parse(query.as_bytes())
+                        .find(|(name, _)| name == "api_key")
+                        .map(|(_, value)| value.into_owned())
+                        .unwrap_or_default();
+                    thread_seen.lock().unwrap().push(key.clone());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err()
+                            || line.is_empty()
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    let status = match key.as_str() {
+                        "accepted-key" => "200 OK",
+                        "flaky-key" => "503 Service Unavailable",
+                        _ => "401 Unauthorized",
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                }
+            });
+            Self {
+                base: format!("http://{address}/3"),
+                seen,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+    #[cfg(feature = "vsources-runtime")]
+    impl Drop for FakeTmdb {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    #[cfg(feature = "vsources-runtime")]
+    fn source_engine(name: &str) -> (Arc<LocalEngine>, std::path::PathBuf, Arc<Secrets>) {
+        let dir = std::env::temp_dir().join(format!("viptv-source-{name}-{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(Secrets::default());
+        let engine = Arc::new(
+            LocalEngine::without_default_addons(
+                dir.join("local.sqlite").to_string_lossy().into(),
+                secrets.clone(),
+            )
+            .unwrap(),
+        );
+        (engine, dir, secrets)
+    }
+    #[cfg(feature = "vsources-runtime")]
+    #[test]
+    fn tmdb_key_is_checked_once_and_rejected_key_saves_nothing() {
+        let tmdb = FakeTmdb::start();
+        let (engine, dir, secrets) = source_engine("rejected");
+        *engine.tmdb_base.lock().unwrap() = Some(tmdb.base.clone());
+        let error = engine
+            .configure_source_integration(
+                "default".into(),
+                0,
+                "vsources".into(),
+                json!({"tmdb_api_key":"rejected-key"}).to_string(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, CoreError::TmdbKeyRejected));
+        assert_eq!(
+            error.to_string(),
+            "TMDB rejected this API key. Check the key and try again."
+        );
+        assert!(!error.to_string().contains("rejected-key"));
+        assert!(!format!("{error:?}").contains("rejected-key"));
+        assert!(secrets.0.lock().unwrap().is_empty());
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&engine.source_integration_schemas("default".into()).unwrap())
+                .unwrap();
+        assert_eq!(snapshot["revision"], 0);
+        assert_eq!(snapshot["schemas"][0]["state"], "NeedsConfiguration");
+        assert!(snapshot["connections"].as_array().unwrap().is_empty());
+        let public = engine
+            .configure_source_integration(
+                "default".into(),
+                0,
+                "vsources".into(),
+                json!({"tmdb_api_key":" accepted-key "}).to_string(),
+            )
+            .unwrap();
+        assert!(!public.contains("accepted-key"));
+        assert_eq!(
+            *tmdb.seen.lock().unwrap(),
+            vec!["rejected-key".to_string(), "accepted-key".to_string()]
+        );
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(feature = "vsources-runtime")]
+    #[test]
+    fn tmdb_outage_reports_unavailable_and_keeps_the_saved_key() {
+        let tmdb = FakeTmdb::start();
+        let (engine, dir, secrets) = source_engine("outage");
+        *engine.tmdb_base.lock().unwrap() = Some(tmdb.base.clone());
+        engine
+            .configure_source_integration(
+                "default".into(),
+                0,
+                "vsources".into(),
+                json!({"tmdb_api_key":"accepted-key"}).to_string(),
+            )
+            .unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&engine.source_integration_schemas("default".into()).unwrap())
+                .unwrap();
+        let revision = snapshot["revision"].as_u64().unwrap();
+        let choice = snapshot["schemas"][0]["provider_choices"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let error = engine
+            .configure_source_integration(
+                "default".into(),
+                revision,
+                "vsources".into(),
+                json!({"tmdb_api_key":"flaky-key","providers":[choice]}).to_string(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, CoreError::TmdbUnavailable));
+        assert_eq!(
+            error.to_string(),
+            "TMDB could not be reached to check this key. Try again shortly."
+        );
+        assert!(!error.to_string().contains("flaky-key"));
+        assert!(!format!("{error:?}").contains("flaky-key"));
+        *engine.tmdb_base.lock().unwrap() = Some("http://127.0.0.1:1/3".into());
+        let error = engine
+            .configure_source_integration(
+                "default".into(),
+                revision,
+                "vsources".into(),
+                json!({"tmdb_api_key":"offline-key","providers":[choice]}).to_string(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, CoreError::TmdbUnavailable));
+        assert_eq!(
+            error.to_string(),
+            "TMDB could not be reached to check this key. Try again shortly."
+        );
+        assert!(!error.to_string().contains("offline-key"));
+        assert!(!format!("{error:?}").contains("offline-key"));
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&engine.source_integration_schemas("default".into()).unwrap())
+                .unwrap();
+        assert_eq!(snapshot["revision"], revision);
+        let saved = secrets.0.lock().unwrap().values().next().unwrap().clone();
+        let saved: VsourcesConfiguration = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved.tmdb_api_key, "accepted-key");
+        assert!(saved.providers.is_empty());
+        assert_eq!(
+            *tmdb.seen.lock().unwrap(),
+            vec!["accepted-key".to_string(), "flaky-key".to_string()]
+        );
+        *engine.tmdb_base.lock().unwrap() = Some(tmdb.base.clone());
+        engine
+            .configure_source_integration(
+                "default".into(),
+                revision,
+                "vsources".into(),
+                json!({"providers":[choice]}).to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            *tmdb.seen.lock().unwrap(),
+            vec!["accepted-key".to_string(), "flaky-key".to_string()]
+        );
+        let saved = secrets.0.lock().unwrap().values().next().unwrap().clone();
+        let saved: VsourcesConfiguration = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved.tmdb_api_key, "accepted-key");
+        assert_eq!(saved.providers, vec![choice]);
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(feature = "vsources-runtime")]
+    #[test]
+    fn tmdb_check_follows_provider_validation_and_precedes_revision_conflict() {
+        let tmdb = FakeTmdb::start();
+        let (engine, dir, secrets) = source_engine("order");
+        *engine.tmdb_base.lock().unwrap() = Some(tmdb.base.clone());
+        assert!(
+            engine
+                .configure_source_integration(
+                    "default".into(),
+                    0,
+                    "vsources".into(),
+                    json!({"tmdb_api_key":"accepted-key","providers":["not-a-provider"]})
+                        .to_string(),
+                )
+                .is_err()
+        );
+        assert!(tmdb.seen.lock().unwrap().is_empty());
+        let error = engine
+            .configure_source_integration(
+                "default".into(),
+                99,
+                "vsources".into(),
+                json!({"tmdb_api_key":"accepted-key"}).to_string(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, CoreError::InvalidInput));
+        assert_eq!(*tmdb.seen.lock().unwrap(), vec!["accepted-key".to_string()]);
+        assert!(secrets.0.lock().unwrap().is_empty());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(feature = "vsources-runtime")]
+    #[test]
+    fn reconfiguring_vsources_without_a_key_keeps_the_saved_key_and_updates_providers() {
+        let dir =
+            std::env::temp_dir().join(format!("viptv-source-reconfigure-{}", uuid::Uuid::new_v4()));
+        let secrets = Arc::new(Secrets::default());
+        let engine = LocalEngine::without_default_addons(
+            dir.join("local.sqlite").to_string_lossy().into(),
+            secrets.clone(),
+        )
+        .unwrap();
+        assert!(
+            engine
+                .configure_source_integration(
+                    "default".into(),
+                    0,
+                    "vsources".into(),
+                    json!({"providers":[]}).to_string(),
+                )
+                .is_err()
+        );
+        assert!(secrets.0.lock().unwrap().is_empty());
+        engine
+            .configure_source_integration(
+                "default".into(),
+                0,
+                "vsources".into(),
+                json!({"tmdb_api_key":"accepted-key"}).to_string(),
+            )
+            .unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&engine.source_integration_schemas("default".into()).unwrap())
+                .unwrap();
+        let choices: Vec<String> = snapshot["schemas"][0]["provider_choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(2)
+            .map(|choice| choice["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(choices.len(), 2);
+        let mut revision = snapshot["revision"].as_u64().unwrap();
+        for configuration in [
+            json!({"providers":[choices[0]]}),
+            json!({"tmdb_api_key":"  ","providers":choices}),
+        ] {
+            engine
+                .configure_source_integration(
+                    "default".into(),
+                    revision,
+                    "vsources".into(),
+                    configuration.to_string(),
+                )
+                .unwrap();
+            let snapshot: serde_json::Value = serde_json::from_str(
+                &engine.source_integration_schemas("default".into()).unwrap(),
+            )
+            .unwrap();
+            revision = snapshot["revision"].as_u64().unwrap();
+        }
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&engine.source_integration_schemas("default".into()).unwrap())
+                .unwrap();
+        assert_eq!(snapshot["schemas"][0]["saved_providers"], json!(choices));
+        let saved = secrets.0.lock().unwrap().values().next().unwrap().clone();
+        let saved: VsourcesConfiguration = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved.tmdb_api_key, "accepted-key");
+        assert_eq!(saved.providers, choices);
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn credentials_are_write_only_and_feature_availability_is_honest() {

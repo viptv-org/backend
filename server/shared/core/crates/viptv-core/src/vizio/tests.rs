@@ -150,6 +150,82 @@ fn controller_adopts_pairing_token_before_next_command() {
 }
 
 #[test]
+fn unpair_names_this_device_and_authenticates_as_it() {
+    let mut controller = VizioController::new(
+        r#"{"host":"192.0.2.8","authToken":"secret","deviceId":"stable-device","deviceName":"VIPTV mobile"}"#,
+    )
+    .unwrap();
+    let start = controller.start("unpair", "{}");
+    let request = start.request.unwrap();
+    assert_eq!(request.method, VizioHttpMethod::Put);
+    assert_eq!(request.url, "https://192.0.2.8:7345/pairing/unpair");
+    assert_eq!(
+        request.headers.get("AUTH").map(String::as_str),
+        Some("secret")
+    );
+    assert_eq!(
+        Value::from_iter(
+            request
+                .body
+                .unwrap()
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::to_value(value).unwrap()))
+        ),
+        json!({"DEVICE_ID":"stable-device","DEVICE_NAME":"VIPTV mobile"})
+    );
+    let done = controller.resolve(
+        start.request_id.unwrap(),
+        200,
+        r#"{"STATUS":{"RESULT":"SUCCESS","DETAIL":"Success"},"URI":"/pairing/unpair"}"#,
+    );
+    assert_eq!(done.kind, VizioControllerOutputKind::Complete);
+    assert!(!done.credential_changed);
+}
+
+#[test]
+fn unpair_without_a_token_sends_nothing() {
+    let mut controller = VizioController::new(r#"{"host":"192.0.2.8"}"#).unwrap();
+    let output = controller.start("unpair", "{}");
+    assert!(output.request.is_none());
+    assert_eq!(output.error.unwrap().kind, VizioFailureKind::Authentication);
+}
+
+#[test]
+fn a_refused_pairing_start_says_why() {
+    for (status, detail, kind, retryable) in [
+        (
+            "TOO_MANY_PAIRED_DEVICES",
+            "Too many paired devices",
+            VizioFailureKind::TooManyPairedDevices,
+            false,
+        ),
+        ("BLOCKED", "Blocked", VizioFailureKind::Busy, true),
+        (
+            "MAX_CHALLENGES_EXCEEDED",
+            "Max challenges exceeded",
+            VizioFailureKind::Busy,
+            true,
+        ),
+    ] {
+        let mut controller = VizioController::new(r#"{"host":"192.0.2.8"}"#).unwrap();
+        let start = controller.start("beginPair", "{}");
+        let output = controller.resolve(
+            start.request_id.unwrap(),
+            200,
+            &json!({"STATUS":{"RESULT":status,"DETAIL":detail},"URI":"/pairing/start"}).to_string(),
+        );
+        let error = output.error.unwrap();
+        assert_eq!(error.kind, kind, "{status}");
+        assert_eq!(error.protocol_status.as_deref(), Some(status));
+        assert_eq!(error.retryable, retryable, "{status}");
+    }
+    assert_eq!(
+        serde_json::to_value(VizioFailureKind::TooManyPairedDevices).unwrap(),
+        json!("tooManyPairedDevices")
+    );
+}
+
+#[test]
 fn controller_uses_target_cname_and_a_fresh_current_input_hash() {
     let mut controller = paired_controller();
     let first = controller.start("setInput", r#"{"input":"Game console"}"#);

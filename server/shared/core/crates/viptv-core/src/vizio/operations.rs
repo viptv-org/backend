@@ -88,6 +88,15 @@ pub(super) fn request_for(
             })),
             false,
         ),
+        "unpair" => (
+            VizioHttpMethod::Put,
+            "/pairing/unpair".into(),
+            Some(json!({
+                "DEVICE_ID": device_id,
+                "DEVICE_NAME": device_name,
+            })),
+            true,
+        ),
         "ping" | "deviceInfo" => (
             VizioHttpMethod::Get,
             "/state/device/deviceinfo".into(),

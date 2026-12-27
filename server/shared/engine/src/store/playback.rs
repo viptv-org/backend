@@ -34,7 +34,9 @@ impl Store {
             )
             .map_err(|_| Error::Storage)?;
         self.db.execute("DELETE FROM engine_scoped_records WHERE connection=?1 AND account=?2 AND profile=?3 AND record_kind='playback'",params![scope.connection_id,scope.account_id,scope.profile_id]).map_err(|_|Error::Storage)?;
-        self.db.execute("DELETE FROM engine_series WHERE connection=?1 AND account=?2 AND profile=?3",params![scope.connection_id,scope.account_id,scope.profile_id]).map_err(|_|Error::Storage)?;
+        for table in ["engine_series", "engine_removed_plays"] {
+            self.db.execute(&format!("DELETE FROM {table} WHERE connection=?1 AND account=?2 AND profile=?3"),params![scope.connection_id,scope.account_id,scope.profile_id]).map_err(|_|Error::Storage)?;
+        }
         Ok(())
     }
     pub fn record_playback(

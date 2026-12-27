@@ -327,6 +327,29 @@ impl LocalEngine {
         }
         Ok(None)
     }
+    pub(super) fn verified_series_title(
+        &self,
+        scope: &Scope,
+        episode: &viptv_engine::presentation::Card,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(series) = &episode.parent_identity else {
+            return Ok(None);
+        };
+        Ok(self
+            .verified_cards
+            .lock()
+            .map_err(|_| CoreError::Bridge)?
+            .get(&(
+                scope.profile_id.clone(),
+                episode.provider_id.clone(),
+                series.kind.clone(),
+                series.id.clone(),
+            ))
+            .filter(|(cached, card)| {
+                cached == scope && card.metadata_origin == episode.metadata_origin
+            })
+            .map(|(_, card)| card.title.clone()))
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use super::addons::{CatalogRequest, DiscoverPart, DiscoverState, PendingHome};
+use super::addons::{CatalogRequest, DiscoverPart, DiscoverState, Paging, PendingHome};
 use super::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -7,6 +7,9 @@ use viptv_engine::{
     query::{Choice, ControlKind, QueryControl},
     stremio,
 };
+const PAGE_CARDS: usize = 200;
+const MAX_SKIP: u32 = 10_000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
@@ -220,49 +223,79 @@ impl LocalEngine {
             complete: true,
             failures: vec![],
         };
-        let mut seen = std::collections::HashSet::new();
-        let mut success = false;
-        let mut offsets = std::collections::HashMap::new();
+        let mut parts = Vec::new();
         for request in &pending.rows {
             let part = discover
                 .parts
                 .iter()
                 .find(|part| part.id == request.id)
                 .ok_or(CoreError::InvalidInput)?;
-            let skip = part.skip.ok_or(CoreError::InvalidInput)?;
-            let Some(raw) = responses
+            parts.push((request, part, part.skip.ok_or(CoreError::InvalidInput)?));
+        }
+        let mut least_shown_first: Vec<usize> = (0..parts.len()).collect();
+        least_shown_first.sort_by_key(|&index| parts[index].2);
+        let mut shown = vec![Vec::new(); parts.len()];
+        let mut seen = std::collections::HashSet::new();
+        let mut room = PAGE_CARDS;
+        let mut success = false;
+        let mut offsets = std::collections::HashMap::new();
+        for index in least_shown_first {
+            let (request, part, skip) = parts[index];
+            let entries = responses
                 .iter()
                 .find(|v| v["id"].as_str() == Some(&request.id))
                 .and_then(|v| v["body"].as_str())
-            else {
+                .and_then(|raw| {
+                    let whole_list = part.paging == Paging::WholeList;
+                    stremio::catalog_entries(raw, &request.provider_id, skip, whole_list).ok()
+                });
+            let Some(entries) = entries else {
                 offsets.insert(request.id.clone(), Some(skip));
                 continue;
             };
-            let mut page = stremio::catalog_page(raw, &request.provider_id, skip, part.pageable)
-                .map_err(|_| CoreError::InvalidInput)?;
             store
                 .validate_metadata_origin(&pending.scope, &request.origin)
                 .map_err(|_| CoreError::InvalidInput)?;
-            let origin = request.origin.clone();
-            page.cards.retain(origins::stremio_card_allowed);
-            for card in &mut page.cards {
-                origins::stamp_card(card, &origin);
-            }
             success = true;
+            let mut cards = Vec::new();
+            let mut read = skip;
+            let mut cut = false;
+            for (next, card) in entries {
+                if let Some(mut card) = card.filter(origins::stremio_card_allowed)
+                    && !seen.contains(&(card.identity.kind.clone(), card.identity.id.clone()))
+                {
+                    if cards.len() == room {
+                        cut = true;
+                        break;
+                    }
+                    origins::stamp_card(&mut card, &request.origin);
+                    cards.push(card);
+                }
+                read = next;
+            }
+            // Add-ons that round skip down to a page would repeat or lose titles after a cut inside it.
+            if cut && part.paging == Paging::Skip && room < PAGE_CARDS {
+                cards.clear();
+                read = skip;
+            }
+            let more = match part.paging {
+                Paging::Skip => cut || read > skip,
+                Paging::WholeList => cut,
+                Paging::OnePage => false,
+            };
             offsets.insert(
                 request.id.clone(),
-                page.next_cursor
-                    .as_deref()
-                    .and_then(|next| next.parse::<u32>().ok()),
+                (more && read <= MAX_SKIP).then_some(read),
             );
-            for card in page.cards {
-                if result.cards.len() < 200
-                    && seen.insert((card.identity.kind.clone(), card.identity.id.clone()))
-                {
-                    result.cards.push(card);
-                }
-            }
+            room -= cards.len();
+            seen.extend(
+                cards
+                    .iter()
+                    .map(|card| (card.identity.kind.clone(), card.identity.id.clone())),
+            );
+            shown[index] = cards;
         }
+        result.cards = shown.into_iter().flatten().collect();
         if !success {
             return Err(CoreError::Bridge);
         }
@@ -293,7 +326,7 @@ impl LocalEngine {
         let query: Query =
             serde_json::from_str(&query_json).map_err(|_| CoreError::InvalidInput)?;
         if !valid_catalog_type(&query.kind)
-            || query.skip > 10_000
+            || query.skip > MAX_SKIP as usize
             || query
                 .search
                 .as_ref()
@@ -344,7 +377,7 @@ impl LocalEngine {
                     parts.push(DiscoverPart {
                         id: first,
                         skip: None,
-                        pageable: false,
+                        paging: Paging::OnePage,
                     });
                     continue;
                 }
@@ -352,36 +385,44 @@ impl LocalEngine {
                 None => query.skip as u32,
             };
             let stored = self.addon(&connection.id)?;
-            let plan = stremio::discovery_plan(
-                &stored.manifest_url,
-                &stored.manifest,
-                &stremio::CatalogQuery {
-                    kind: query.kind.clone(),
-                    catalog: query.catalog.clone(),
-                    addon: query.connection_id.as_ref().map(|_| 1),
-                    skip: skip as usize,
-                    search: query.search.clone(),
-                    genre: query.genre.clone(),
-                    extras: query.extras.clone(),
-                    values: query
-                        .values
-                        .iter()
-                        .map(|v| stremio::ExtraValues {
-                            id: v.id.clone(),
-                            values: v.values.clone(),
-                        })
-                        .collect(),
-                },
-            )
-            .map_err(|_| CoreError::InvalidInput)?;
-            let pageable = plan.pageable && !plan.aggregated && plan.endpoints.len() == 1;
+            let mut request = stremio::CatalogQuery {
+                kind: query.kind.clone(),
+                catalog: query.catalog.clone(),
+                addon: query.connection_id.as_ref().map(|_| 1),
+                skip: 0,
+                search: query.search.clone(),
+                genre: query.genre.clone(),
+                extras: query.extras.clone(),
+                values: query
+                    .values
+                    .iter()
+                    .map(|v| stremio::ExtraValues {
+                        id: v.id.clone(),
+                        values: v.values.clone(),
+                    })
+                    .collect(),
+            };
+            let discovery_plan = |request: &stremio::CatalogQuery| {
+                stremio::discovery_plan(&stored.manifest_url, &stored.manifest, request)
+                    .map_err(|_| CoreError::InvalidInput)
+            };
+            let mut plan = discovery_plan(&request)?;
+            let paging = match (plan.single_catalog, plan.pageable) {
+                (true, true) => Paging::Skip,
+                (true, false) => Paging::WholeList,
+                (false, _) => Paging::OnePage,
+            };
+            if skip > 0 && paging != Paging::WholeList {
+                request.skip = skip as usize;
+                plan = discovery_plan(&request)?;
+            }
             for (index, url) in plan.endpoints.into_iter().enumerate().take(12 - rows.len()) {
                 let id = format!("discover:{}:{index}", connection.id);
                 if matches!(cursor.get(&id), Some(None)) {
                     parts.push(DiscoverPart {
                         id,
                         skip: None,
-                        pageable: false,
+                        paging: Paging::OnePage,
                     });
                     continue;
                 }
@@ -401,7 +442,7 @@ impl LocalEngine {
                 parts.push(DiscoverPart {
                     id,
                     skip: Some(skip),
-                    pageable,
+                    paging,
                 });
             }
         }

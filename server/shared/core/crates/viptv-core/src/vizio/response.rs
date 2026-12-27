@@ -290,7 +290,8 @@ pub(super) fn parse_protocol_response(
         | "VALUE_OUT_OF_RANGE"
         | "URI_NOT_FOUND"
         | "BLOCKED"
-        | "MAX_CHALLENGES_EXCEEDED" => reported_result,
+        | "MAX_CHALLENGES_EXCEEDED"
+        | "TOO_MANY_PAIRED_DEVICES" => reported_result,
         _ => "UNKNOWN".to_owned(),
     };
     let detail = ci_field(status_record, "DETAIL")
@@ -313,6 +314,7 @@ pub(super) fn parse_protocol_response(
         }
         "URI_NOT_FOUND" => VizioFailureKind::EndpointNotFound,
         "BLOCKED" | "MAX_CHALLENGES_EXCEEDED" => VizioFailureKind::Busy,
+        "TOO_MANY_PAIRED_DEVICES" => VizioFailureKind::TooManyPairedDevices,
         _ => VizioFailureKind::InvalidResponse,
     };
     let retryable = error_kind == VizioFailureKind::Busy;
@@ -321,6 +323,7 @@ pub(super) fn parse_protocol_response(
         VizioFailureKind::InvalidParameter => "TV rejected a SmartCast parameter",
         VizioFailureKind::EndpointNotFound => "TV does not support this SmartCast endpoint",
         VizioFailureKind::Busy => "TV is busy with another SmartCast request",
+        VizioFailureKind::TooManyPairedDevices => "TV cannot pair another device",
         _ => "TV rejected the SmartCast request",
     };
     let mut error = failure(error_kind, message, retryable);

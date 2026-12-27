@@ -209,6 +209,15 @@ pub fn api_error(v: &Value) -> Value {
         "invalid_episode_selection" => {
             Some("Choose a specific season and episode before requesting IPTV sources.")
         }
+        "vsources_unavailable" => {
+            Some("VIPTV Sources could not run. Check its TMDB key in Source integrations.")
+        }
+        "tmdb_key_rejected" => {
+            Some("TMDB rejected this API key. Check the key and try again.")
+        }
+        "tmdb_unavailable" => {
+            Some("TMDB could not be reached to check this key. Try again shortly.")
+        }
         "addon_timeout" => {
             Some("The addon took too long to respond. Try again or choose another addon.")
         }
@@ -346,6 +355,27 @@ mod tests {
             "This title is unavailable in this kids profile",
         ] {
             assert_eq!(api_error(&json!({"status":403,"error":raw}))["code"], "");
+        }
+    }
+    #[test]
+    fn tmdb_and_vsources_codes_have_the_server_texts() {
+        for (code, message) in [
+            (
+                "tmdb_key_rejected",
+                "TMDB rejected this API key. Check the key and try again.",
+            ),
+            (
+                "tmdb_unavailable",
+                "TMDB could not be reached to check this key. Try again shortly.",
+            ),
+            (
+                "vsources_unavailable",
+                "VIPTV Sources could not run. Check its TMDB key in Source integrations.",
+            ),
+        ] {
+            let result = api_error(&json!({"status":502,"error_code":code}));
+            assert_eq!(result["code"], code);
+            assert_eq!(result["message"], message);
         }
     }
     #[test]

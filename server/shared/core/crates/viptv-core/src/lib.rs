@@ -30,6 +30,21 @@ pub enum CoreError {
     Bridge,
     #[error("Subtitle format or encoding has no shared VTT projection")]
     SubtitleProjectionUnsupported,
+    #[error("TMDB rejected this API key. Check the key and try again.")]
+    TmdbKeyRejected,
+    #[error("TMDB could not be reached to check this key. Try again shortly.")]
+    TmdbUnavailable,
+    #[error("VIPTV Sources could not run. Check its TMDB key in Source integrations.")]
+    VsourcesUnavailable,
+    #[error("This device has no secure storage for add-on addresses")]
+    SecureStorageUnavailable,
+}
+
+#[cfg(feature = "native")]
+impl From<uniffi::UnexpectedUniFFICallbackError> for CoreError {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Bridge
+    }
 }
 
 #[cfg_attr(feature = "native", derive(uniffi::Object))]

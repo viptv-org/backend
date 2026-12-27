@@ -78,7 +78,7 @@ impl LocalEngine {
             let store = self.store.lock().map_err(|_| CoreError::Bridge)?;
             self.validate_metadata_producers(&store, &pending)?;
         }
-        let parsed = stremio::detail_page(
+        let parsed = stremio::detail_document(
             &body,
             &pending.provider,
             &pending.kind,
@@ -86,11 +86,11 @@ impl LocalEngine {
             offset as usize,
             limit as usize,
         );
-        let mut detail = match parsed {
-            Ok(detail) => detail,
+        let (mut detail, mut episodes) = match parsed {
+            Ok(document) => document,
             Err(error) => {
                 if matches!(error, viptv_engine::Error::Unresolved) {
-                    let store = self.store.lock().map_err(|_| CoreError::Bridge)?;
+                    let mut store = self.store.lock().map_err(|_| CoreError::Bridge)?;
                     if store
                         .profile(&pending.scope)
                         .map_err(|_| CoreError::Bridge)?
@@ -101,6 +101,7 @@ impl LocalEngine {
                         && self.validate_metadata_producers(&store, &pending).is_ok()
                         && self.metadata_request_current(&pending, &operation)?
                     {
+                        let _ = store.forget_series(&pending.scope, &pending.provider, &pending.id);
                         self.forget_metadata_target(
                             &pending.scope,
                             &pending.provider,
@@ -117,11 +118,13 @@ impl LocalEngine {
         }
         detail.episodes.retain(origins::stremio_card_allowed);
         detail.recommendations.retain(origins::stremio_card_allowed);
+        episodes.retain(origins::stremio_card_allowed);
         origins::stamp_card(&mut detail.item, &pending.origin);
         for card in detail
             .episodes
             .iter_mut()
             .chain(detail.recommendations.iter_mut())
+            .chain(episodes.iter_mut())
         {
             origins::stamp_card(card, &pending.origin);
         }
@@ -136,20 +139,11 @@ impl LocalEngine {
                         )?;
                         None
                     } else {
-                        let root: Value =
-                            serde_json::from_str(&body).map_err(|_| CoreError::InvalidInput)?;
-                        let meta = if root["meta"].is_object() {
-                            &root["meta"]
-                        } else {
-                            &root
-                        };
-                        let mut episode =
-                            stremio::episode_cards(meta, &pending.provider, &detail.item)
-                                .map_err(|_| CoreError::InvalidInput)?
-                                .into_iter()
-                                .find(|card| card.identity.id == expected.identity.id)
-                                .ok_or(CoreError::InvalidInput)?;
-                        origins::stamp_card(&mut episode, &pending.origin);
+                        let episode = episodes
+                            .iter()
+                            .find(|card| card.identity.id == expected.identity.id)
+                            .cloned()
+                            .ok_or(CoreError::InvalidInput)?;
                         origins::consistent_metadata_card(
                             expected,
                             &episode,
@@ -173,7 +167,7 @@ impl LocalEngine {
                 .related_catalog_cards(&pending.scope, &detail.item, now)
                 .unwrap_or_default();
         }
-        let store = self.store.lock().map_err(|_| CoreError::Bridge)?;
+        let mut store = self.store.lock().map_err(|_| CoreError::Bridge)?;
         if !store
             .profile(&pending.scope)
             .map_err(|_| CoreError::Bridge)?
@@ -188,6 +182,7 @@ impl LocalEngine {
         let expected_episode = match expected_episode {
             Ok(value) => value,
             Err(error) => {
+                let _ = store.forget_series(&pending.scope, &pending.provider, &pending.id);
                 self.forget_metadata_target(
                     &pending.scope,
                     &pending.provider,
@@ -207,6 +202,10 @@ impl LocalEngine {
             &detail,
         )?;
         self.remember_detail_cards(&pending.scope, &detail)?;
+        if !episodes.is_empty() {
+            // A full disk must not discard a live result.
+            let _ = store.save_series(&pending.scope, &detail.item, &episodes, history::now_millis()?);
+        }
         if let Some(episode) = expected_episode {
             let proof = viptv_engine::presentation::DetailSnapshot {
                 item: episode,
@@ -502,6 +501,11 @@ impl LocalEngine {
                 .remove(request);
         }
         enrich_snapshot(&mut pending.snapshot, &cards);
+        if let Some(row) = pending.snapshot.rows.iter_mut().find(|row| row.id == "continue") {
+            if let Some(current) = self.continue_row(&pending.scope)? {
+                *row = current;
+            }
+        }
         let current: ProfileConfiguration =
             serde_json::from_str(&self.profile(pending.scope.profile_id.clone())?)
                 .map_err(|_| CoreError::Bridge)?;
