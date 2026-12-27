@@ -252,6 +252,12 @@ pub(crate) fn snapshot(
         {
             entry.card.direct_play = true;
         }
+        if entry.status == ContinuationStatus::Resume
+            && entry.record.position_millis == 0
+            && entry.record.completed_at_millis.is_none()
+        {
+            entry.card.progress = Some(0.0);
+        }
         mark_finished(entry);
     }
     entries.sort_by(|(a_order, a), (b_order, b)| {
