@@ -302,8 +302,9 @@ pub(crate) async fn save_progress(
     let id = text(&v, "id", 512)?;
     let kind = media_type(&v)?;
     let name = text(&v, "name", 512)?;
-    let p = v["position"].as_f64().ok_or("Invalid position")?;
-    let d = v["duration"].as_f64().ok_or("Invalid duration")?;
+    let mut p = v["position"].as_f64().ok_or("Invalid position")?;
+    let mut d = v["duration"].as_f64().ok_or("Invalid duration")?;
+    let ended = v["ended"] == true;
     if p < 0.0 || d < 0.0 || p > 1e9 || d > 1e9 {
         return Err("Invalid playback position".into());
     }
@@ -333,15 +334,23 @@ pub(crate) async fn save_progress(
     let reported = v["updated_at_millis"].as_u64().unwrap_or(0);
     let at = engine_v3::scoped_library::event_time(reported);
     if engine_v3::rewatch::corrected_since(&db, profile, kind, id, at)?
-        || engine_v3::rewatch::short_open(&db, profile, Some("shared"), kind, id, position, duration)?
+        || (!ended && engine_v3::rewatch::short_open(&db, profile, Some("shared"), kind, id, position, duration)?)
     {
         return Ok(false);
     }
+    if duration == 0 {
+        let stored = engine_v3::scoped_library::saved_length_db(&db, profile, kind, id)?;
+        let (position, duration) = engine_v3::rewatch::known_length(position, duration, stored, ended);
+        (p, d) = (position as f64 / 1000.0, duration as f64 / 1000.0);
+        if ended {
+            context["watched_override"] = json!(true);
+        }
+    }
     let tx=db.transaction().map_err(db_error)?;
-    let completed = library::watched(&v,&context);
+    let completed = library::watched(&json!({"position":p,"duration":d}),&context);
     let updated = match engine_v3::scoped_library::late_time(reported) {
         None => library::activity_time(&tx,profile)?,
-        Some(at) => match engine_v3::scoped_library::settle_progress_db(&tx,profile,kind,id,at,completed)? {
+        Some(at) => match engine_v3::scoped_library::settle_progress_db(&tx,profile,kind,id,at,completed.then(|| (p.max(d) * 1000.0).round() as u64))? {
             Some(updated) => updated,
             None => {
                 tx.commit().map_err(db_error)?;
@@ -350,7 +359,7 @@ pub(crate) async fn save_progress(
         },
     };
     engine_v3::library_stats::observe(&tx,profile,kind,id,completed)?;
-    tx.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster,position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=json_remove(json_patch(progress.context,excluded.context),'$.watched_override','$.stremio_import_watched','$.stremio_completion_only','$.stremio_watch_date_unknown'),title_id=CASE WHEN json_extract(excluded.context,'$.series_id') IS NULL AND json_extract(progress.context,'$.series_id') IS NOT NULL THEN json_extract(progress.context,'$.series_id') ELSE excluded.title_id END",params![profile,id,kind,name,poster,p,d,updated,context.to_string(),title]).map_err(db_error)?;
+    tx.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster,position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=json_patch(json_remove(progress.context,'$.watched_override','$.stremio_import_watched','$.stremio_completion_only','$.stremio_watch_date_unknown'),excluded.context),title_id=CASE WHEN json_extract(excluded.context,'$.series_id') IS NULL AND json_extract(progress.context,'$.series_id') IS NOT NULL THEN json_extract(progress.context,'$.series_id') ELSE excluded.title_id END",params![profile,id,kind,name,poster,p,d,updated,context.to_string(),title]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     Ok(true)
     }).await?;

@@ -139,5 +139,6 @@ pub(crate) async fn progress(
         return Ok(axum::Json(json!({"ok":true})));
     }
     value["updated_at_millis"] = json!(q.record.updated_at_millis);
+    value["ended"] = json!(q.ended);
     crate::handlers_profiles::save_progress(State(app), Path(profile), axum::Json(value)).await
 }

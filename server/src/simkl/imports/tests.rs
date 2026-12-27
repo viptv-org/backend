@@ -106,7 +106,7 @@ async fn an_imported_position_reopens_a_finished_title_only_as_a_newer_rewatch()
         for (position, duration, updated, reopens) in [
             (1.0, 100.0, FINISHED_AT + DAY, false),
             (4.99, 100.0, FINISHED_AT + DAY, false),
-            (50.0, 0.0, FINISHED_AT + DAY, false),
+            (4.99, 0.0, FINISHED_AT + DAY, false),
             (5.0, 100.0, FINISHED_AT + DAY, true),
             (50.0, 100.0, FINISHED_AT + DAY, true),
             (1.0, 100.0, FINISHED_AT - DAY, false),

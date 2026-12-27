@@ -65,7 +65,8 @@ impl Store {
             || card.provider_id.len() > 128
             || duration_millis > 7 * 24 * 3600 * 1000
             || position_millis > 7 * 24 * 3600 * 1000
-            || (duration_millis > 0 && position_millis > duration_millis.saturating_add(60_000))
+            || (duration_millis > 0
+                && position_millis > duration_millis.saturating_add(crate::playback::PAST_LENGTH_MILLIS))
             || now_millis == 0
         {
             return Err(Error::InvalidQuery);
@@ -76,11 +77,15 @@ impl Store {
         let old = self.playback(scope, &card.identity.kind, &card.identity.id)?;
         if old
             .as_ref()
-            .is_some_and(|old| old.completed_at_millis.is_some() && !old.can_resume())
-            && !crate::playback::reached_rewatch(position_millis, duration_millis)
+            .is_some_and(|old| old.stays_finished(position_millis, duration_millis, now_millis))
         {
             return Ok(());
         }
+        let duration_millis = crate::playback::kept_length(
+            position_millis,
+            duration_millis,
+            old.as_ref().map_or(0, |old| old.duration_millis),
+        );
         let updated_at_millis =
             monotonic_timestamp(old.as_ref().map(|old| old.updated_at_millis), now_millis);
         let completed = crate::playback::reached_completion(position_millis, duration_millis);

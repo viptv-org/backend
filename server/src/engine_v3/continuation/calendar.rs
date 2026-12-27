@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine_v3::scoped_library::Stored;
 use chrono::{DateTime, NaiveDate};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -265,7 +266,7 @@ fn series_db(db: &Connection, profile: i64) -> Result<Vec<Card>, ApiError> {
                 break;
             }
             let (scope, kind, identity_id, raw) = row.map_err(db_error)?;
-            let Ok(record) = serde_json::from_str::<PlaybackRecord>(&raw) else {
+            let Ok(record) = PlaybackRecord::read(&raw) else {
                 continue;
             };
             let parent = record.parent_identity.clone().unwrap_or_else(|| {

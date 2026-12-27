@@ -73,9 +73,9 @@ pub(super) fn apply(
         }
     }
     let title = parent.map(|p| p.identity.id.as_str()).unwrap_or(id);
+    let millis = |seconds: f64| (seconds * 1000.0).round() as u64;
     if !completed {
         let latest:Option<u64>=db.query_row("SELECT MAX(at) FROM (SELECT MAX(updated_at)*1000 AS at FROM progress WHERE profile_id=?1 AND type=?2 AND (id=?3 OR title_id=?3) UNION ALL SELECT MAX(updated_at_millis) FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope='shared' AND kind=?2 AND (identity_id=?3 OR (identity_id>?3||':' AND identity_id<?3||';')))",params![profile,kind,title],|r|r.get(0)).map_err(db_error)?;
-        let millis = |seconds: f64| (seconds * 1000.0).round() as u64;
         if latest.is_some_and(|latest| latest >= updated)
             || rewatch::short_open(db, profile, Some("shared"), kind, id, millis(position), millis(duration))?
         {
@@ -83,7 +83,7 @@ pub(super) fn apply(
         }
     }
     let seconds = if completed {
-        let Some(settled) = scoped_library::settle_progress_db(db, profile, kind, id, updated, true)? else {
+        let Some(settled) = scoped_library::settle_progress_db(db, profile, kind, id, updated, Some(millis(position.max(duration))))? else {
             return Ok(false);
         };
         settled as u64

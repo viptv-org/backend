@@ -29,9 +29,10 @@ fn outcome(
     let Some((position, duration, context)) = row else {
         return Ok((0.0, "no_record"));
     };
-    let completed = serde_json::from_str::<serde_json::Value>(&context)
-        .ok()
-        .is_some_and(|v| v["watched_override"] == true);
+    let completed = serde_json::from_str::<serde_json::Value>(&context).ok().is_some_and(|context| {
+        let watched = || crate::library::watched(&serde_json::json!({"position":position,"duration":duration}), &context);
+        context["watched_override"] == true || (duration <= 0.0 && watched())
+    });
     if !position.is_finite()
         || position <= 0.0
         || position > 1e9
@@ -65,6 +66,7 @@ mod tests {
             INSERT INTO progress VALUES(1,'series','mapped-imdb-episode',80,100,'{}');
             INSERT INTO progress VALUES(1,'movie','unknown-duration',20,0,'{}');
             INSERT INTO progress VALUES(1,'movie','completed',95,100,'{}');
+            INSERT INTO progress VALUES(1,'movie','imported-unknown-duration',20,0,'{\"stremio_import_watched\":true}');
             INSERT INTO progress VALUES(1,'movie','manual-watched',12,100,'{\"watched_override\":true}');").unwrap();
         assert_eq!(
             position(&db, 1, "series", Some("opaque-episode")).ok(),
@@ -83,7 +85,7 @@ mod tests {
             position(&db, 1, "movie", Some("unknown-duration")).ok(),
             Some(20.0)
         );
-        for id in ["completed", "manual-watched"] {
+        for id in ["completed", "manual-watched", "imported-unknown-duration"] {
             assert_eq!(position(&db, 1, "movie", Some(id)).ok(), Some(0.0));
         }
         assert_eq!(
