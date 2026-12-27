@@ -1305,7 +1305,7 @@ fn merge(
                 } else {
                     engine_v3::scoped_library::progress_settles_db
                 };
-                settle(db, profile, &c.kind, row, p.timestamp as u64 * 1000, true)
+                settle(db, profile, &c.kind, row, p.timestamp as u64 * 1000, Some((p.position.max(p.duration) * 1000.0).round() as u64))
                     .map_err(|_| STORAGE)?
             } else {
                 Some(p.timestamp)

@@ -1,6 +1,7 @@
 use super::*;
 use super::anime_show::{anime_season, Places};
 use super::continuation::releases;
+use super::scoped_library::Stored;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use viptv_engine::{
     continuation::ContinuationStatus, playback::PlaybackRecord, presentation::Card,
@@ -331,7 +332,7 @@ impl CalendarWatched {
             .map_err(db_error)?;
         for row in rows {
             let (key, lookup_id, raw) = row.map_err(db_error)?;
-            let Ok(record) = serde_json::from_str::<PlaybackRecord>(&raw) else {
+            let Ok(record) = PlaybackRecord::read(&raw) else {
                 continue;
             };
             let watched = !record.can_resume() && record.completed_at_millis.is_some();

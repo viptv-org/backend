@@ -116,6 +116,17 @@ pub(crate) fn was_item_watched(
     kind: &str,
     id: &str,
 ) -> Result<bool, ApiError> {
+    Ok(finished_length(tx, profile, scope, kind, id)?.is_some())
+}
+
+// `Some(0)` is a finished title whose length was never known.
+pub(crate) fn finished_length(
+    tx: &Connection,
+    profile: i64,
+    scope: Option<&str>,
+    kind: &str,
+    id: &str,
+) -> Result<Option<u64>, ApiError> {
     use rusqlite::OptionalExtension;
     let legacy: Option<(f64, f64, i64, String)> = if scope.is_some_and(|scope| scope != "shared") {
         None
@@ -132,7 +143,7 @@ pub(crate) fn was_item_watched(
         let context = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
         let is_watched = watched(&json!({"position": pos, "duration": dur}), &context);
         let updated_millis = u64::try_from(updated).unwrap_or(0).saturating_mul(1000);
-        (is_watched, updated_millis)
+        (is_watched.then_some((pos.max(dur) * 1000.0).round() as u64), updated_millis)
     });
     let scoped: Option<(String, u64)> = tx
         .query_row(
@@ -146,7 +157,7 @@ pub(crate) fn was_item_watched(
         let value = serde_json::from_str::<Value>(&raw).ok()?;
         let record = serde_json::from_value::<viptv_engine::playback::PlaybackRecord>(value.clone()).ok()?;
         let is_watched = crate::engine_v3::scoped_library::finished(&value, &record);
-        Some((is_watched, updated))
+        Some((is_watched.then_some(record.position_millis.max(record.duration_millis)), updated))
     });
     Ok(match (legacy_state, scoped_state) {
         (Some((lw, lt)), Some((sw, st))) => {
@@ -155,12 +166,12 @@ pub(crate) fn was_item_watched(
             } else if lt > st {
                 lw
             } else {
-                lw || sw
+                lw.max(sw)
             }
         }
         (Some((lw, _)), None) => lw,
         (None, Some((sw, _))) => sw,
-        (None, None) => false,
+        (None, None) => None,
     })
 }
 
@@ -570,9 +581,10 @@ pub fn add_watch_fields(item: &mut Value, context: &Value) {
     let position = item["position"].as_f64().unwrap_or(0.0);
     let duration = item["duration"].as_f64().unwrap_or(0.0);
     let completion_only = context["stremio_completion_only"] == true;
-    item["watched"] = json!(watched(item, context));
-    item["resume_active"] =
-        json!(!completion_only && position > 0.0 && duration > 0.0 && !reached_completion_seconds(position, duration));
+    let watched = watched(item, context);
+    let unfinished = if duration > 0.0 { !reached_completion_seconds(position, duration) } else { !watched };
+    item["watched"] = json!(watched);
+    item["resume_active"] = json!(!completion_only && position > 0.0 && unfinished);
     item["watch_date_known"] = json!(context["stremio_watch_date_unknown"] != true);
     item["completion_only"] = json!(completion_only);
 }

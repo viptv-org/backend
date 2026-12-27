@@ -693,6 +693,36 @@ async fn a_finish_behind_a_rewatch_of_the_same_episode_still_counts_as_one_watch
 }
 
 #[tokio::test]
+async fn a_finish_without_a_length_behind_a_rewatch_keeps_the_time_it_was_first_finished() {
+    let (app, task) = stack().await;
+    let show = "tt2560140:3:13";
+    let first = (AT - 86_400) * 1000;
+    hold(&app, true, "simkl:anime:5000:3:13", Finished, AT);
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE engine_scoped_records SET value=json_set(value,'$.duration_millis',0,'$.completed_at_millis',?1)",
+            [first],
+        )
+        .unwrap();
+    hold(&app, true, show, Rewatch, AT + 60);
+    run(&app).await.unwrap();
+    let finished: Option<i64> = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(value,'$.completed_at_millis') FROM engine_scoped_records WHERE identity_id=?1",
+            [show],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(finished, Some(first));
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_season_in_the_scoped_store_stays_whole_while_its_show_has_no_public_id() {
     let (app, task) = stack().await;
     hold(&app, true, "simkl:anime:403:2:1", Rewatch, AT);

@@ -42,15 +42,10 @@ pub(crate) async fn progress(
     value["engine_identity"] = json!(q.record.identity);
     value["engine_parent_identity"] = json!(parent);
     value["engine_provider_id"] = json!(q.record.provider_id);
-    value["position"] = json!(
-        if q.ended && q.record.duration_millis > 0 {
-            q.record.duration_millis
-        } else {
-            q.record.position_millis
-        } as f64
-            / 1000.0
-    );
-    value["duration"] = json!(q.record.duration_millis as f64 / 1000.0);
+    let (position, duration) =
+        crate::engine_v3::rewatch::known_length(q.record.position_millis, q.record.duration_millis, 0, q.ended);
+    value["position"] = json!(position as f64 / 1000.0);
+    value["duration"] = json!(duration as f64 / 1000.0);
     let app = app.with_lease(lease);
     if q.record.identity.id.starts_with("simkl:") {
         let target = tracking::Target::Simkl(tracking::Watched::canonical(&value)?);
@@ -139,5 +134,6 @@ pub(crate) async fn progress(
         return Ok(axum::Json(json!({"ok":true})));
     }
     value["updated_at_millis"] = json!(q.record.updated_at_millis);
+    value["ended"] = json!(q.ended);
     crate::handlers_profiles::save_progress(State(app), Path(profile), axum::Json(value)).await
 }

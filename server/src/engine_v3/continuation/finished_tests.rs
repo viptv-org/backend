@@ -8,6 +8,8 @@ use std::sync::{
     Mutex,
 };
 
+mod unknown_length;
+
 const DAY: u64 = 86_400_000;
 const MINUTE: u64 = 60_000;
 
@@ -511,7 +513,7 @@ async fn a_short_open_changes_nothing_about_a_finished_title() {
             releases::wait(app, 1).await;
             pass(app, DAY);
             let (kept, visible) = (stored(app), shown(app).await);
-            for (position, duration) in [(1, 100_000), (4_999, 100_000), (50_000, 0)] {
+            for (position, duration) in [(1, 100_000), (4_999, 100_000), (4_999, 0), (95_000, 0)] {
                 let context = format!("scoped={scoped}, {title}, {position} of {duration}");
                 play_for(app, &card, position, duration, false, 0).await;
                 releases::wait(app, 1).await;
@@ -614,7 +616,7 @@ async fn a_finish_and_a_later_short_open_settle_alike_in_either_order_and_across
     for (finish_scoped, open_scoped) in [(true, true), (true, false), (false, true), (false, false)] {
         for ended in [true, false] {
             for finish_first in [true, false] {
-                for (position, duration) in [(3_000, 100_000), (50_000, 0)] {
+                for (position, duration) in [(3_000, 100_000), (3_000, 0), (95_000, 0)] {
                     let title = format!("tt9{:03}", cases.len());
                     let card = episode(app, 1, &title, 1, 1).await;
                     for finishes in [finish_first, !finish_first] {

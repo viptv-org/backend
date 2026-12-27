@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine_v3::{
     rewatch,
-    scoped_library::{self, Key, Saved},
+    scoped_library::{self, Key, Saved, Stored},
 };
 use viptv_engine::playback::PlaybackRecord;
 
@@ -23,6 +23,7 @@ pub(super) struct Row {
     saved: Saved<PlaybackRecord>,
     completed: bool,
     corrected_at: Option<u64>,
+    finished_at: Option<u64>,
     context: Value,
 }
 
@@ -41,11 +42,11 @@ impl Row {
             let Some(raw) = scoped_library::by_key::<Value>(db, profile, "playback", key)? else {
                 return Ok(None);
             };
-            let record = serde_json::from_value::<PlaybackRecord>(raw.value.clone())
-                .map_err(|_| ApiError::from("Invalid scoped library record"))?;
+            let record = PlaybackRecord::read(&raw.value.to_string())?;
             return Ok(Some(Self {
                 completed: scoped_library::finished(&raw.value, &record),
                 corrected_at: None,
+                finished_at: raw.value["completed_at_millis"].as_u64(),
                 context: Value::Null,
                 saved: Saved {
                     key: raw.key,
@@ -73,6 +74,7 @@ impl Row {
                 &context,
             ),
             corrected_at: context["progress_corrected_at"].as_u64(),
+            finished_at: saved.value.completed_at_millis,
             context,
             saved,
         }))
@@ -142,7 +144,7 @@ pub(super) fn episode(
             own.as_ref().map(|own| &own.saved),
             other.as_ref().map(|other| &other.saved),
             at,
-            row.completed,
+            row.completed.then_some(row.saved.value.position_millis.max(row.saved.value.duration_millis)),
         )
     };
     let placed = settled.or((!refused && own.is_none()).then_some(at));
@@ -187,7 +189,7 @@ pub(super) fn episode(
             )
             .map_err(db_error)?;
         }
-        if let Some(finished) = lost.saved.value.completed_at_millis {
+        if let Some(finished) = lost.finished_at {
             if !rewatch::corrected_since(db, profile, "series", to, finished)? {
                 scoped_library::past_watch_db(db, profile, &key(to), finished)?;
             }

@@ -60,6 +60,7 @@ pub(crate) async fn lookup(
     Ok(axum::Json(json!({
         "position_seconds": outcome.position,
         "reason": outcome.reason,
+        "saved_at_millis": outcome.saved_at_millis,
     })))
 }
 

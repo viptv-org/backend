@@ -1,7 +1,7 @@
 use super::*;
 use viptv_engine::{playback::PlaybackRecord, presentation::Card};
 
-use super::scoped_library::{Key, PlaybackKeys};
+use super::scoped_library::{Key, PlaybackKeys, Stored};
 use super::watched::BADGE as WATCHED;
 
 #[derive(Clone, Copy)]
@@ -81,7 +81,7 @@ fn scoped(db: &Connection, profile: i64, keys: &[&Key]) -> rusqlite::Result<Hash
     let mut states = HashMap::new();
     for row in rows {
         let (key, raw) = row?;
-        let Ok(record) = serde_json::from_str::<PlaybackRecord>(&raw) else {
+        let Ok(record) = PlaybackRecord::read(&raw) else {
             continue;
         };
         let resumable = record.can_resume();
@@ -113,7 +113,7 @@ fn legacy(db: &Connection, profile: i64, keys: &[&Key]) -> rusqlite::Result<Hash
         let watched = item["watched"] == true;
         let state = State {
             watched,
-            progress: (!watched && item["resume_active"] == true)
+            progress: (!watched && duration > 0.0 && item["resume_active"] == true)
                 .then(|| (position / duration).clamp(0.0, 1.0)),
             updated_millis: u64::try_from(updated).unwrap_or(0).saturating_mul(1000),
         };

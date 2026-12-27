@@ -8,7 +8,7 @@ use viptv_engine::{
     origin::{
         metadata_assertions_match, shared_identity, verified_storage_identity, ScopedMediaIdentity,
     },
-    playback::PlaybackRecord,
+    playback::{PlaybackRecord, PAST_LENGTH_MILLIS},
     presentation::Card,
 };
 
@@ -36,6 +36,36 @@ fn encode<T: serde::Serialize>(v: &T) -> Result<String, ApiError> {
 }
 fn decode<T: serde::de::DeserializeOwned>(v: &str) -> Result<T, ApiError> {
     serde_json::from_str(v).map_err(|_| invalid())
+}
+pub(super) trait Stored: Sized {
+    fn read(raw: &str) -> Result<Self, ApiError>;
+}
+impl Stored for Card {
+    fn read(raw: &str) -> Result<Self, ApiError> {
+        decode(raw)
+    }
+}
+impl Stored for Value {
+    fn read(raw: &str) -> Result<Self, ApiError> {
+        decode(raw)
+    }
+}
+impl Stored for PlaybackRecord {
+    fn read(raw: &str) -> Result<Self, ApiError> {
+        #[derive(Deserialize)]
+        struct Finish {
+            _current_completed: Option<bool>,
+        }
+        let mut record: Self = decode(raw)?;
+        if finish_time_decides(&record) && decode::<Finish>(raw)?._current_completed == Some(true) {
+            record.completed_at_millis = Some(record.updated_at_millis);
+        }
+        Ok(record)
+    }
+}
+// `can_resume` only has the times to go by when the length isn't known, and an older first finish would lose.
+fn finish_time_decides(record: &PlaybackRecord) -> bool {
+    record.duration_millis == 0 && record.completed_at_millis.is_some_and(|at| at < record.updated_at_millis)
 }
 fn now() -> u64 {
     util::now_millis().max(0) as u64
@@ -267,7 +297,7 @@ pub(crate) fn migrate_completion_rule(db: &Connection) -> rusqlite::Result<()> {
     )?;
     tx.commit()
 }
-fn rows<T: serde::de::DeserializeOwned>(
+fn rows<T: Stored>(
     db: &Connection,
     profile: i64,
     kind: &str,
@@ -295,7 +325,7 @@ fn rows<T: serde::de::DeserializeOwned>(
         .map(|(key, value, added, updated, verified)| {
             Ok(Saved {
                 key,
-                value: decode(&value)?,
+                value: T::read(&value)?,
                 added,
                 updated,
                 verified,
@@ -311,7 +341,7 @@ fn count_db(db: &Connection, profile: i64, kind: &str) -> Result<usize, ApiError
     )
     .map_err(db_error)
 }
-pub(super) fn by_key<T: serde::de::DeserializeOwned>(
+pub(super) fn by_key<T: Stored>(
     db: &Connection,
     profile: i64,
     kind: &str,
@@ -321,7 +351,7 @@ pub(super) fn by_key<T: serde::de::DeserializeOwned>(
     row.map(|(value, added, updated, verified)| {
         Ok(Saved {
             key: key.clone(),
-            value: decode(&value)?,
+            value: T::read(&value)?,
             added,
             updated,
             verified,
@@ -361,7 +391,7 @@ pub(super) fn legacy_playback_key(
     .transpose()
 }
 
-trait Lookup: serde::de::DeserializeOwned {
+trait Lookup: Stored {
     fn card(&self) -> Card;
     fn retarget(self, c: Card) -> Self;
 }
@@ -420,7 +450,7 @@ fn lookup<T: Lookup>(
     let mut candidates = BTreeMap::new();
     for result in results {
         let (key, value, added, updated, verified, binding) = result.map_err(db_error)?;
-        let mut value: T = decode(&value)?;
+        let mut value = T::read(&value)?;
         if let Some(binding) = binding {
             value = value.retarget(decode(&binding)?)
         }
@@ -719,16 +749,12 @@ pub(crate) fn record_db(
     ended: bool,
 ) -> Result<Recorded, ApiError> {
     let (card, verified) = evidence(db, app, profile, e)?;
-    let duration = record.duration_millis;
-    let position = if ended && duration > 0 {
-        duration
-    } else {
-        record.position_millis
-    };
+    let mut duration = record.duration_millis;
+    let mut position = record.position_millis;
     viptv_engine::continuation::validate_identity(&card.identity).map_err(|_| invalid())?;
     if position > 604800000
         || duration > 604800000
-        || (duration > 0 && position > duration.saturating_add(60000))
+        || (!ended && duration > 0 && position > duration.saturating_add(PAST_LENGTH_MILLIS))
     {
         return Err(invalid());
     }
@@ -777,14 +803,20 @@ pub(crate) fn record_db(
     if !ended && super::rewatch::short_open(db, profile, Some(&held.0), &held.1, &held.2, position, duration)? {
         return Ok(Recorded::ShortOpen);
     }
-    let prior_completed: Option<bool> = if let Some(prior) = &prior {
-        db.query_row("SELECT json_extract(value,'$._current_completed') FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope=?2 AND kind=?3 AND identity_id=?4",params![profile,prior.key.0,prior.key.1,prior.key.2],|r|r.get(0)).optional().map_err(db_error)?.flatten()
+    (position, duration) = super::rewatch::known_length(
+        position,
+        duration,
+        prior.as_ref().map_or(0, |prior| prior.value.duration_millis),
+        ended,
+    );
+    let stored_finish: Option<(Option<bool>, Option<u64>)> = if let Some(prior) = &prior {
+        db.query_row("SELECT json_extract(value,'$._current_completed'),json_extract(value,'$.completed_at_millis') FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND identity_scope=?2 AND kind=?3 AND identity_id=?4",params![profile,prior.key.0,prior.key.1,prior.key.2],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?
     } else {
         None
     };
     let completed = ended || viptv_engine::playback::reached_completion(position, duration);
     let legacy = if completed { legacy_playback_key(db, profile, &key)? } else { None };
-    let Some(updated) = super::rewatch::settles_at(prior.as_ref(), legacy.as_ref(), at, completed) else {
+    let Some(updated) = super::rewatch::settles_at(prior.as_ref(), legacy.as_ref(), at, completed.then_some(position.max(duration))) else {
         if completed {
             past_watch_db(db, profile, held, at)?;
         }
@@ -802,7 +834,7 @@ pub(crate) fn record_db(
         None => Some(u64::from(completed)),
         Some(old) => old.value.times_watched.map(|n| {
             if completed
-                && !prior_completed.unwrap_or(viptv_engine::playback::reached_completion(
+                && !stored_finish.and_then(|(completed, _)| completed).unwrap_or(viptv_engine::playback::reached_completion(
                     old.value.position_millis,
                     old.value.duration_millis,
                 ))
@@ -828,7 +860,10 @@ pub(crate) fn record_db(
         completed_at_millis: if completed {
             Some(at)
         } else {
-            prior.as_ref().and_then(|o| o.value.completed_at_millis)
+            match stored_finish {
+                Some((_, finished_at)) => finished_at,
+                None => prior.as_ref().and_then(|o| o.value.completed_at_millis),
+            }
         },
         times_watched: count,
     };
@@ -869,10 +904,10 @@ pub(crate) fn settle_progress_db(
     kind: &str,
     id: &str,
     at: u64,
-    completed: bool,
+    finished_length: Option<u64>,
 ) -> Result<Option<i64>, ApiError> {
-    let settled = progress_settles_db(db, profile, kind, id, at, completed)?;
-    if settled.is_none() && completed {
+    let settled = progress_settles_db(db, profile, kind, id, at, finished_length)?;
+    if settled.is_none() && finished_length.is_some() {
         past_watch_db(db, profile, &Key("shared".into(), kind.into(), id.into()), at)?;
     }
     Ok(settled)
@@ -883,13 +918,28 @@ pub(crate) fn progress_settles_db(
     kind: &str,
     id: &str,
     at: u64,
-    completed: bool,
+    finished_length: Option<u64>,
 ) -> Result<Option<i64>, ApiError> {
     let key = Key("shared".into(), kind.into(), id.into());
     let row = legacy_playback_key(db, profile, &key)?;
     let record = by_key(db, profile, "playback", &key)?;
-    Ok(super::rewatch::settles_at(row.as_ref(), record.as_ref(), at, completed)
+    Ok(super::rewatch::settles_at(row.as_ref(), record.as_ref(), at, finished_length)
         .map(|settled| settled_seconds(settled, at)))
+}
+pub(crate) fn saved_length_db(db: &Connection, profile: i64, kind: &str, id: &str) -> Result<u64, ApiError> {
+    let row: Option<f64> = db
+        .query_row(
+            "SELECT duration FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3 AND duration>0",
+            params![profile, kind, id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if let Some(seconds) = row {
+        return Ok((seconds * 1000.0).round() as u64);
+    }
+    let record = by_key::<PlaybackRecord>(db, profile, "playback", &Key("shared".into(), kind.into(), id.into()))?;
+    Ok(record.map_or(0, |saved| saved.value.duration_millis))
 }
 pub(super) fn settled_seconds(settled_at: u64, at: u64) -> i64 {
     (settled_at / 1000) as i64 + i64::from(settled_at > at)
@@ -1776,6 +1826,7 @@ pub(crate) fn resume_db(
 pub(crate) struct ResumeOutcome {
     pub position: f64,
     pub reason: &'static str,
+    pub saved_at_millis: Option<u64>,
     pub record: Option<Key>,
     pub lookup: Key,
 }
@@ -1815,13 +1866,16 @@ pub(crate) fn resume_outcome_db(
             }
         }
     }
+    let saved_at_millis = prior
+        .as_ref()
+        .map(|saved| saved.value.updated_at_millis.max(saved.value.completed_at_millis.unwrap_or(0)));
     let (position, reason, record) = match prior {
         Some(saved) if saved.value.can_resume() => (saved.value.position_millis as f64 / 1000.0, "found", Some(saved.key)),
         Some(saved) => (0.0, "not_resumable", Some(saved.key)),
         None if mismatch.is_some() => (0.0, "key_mismatch", mismatch),
         None => (0.0, "no_record", None),
     };
-    Ok(ResumeOutcome { position, reason, record, lookup: desired })
+    Ok(ResumeOutcome { position, reason, saved_at_millis, record, lookup: desired })
 }
 
 pub(crate) fn resume_outcome_checked_db(

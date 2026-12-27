@@ -650,7 +650,8 @@ impl Store {
             || card.title.chars().count() > 512
             || duration > 7 * 24 * 3600 * 1000
             || position > 7 * 24 * 3600 * 1000
-            || (duration > 0 && position > duration.saturating_add(60_000))
+            || (duration > 0
+                && position > duration.saturating_add(crate::playback::PAST_LENGTH_MILLIS))
             || at == 0
         {
             return Err(Error::InvalidQuery);
@@ -691,11 +692,15 @@ impl Store {
             .or_else(|| old.as_ref().map(|saved| saved.value.clone()));
         if previous
             .as_ref()
-            .is_some_and(|old| old.completed_at_millis.is_some() && !old.can_resume())
-            && !crate::playback::reached_rewatch(position, duration)
+            .is_some_and(|old| old.stays_finished(position, duration, at))
         {
             return Ok(());
         }
+        let duration = crate::playback::kept_length(
+            position,
+            duration,
+            previous.as_ref().map_or(0, |old| old.duration_millis),
+        );
         let stored = previous
             .as_ref()
             .map(|old| old.updated_at_millis)
@@ -1300,7 +1305,10 @@ mod tests {
                 for (position, duration, at) in [
                     (4_999, 100_000, 2_000),
                     (1, 100_000, 500),
-                    (50_000, 0, 3_000),
+                    (4_999, 0, 3_000),
+                    (95_000, 0, 3_000),
+                    (160_000, 0, 3_000),
+                    (50_000, 0, 1_000),
                     (3_000, 100_000, 2_500),
                 ] {
                     record_scoped(&mut store, &scope, &c, verified, position, duration, at).unwrap();
@@ -1367,6 +1375,32 @@ mod tests {
                 assert_eq!(saved.times_watched, Some(0), "verified={verified}, episode={episode}");
                 assert!(saved.can_resume(), "verified={verified}, episode={episode}");
             }
+        }
+    }
+    #[test]
+    fn a_scoped_place_without_a_length_resumes_keeps_a_known_length_and_starts_a_rewatch() {
+        for verified in [false, true] {
+            let (mut store, scope, a, _) = setup();
+            let c = episode_card(Some(&a), "no-length-episode");
+            for (at, position, duration, stored, completed, resumes) in [
+                (1_000, 300_000, 0, 0, None, true),
+                (2_000, 600_000, 2_400_000, 2_400_000, None, true),
+                (3_000, 1_200_000, 0, 2_400_000, None, true),
+                (4_000, 2_190_000, 0, 0, None, true),
+                (5_000, 2_400_000, 2_400_000, 2_400_000, Some(5_000), false),
+                (6_000, 1_200_000, 0, 2_400_000, Some(5_000), true),
+                (7_000, 2_500_000, 0, 0, Some(5_000), true),
+            ] {
+                record_scoped(&mut store, &scope, &c, verified, position, duration, at).unwrap();
+                let saved = store.playback_for_origin(&scope, &c).unwrap().unwrap();
+                let context = format!("verified={verified}, {at}");
+                assert_eq!((saved.position_millis, saved.duration_millis), (position, stored), "{context}");
+                assert_eq!(saved.completed_at_millis, completed, "{context}");
+                assert_eq!(saved.can_resume(), resumes, "{context}");
+                assert_eq!(saved.times_watched, Some(u64::from(completed.is_some())), "{context}");
+            }
+            let caption = store.history(&scope, 10).unwrap()[0].card().subtitle;
+            assert_eq!(caption.as_deref(), Some("S1 E1"), "verified={verified}");
         }
     }
     #[test]
