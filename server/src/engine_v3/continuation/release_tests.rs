@@ -481,7 +481,7 @@ async fn home_refreshes_stale_release_facts_in_the_background_and_bumps_the_revi
 }
 
 #[tokio::test]
-async fn a_removed_series_stays_removed_through_replays_without_a_new_release() {
+async fn a_removed_series_returns_when_it_is_played_again_without_a_new_release() {
     let start = now();
     let show = show(vec![(1, start - 30 * DAY), (2, start - 2 * DAY)]).await;
     let app = &show.app;
@@ -510,7 +510,9 @@ async fn a_removed_series_stays_removed_through_replays_without_a_new_release() 
     .await;
     assert!(queue(app).await.is_empty());
     watch(app, episode(1), Some(series()), true, now()).await;
-    assert!(queue(app).await.is_empty());
+    let entry = show_entry(&queue(app).await);
+    assert_eq!(entry["status"], "Next");
+    assert_eq!(entry["card"]["identity"]["id"], "tt100:1:2");
 }
 
 #[tokio::test]
