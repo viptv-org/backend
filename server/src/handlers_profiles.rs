@@ -298,6 +298,7 @@ pub(crate) async fn save_progress(
     let v=match engine_v3::anime_show::canonical_progress(&a,&v).await{Some(value)=>value,None=>v};
     crate::gateway::diagnostics::record_key("shared",v["type"].as_str().unwrap_or_default(),v["id"].as_str().unwrap_or_default());
     let played=engine_v3::history::record(&v);
+    let saved=played.clone();
     let recorded=blocking(move || {
     let id = text(&v, "id", 512)?;
     let kind = media_type(&v)?;
@@ -358,8 +359,27 @@ pub(crate) async fn save_progress(
             }
         },
     };
+    let removal = match &saved {
+        Some(record) => engine_v3::continuation::replay::Removal::read(
+            &tx,
+            &a,
+            profile,
+            (engine_v3::scoped_library::queue_key(record, &title), record.parent_identity.as_ref().unwrap_or(&record.identity)),
+            engine_v3::scoped_library::last_save_db(&tx, profile, kind, id)?.as_ref(),
+            engine_v3::continuation::replay::Save {
+                observed_at: engine_v3::scoped_library::observed_time(reported),
+                position_millis: (p * 1000.0).round() as u64,
+                completed,
+            },
+        )?,
+        None => engine_v3::continuation::replay::Removal::Absent,
+    };
+    if matches!(removal, engine_v3::continuation::replay::Removal::Untouched) {
+        return Ok(true);
+    }
     engine_v3::library_stats::observe(&tx,profile,kind,id,completed)?;
     tx.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=excluded.poster,position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=json_patch(json_remove(progress.context,'$.watched_override','$.stremio_import_watched','$.stremio_completion_only','$.stremio_watch_date_unknown'),excluded.context),title_id=CASE WHEN json_extract(excluded.context,'$.series_id') IS NULL AND json_extract(progress.context,'$.series_id') IS NOT NULL THEN json_extract(progress.context,'$.series_id') ELSE excluded.title_id END",params![profile,id,kind,name,poster,p,d,updated,context.to_string(),title]).map_err(db_error)?;
+    removal.settle(&tx, &a, profile, updated.max(0) as u64 * 1000)?;
     tx.commit().map_err(db_error)?;
     Ok(true)
     }).await?;

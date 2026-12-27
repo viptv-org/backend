@@ -46,18 +46,7 @@ pub(crate) async fn update(
         }
     }
     crate::simkl::key::identity(&mut identity);
-    for key in &keys {
-        match (key.0.as_str(), input.hidden) {
-            ("legacy" | "shared", true) => {
-                crate::continuation::hide(&tx, profile, &key.1, &key.2)
-            }
-            ("legacy" | "shared", false) => {
-                crate::continuation::show(&tx, profile, &key.1, &key.2)
-            }
-            _ => scoped_library::set_hidden_db(&tx, profile, key, input.hidden),
-        }
-        .map_err(db_error)?;
-    }
+    set_db(&tx, profile, &keys, input.hidden)?;
     let revision =
         configuration_revision.saturating_add(super::super::history::revision(&tx, profile)?);
     tx.commit().map_err(db_error)?;
@@ -70,6 +59,18 @@ pub(crate) async fn update(
         })
         .map_err(|_| ApiError::from("Visibility unavailable"))?,
     ))
+}
+
+pub(super) fn set_db(db: &Connection, profile: i64, keys: &[Key], hidden: bool) -> Result<(), ApiError> {
+    for key in keys {
+        match (key.0.as_str(), hidden) {
+            ("legacy" | "shared", true) => crate::continuation::hide(db, profile, &key.1, &key.2),
+            ("legacy" | "shared", false) => crate::continuation::show(db, profile, &key.1, &key.2),
+            _ => scoped_library::set_hidden_db(db, profile, key, hidden),
+        }
+        .map_err(db_error)?;
+    }
+    Ok(())
 }
 
 fn titles(
