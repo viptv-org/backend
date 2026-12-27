@@ -14,7 +14,9 @@ mod live_favorites;
 mod library_stats;
 mod playback;
 mod profiles;
+mod series;
 mod preferences;
+pub use series::SavedSeries;
 
 impl Store {
     pub fn open(path: &std::path::Path) -> Result<Self, Error> {
@@ -42,6 +44,7 @@ impl Store {
         connections::init(&db)?;
         metadata_origins::init(&db)?;
         scoped_library::init(&db)?;
+        series::init(&db)?;
         Ok(Self { db })
     }
     pub fn profile(&self, scope: &Scope) -> Result<Option<ProfileConfiguration>, Error> {

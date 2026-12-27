@@ -12,7 +12,7 @@ use crate::{
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Key(pub String, pub String, pub String);
 pub(super) struct Saved<T> {
     pub key: Key,
@@ -633,7 +633,7 @@ impl Store {
         at: u64,
     ) -> Result<(), Error> {
         if card.metadata_origin.is_none() {
-            return self.record_playback(scope, card, position, duration, at);
+            return self.record_playback_named(scope, card, series_title, position, duration, at);
         }
         self.record_scoped_playback(scope, card, position, duration, at, true, series_title)
     }
@@ -779,18 +779,19 @@ impl Store {
     }
 }
 
-pub(super) fn parent_key(saved: &Saved<PlaybackRecord>) -> Result<Option<Key>, Error> {
-    let Some(parent) = &saved.value.parent_identity else {
-        return Ok(None);
-    };
+fn parent_card(saved: &Saved<PlaybackRecord>) -> Option<Card> {
     let mut card = saved.value.card();
-    card.identity = parent.clone();
-    card.parent_identity = None;
-    Ok(Some(if saved.verified {
-        verified_key(&card)?
-    } else {
-        raw_key(&card)?
-    }))
+    card.identity = card.parent_identity.take()?;
+    Some(card)
+}
+pub(super) fn parent_lookup(saved: &Saved<PlaybackRecord>) -> Result<Option<Key>, Error> {
+    parent_card(saved).as_ref().map(raw_key).transpose()
+}
+pub(super) fn verified_parent(saved: &Saved<PlaybackRecord>) -> Result<Option<Key>, Error> {
+    parent_card(saved).filter(|_| saved.verified).as_ref().map(verified_key).transpose()
+}
+pub(super) fn parent_key(saved: &Saved<PlaybackRecord>) -> Result<Option<Key>, Error> {
+    Ok(verified_parent(saved)?.or(parent_lookup(saved)?))
 }
 
 #[cfg(test)]

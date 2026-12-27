@@ -75,15 +75,24 @@ pub struct HistoryEntry {
     pub completed_at_millis: Option<u64>,
     #[serde(default)]
     pub resume_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_title: Option<String>,
 }
 
 impl From<&PlaybackRecord> for HistoryEntry {
     fn from(record: &PlaybackRecord) -> Self {
+        let mut card = record.card();
+        let mut episode_title = None;
+        if let Some(series) = record.series_title() {
+            episode_title = record.episode_title().map(str::to_owned);
+            card.title = series.to_owned();
+        }
         Self {
-            card: record.card(),
+            card,
             updated_at_millis: record.updated_at_millis,
             completed_at_millis: record.completed_at_millis,
             resume_active: record.can_resume(),
+            episode_title,
         }
     }
 }

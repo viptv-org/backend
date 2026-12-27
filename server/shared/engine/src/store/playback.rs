@@ -34,12 +34,24 @@ impl Store {
             )
             .map_err(|_| Error::Storage)?;
         self.db.execute("DELETE FROM engine_scoped_records WHERE connection=?1 AND account=?2 AND profile=?3 AND record_kind='playback'",params![scope.connection_id,scope.account_id,scope.profile_id]).map_err(|_|Error::Storage)?;
+        self.db.execute("DELETE FROM engine_series WHERE connection=?1 AND account=?2 AND profile=?3",params![scope.connection_id,scope.account_id,scope.profile_id]).map_err(|_|Error::Storage)?;
         Ok(())
     }
     pub fn record_playback(
         &mut self,
         scope: &Scope,
         card: &Card,
+        position_millis: u64,
+        duration_millis: u64,
+        now_millis: u64,
+    ) -> Result<(), Error> {
+        self.record_playback_named(scope, card, None, position_millis, duration_millis, now_millis)
+    }
+    pub fn record_playback_named(
+        &mut self,
+        scope: &Scope,
+        card: &Card,
+        series_title: Option<&str>,
         position_millis: u64,
         duration_millis: u64,
         now_millis: u64,
@@ -52,7 +64,7 @@ impl Store {
                 duration_millis,
                 now_millis,
                 false,
-                None,
+                series_title,
             );
         }
         let profile = self.profile(scope)?.ok_or(Error::Forbidden)?;
@@ -96,7 +108,7 @@ impl Store {
         presentation.logo = public_art(card.logo.as_deref());
         presentation.progress = None;
         presentation.added_at_millis = None;
-        let (title, episode_title) = crate::playback::saved_titles(card, None, old.as_ref());
+        let (title, episode_title) = crate::playback::saved_titles(card, series_title, old.as_ref());
         presentation.title = episode_title;
         let times_watched = match &old {
             None => Some(u64::from(completed)),

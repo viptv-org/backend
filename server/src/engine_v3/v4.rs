@@ -1989,7 +1989,7 @@ pub(crate) async fn history_list(
     let scoped = app.clone().with_lease(lease.clone());
     let rev = revisions::snapshot_fast(&scoped, profile).await?;
     let etag = weak_etag(&format!(
-        "v4hist:{profile}:{}:{}:{}:{}",
+        "v4histnamed:{profile}:{}:{}:{}:{}",
         rev["library"], rev["policy"], page.offset, page.limit
     ));
     if matches_etag(&headers, &etag) {
@@ -2032,6 +2032,7 @@ pub(crate) async fn history_list(
                     "resume_active": entry["resume_active"],
                     "completion_only": entry["completion_only"],
                     "watch_date_known": entry["watch_date_known"],
+                    "episode_title": entry["episode_title"],
                 })
             })
             .collect();

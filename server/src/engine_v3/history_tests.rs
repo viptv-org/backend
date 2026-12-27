@@ -205,3 +205,28 @@ async fn history_reports_position_and_watch_state_from_an_engine_record() {
     assert_eq!(completed["completion_only"], json!(false));
     assert_eq!(completed["completed_at_millis"], json!(5_000));
 }
+
+#[tokio::test]
+async fn an_episode_stands_under_its_show_before_and_after_a_correction() {
+    let app = fixture();
+    let (id, show, name) = ("opaque-parent:2:4", "Paper Lanterns", "The Long Way Round");
+    let presentation = json!({"identity":identity(id,true),"parent_identity":identity("opaque-parent",false),"provider_id":"stremio","title":name,"subtitle":null,"description":null,"poster":null,"landscape":null,"logo":null,"progress":null,"badges":[]});
+    let record = json!({"identity":identity(id,true),"parent_identity":identity("opaque-parent",false),"provider_id":"stremio","title":show,"poster":null,"landscape":null,"position_millis":30_000,"duration_millis":100_000,"updated_at_millis":5_000,"completed_at_millis":null,"presentation":presentation});
+    app.db.lock().unwrap().execute("INSERT INTO engine_scoped_records VALUES(1,'playback','legacy','series',?1,'shared',?1,'',?2,NULL,5000,0)",params![id,record.to_string()]).unwrap();
+    for sent in [None, Some(name), Some(show)] {
+        if let Some(sent) = sent {
+            let body = json!({"id":id,"type":"series","name":sent,"series_id":"opaque-parent","season":2,"episode":4,"action":"watched"});
+            assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/progress/correct",body).await.0,StatusCode::OK);
+            let saved: String = app.db.lock().unwrap().query_row("SELECT name FROM progress WHERE profile_id=1 AND id=?1",[id],|r|r.get(0)).unwrap();
+            assert_eq!(saved, name, "corrected as {sent}");
+        }
+        let entries = get(&app, "/api/profiles/1/history").await;
+        let slim = get(&app, "/api/v4/profiles/1/history").await["entries"].clone();
+        for entries in [entries, slim] {
+            assert_eq!(entries.as_array().unwrap().len(), 1, "corrected as {sent:?}");
+            assert_eq!(entries[0]["card"]["title"], show, "corrected as {sent:?}");
+            assert_eq!(entries[0]["episode_title"], name, "corrected as {sent:?}");
+            assert_eq!(entries[0]["watched"], json!(sent.is_some()), "corrected as {sent:?}");
+        }
+    }
+}
