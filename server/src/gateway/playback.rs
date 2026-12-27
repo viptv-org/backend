@@ -2451,7 +2451,7 @@ async fn prepare(
             .ok_or(Error::Code("gateway_protocol_invalid"))?;
         let playback = remote.playback.as_ref().ok_or(Error::Code("gateway_protocol_invalid"))?;
         if (!supports_h264_encode && playback.video_mode == "encode")
-            || (audio_only && (playback.video_mode != "copy" || playback.audio_mode != "encode"))
+            || (audio_only && (playback.video_mode == "encode" || playback.audio_mode != "encode"))
         {
             return Err(Error::Code("delivery_unsupported"));
         }
