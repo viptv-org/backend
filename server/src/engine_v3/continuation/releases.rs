@@ -651,9 +651,12 @@ impl<'a> Facts<'a> {
         }))
     }
 
-    fn titled(&self, key: &str) -> Result<bool, ApiError> {
+    pub(crate) fn titled(&self, record: &PlaybackRecord) -> Result<bool, ApiError> {
+        let Some(key) = anchor_key(record)? else {
+            return Ok(true);
+        };
         Ok(self
-            .row(key)?
+            .row(&key)?
             .as_ref()
             .and_then(|row| row.known.as_ref())
             .is_some_and(|known| known.title.is_some()))
@@ -885,7 +888,7 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
     let queue = queue["items"].as_array().map_or(&[][..], Vec::as_slice);
     let dropped = super::super::scoped_library::dropped_db(&db, profile, queue, &titles)?;
     super::super::scoped_library::bring_back_db(&db, app, profile, &titles, &dropped, &facts, now_millis)?;
-    let mut anchors = super::super::scoped_library::anchors(&titles, playing_since);
+    let mut anchors = super::super::scoped_library::anchors(&titles, playing_since, &facts)?;
     if !kids::restricted(&db, &lease.principal)? {
         anchors.extend(legacy_anchors(&db, profile, queue, &titles, &dropped, &facts, playing_since, now_millis)?);
     }
@@ -912,8 +915,7 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
         if candidates.len() >= BATCH {
             break;
         }
-        let paused = anchor.can_resume() && anchor.updated_at_millis < playing_since;
-        if !facts.due(&key, &anchor, now)? || paused && facts.titled(&key)? {
+        if !facts.due(&key, &anchor, now)? {
             continue;
         }
         db.execute("INSERT INTO continuation_releases(profile_id,series_id,from_id,checked_at,document,next_check_at,failures) VALUES(?1,?2,?3,?4,NULL,?5,0) ON CONFLICT(profile_id,series_id) DO UPDATE SET failures=CASE WHEN continuation_releases.from_id=excluded.from_id THEN continuation_releases.failures ELSE 0 END,from_id=excluded.from_id,next_check_at=excluded.next_check_at",params![profile,key,anchor.identity.id,now,now+CLAIM_SECS]).map_err(db_error)?;

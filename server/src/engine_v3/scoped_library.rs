@@ -1398,18 +1398,26 @@ fn standing(record: &PlaybackRecord) -> Option<ContinuationStatus> {
     })
 }
 
-pub(crate) fn anchors(titles: &Titles, playing_since: u64) -> Vec<PlaybackRecord> {
-    titles
-        .values()
-        .filter_map(|records| series_point(records))
-        .filter(|saved| match standing(&saved.value) {
+pub(crate) fn anchors(
+    titles: &Titles,
+    playing_since: u64,
+    facts: &releases::Facts,
+) -> Result<Vec<PlaybackRecord>, ApiError> {
+    let mut anchors = Vec::new();
+    for saved in titles.values().filter_map(|records| series_point(records)) {
+        let record = &saved.value;
+        let wanted = match standing(record) {
             Some(ContinuationStatus::Resume) => {
-                saved.updated >= playing_since || saved.value.series_title().is_none()
+                saved.updated >= playing_since
+                    || record.series_title().is_none() && !facts.titled(record)?
             }
             status => status.is_some(),
-        })
-        .map(|saved| saved.value.clone())
-        .collect()
+        };
+        if wanted {
+            anchors.push(record.clone());
+        }
+    }
+    Ok(anchors)
 }
 
 struct Onward {

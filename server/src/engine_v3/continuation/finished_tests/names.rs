@@ -9,7 +9,7 @@ struct Named {
     title: String,
     subtitle: Option<String>,
     progress: Option<f64>,
-    badges: Value,
+    badges: Vec<Value>,
 }
 
 fn named(card: &Value) -> Named {
@@ -18,7 +18,7 @@ fn named(card: &Value) -> Named {
         title: card["title"].as_str().unwrap().into(),
         subtitle: card["subtitle"].as_str().map(str::to_owned),
         progress: card["progress"].as_f64(),
-        badges: card["badges"].clone(),
+        badges: card["badges"].as_array().cloned().unwrap_or_default(),
     }
 }
 
@@ -89,7 +89,7 @@ async fn a_finished_series_has_one_card_before_and_after_a_restart() {
         let card = same_after_a_restart(app, scoped, &context).await;
         assert_eq!((card.title.as_str(), card.subtitle), (SHOW, None), "{context}");
         assert_eq!(card.id, format!("{series}:1:3"), "{context}");
-        assert_eq!(card.badges, json!(["Watched"]), "{context}");
+        assert_eq!(card.badges, [json!("Watched")], "{context}");
     }
 }
 
