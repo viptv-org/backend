@@ -27,7 +27,7 @@ pub use manifest::{
     Catalog, Manifest, TrackingEvents, TrackingResource, catalog_url, manifest_url, meta_url,
     parse_manifest, search_urls,
 };
-pub use media::{cards, detail, detail_page, episode_cards};
+pub use media::{cards, detail, detail_document, detail_page, episode_cards};
 pub use original_language::original_language;
 pub use streams::{PlayableSource, SourceCandidate, SourcePresentation, read_streams, stream_url};
 pub use subtitle_text::subtitle_vtt;

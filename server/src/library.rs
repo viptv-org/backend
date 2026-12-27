@@ -501,6 +501,7 @@ pub async fn correct(
         let title=continuation::title_id(&identity);
         // A correction made in the same second must become the series' newest activity.
         let updated=activity_time(&tx,profile)?;
+        let name=engine_v3::scoped_library::episode_name(&tx,profile,kind,id,name)?;
         let settled=engine_v3::scoped_library::correct_db(&tx,profile,kind,id,(position*1000.0).round() as u64,(duration*1000.0).round() as u64,action=="watched",updated.max(0) as u64*1000)?;
         if let Some((at,total))=settled {position=at;duration=total;}
         let completed = watched(&json!({"position":position,"duration":duration}), &merged);

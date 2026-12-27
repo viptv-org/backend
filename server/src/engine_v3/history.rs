@@ -3,6 +3,7 @@ use viptv_engine::{
     identity::MediaIdentity,
     playback::{HistoryEntry, PlaybackRecord},
 };
+use std::collections::btree_map::Entry;
 
 const PRESENTATION: [&str; 4] = [
     "engine_identity",
@@ -137,8 +138,20 @@ fn history_limit() -> u32 {
 }
 
 struct Row {
+    names: Option<(String, String)>,
     record: PlaybackRecord,
     watch: Option<Watch>,
+}
+
+impl Row {
+    fn new(record: PlaybackRecord, watch: Option<Watch>) -> Self {
+        let names = record.series_title().zip(record.episode_title());
+        Self {
+            names: names.map(|(series, episode)| (series.to_owned(), episode.to_owned())),
+            record,
+            watch,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -191,11 +204,17 @@ fn keep_newest(
         crate::simkl::key::identity(parent);
     }
     let key = scoped_library::raw_key(&row.record.card())?;
-    if rows
-        .get(&key)
-        .is_none_or(|old| old.record.updated_at_millis < row.record.updated_at_millis)
-    {
-        rows.insert(key, row);
+    match rows.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(row);
+        }
+        Entry::Occupied(mut slot) => {
+            let kept = slot.get_mut();
+            if kept.record.updated_at_millis < row.record.updated_at_millis {
+                std::mem::swap(kept, &mut row);
+            }
+            kept.names = kept.names.take().or(row.names);
+        }
     }
     Ok(())
 }
@@ -228,23 +247,11 @@ pub(crate) async fn list(
     let mut rows = std::collections::BTreeMap::new();
     for item in kids::filter_items(&db, &app.identity(), items)? {
         if let Some(record) = record(&item) {
-            keep_newest(
-                &mut rows,
-                Row {
-                    record,
-                    watch: Some(Watch::legacy(&item)),
-                },
-            )?;
+            keep_newest(&mut rows, Row::new(record, Some(Watch::legacy(&item))))?;
         }
     }
     for saved in scoped_library::playback_db(&db, &app, profile)? {
-        keep_newest(
-            &mut rows,
-            Row {
-                record: saved.value,
-                watch: None,
-            },
-        )?;
+        keep_newest(&mut rows, Row::new(saved.value, None))?;
     }
     let mut rows = rows.into_values().collect::<Vec<_>>();
     rows.sort_by(|a, b| {
@@ -259,6 +266,10 @@ pub(crate) async fn list(
     let mut entries = Vec::new();
     for row in rows.iter().skip(offset).take(limit) {
         let mut entry = HistoryEntry::from(&row.record);
+        if let Some((series, episode)) = &row.names {
+            entry.card.title = series.clone();
+            entry.episode_title = Some(episode.clone());
+        }
         if entry
             .card
             .metadata_origin

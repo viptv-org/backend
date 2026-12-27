@@ -23,6 +23,16 @@ pub fn detail_page(
     offset: usize,
     limit: usize,
 ) -> Result<DetailSnapshot, Error> {
+    detail_document(raw, provider, kind, id, offset, limit).map(|(page, _)| page)
+}
+pub fn detail_document(
+    raw: &str,
+    provider: &str,
+    kind: &str,
+    id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(DetailSnapshot, Vec<Card>), Error> {
     if raw.len() > 2 * 1024 * 1024 || offset > 100_000 || !(1..=128).contains(&limit) {
         return Err(Error::InvalidQuery);
     }
@@ -59,15 +69,16 @@ pub fn detail_page(
     let all = episode_cards(meta, provider, &item)?;
     let seasons = crate::presentation::episode_seasons(&all);
     let next_cursor = (all.len() > offset + limit).then(|| (offset + limit).to_string());
-    let episodes = all.into_iter().skip(offset).take(limit).collect();
-    Ok(DetailSnapshot {
+    let episodes = all.iter().skip(offset).take(limit).cloned().collect();
+    let page = DetailSnapshot {
         recommendations: recommendations(meta, provider, &item.identity.id)?,
         item,
         episodes,
         next_cursor,
         seasons,
         failures: vec![],
-    })
+    };
+    Ok((page, all))
 }
 
 /// Normalize the already-fetched complete episode document before paging.

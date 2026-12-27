@@ -958,6 +958,18 @@ pub(crate) fn finished(value: &Value, record: &PlaybackRecord) -> bool {
         .as_bool()
         .unwrap_or_else(|| !record.can_resume() && record.completed_at_millis.is_some())
 }
+/// An app that shows an episode under its show may send the show's name for it.
+pub(crate) fn episode_name(
+    db: &Connection,
+    profile: i64,
+    kind: &str,
+    id: &str,
+    name: &str,
+) -> Result<String, ApiError> {
+    use rusqlite::OptionalExtension;
+    let known = db.query_row("SELECT json_extract(value,'$.presentation.title') FROM engine_scoped_records WHERE profile_id=?1 AND record_kind='playback' AND kind=?2 AND (identity_id=?3 OR lookup_id=?3) AND json_extract(value,'$.title')=?4 ORDER BY updated_at_millis DESC LIMIT 1",params![profile, kind, id, name], |r| r.get::<_, Option<String>>(0)).optional().map_err(db_error)?;
+    Ok(known.flatten().unwrap_or_else(|| name.to_owned()))
+}
 /// A correction rewrites the title's engine record; the returned seconds are what the correction settled on.
 pub(crate) fn correct_db(
     db: &Connection,
