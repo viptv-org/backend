@@ -735,6 +735,22 @@ async fn legacy_canonical_and_verified_private_progress_share_one_continue_group
     assert_eq!(continue_row["cards"][0]["identity"]["id"], "shared-a");
     task.abort();
 }
+#[tokio::test]
+async fn a_correction_by_an_add_ons_own_id_keeps_one_row_for_a_verified_title() {
+    let (app, task, _) = stack().await;
+    let card = detail(&app, 101, "shared-a").await;
+    progress(&app, &card, 30000).await;
+    for (position, shown) in [(40, 0.4), (60, 0.6)] {
+        call(&app, "PUT", "/api/profiles/1/progress/correct", json!({"id":"shared-a","type":"movie","name":"Fixture 101","action":"position","position":position,"duration":100})).await;
+        let queue = call(&app, "GET", "/api/profiles/1/continue", Value::Null).await;
+        assert_eq!(queue["entries"].as_array().unwrap().len(), 1, "{queue}");
+        assert_eq!(queue["entries"][0]["card"]["progress"], shown, "{queue}");
+        let history = call(&app, "GET", "/api/profiles/1/history?limit=100", Value::Null).await;
+        assert_eq!(history.as_array().unwrap().len(), 1, "{history}");
+        assert_eq!(history[0]["position"], f64::from(position), "{history}");
+    }
+    task.abort();
+}
 #[test]
 fn intrinsic_canonical_raw_namespaces_do_not_promote_unverified_external_assertions() {
     let origin =

@@ -245,8 +245,9 @@ pub(crate) async fn list(
         return Err("History exceeds its bounded item limit".into());
     }
     let mut rows = std::collections::BTreeMap::new();
+    let adopted = scoped_library::corrections::adopted_db(&db, profile)?;
     for item in kids::filter_items(&db, &app.identity(), items)? {
-        if let Some(record) = record(&item) {
+        if let Some(record) = record(&item).filter(|record| !adopted.contains(&(record.identity.kind.clone(), record.identity.id.clone()))) {
             keep_newest(&mut rows, Row::new(record, Some(Watch::legacy(&item))))?;
         }
     }

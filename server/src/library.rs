@@ -128,22 +128,22 @@ pub(crate) fn finished_length(
     id: &str,
 ) -> Result<Option<u64>, ApiError> {
     use rusqlite::OptionalExtension;
-    let legacy: Option<(f64, f64, i64, String)> = if scope.is_some_and(|scope| scope != "shared") {
-        None
-    } else {
-        tx.query_row(
+    let legacy: Option<(f64, f64, i64, String)> = tx
+        .query_row(
             "SELECT position,duration,updated_at,context FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3",
             params![profile, kind, id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
-        .map_err(db_error)?
-    };
-    let legacy_state = legacy.map(|(pos, dur, updated, raw)| {
+        .map_err(db_error)?;
+    let legacy_state = legacy.and_then(|(pos, dur, updated, raw)| {
         let context = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+        if scope.is_some_and(|scope| scope != "shared") && context["progress_corrected"] != true {
+            return None;
+        }
         let is_watched = watched(&json!({"position": pos, "duration": dur}), &context);
         let updated_millis = u64::try_from(updated).unwrap_or(0).saturating_mul(1000);
-        (is_watched.then_some((pos.max(dur) * 1000.0).round() as u64), updated_millis)
+        Some((is_watched.then_some((pos.max(dur) * 1000.0).round() as u64), updated_millis))
     });
     let scoped: Option<(String, u64)> = tx
         .query_row(

@@ -12,6 +12,8 @@ use viptv_engine::{
     presentation::Card,
 };
 
+pub(crate) mod corrections;
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) struct Key(pub String, pub String, pub String);
 #[derive(Clone)]
@@ -362,36 +364,44 @@ pub(super) fn by_key<T: Stored>(
     })
     .transpose()
 }
+const PROGRESS_ROW: &str = "SELECT json_object('id',p.id,'type',p.type,'name',p.name,'poster',p.poster,'position',p.position,'duration',p.duration,'updated_at',p.updated_at,'context',p.context,'series_id',p.title_id),w.count,p.type AS type,CASE WHEN p.title_id='' THEN p.id ELSE p.title_id END AS title,p.id FROM progress p LEFT JOIN engine_watch_counts w ON w.profile_id=p.profile_id AND w.type=p.type AND w.id=p.id";
+
+fn progress_row(raw: &str, count: Option<u64>) -> Result<(PlaybackRecord, bool), ApiError> {
+    let mut item: Value = decode(raw)?;
+    let context: Value = decode(item["context"].as_str().unwrap_or("{}"))?;
+    super::history::restore(&mut item, &context);
+    crate::library::add_watch_fields(&mut item, &context);
+    if let Ok(context) = matching_context(&context) {
+        item.as_object_mut()
+            .ok_or_else(invalid)?
+            .extend(context.as_object().ok_or_else(invalid)?.clone());
+    }
+    let mut record = super::history::record(&item).ok_or_else(invalid)?;
+    record.times_watched = count;
+    Ok((record, context["progress_corrected"] == true))
+}
+
 pub(super) fn legacy_playback_key(
     db: &Connection,
     profile: i64,
     key: &Key,
 ) -> Result<Option<Saved<PlaybackRecord>>, ApiError> {
-    if key.0 != "shared" && !anime_season(&key.2) {
+    if key.0 == "legacy" && !anime_season(&key.2) {
         return Ok(None);
     }
-    let raw:Option<(String,Option<u64>)>=db.query_row("SELECT json_object('id',p.id,'type',p.type,'name',p.name,'poster',p.poster,'position',p.position,'duration',p.duration,'updated_at',p.updated_at,'context',p.context,'series_id',p.title_id),w.count FROM progress p LEFT JOIN engine_watch_counts w ON w.profile_id=p.profile_id AND w.type=p.type AND w.id=p.id WHERE p.profile_id=?1 AND p.type=?2 AND p.id=?3",params![profile,key.1,key.2],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
-    raw.map(|(raw, count)| {
-        let mut item: Value = decode(&raw)?;
-        let context: Value = decode(item["context"].as_str().unwrap_or("{}"))?;
-        super::history::restore(&mut item, &context);
-        crate::library::add_watch_fields(&mut item, &context);
-        if let Ok(context) = matching_context(&context) {
-            item.as_object_mut()
-                .ok_or_else(invalid)?
-                .extend(context.as_object().ok_or_else(invalid)?.clone());
-        }
-        let mut record = super::history::record(&item).ok_or_else(invalid)?;
-        record.times_watched = count;
-        Ok(Saved {
-            key: key.clone(),
-            added: None,
-            updated: record.updated_at_millis,
-            value: record,
-            verified: false,
-        })
-    })
-    .transpose()
+    let raw:Option<(String,Option<u64>)>=db.query_row(&format!("{PROGRESS_ROW} WHERE p.profile_id=?1 AND p.type=?2 AND p.id=?3"),params![profile,key.1,key.2],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
+    let Some((raw, count)) = raw else {
+        return Ok(None);
+    };
+    let (record, corrected) = progress_row(&raw, count)?;
+    let counts = key.0 == "shared" || anime_season(&key.2) || corrected;
+    Ok(counts.then(|| Saved {
+        key: key.clone(),
+        added: None,
+        updated: record.updated_at_millis,
+        value: record,
+        verified: false,
+    }))
 }
 
 trait Lookup: Stored {
@@ -1054,6 +1064,7 @@ pub(crate) fn playback_db(
     let principal = app.identity();
     let restricted = kids::restricted(db, &principal)?;
     let mut records = rows::<PlaybackRecord>(db, profile, "playback", 50000)?;
+    corrections::adopt_db(db, profile, &mut records)?;
     records.retain(|s| kids::scoped::require_card(db, &principal, restricted, &s.value.card()).is_ok());
     Ok(records)
 }
@@ -1965,6 +1976,9 @@ pub(crate) fn resume_outcome_db(
     }
     if prior.is_none() {
         prior = legacy_playback_key(db, profile, &desired)?;
+    }
+    if prior.is_none() {
+        prior = legacy_playback_key(db, profile, &raw_key(card)?)?;
     }
     if prior.is_none() && mismatch.is_none() {
         if let Some(raw) = raw_key(card).ok().filter(|raw| *raw != desired) {
