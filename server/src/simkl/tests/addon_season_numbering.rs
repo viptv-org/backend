@@ -497,7 +497,7 @@ async fn an_episode_goes_on_while_simkl_or_the_addon_is_down() {
 }
 
 #[tokio::test]
-async fn a_season_removed_from_continue_stays_removed_when_its_place_becomes_known() {
+async fn a_season_removed_from_continue_stays_removed_when_its_place_becomes_known_until_it_is_played_again() {
     check(each(&[(SHIFTED, 1), (UNNAMED, 1), (SPLIT, 13), (NO_PAGE, 1)]), |mut stack, (season, own, scoped)| async move {
         stack.set(false, true).await;
         if season.names_show {
@@ -524,6 +524,8 @@ async fn a_season_removed_from_continue_stays_removed_when_its_place_becomes_kno
                 found.push(left(stack.entries().await, "with Simkl back"));
                 anime_show_migration::run(&stack.app).await.unwrap();
                 found.push(left(stack.entries().await, "after the start-up move"));
+                found.push(stack.play(scoped, &stack.card(season, own).await, 10_000).await);
+                found.push(stack.only_entry().await.map(|_| ()).map_err(|error| format!("played again: {error}")));
             }
         }
         (label(season, own, scoped), found)
