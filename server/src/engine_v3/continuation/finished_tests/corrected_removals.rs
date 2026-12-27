@@ -9,12 +9,16 @@ pub(super) fn title_of(card: &Value) -> String {
 }
 
 pub(super) async fn correct(app: &App, card: &Value, action: &str, batch: bool) {
+    correct_to(app, card, action, batch, 100, 30).await;
+}
+
+pub(super) async fn correct_to(app: &App, card: &Value, action: &str, batch: bool, length_seconds: u64, place_seconds: u64) {
     let identity = &card["identity"];
-    let number = json!({"id":identity["id"],"season":identity["episode"]["season"],"episode":identity["episode"]["episode"],"duration":100});
+    let number = json!({"id":identity["id"],"season":identity["episode"]["season"],"episode":identity["episode"]["episode"],"duration":length_seconds});
     let mut item = if batch {
         json!({"id":title_of(card),"type":"series","series_id":title_of(card),"episodes":[number]})
     } else if card["parent_identity"].is_null() {
-        json!({"id":identity["id"],"type":identity["kind"],"duration":100})
+        json!({"id":identity["id"],"type":identity["kind"],"duration":length_seconds})
     } else {
         let mut item = number;
         item["type"] = identity["kind"].clone();
@@ -24,7 +28,7 @@ pub(super) async fn correct(app: &App, card: &Value, action: &str, batch: bool) 
     item["name"] = json!("Fixture Show");
     item["action"] = json!(action);
     if action == "position" {
-        item["position"] = json!(30);
+        item["position"] = json!(place_seconds);
     }
     call(app, "PUT", "/api/profiles/1/progress/correct", item).await;
 }

@@ -156,6 +156,9 @@ fn pass(app: &App, millis: u64) {
     db.execute("UPDATE engine_scoped_records SET value=json_set(value,'$.completed_at_millis',json_extract(value,'$.completed_at_millis')-?1) WHERE json_extract(value,'$.completed_at_millis') IS NOT NULL", [millis]).unwrap();
     db.execute("UPDATE progress SET updated_at=updated_at-?1", [seconds]).unwrap();
     db.execute("UPDATE progress SET context=json_set(context,'$.progress_corrected_at',json_extract(context,'$.progress_corrected_at')-?1) WHERE json_extract(context,'$.progress_corrected_at') IS NOT NULL", [millis]).unwrap();
+    for time in ["$.correction.at", "$.correction.played.saved_at"] {
+        db.execute("UPDATE progress SET context=json_set(context,?2,json_extract(context,?2)-?1) WHERE json_extract(context,?2) IS NOT NULL", rusqlite::params![millis, time]).unwrap();
+    }
     db.execute("UPDATE continuation_cache SET updated_at=updated_at-?1", [seconds]).unwrap();
     db.execute("UPDATE queue_hidden_times SET hidden_at=hidden_at-?1", [seconds]).unwrap();
     db.execute("UPDATE engine_scoped_queue_hidden_times SET removed_at_millis=removed_at_millis-?1", [millis]).unwrap();
