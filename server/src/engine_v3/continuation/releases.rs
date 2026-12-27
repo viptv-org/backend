@@ -886,11 +886,10 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
     let titles = super::super::scoped_library::titles_db(&db, app, profile)?;
     let queue = crate::continuation::queue_items(&db, profile, 0, 50000, true)?;
     let queue = queue["items"].as_array().map_or(&[][..], Vec::as_slice);
-    let dropped = super::super::scoped_library::dropped_db(&db, profile, queue, &titles)?;
-    super::super::scoped_library::bring_back_db(&db, app, profile, &titles, &dropped, &facts, now_millis)?;
+    bring_back(&db, app, lease, profile, queue, &titles, &facts, now_millis)?;
     let mut anchors = super::super::scoped_library::anchors(&titles, playing_since, &facts)?;
     if !kids::restricted(&db, &lease.principal)? {
-        anchors.extend(legacy_anchors(&db, profile, queue, &titles, &dropped, &facts, playing_since, now_millis)?);
+        anchors.extend(legacy_anchors(queue, playing_since));
     }
     let mut newest = HashMap::<String, PlaybackRecord>::new();
     for anchor in anchors {
@@ -924,61 +923,91 @@ fn claim(app: &App, lease: &ResourceLease, profile: i64) -> Result<Vec<Candidate
     Ok(candidates)
 }
 
-fn legacy_anchors(
+type Titles = super::super::scoped_library::Titles;
+type Dropped = HashSet<super::super::scoped_library::Key>;
+
+pub(crate) fn settle_removals(
     db: &Connection,
+    app: &App,
+    lease: &ResourceLease,
+    profile: i64,
+) -> Result<Dropped, ApiError> {
+    if !crate::continuation::has_removals(db, profile).map_err(db_error)? {
+        return Ok(Dropped::new());
+    }
+    let facts = Facts::read(db, app, lease, profile)?;
+    let titles = super::super::scoped_library::titles_db(db, app, profile)?;
+    let queue = crate::continuation::queue_items(db, profile, 0, 50000, true)?;
+    let queue = queue["items"].as_array().map_or(&[][..], Vec::as_slice);
+    bring_back(db, app, lease, profile, queue, &titles, &facts, util::now_millis().max(0) as u64)
+}
+
+fn bring_back(
+    db: &Connection,
+    app: &App,
+    lease: &ResourceLease,
     profile: i64,
     queue: &[Value],
-    titles: &super::super::scoped_library::Titles,
-    dropped: &HashSet<super::super::scoped_library::Key>,
+    titles: &Titles,
     facts: &Facts,
-    playing_since: u64,
     now_millis: u64,
-) -> Result<Vec<PlaybackRecord>, ApiError> {
-    let mut anchors = Vec::new();
+) -> Result<Dropped, ApiError> {
+    let dropped = super::super::scoped_library::dropped_db(db, profile, queue, titles)?;
+    super::super::scoped_library::bring_back_db(db, app, profile, titles, &dropped, facts, now_millis)?;
+    if kids::restricted(db, &lease.principal)? {
+        return Ok(dropped);
+    }
     for item in queue {
-        if item["type"] != "series" {
-            continue;
-        }
-        let Some(rendered) = super::super::history::record(item) else {
+        let Some(hidden) = item["queue_hidden_at"].as_u64() else {
             continue;
         };
-        let paused = state(item, &rendered) == ContinuationStatus::Resume
-            && rendered.updated_at_millis < playing_since;
-        let anchor = if item["previous_episode"].is_object() {
-            &item["previous_episode"]
-        } else {
-            item
-        };
-        let Some(anchor) = super::super::history::record(anchor) else {
-            continue;
-        };
-        let Some(series) = anchor
-            .parent_identity
-            .as_ref()
-            .filter(|_| anchor.identity.episode.is_some())
-            .map(|parent| parent.id.clone())
-        else {
+        let Some((anchor, series)) = legacy_anchor(item) else {
             continue;
         };
         let title = item["queue_title_id"].as_str().unwrap_or(&series);
-        let given_up = dropped.contains(&super::super::scoped_library::queue_key(&anchor, title));
-        if let Some(hidden) = item["queue_hidden_at"].as_u64().filter(|_| !given_up) {
-            let removed = Removed { at_millis: hidden.saturating_mul(1000), hidden: true };
-            let watched = watched_db(db, profile, &anchor, &series, titles)?;
-            let returned = facts
-                .verdict(&anchor, &watched, now_millis)?
-                .and_then(|verdict| verdict.next)
-                .is_some_and(|found| removed.returned_at(&found).is_some());
-            if returned {
-                crate::continuation::bring_back(db, profile, "series", title, hidden as i64)
-                    .map_err(db_error)?;
-            }
+        if dropped.contains(&super::super::scoped_library::queue_key(&anchor, title)) {
+            continue;
         }
-        if !paused {
-            anchors.push(anchor);
+        let removed = Removed { at_millis: hidden.saturating_mul(1000), hidden: true };
+        let watched = watched_db(db, profile, &anchor, &series, titles)?;
+        let returned = facts
+            .verdict(&anchor, &watched, now_millis)?
+            .and_then(|verdict| verdict.next)
+            .is_some_and(|found| removed.returned_at(&found).is_some());
+        if returned {
+            crate::continuation::bring_back(db, profile, "series", title, hidden as i64)
+                .map_err(db_error)?;
         }
     }
-    Ok(anchors)
+    Ok(dropped)
+}
+
+fn legacy_anchor(item: &Value) -> Option<(PlaybackRecord, String)> {
+    if item["type"] != "series" {
+        return None;
+    }
+    let previous = &item["previous_episode"];
+    let anchor = super::super::history::record(if previous.is_object() { previous } else { item })?;
+    let series = anchor
+        .parent_identity
+        .as_ref()
+        .filter(|_| anchor.identity.episode.is_some())
+        .map(|parent| parent.id.clone())?;
+    Some((anchor, series))
+}
+
+fn legacy_anchors(queue: &[Value], playing_since: u64) -> Vec<PlaybackRecord> {
+    queue
+        .iter()
+        .filter(|item| {
+            super::super::history::record(item).is_some_and(|rendered| {
+                state(item, &rendered) != ContinuationStatus::Resume
+                    || rendered.updated_at_millis >= playing_since
+            })
+        })
+        .filter_map(legacy_anchor)
+        .map(|(anchor, _)| anchor)
+        .collect()
 }
 
 pub(super) fn watched_db(

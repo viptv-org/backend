@@ -30,7 +30,7 @@ Server time supplies progress activity/completion timestamps, except that a post
 
 `engine_v3/rewatch.rs` decides when an opened finished title becomes a rewatch, for scoped records, legacy `progress` rows and tracking events alike. It asks for the newest state across both stores, limited to the record's own origin, so another source's title with the same raw ID is not affected.
 
-A correction stores its time as `progress_corrected_at` in the title's legacy `progress` row, which every correction writes. Progress writes to either store compare their event time with it and are dropped when they are older.
+A correction stores its time as `progress_corrected_at` in the title's legacy `progress` row, which every correction writes. Progress writes to either store compare their event time with it and are dropped when they are older. A correction keeps the title's removal. The removal of a series dropped in the middle moves up to the correction's time, so an episode released in between doesn't bring it back. The legacy row of a hidden private title gets that title's removal.
 
 At start `engine_v3/anime_show_migration.rs` moves what a profile holds under an anime season's own ID to the show, one transaction per show: progress, saved titles and removals of both stores together. A moved row settles with the show's row of that episode as if it were written then, corrections first and the rest in the order they happened. Of two removals the later one counts and keeps its time. The scoped store shares public IDs only, so a season with anything there stays as it is while its show has no IMDb ID. A verified Simkl card of a season is stored under the show at once. An add-on's episode keeps its own lookup ID when it moves; only its numbers become the show's.
 
