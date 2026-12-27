@@ -289,6 +289,7 @@ async fn correct_episodes_batch(
         let mut db = app.db.lock().unwrap();
         app.require_profile(&db, profile)?;
         kids::require_item(&db, &app.identity(), "series", &series_id)?;
+        let dropped = engine_v3::continuation::releases::settle_removals(&db, &app, &app.request_lease(), profile)?;
         let tx = db.transaction().map_err(db_error)?;
         let updated = activity_time(&tx, profile)?;
         let mut changed_videos: Vec<crate::addon::tracking::LibraryVideo> = Vec::new();
@@ -421,7 +422,7 @@ async fn correct_episodes_batch(
             params![profile, title_id],
         )
         .map_err(db_error)?;
-        continuation::show(&tx, profile, "series", &title_id).map_err(db_error)?;
+        engine_v3::scoped_library::keep_removed_db(&tx, &app, profile, ("series", &title_id), &dropped, updated.max(0) as u64 * 1000)?;
         tx.commit().map_err(db_error)?;
         let changed_count = changed_videos.len();
         let meta_identity = viptv_engine::identity::MediaIdentity {
@@ -477,6 +478,7 @@ pub async fn correct(
         let context=matching_context(&item)?;
         let mut db=app.db.lock().unwrap(); app.require_profile(&db,profile)?;
         kids::require_item(&db,&app.identity(),kind,id)?;
+        let dropped=engine_v3::continuation::releases::settle_removals(&db,&app,&app.request_lease(),profile)?;
         let tx=db.transaction().map_err(db_error)?;
         let was_watched = was_item_watched(&tx, profile, None, kind, id)?;
         let previous:Option<(f64,String)>=tx.query_row("SELECT duration,context FROM progress WHERE profile_id=?1 AND type=?2 AND id=?3",params![profile,kind,id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
@@ -508,7 +510,7 @@ pub async fn correct(
         engine_v3::library_stats::observe(&tx,profile,kind,id,completed)?;
         tx.execute("INSERT INTO progress(profile_id,id,type,name,poster,position,duration,updated_at,context,title_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(profile_id,type,id) DO UPDATE SET name=excluded.name,poster=COALESCE(excluded.poster,progress.poster),position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at,context=excluded.context,title_id=excluded.title_id",params![profile,id,kind,name,item["poster"].as_str(),position,duration,updated,merged.to_string(),title]).map_err(db_error)?;
         tx.execute("DELETE FROM continuation_cache WHERE profile_id=?1 AND series_id=?2",params![profile,title]).map_err(db_error)?;
-        continuation::show(&tx,profile,kind,&title).map_err(db_error)?;
+        engine_v3::scoped_library::keep_removed_db(&tx,&app,profile,(kind,&title),&dropped,updated.max(0) as u64*1000)?;
         tx.commit().map_err(db_error)?;
         let state_changed = (action == "watched" && !was_watched && completed)
             || (action == "unwatched" && was_watched && !completed);

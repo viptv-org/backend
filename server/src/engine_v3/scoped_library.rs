@@ -1376,6 +1376,40 @@ pub(crate) fn dropped_db(
         .collect())
 }
 
+pub(crate) fn keep_removed_db(
+    db: &Connection,
+    app: &App,
+    profile: i64,
+    (kind, title): (&str, &str),
+    dropped: &HashSet<Key>,
+    corrected_at: u64,
+) -> Result<(), ApiError> {
+    if !dropped.is_empty() {
+        let titles = titles_db(db, app, profile)?;
+        let queue = crate::continuation::queue_items(db, profile, 0, 50000, true)?;
+        let still = dropped_db(db, profile, queue["items"].as_array().map_or(&[][..], Vec::as_slice), &titles)?;
+        let removed_at = now().max(corrected_at);
+        for key in dropped.difference(&still) {
+            match key.0.as_str() {
+                "legacy" | "shared" => crate::continuation::hide_at(db, profile, &key.1, &key.2, removed_at),
+                _ => set_removal_db(db, profile, key, removed_at, true),
+            }
+            .map_err(db_error)?;
+        }
+    }
+    let own: Option<u64> = db
+        .query_row(
+            "SELECT MAX(t.removed_at_millis) FROM engine_scoped_queue_hidden h JOIN engine_scoped_queue_hidden_times t USING(profile_id,identity_scope,kind,identity_id) WHERE h.profile_id=?1 AND h.identity_scope!='shared' AND h.kind=?2 AND h.identity_id=?3",
+            params![profile, kind, title],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    match own {
+        Some(removed_at) => crate::continuation::hide_at(db, profile, kind, title, removed_at).map_err(db_error),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn finished_since_db(
     db: &Connection,
     profile: i64,

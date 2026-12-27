@@ -98,7 +98,20 @@ pub(crate) fn hide(db: &Connection, profile: i64, kind: &str, title: &str) -> ru
         params![profile, kind, title],
         |r| r.get(0),
     )?;
-    set_removal(db, profile, kind, &title, Removal { at_millis: now.max(played_at), hidden: true })
+    hide_at(db, profile, kind, &title, now.max(played_at))
+}
+
+pub(crate) fn hide_at(db: &Connection, profile: i64, kind: &str, title: &str, at_millis: u64) -> rusqlite::Result<()> {
+    let title = crate::simkl::key::media(kind, title);
+    set_removal(db, profile, kind, &title, Removal { at_millis, hidden: true })
+}
+
+pub(crate) fn has_removals(db: &Connection, profile: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_hidden WHERE profile_id=?1) OR EXISTS(SELECT 1 FROM engine_scoped_queue_hidden WHERE profile_id=?1)",
+        [profile],
+        |r| r.get(0),
+    )
 }
 
 pub(crate) fn show(db: &Connection, profile: i64, kind: &str, title: &str) -> rusqlite::Result<()> {
