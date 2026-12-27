@@ -155,8 +155,8 @@ async fn a_private_series_goes_on_after_the_episode_marked_watched() {
 async fn an_unplayed_private_episode_starts_where_it_was_set_and_stays_watched_when_it_is_only_opened() {
     let show = show(season(3)).await;
     let app = &show.app;
-    let second = part(app, 2).await;
-    finish(app, &part(app, 1).await).await;
+    let (first, second) = (part(app, 1).await, part(app, 2).await);
+    finish(app, &first).await;
     pass(app, DAY);
     correct(app, &second, "position", false).await;
     let found = call(app, "POST", "/api/resume", json!({"card":second})).await;
@@ -168,9 +168,11 @@ async fn an_unplayed_private_episode_starts_where_it_was_set_and_stays_watched_w
     play(app, &second, 1_000, false).await;
     let rows = rows_of(app, &second).await;
     assert_eq!(rows.iter().map(place).collect::<Vec<_>>(), [(100.0, true)], "{rows:?}");
-    play(app, &second, 50_000, false).await;
-    let rows = rows_of(app, &second).await;
-    assert_eq!(rows.iter().map(place).collect::<Vec<_>>(), [(50.0, false)], "{rows:?}");
+    for card in [&first, &second] {
+        play(app, card, 50_000, false).await;
+        let rows = rows_of(app, card).await;
+        assert_eq!(rows.iter().map(place).collect::<Vec<_>>(), [(50.0, true)], "{rows:?}");
+    }
 }
 
 #[tokio::test]
