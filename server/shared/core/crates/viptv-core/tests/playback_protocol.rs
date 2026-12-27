@@ -99,3 +99,31 @@ fn gateway_native_mp4_preserves_one_client_seek_without_a_source_cut_offset() {
     lease["delivery"]["timeline_offset_seconds"]=json!(48.6);assert!(decode(&lease).is_err());
     lease["delivery"]["timeline_offset_seconds"]=json!(0.0);lease["delivery"]["mode"]=json!("transcode");assert!(decode(&lease).is_err());
 }
+
+#[test]
+fn a_gateway_lease_without_a_picture_needs_sound_and_hls() {
+    let mut lease = json!({"id":"sound_fixture","status":"ready","expires_at":1800000060_u64,"renew_after_seconds":20,"delivery":{"kind":"gateway","url":"https://gateway.example/media/viewer/token/index.m3u8","format":"hls","mode":"remux","video_mode":"none","audio_mode":"copy","position":0.0,"timeline_offset_seconds":48.6,"duration":600.0,"live":false,"audio_tracks":[],"subtitle_tracks":[],"selected_audio":null,"selected_subtitle":null,"subtitles_supported":false}});
+    let decode = |value: &Value| {
+        normalize(
+            "playbackV2".into(),
+            value.to_string(),
+            "https://fixture.invalid".into(),
+        )
+    };
+    for audio_mode in ["copy", "encode"] {
+        lease["delivery"]["audio_mode"] = json!(audio_mode);
+        let value: Value = serde_json::from_str(&decode(&lease).unwrap()).unwrap();
+        assert_eq!(value["session"]["videoMode"], "none");
+        assert_eq!(value["session"]["audioMode"], audio_mode);
+    }
+    lease["delivery"]["audio_mode"] = json!("none");
+    assert!(decode(&lease).is_err());
+    lease["delivery"]["audio_mode"] = json!("copy");
+    lease["delivery"]["timeline_offset_seconds"] = json!(0.0);
+    assert!(decode(&lease).is_ok());
+    lease["delivery"]["mode"] = json!("direct");
+    lease["delivery"]["format"] = json!("mp4");
+    assert!(decode(&lease).is_err());
+    lease["delivery"]["video_mode"] = json!("copy");
+    assert!(decode(&lease).is_ok());
+}

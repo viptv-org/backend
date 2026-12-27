@@ -33,7 +33,7 @@ pub(super) fn init(db: &Connection) -> Result<(), Error> {
     INSERT OR IGNORE INTO engine_verified_lookup_bindings SELECT connection,account,profile,lookup_origin,kind,lookup_id,identity_scope,identity_id,lookup_identity,CASE WHEN record_kind='favorite' THEN value ELSE json_extract(value,'$.presentation')END,updated_at_millis FROM engine_scoped_records WHERE verified=1 AND identity_scope='shared' AND (record_kind='favorite' OR json_type(value,'$.presentation')='object');").map_err(|_|Error::Storage)?;
     Ok(())
 }
-fn raw_key(card: &Card) -> Result<Key, Error> {
+pub(super) fn raw_key(card: &Card) -> Result<Key, Error> {
     Ok(Key(
         if shared_identity(&card.identity)
             && (!card.identity.id.starts_with("simkl:")

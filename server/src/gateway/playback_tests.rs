@@ -17,6 +17,7 @@ use std::{
 const NATIVE_MP4_WITHOUT_STEREO_AAC: usize = 20;
 const MPEG_TS_RECEIVER_CAPABILITY: usize = 21;
 const MPEG_TS_RECEIVER_VIDEO_ENCODE: usize = 22;
+const SOURCE_WITHOUT_PICTURE: usize = 23;
 
 struct Peer {
     frames: Arc<Mutex<Vec<String>>>,
@@ -648,6 +649,65 @@ async fn tv_audio_recovery_preserves_track_selection_and_clock_across_gateway_ve
 }
 
 #[tokio::test]
+async fn a_source_without_a_picture_starts_and_can_have_its_sound_converted() {
+    for (platform, conversion, audio_mode) in [
+        ("web", "auto", "copy"),
+        ("android_tv", "auto", "copy"),
+        ("android_tv", "audio", "encode"),
+    ] {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        peer.mode.store(SOURCE_WITHOUT_PICTURE, Ordering::SeqCst);
+        let source = source(&app);
+        let mut input = body(&source, "no-picture", platform);
+        input["conversion"] = json!(conversion);
+        if platform == "android_tv" {
+            input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
+            input["client"]["video"] = json!([{"codec":"h264","max_height":1080}]);
+            input["client"]["audio_codecs"] = json!(["aac"]);
+        }
+        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["status"], "ready", "{platform} {conversion}: {ready}");
+        assert_eq!(ready["delivery"]["format"], "hls");
+        assert_eq!(ready["delivery"]["video_mode"], "none");
+        assert_eq!(ready["delivery"]["audio_mode"], audio_mode);
+    }
+}
+
+#[test]
+fn a_gateway_answer_has_a_picture_or_sound_and_an_original_file_has_its_picture() {
+    for (format, video_mode, audio_mode, accepted) in [
+        ("hls", "none", "copy", true),
+        ("hls", "none", "encode", true),
+        ("hls", "copy", "none", true),
+        ("hls", "none", "none", false),
+        ("mp4", "copy", "none", true),
+        ("mp4", "none", "copy", false),
+    ] {
+        let mut answer = remote("viewer_fixture");
+        answer["playback"]["format"] = json!(format);
+        answer["playback"]["mode"] = json!("direct");
+        answer["playback"]["video_mode"] = json!(video_mode);
+        answer["playback"]["audio_mode"] = json!(audio_mode);
+        let delivery = protocol::Session::parse(answer)
+            .unwrap()
+            .delivery_for("https://gateway.fixture.invalid", true);
+        match delivery {
+            Ok(delivery) => {
+                assert!(accepted, "{format} {video_mode} {audio_mode}");
+                assert_eq!(delivery.unwrap()["video_mode"], video_mode);
+            }
+            Err(error) => {
+                assert!(!accepted, "{format} {video_mode} {audio_mode}: {error}");
+                assert_eq!(error, "gateway_protocol_invalid");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn roku_inspects_headerless_vod_without_using_card_container_hints() {
     let (app, peer) = setup().await;
     gateway(&app, "first", 1);
@@ -1080,6 +1140,9 @@ async fn setup() -> (App, Peer) {
             if state.load(Ordering::SeqCst) == MPEG_TS_RECEIVER_VIDEO_ENCODE {
                 value["playback"]["video_mode"] = json!("encode");
                 value["playback"]["mode"] = json!("transcode");
+            }
+            if state.load(Ordering::SeqCst) == SOURCE_WITHOUT_PICTURE {
+                value["playback"]["video_mode"] = json!("none");
             }
             if audio_encode {
                 value["playback"]["audio_mode"] = json!("encode");

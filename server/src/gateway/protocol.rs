@@ -186,8 +186,9 @@ impl Session {
         if media.id != self.id
             || !(media.format=="hls" || (native_mp4 && media.format=="mp4" && media.mode=="direct" && media.video_mode=="copy" && matches!(media.audio_mode.as_str(),"copy"|"none") && !media.live))
             || !matches!(media.mode.as_str(), "direct" | "remux" | "transcode")
-            || !matches!(media.video_mode.as_str(), "copy" | "encode")
+            || !matches!(media.video_mode.as_str(), "copy" | "encode" | "none")
             || !matches!(media.audio_mode.as_str(), "copy" | "encode" | "none")
+            || (media.video_mode == "none" && media.audio_mode == "none")
             || !media.position.is_finite()
             || media.position < 0.0
             || !media.duration.is_finite()

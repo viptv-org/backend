@@ -1,8 +1,6 @@
 use super::playback::public_art;
-use super::scoped_library::{Key, parent_lookup, verified_parent};
 use super::*;
-use crate::{continuation::EpisodeAvailability, playback::PlaybackRecord, presentation::Card};
-use std::collections::{BTreeMap, HashMap};
+use crate::{continuation::EpisodeAvailability, presentation::Card};
 
 const SERIES_KEPT: u32 = 100;
 
@@ -110,44 +108,17 @@ impl Store {
             })
             .collect())
     }
-
-    pub fn played_titles(&self, scope: &Scope) -> Result<Vec<Vec<PlaybackRecord>>, Error> {
-        let mut records = self.playback_records(scope)?;
-        records.sort_by_key(|saved| saved.updated);
-        let mut proven: HashMap<Key, Key> = HashMap::new();
-        for saved in &records {
-            if let (Some(lookup), Some(verified)) = (parent_lookup(saved)?, verified_parent(saved)?) {
-                proven.insert(lookup, verified);
-            }
-        }
-        let mut titles: BTreeMap<_, Vec<PlaybackRecord>> = BTreeMap::new();
-        for saved in records {
-            let title = match (verified_parent(&saved)?, parent_lookup(&saved)?) {
-                (Some(verified), _) => verified,
-                (None, Some(lookup)) => proven.get(&lookup).cloned().unwrap_or(lookup),
-                (None, None) => saved.key,
-            };
-            let strand = saved
-                .value
-                .identity
-                .episode
-                .as_ref()
-                .map(|at| (at.order.clone(), at.season_number() == 0));
-            titles.entry((title, strand)).or_default().push(saved.value);
-        }
-        Ok(titles.into_values().collect())
-    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
-        identity::{EpisodeCoordinates, ExternalId, MediaIdentity},
+        identity::{EpisodeCoordinates, MediaIdentity},
         origin::MetadataOrigin,
     };
 
-    fn setup() -> (Store, Scope, MetadataOrigin) {
+    pub(in crate::store) fn setup() -> (Store, Scope, MetadataOrigin) {
         let mut store = Store::memory().unwrap();
         for id in ["p", "other"] {
             store.save_profile(&ProfileConfiguration::local("local".into(), id.into(), "Profile".into()), None).unwrap();
@@ -175,7 +146,7 @@ mod tests {
         (store, scope, origin)
     }
 
-    fn series(id: &str, origin: &MetadataOrigin) -> Card {
+    pub(in crate::store) fn series(id: &str, origin: &MetadataOrigin) -> Card {
         let mut card = crate::stremio::cards(
             &serde_json::json!({"metas":[{"id":id,"type":"series","name":format!("Show {id}"),"poster":"https://images.example/a.jpg?key=secret","description":"About"}]}).to_string(),
             "addon:one",
@@ -186,7 +157,7 @@ mod tests {
         card
     }
 
-    fn episode(show: &Card, season: u32, number: u32) -> Card {
+    pub(in crate::store) fn episode(show: &Card, season: u32, number: u32) -> Card {
         let mut card = show.clone();
         card.identity = MediaIdentity {
             id: format!("{}:{season}:{number}", show.identity.id),
@@ -236,29 +207,5 @@ mod tests {
         store.delete_profile(&scope, "").unwrap();
         let left: u32 = store.db.query_row("SELECT count(*) FROM engine_series", [], |row| row.get(0)).unwrap();
         assert_eq!(left, 0);
-    }
-
-    #[test]
-    fn a_series_is_one_title_before_and_after_its_ids_are_verified() {
-        let (mut store, scope, origin) = setup();
-        let show = series("show", &origin);
-        let mut known = show.clone();
-        known.identity.ids = vec![ExternalId { namespace: "imdb".into(), value: "tt0000042".into() }];
-        store.record_playback(&scope, &episode(&show, 1, 1), 50, 100, 10).unwrap();
-        store.record_playback_verified(&scope, &episode(&known, 1, 2), Some("Show"), 50, 100, 20).unwrap();
-        store.record_playback(&scope, &episode(&show, 1, 3), 50, 100, 30).unwrap();
-        store.record_playback(&scope, &episode(&show, 0, 1), 50, 100, 40).unwrap();
-        store.record_playback(&scope, &episode(&series("elsewhere", &origin), 1, 1), 50, 100, 50).unwrap();
-        let mut titles = store
-            .played_titles(&scope)
-            .unwrap()
-            .iter()
-            .map(|records| records.iter().map(|record| record.identity.id.clone()).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        titles.sort();
-        assert_eq!(
-            titles,
-            [vec!["elsewhere:1:1"], vec!["show:0:1"], vec!["show:1:1", "show:1:2", "show:1:3"]]
-        );
     }
 }

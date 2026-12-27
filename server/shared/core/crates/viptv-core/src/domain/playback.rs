@@ -137,13 +137,16 @@ pub(super) fn playback_v2(v: &Value, origin: &str) -> Result<Value> {
         for (field, allowed) in [
             ("format", &["hls","mp4"][..]),
             ("mode", &["direct", "remux", "transcode"][..]),
-            ("video_mode", &["copy", "encode"][..]),
+            ("video_mode", &["copy", "encode", "none"][..]),
             ("audio_mode", &["copy", "encode", "none"][..]),
         ] {
             if !value[field].as_str().is_some_and(|s| allowed.contains(&s)) {
                 return Err(invalid());
             }
             safe[field] = value[field].clone();
+        }
+        if value["video_mode"] == "none" && value["audio_mode"] == "none" {
+            return Err(invalid());
         }
         let duration = number(value, "duration")?;
         if !duration.is_finite() || duration < 0.0 {

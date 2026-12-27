@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod addons;
+mod continuation;
 mod detail;
 mod detail_cache;
 mod browse;
@@ -49,9 +50,23 @@ pub struct LocalEngine {
     integration_jobs: Mutex<std::collections::HashMap<String, Arc<source_integrations::Job>>>,
     subtitle_jobs: Mutex<std::collections::HashMap<String, subtitles::PendingSubtitles>>,
     subtitle_selections: Mutex<std::collections::HashMap<String, subtitles::SelectedSubtitle>>,
+    #[cfg_attr(not(feature = "vsources-runtime"), allow(dead_code))]
+    tmdb_base: Mutex<Option<String>>,
 }
 
-const DEFAULT_ADDONS_STEP: &str = "default-addons";
+fn default_tmdb_base() -> Option<String> {
+    if cfg!(test) {
+        None
+    } else {
+        Some(
+            std::env::var("VIPTV_TMDB_BASE")
+                .unwrap_or_else(|_| "https://api.themoviedb.org/3".into()),
+        )
+    }
+}
+
+const DEFAULT_ADDON_STEP: &str = "default-addon-installed";
+const FIRST_PROFILE: &str = "default";
 const CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
 const CINEMETA_MANIFEST: &str = r#"{"id":"com.linvo.cinemeta","version":"3.0.0","name":"Cinemeta","resources":["catalog","meta"],"types":["movie","series"],"catalogs":[{"type":"movie","id":"top","name":"Popular movies","extra":[{"name":"search"},{"name":"skip"}]},{"type":"series","id":"top","name":"Popular series","extra":[{"name":"search"},{"name":"skip"}]}]}"#;
 
@@ -89,21 +104,29 @@ impl LocalEngine {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                 .map_err(|_| CoreError::Bridge)?;
         }
-        let fresh = store
+        let profiles = store
             .profiles("local", "local")
-            .map_err(|_| CoreError::Bridge)?
-            .is_empty();
-        if fresh {
+            .map_err(|_| CoreError::Bridge)?;
+        let new_profile = profiles.is_empty().then(|| {
             let mut profile =
-                ProfileConfiguration::local("local".into(), "default".into(), "Default".into());
+                ProfileConfiguration::local("local".into(), FIRST_PROFILE.into(), "Default".into());
             profile.setup_complete = false;
+            profile
+        });
+        let undecided = default_addons
+            && !store
+                .bootstrap_done(DEFAULT_ADDON_STEP)
+                .map_err(|_| CoreError::Bridge)?;
+        let install_default =
+            undecided && store.never_had_an_addon().map_err(|_| CoreError::Bridge)?;
+        if undecided && !install_default {
+            let _ = store.mark_bootstrap_done(DEFAULT_ADDON_STEP);
+        }
+        if let Some(profile) = new_profile.as_ref().filter(|_| !install_default) {
             store
-                .save_profile(&profile, None)
+                .save_profile(profile, None)
                 .map_err(|_| CoreError::Bridge)?;
         }
-        let seed_addons = !store
-            .bootstrap_done(DEFAULT_ADDONS_STEP)
-            .map_err(|_| CoreError::Bridge)?;
         let engine = Self {
             store: Arc::new(Mutex::new(store)),
             secrets,
@@ -132,17 +155,17 @@ impl LocalEngine {
             integration_jobs: Mutex::new(std::collections::HashMap::new()),
             subtitle_jobs: Mutex::new(std::collections::HashMap::new()),
             subtitle_selections: Mutex::new(std::collections::HashMap::new()),
+            tmdb_base: Mutex::new(default_tmdb_base()),
         };
-        if seed_addons {
-            if fresh && default_addons {
-                engine.install_addon("default".into(), CINEMETA_URL.into(), CINEMETA_MANIFEST.into())?;
-            }
-            engine
-                .store
-                .lock()
-                .map_err(|_| CoreError::Bridge)?
-                .mark_bootstrap_done(DEFAULT_ADDONS_STEP)
-                .map_err(|_| CoreError::Bridge)?;
+        if install_default {
+            let owner = profiles
+                .iter()
+                .find(|profile| profile.scope.profile_id == FIRST_PROFILE)
+                .or(profiles.first())
+                .map_or(FIRST_PROFILE, |profile| profile.scope.profile_id.as_str());
+            engine.install_addon_with(owner, CINEMETA_URL, CINEMETA_MANIFEST, |store, addon| {
+                store.install_default_addon(DEFAULT_ADDON_STEP, new_profile.as_ref(), owner, addon)
+            })?;
         }
         Ok(engine)
     }

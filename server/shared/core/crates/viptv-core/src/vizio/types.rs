@@ -49,6 +49,7 @@ pub enum VizioFailureKind {
     InvalidParameter,
     EndpointNotFound,
     Busy,
+    TooManyPairedDevices,
     Transport,
     InvalidResponse,
     HttpStatus,

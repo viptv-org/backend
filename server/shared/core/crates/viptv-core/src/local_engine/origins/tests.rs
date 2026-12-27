@@ -18,6 +18,7 @@ impl SecretStore for Secrets {
 }
 struct Fixture {
     engine: LocalEngine,
+    secrets: Arc<Secrets>,
     dir: std::path::PathBuf,
     providers: Vec<String>,
 }
@@ -28,9 +29,10 @@ impl Drop for Fixture {
 }
 fn fixture() -> Fixture {
     let dir = std::env::temp_dir().join(format!("viptv-native-origin-{}", uuid::Uuid::new_v4()));
+    let secrets = Arc::new(Secrets::default());
     let engine = LocalEngine::without_default_addons(
         dir.join("local.sqlite").to_string_lossy().into(),
-        Arc::new(Secrets::default()),
+        secrets.clone(),
     )
     .unwrap();
     let mut providers = vec![];
@@ -40,6 +42,7 @@ fn fixture() -> Fixture {
     }
     Fixture {
         engine,
+        secrets,
         dir,
         providers,
     }
@@ -591,6 +594,71 @@ fn verified_alias_resumes_shared_public_legacy_progress_without_accepting_client
 }
 
 #[test]
+fn a_place_without_a_length_is_offered_in_continue_watching_and_handed_to_the_player() {
+    let f = fixture();
+    let card = detail(
+        &f.engine,
+        &hint(&f.engine, &f.providers[0], "movie", "no-length"),
+        None,
+    );
+    for (position, duration, progress, caption) in [
+        (300_000, 0, None, None),
+        (600_000, 2_400_000, Some(0.25), Some("30m left")),
+        (1_200_000, 0, Some(0.5), Some("20m left")),
+        (2_500_000, 0, None, None),
+    ] {
+        f.engine
+            .record_progress(
+                "default".into(),
+                scope(&f.engine).revision,
+                serde_json::to_string(&card).unwrap(),
+                position,
+                duration,
+            )
+            .unwrap();
+        let row = f.engine.continue_row(&scope(&f.engine)).unwrap().unwrap();
+        assert_eq!(row.cards.len(), 1, "{position}");
+        assert_eq!(row.cards[0].progress, progress, "{position}");
+        assert_eq!(row.cards[0].subtitle.as_deref(), caption, "{position}");
+        let grant = source(&f.engine, &card, "https://media.example/no-length.mp4");
+        let opened: Value = serde_json::from_str(&f.engine.open_source(grant).unwrap()).unwrap();
+        assert_eq!(opened["position_millis"], position, "{position}");
+    }
+}
+
+#[test]
+fn a_history_entry_says_whether_its_title_can_be_resumed() {
+    let f = fixture();
+    let card = detail(
+        &f.engine,
+        &hint(&f.engine, &f.providers[0], "movie", "history"),
+        None,
+    );
+    for (position, duration, watched, resumes) in [
+        (300_000, 0, false, true),
+        (600_000, 2_400_000, false, true),
+        (2_400_000, 2_400_000, true, false),
+        (600_000, 2_400_000, true, true),
+    ] {
+        f.engine
+            .record_progress(
+                "default".into(),
+                scope(&f.engine).revision,
+                serde_json::to_string(&card).unwrap(),
+                position,
+                duration,
+            )
+            .unwrap();
+        let history: Value =
+            serde_json::from_str(&f.engine.history("default".into()).unwrap()).unwrap();
+        let context = format!("{position} of {duration}");
+        assert_eq!(history.as_array().unwrap().len(), 1, "{context}");
+        assert_eq!(history[0]["completed_at_millis"].is_u64(), watched, "{context}");
+        assert_eq!(history[0]["resume_active"], resumes, "{context}");
+    }
+}
+
+#[test]
 fn older_popped_metadata_reply_cannot_replace_or_invalidate_newer_target_proof() {
     for old_kind in ["movie", "series"] {
         let f = fixture();
@@ -787,3 +855,105 @@ fn playback_media_context_distinguishes_same_connector_titles_remaps_and_episode
 
 #[path = "delegation_tests.rs"]
 mod delegation;
+#[path = "finished_series_tests.rs"]
+mod finished_series;
+
+fn opened_series(engine: &LocalEngine, provider: &str, id: &str) -> DetailSnapshot {
+    opened_episodes(engine, provider, id, json!([
+        {"id":format!("{id}:1:1"),"title":"First Light","season":1,"episode":1},
+        {"id":format!("{id}:1:2"),"title":"The Long Way Round","season":1,"episode":2},
+    ]))
+}
+
+fn series_body(id: &str, videos: Value) -> String {
+    json!({"meta":{"id":id,"type":"series","name":"Paper Lanterns","releaseInfo":"2024-","videos":videos}}).to_string()
+}
+
+fn opened_episodes(engine: &LocalEngine, provider: &str, id: &str, videos: Value) -> DetailSnapshot {
+    let plan: Value = serde_json::from_str(
+        &engine
+            .plan_detail_for_origin(
+                "default".into(),
+                "series".into(),
+                id.into(),
+                serde_json::to_string(&hint(engine, provider, "series", id)).unwrap(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    serde_json::from_str(
+        &engine
+            .project_detail(plan["operation"].as_str().unwrap().into(), series_body(id, videos), 0)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_half_watched_series_keeps_its_card_after_a_restart() {
+    for id in ["private-show", "tt0000042"] {
+        let f = fixture();
+        let restarted = || {
+            LocalEngine::without_default_addons(
+                f.dir.join("local.sqlite").to_string_lossy().into(),
+                f.secrets.clone(),
+            )
+            .unwrap()
+        };
+        let shown = |engine: &LocalEngine| {
+            let mut cards = engine.continue_row(&scope(engine)).unwrap().unwrap().cards;
+            assert_eq!(cards.len(), 1, "{id}");
+            cards.remove(0)
+        };
+        let play = |engine: &LocalEngine, card: &Card, position: u64| {
+            engine
+                .record_progress(
+                    "default".into(),
+                    scope(engine).revision,
+                    serde_json::to_string(card).unwrap(),
+                    position,
+                    100_000,
+                )
+                .unwrap()
+        };
+        let named = |card: &Card, moment: &str| {
+            assert_eq!(card.title, "Paper Lanterns", "{id}, {moment}");
+            assert_eq!(card.subtitle.as_deref(), Some("S1 E2 · The Long Way Round"), "{id}, {moment}");
+        };
+
+        let details = opened_series(&f.engine, &f.providers[0], id);
+        let mut sent = details.episodes[1].clone();
+        sent.title = details.item.title.clone();
+        play(&f.engine, &sent, 40_000);
+        named(&shown(&f.engine), "straight after playback");
+
+        let second = restarted();
+        let card = shown(&second);
+        named(&card, "after a restart");
+        play(&second, &card, 50_000);
+        named(&shown(&second), "played from its own card");
+
+        let third = restarted();
+        named(&shown(&third), "after another restart");
+        opened_series(&third, &f.providers[0], id);
+        named(&shown(&third), "once its details are loaded");
+    }
+}
+
+#[test]
+fn a_place_saved_under_its_episode_name_takes_its_series_name_from_the_details() {
+    let f = fixture();
+    let episode = opened_series(&f.engine, &f.providers[0], "private-show").episodes.remove(1);
+    let current = scope(&f.engine);
+    f.engine.forget_metadata_profile("default").unwrap();
+    f.engine
+        .store
+        .lock()
+        .unwrap()
+        .record_playback(&current, &episode, 40_000, 100_000, 10)
+        .unwrap();
+    opened_series(&f.engine, &f.providers[0], "private-show");
+    let row = f.engine.continue_row(&current).unwrap().unwrap();
+    assert_eq!(row.cards[0].title, "Paper Lanterns");
+    assert_eq!(row.cards[0].subtitle.as_deref(), Some("S1 E2 · The Long Way Round"));
+}

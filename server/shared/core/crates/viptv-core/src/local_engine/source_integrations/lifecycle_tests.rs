@@ -256,3 +256,73 @@ fn deleted_profile_cancels_sdk_job_and_never_republishes_its_issued_grant() {
     drop(engine);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn fixture_with_secrets() -> (Arc<LocalEngine>, std::path::PathBuf, Vec<String>, Arc<Secrets>) {
+    let dir = std::env::temp_dir().join(format!("viptv-sdk-lifecycle-{}", uuid::Uuid::new_v4()));
+    let secrets = Arc::new(Secrets::default());
+    let engine = Arc::new(
+        LocalEngine::new(
+            dir.join("local.sqlite").to_string_lossy().into(),
+            secrets.clone(),
+        )
+        .unwrap(),
+    );
+    let providers=["first","second"].map(|name|{
+        let addon:serde_json::Value=serde_json::from_str(&engine.install_addon("default".into(),format!("https://{name}.example/manifest.json"),
+            format!(r#"{{"id":"{name}","name":"{name}","version":"1","resources":["meta"],"types":["movie","series"]}}"#)).unwrap()).unwrap();
+        addon["id"].as_str().unwrap().to_owned()
+    });
+    (engine, dir, providers.into(), secrets)
+}
+
+#[cfg(feature = "vsources-runtime")]
+#[test]
+fn discovery_reports_vsources_that_cannot_open_its_saved_configuration() {
+    let (engine, dir, providers, secrets) = fixture_with_secrets();
+    let scope: Scope =
+        serde_json::from_str::<ProfileConfiguration>(&engine.profile("default".into()).unwrap())
+            .unwrap()
+            .scope;
+    engine
+        .configure_source_integration(
+            "default".into(),
+            scope.revision,
+            "vsources".into(),
+            json!({"tmdb_api_key":"accepted-key"}).to_string(),
+        )
+        .unwrap();
+    let detail = metadata(&engine, &providers[0], "First");
+    let card = detail.episodes[0].clone();
+    for value in secrets.0.lock().unwrap().values_mut() {
+        *value = "not-a-vsources-configuration".into();
+    }
+    let job: serde_json::Value = serde_json::from_str(
+        &engine
+            .start_integration_sources("default".into(), serde_json::to_string(&card).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let poll: serde_json::Value = serde_json::from_str(
+        &engine
+            .poll_integration_sources(
+                "default".into(),
+                job["id"].as_str().unwrap().into(),
+                0,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let event = poll["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["error_code"] == "vsources_unavailable")
+        .unwrap_or_else(|| panic!("{poll}"));
+    assert_eq!(
+        event["error"],
+        "VIPTV Sources could not run. Check its TMDB key in Source integrations."
+    );
+    assert_eq!(poll["done"], true);
+    drop(engine);
+    std::fs::remove_dir_all(dir).unwrap();
+}

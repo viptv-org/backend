@@ -530,24 +530,171 @@ fn reopening_keeps_the_single_seed_and_never_restores_a_removed_or_disabled_cine
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn existing_store_without_the_seed_marker_is_not_seeded() {
-    let dir = std::env::temp_dir().join(format!("viptv-seed-{}", uuid::Uuid::new_v4()));
-    let path = dir.join("local.sqlite");
-    let vault = Arc::new(MemorySecrets::default());
-    let mut store = {
+#[derive(Default)]
+struct FailingVault {
+    held: MemorySecrets,
+    before_put: Mutex<Option<Box<dyn Fn() -> Result<(), CoreError> + Send + Sync>>>,
+}
+impl FailingVault {
+    fn failing(before_put: impl Fn() -> Result<(), CoreError> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { held: MemorySecrets::default(), before_put: Mutex::new(Some(Box::new(before_put))) })
+    }
+    fn missing() -> Arc<Self> {
+        Self::failing(|| Err(CoreError::Bridge))
+    }
+    fn repair(&self) {
+        *self.before_put.lock().unwrap() = None;
+    }
+}
+impl SecretStore for FailingVault {
+    fn get(&self, key: String) -> Result<Option<String>, CoreError> {
+        self.held.get(key)
+    }
+    fn put(&self, key: String, value: String) -> Result<(), CoreError> {
+        if let Some(before) = &*self.before_put.lock().unwrap() {
+            before()?;
+        }
+        self.held.put(key, value)
+    }
+    fn remove(&self, key: String) -> Result<(), CoreError> {
+        self.held.remove(key)
+    }
+}
+
+struct Device(std::path::PathBuf);
+impl Device {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("viptv-seed-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        Store::open(&path).unwrap()
-    };
-    store
-        .save_profile(
-            &ProfileConfiguration::local("local".into(), "default".into(), "Default".into()),
-            None,
-        )
-        .unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("local.sqlite")
+    }
+    fn store(&self) -> Store {
+        Store::open(&self.path()).unwrap()
+    }
+    fn start(&self, vault: &Arc<FailingVault>) -> Result<LocalEngine, CoreError> {
+        LocalEngine::new(self.path().to_string_lossy().into(), vault.clone())
+    }
+    fn with_profile(profile: &str) -> Self {
+        let device = Self::new();
+        device
+            .store()
+            .save_profile(&ProfileConfiguration::local("local".into(), profile.into(), "Sam".into()), None)
+            .unwrap();
+        device
+    }
+}
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn addon_names(engine: &LocalEngine) -> Vec<String> {
+    let addons: Value = serde_json::from_str(&engine.addons().unwrap()).unwrap();
+    addons.as_array().unwrap().iter().map(|addon| addon["name"].as_str().unwrap().to_owned()).collect()
+}
+
+fn assert_cinemeta_on_home(engine: &LocalEngine, profile: &str, context: &str) {
+    assert_eq!(addon_names(engine), ["Cinemeta"], "{context}");
+    let home = plan_urls(&engine.plan_home(profile.into()).unwrap());
+    assert_eq!(home.len(), 2, "{context}: {home:?}");
+}
+
+fn remove_every_addon(engine: &LocalEngine) {
+    let addons: Value = serde_json::from_str(&engine.addons().unwrap()).unwrap();
+    for addon in addons.as_array().unwrap() {
+        engine.remove_addon(addon["id"].as_str().unwrap().into()).unwrap();
+    }
+}
+
+#[test]
+fn a_first_start_without_secure_storage_leaves_nothing_and_the_next_one_starts_over() {
+    let device = Device::new();
+    let vault = FailingVault::missing();
+    for _ in 0..2 {
+        assert!(matches!(device.start(&vault), Err(CoreError::SecureStorageUnavailable)));
+        assert!(device.store().profiles("local", "local").unwrap().is_empty());
+        assert!(!device.store().bootstrap_done(DEFAULT_ADDON_STEP).unwrap());
+    }
+    vault.repair();
+    let engine = device.start(&vault).unwrap();
+    assert!(engine.profile_setup_required().unwrap());
+    assert_cinemeta_on_home(&engine, "default", "the first start that works");
+}
+
+#[test]
+fn a_start_that_cannot_save_leaves_no_address_and_the_next_one_installs_the_addon() {
+    let device = Device::new();
+    let database = rusqlite::Connection::open(device.path()).unwrap();
+    let path = device.path();
+    let vault = FailingVault::failing(move || {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TRIGGER disk_full BEFORE INSERT ON engine_connections BEGIN SELECT RAISE(ABORT,'full'); END")
+            .unwrap();
+        Ok(())
+    });
+    assert!(matches!(device.start(&vault), Err(CoreError::Bridge)));
+    assert!(device.store().profiles("local", "local").unwrap().is_empty());
+    assert!(device.store().connections("local").unwrap().is_empty());
+    assert!(vault.held.0.lock().unwrap().is_empty());
+    database.execute_batch("DROP TRIGGER disk_full").unwrap();
+    vault.repair();
+    assert_cinemeta_on_home(&device.start(&vault).unwrap(), "default", "the next start");
+}
+
+#[test]
+fn a_device_that_never_had_its_default_addon_gets_it_once() {
+    for profile in ["default", "another"] {
+        for marked in [false, true] {
+            let context = format!("profile {profile}, step marked by an older version {marked}");
+            let device = Device::with_profile(profile);
+            if marked {
+                device.store().mark_bootstrap_done("default-addons").unwrap();
+            }
+            let vault = FailingVault::missing();
+            assert!(matches!(device.start(&vault), Err(CoreError::SecureStorageUnavailable)), "{context}");
+            vault.repair();
+            for start in ["healed", "started again"] {
+                let engine = device.start(&vault).unwrap();
+                assert_cinemeta_on_home(&engine, profile, &format!("{context}, {start}"));
+                let profiles = device.store().profiles("local", "local").unwrap();
+                assert_eq!(profiles.iter().map(|held| held.name.as_str()).collect::<Vec<_>>(), ["Sam"], "{context}");
+            }
+            remove_every_addon(&device.start(&vault).unwrap());
+            assert!(addon_names(&device.start(&vault).unwrap()).is_empty(), "{context}, removed before Home loaded");
+        }
+    }
+}
+
+#[test]
+fn a_default_addon_removed_under_an_older_version_stays_removed() {
+    let device = Device::with_profile("default");
+    let mut store = device.store();
+    store.mark_bootstrap_done("default-addons").unwrap();
+    let scope = store.profiles("local", "local").unwrap().remove(0).scope;
+    store.cache_catalog(&scope, "a row the removed add-on filled", &[], 1_000).unwrap();
     drop(store);
-    let engine = reopen(&path, &vault);
-    assert_eq!(engine.addons().unwrap(), "[]");
-    drop(engine);
-    std::fs::remove_dir_all(dir).unwrap();
+    for vault in [FailingVault::missing(), Arc::new(FailingVault::default())] {
+        assert!(addon_names(&device.start(&vault).unwrap()).is_empty());
+    }
+}
+
+#[test]
+fn a_device_with_its_own_addon_is_left_alone_and_stays_so_without_it() {
+    let device = Device::new();
+    let vault = Arc::new(FailingVault::default());
+    let path: String = device.path().to_string_lossy().into();
+    LocalEngine::without_default_addons(path, vault.clone())
+        .unwrap()
+        .install_addon("default".into(), "https://example.com/manifest.json".into(),
+            r#"{"id":"own","name":"Own","version":"1","resources":["catalog"],"catalogs":[{"id":"top","type":"movie"}]}"#.into())
+        .unwrap();
+    let engine = device.start(&vault).unwrap();
+    assert_eq!(addon_names(&engine), ["Own"]);
+    remove_every_addon(&engine);
+    assert!(addon_names(&device.start(&vault).unwrap()).is_empty());
 }

@@ -224,7 +224,209 @@ fn merged_browse_rejects_a_cursor_it_did_not_issue() {
             "{cursor}"
         );
     }
-}#[test]
+}
+#[derive(Clone, Copy)]
+enum Answers {
+    Pages(usize),
+    AlignedPages(usize),
+    WholeList,
+}
+struct Shelf {
+    provider: String,
+    answers: Answers,
+    entries: Vec<Value>,
+}
+impl Shelf {
+    fn new(fixture: &Fixture, name: &str, answers: Answers, entries: Vec<Value>) -> Self {
+        let extra = match answers {
+            Answers::WholeList => json!([]),
+            _ => json!([{"name":"skip"}]),
+        };
+        let provider = fixture.install(
+            &format!("https://{name}.example/manifest.json"),
+            json!({"id":name,"type":"movie","name":name,"extra":extra}),
+        );
+        Self { provider, answers, entries }
+    }
+    fn answer(&self, skip: usize) -> Vec<Value> {
+        let (from, size) = match self.answers {
+            Answers::Pages(size) => (skip, size),
+            Answers::AlignedPages(size) => (skip / size * size, size),
+            Answers::WholeList => (0, usize::MAX),
+        };
+        self.entries.iter().skip(from).take(size).cloned().collect()
+    }
+}
+fn next_query(query: &Value, cursor: &str) -> Value {
+    let mut query = query.clone();
+    match cursor.parse::<usize>() {
+        Ok(skip) => query["skip"] = json!(skip),
+        Err(_) => query["cursor"] = json!(cursor),
+    }
+    query
+}
+fn walk(fixture: &Fixture, query: Value, shelves: &[Shelf]) -> Vec<Vec<(String, String)>> {
+    let mut pages = Vec::new();
+    let mut next = query.clone();
+    loop {
+        let plan = fixture.plan(next);
+        let results: Vec<Value> = plan["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let shelf = shelves
+                    .iter()
+                    .find(|shelf| request["provider_id"] == shelf.provider.as_str())
+                    .unwrap();
+                let skip = skip(request).map_or(0, |skip| skip.parse().unwrap());
+                json!({"id":request["id"],"body":json!({"metas":shelf.answer(skip)}).to_string()})
+            })
+            .collect();
+        let page: Value = serde_json::from_str(
+            &fixture
+                .engine
+                .project_discover(
+                    plan["id"].as_str().unwrap().into(),
+                    Value::Array(results).to_string(),
+                )
+                .unwrap_or_else(|error| panic!("page {}: {error:?}", pages.len())),
+        )
+        .unwrap();
+        let cards = page["cards"].as_array().unwrap();
+        assert!(cards.len() <= 200);
+        pages.push(
+            cards
+                .iter()
+                .map(|card| {
+                    (
+                        card["provider_id"].as_str().unwrap().to_owned(),
+                        card["identity"]["id"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect(),
+        );
+        assert_eq!(page["complete"], page["next_cursor"].is_null());
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            return pages;
+        };
+        assert!(pages.len() < 40, "the browse does not end: {cursor}");
+        next = next_query(&query, cursor);
+    }
+}
+fn from_shelf(pages: &[Vec<(String, String)>], shelf: &Shelf) -> Vec<String> {
+    pages
+        .iter()
+        .flatten()
+        .filter(|(provider, _)| *provider == shelf.provider)
+        .map(|(_, id)| id.clone())
+        .collect()
+}
+fn names(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("{prefix}{n}")).collect()
+}
+#[test]
+fn merged_browse_past_the_cap_shows_every_title_once_in_order() {
+    use Answers::*;
+    for shapes in [
+        [Pages(100), Pages(100), Pages(100)],
+        [AlignedPages(100), AlignedPages(100), AlignedPages(100)],
+        [AlignedPages(100), WholeList, Pages(30)],
+        [WholeList, WholeList, WholeList],
+        [Pages(250), AlignedPages(100), WholeList],
+    ] {
+        let fixture = Fixture::new();
+        let shelves: Vec<_> = shapes
+            .into_iter()
+            .zip(["a", "b", "c"])
+            .map(|(answers, name)| {
+                let count = if matches!(answers, AlignedPages(_)) { 500 } else { 450 };
+                Shelf::new(&fixture, name, answers, metas(name, 0..count))
+            })
+            .collect();
+        let pages = walk(&fixture, json!({"type":"movie"}), &shelves);
+        for (shelf, name) in shelves.iter().zip(["a", "b", "c"]) {
+            assert_eq!(from_shelf(&pages, shelf), names(name, shelf.entries.len()), "{name}");
+            assert!(
+                pages[..3].iter().flatten().any(|(provider, _)| *provider == shelf.provider),
+                "{name} waits for the others to end"
+            );
+        }
+    }
+}
+#[test]
+fn one_catalog_with_a_long_answer_is_paged_to_its_end() {
+    for answers in [Answers::Pages(250), Answers::Pages(1000), Answers::WholeList] {
+        for count in [200, 201, 250, 450] {
+            let fixture = Fixture::new();
+            let shelf = Shelf::new(&fixture, "a", answers, metas("a", 0..count));
+            let query = json!({"type":"movie","catalog":"a","connection_id":shelf.provider});
+            let shelves = [shelf];
+            let pages = walk(&fixture, query, &shelves);
+            assert_eq!(from_shelf(&pages, &shelves[0]), names("a", count), "{count}");
+        }
+    }
+}
+#[test]
+fn a_short_last_page_that_is_sent_again_loses_no_title_and_ends() {
+    let fixture = Fixture::new();
+    let shelves = [Shelf::new(&fixture, "a", Answers::AlignedPages(100), metas("a", 0..450))];
+    let mut shown = from_shelf(&walk(&fixture, json!({"type":"movie"}), &shelves), &shelves[0]);
+    let mut seen = std::collections::HashSet::new();
+    shown.retain(|id| seen.insert(id.clone()));
+    assert_eq!(shown, names("a", 450));
+}
+#[test]
+fn repeated_and_unreadable_entries_around_the_cut_lose_no_title() {
+    let mut entries = metas("a", 0..450);
+    for (at, entry) in [
+        (449, entries[12].clone()),
+        (430, json!(null)),
+        (200, entries[199].clone()),
+        (199, json!("text")),
+        (90, json!({"type":"movie","name":"No id"})),
+        (0, json!(null)),
+    ] {
+        entries.insert(at, entry);
+    }
+    let fixture = Fixture::new();
+    let shelves = [Shelf::new(&fixture, "a", Answers::WholeList, entries)];
+    let pages = walk(&fixture, json!({"type":"movie"}), &shelves);
+    assert_eq!(from_shelf(&pages, &shelves[0]), names("a", 450));
+}
+#[test]
+fn an_unreadable_answer_does_not_fail_the_other_catalogs() {
+    for body in ["<html>", "{}", r#"{"metas":"none"}"#] {
+        let fixture = Fixture::new();
+        let good = fixture.install("https://good.example/manifest.json", single_page_catalog());
+        let bad = fixture.install("https://bad.example/manifest.json", pageable_catalog());
+        let first = fixture.plan(json!({"type":"movie"}));
+        let project = |plan: &Value| {
+            let results: Vec<Value> = plan["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    let good_body = json!({"metas":metas("g", 0..10)}).to_string();
+                    let body = if request["provider_id"] == good.as_str() { &good_body } else { body };
+                    json!({"id":request["id"],"body":body})
+                })
+                .collect();
+            fixture.engine.project_discover(
+                plan["id"].as_str().unwrap().into(),
+                Value::Array(results).to_string(),
+            )
+        };
+        let page: Value = serde_json::from_str(&project(&first).expect(body)).unwrap();
+        assert_eq!(ids(&page), names("g", 10), "{body}");
+        assert_eq!(page["complete"], false, "{body}");
+        let retry = fixture.cursor(page["next_cursor"].as_str().unwrap());
+        assert_eq!(retry["requests"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(skip(request(&retry, &bad)), Some("0"), "{body}");
+        assert!(project(&retry).is_err(), "nothing answered: {body}");
+    }
+}
+#[test]
 fn aggregated_search_stays_one_page() {
     let fixture = Fixture::new();
     fixture.install(

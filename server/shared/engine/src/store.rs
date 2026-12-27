@@ -13,9 +13,11 @@ mod scoped_library;
 mod live_favorites;
 mod library_stats;
 mod playback;
+mod played_titles;
 mod profiles;
 mod series;
 mod preferences;
+pub use played_titles::PlayedTitle;
 pub use series::SavedSeries;
 
 impl Store {
@@ -45,6 +47,7 @@ impl Store {
         metadata_origins::init(&db)?;
         scoped_library::init(&db)?;
         series::init(&db)?;
+        played_titles::init(&db)?;
         Ok(Self { db })
     }
     pub fn profile(&self, scope: &Scope) -> Result<Option<ProfileConfiguration>, Error> {
