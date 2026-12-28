@@ -18,6 +18,8 @@ const NATIVE_MP4_WITHOUT_STEREO_AAC: usize = 20;
 const MPEG_TS_RECEIVER_CAPABILITY: usize = 21;
 const MPEG_TS_RECEIVER_VIDEO_ENCODE: usize = 22;
 const SOURCE_WITHOUT_PICTURE: usize = 23;
+const GATEWAY_KEY_REJECTED: usize = 24;
+const GATEWAY_DOWN: usize = 25;
 
 struct Peer {
     frames: Arc<Mutex<Vec<String>>>,
@@ -29,6 +31,7 @@ struct Peer {
     starts: Arc<Mutex<Vec<String>>>,
     stops: Arc<AtomicUsize>,
     events: Arc<Mutex<Vec<String>>>,
+    capability_checks: Arc<AtomicUsize>,
     mode: Arc<AtomicUsize>,
     hold: Arc<tokio::sync::Notify>,
 }
@@ -1074,6 +1077,8 @@ async fn setup() -> (App, Peer) {
     let state = mode.clone();
     let waiting = hold.clone();
     let capacity_mode = mode.clone();
+    let capability_checks = Arc::new(AtomicUsize::new(0));
+    let checked = capability_checks.clone();
     let captions = Arc::new(Mutex::new(Vec::new()));
     let received_captions = captions.clone();
     let sync_records=Arc::new(Mutex::new(std::collections::HashMap::<String,Value>::new()));
@@ -1154,7 +1159,13 @@ async fn setup() -> (App, Peer) {
             (StatusCode::CREATED, Json(value))
         }
     });
-    let routes=Router::new().route("/v1/capabilities",axum::routing::get(move|headers:axum::http::HeaderMap|{let mode=capacity_mode.clone();async move{
+    let routes=Router::new().route("/v1/capabilities",axum::routing::get(move|headers:axum::http::HeaderMap|{let mode=capacity_mode.clone();let checked=checked.clone();async move{
+        checked.fetch_add(1,Ordering::SeqCst);
+        match mode.load(Ordering::SeqCst) {
+            GATEWAY_KEY_REJECTED => return StatusCode::UNAUTHORIZED.into_response(),
+            GATEWAY_DOWN => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            _ => {}
+        }
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
         let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
         let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
@@ -1163,7 +1174,7 @@ async fn setup() -> (App, Peer) {
         if matches!(mode.load(Ordering::SeqCst), MPEG_TS_RECEIVER_CAPABILITY | MPEG_TS_RECEIVER_VIDEO_ENCODE) {value["receiver_hls_ts"]=json!(true);}
         if mode.load(Ordering::SeqCst)==17 {value["viewer_lease_seconds"]=json!(20);value["renew_after_seconds"]=json!(10);}
         if mode.load(Ordering::SeqCst)==18 {value["viewer_lease_seconds"]=json!(30);value["renew_after_seconds"]=json!(45);}
-        Json(value)
+        Json(value).into_response()
     }}))
         .route("/v1/preparations/:id",axum::routing::get(||async{Json(json!({"stage":"fetching_metadata","private_extra":"never-forward"}))}))
         .route("/v1/sessions", create.clone())
@@ -1229,6 +1240,7 @@ async fn setup() -> (App, Peer) {
             starts,
             stops,
             events,
+            capability_checks,
             mode,
             hold,
         },
@@ -3020,6 +3032,8 @@ async fn decoder_start_refuses_gateway_without_frame_protocol_before_source_crea
     assert!(peer.starts.lock().unwrap().is_empty());
 }
 
+#[path = "playback_android_tv_tests.rs"]
+mod android_tv_tests;
 #[path = "playback_resume_tests.rs"]
 mod resume_tests;
 

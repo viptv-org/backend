@@ -49,6 +49,32 @@ async fn default_native_admission_supports_phone_and_tv_with_two_grants_per_sess
 }
 
 #[tokio::test]
+async fn android_tv_torrents_play_on_the_device_when_it_also_plays_http_directly() {
+    for (platform, client) in [("android_tv", None), ("android", Some("android-tv/0.1.2589+b006f28"))] {
+        let app = setup().await;
+        let source = torrent(&app, Some(0));
+        let mut input = body(&source, "tv_native_torrent");
+        input["client"]["platform"] = json!(platform);
+        input["client"]["can_play_direct"] = json!(true);
+        input["prepare"] = json!(true);
+        let mut post = Request::post("/api/playback")
+            .header("authorization", "Bearer member-token-1")
+            .header("content-type", "application/json");
+        if let Some(client) = client {
+            post = post.header("x-viptv-client", client);
+        }
+        let response = crate::router(app.clone())
+            .oneshot(post.body(Body::from(input.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED, "{platform}");
+        let bytes = axum::body::to_bytes(response.into_body(), 16384).await.unwrap();
+        let prepared: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(prepared["plan"]["kind"], "native_torrent", "{platform}: {prepared}");
+    }
+}
+
+#[tokio::test]
 async fn default_native_admission_is_independent_for_other_accounts_and_sessions() {
     let app = setup().await;
     let first_source = torrent(&app, Some(0));

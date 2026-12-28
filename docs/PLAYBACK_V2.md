@@ -211,6 +211,17 @@ only audio codec and `conversion` set to `audio`, or `audio_video` if the
 request also requires video conversion. Explicit track indices, language and
 position continue to apply to both gateway variants.
 
+Android TV plays the original first. This covers `android_tv` and the older
+`android` platform sent with an `android-tv/` client header. When the release
+facts name the video codec, the resolution and only audio codecs the client
+lists, and its decoder covers them, delivery is `direct` and no gateway is
+contacted. When a fact is missing, or only some of the audio codecs are
+listed, a gateway inspects the source first; if none is configured, or none
+can take the source, delivery is `direct`. A codec, resolution or dynamic range
+the client cannot decode, an explicit conversion or track, `force_gateway` and
+torrents without a native grant require a gateway. Whenever a gateway serves
+Android TV, it gets the same audio policy and receiver facts as above.
+
 Other direct-capable clients use direct delivery when the source and request
 qualify. Browser and webOS HTML direct delivery requires HTTPS and empty
 upstream headers. HTTP IPTV remains supported for native delivery and gateway
