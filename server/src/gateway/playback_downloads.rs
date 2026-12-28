@@ -105,7 +105,7 @@ pub(super) async fn admit(
     }
     let (kind, delivery) = if runtime(&request) && native_candidate(&app, &lease, &source, &request) {
         ("native_torrent", torrent(&app, &lease, &source).await?)
-    } else if direct_eligible(&source, &request) && source.info_hash.is_none() {
+    } else if direct_route(&source, &request) == Direct::First && source.info_hash.is_none() {
         ("direct", direct(&app, &lease, &source).await?)
     } else {
         return Err(Error::Code("download_unsupported"));

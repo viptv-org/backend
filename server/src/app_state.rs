@@ -428,6 +428,7 @@ pub(crate) struct JobState {
     pub(crate) events: Vec<Value>,
     pub(crate) pending: usize,
 }
+// Read from release names and add-on declarations, never from the media itself.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StreamMediaFacts {
     pub(crate) video_codec: Option<String>,
