@@ -163,6 +163,7 @@ async fn uncertain_sources_play_natively_when_no_gateway_can_inspect_them() {
 #[tokio::test]
 async fn a_gateway_that_reached_the_source_has_the_last_word() {
     for (mode, code) in [
+        (1, "gateway_protocol_invalid"),
         (2, "provider_connection_limit"),
         (MPEG_TS_RECEIVER_VIDEO_ENCODE, "delivery_unsupported"),
     ] {
