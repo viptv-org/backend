@@ -248,13 +248,15 @@ impl Start {
                 )
     }
 }
-/// When the player gets the original source instead of a gateway session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Direct {
     Never,
     First,
-    /// Only when no gateway could inspect the source.
     UnlessInspected,
+}
+enum Preparation {
+    Ready,
+    Uninspected(Error),
 }
 #[derive(Clone)]
 struct Proof {
@@ -2165,7 +2167,7 @@ async fn prepare_or_fall_back(
     direct: Direct,
     native_candidate: bool,
 ) -> Result<(), Error> {
-    let outcome = prepare(
+    let mut outcome = prepare(
         app.clone(),
         entry.clone(),
         source.clone(),
@@ -2173,17 +2175,14 @@ async fn prepare_or_fall_back(
         direct == Direct::First,
         native_candidate,
     )
-    .await;
+    .await?;
+    if let (Direct::UnlessInspected, Preparation::Uninspected(error)) = (direct, &outcome) {
+        tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), error_code = failure_code_ref(error), "No gateway could inspect the source; playing the original");
+        outcome = prepare(app, entry, source, request, true, native_candidate).await?;
+    }
     match outcome {
-        Err(error)
-            if direct == Direct::UnlessInspected
-                && android_tv::left_uninspected(&error)
-                && entry.state.lock().unwrap().remote.is_none() =>
-        {
-            tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), error_code = failure_code(error), "No gateway could inspect the source; playing the original");
-            prepare(app, entry, source, request, true, native_candidate).await
-        }
-        outcome => outcome,
+        Preparation::Ready => Ok(()),
+        Preparation::Uninspected(error) => Err(error),
     }
 }
 async fn prepare(
@@ -2193,10 +2192,11 @@ async fn prepare(
     request: Start,
     direct: bool,
     native_candidate: bool,
-) -> Result<(), Error> {
+) -> Result<Preparation, Error> {
     validate_entry(&app, &entry).await?;
     if native_candidate {
-        return prepare_native(&app, &entry, &source, &request).await;
+        prepare_native(&app, &entry, &source, &request).await?;
+        return Ok(Preparation::Ready);
     }
     let allow_http = matches!(
         request.client.platform,
@@ -2305,14 +2305,18 @@ async fn prepare(
             && source.requires_torrent_gateway
             && !url::Url::parse(gateway_url)
                 .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".rar"));
-        let (target, viewer_lease) = choose(
+        let (target, viewer_lease) = match choose(
             app.clone(),
             entry.lease.clone(),
             source.identity,
             source.requires_torrent_gateway,
             client_frame_ack,
         )
-        .await?;
+        .await
+        {
+            Ok(chosen) => chosen,
+            Err(error) => return Ok(Preparation::Uninspected(error)),
+        };
         validate_entry(&app, &entry).await?;
         let requires_audio = source.required_audio_index.is_some() && request.audio_track.is_none();
         let can_inspect_mp4 = if inspected_tv {
@@ -2343,15 +2347,18 @@ async fn prepare(
             && !request.client.video.is_empty()
             && request.client.containers.iter().any(|c| c == "hls_fmp4");
         let capabilities = if inspected_tv || requires_audio || native_mp4_candidate {
-            Some(
-                app.gateway_client
-                    .cached_capabilities(
-                        &target.gateway.endpoint,
-                        target.key.expose(),
-                        &target.gateway.namespace,
-                    )
-                    .await?,
-            )
+            match app
+                .gateway_client
+                .cached_capabilities(
+                    &target.gateway.endpoint,
+                    target.key.expose(),
+                    &target.gateway.namespace,
+                )
+                .await
+            {
+                Ok(capabilities) => Some(capabilities),
+                Err(code) => return Ok(Preparation::Uninspected(Error::Code(code))),
+            }
         } else if request.foreign_subtitles {
             app.gateway_client
                 .cached_capabilities(
@@ -2436,7 +2443,7 @@ async fn prepare(
                 body["output"]["required_audio_index"] = json!(index);
             }
         }
-        let value = handover::create(&app, &entry, || {
+        let created = handover::create(&app, &entry, || {
             app.gateway_client.request(
                 &target.gateway.endpoint,
                 target.key.expose(),
@@ -2455,7 +2462,14 @@ async fn prepare(
                 }),
             )
         })
-        .await?;
+        .await;
+        let value = match created {
+            Ok(value) => value,
+            Err(error @ Error::Code("gateway_capacity" | "gateway_checks_busy")) => {
+                return Ok(Preparation::Uninspected(error));
+            }
+            Err(error) => return Err(error),
+        };
         let mut remote = protocol::Session::parse(value)?;
         let viewer = remote.id.clone();
         let mut cleanup = Cleanup(Some(Remote {
@@ -2559,7 +2573,8 @@ async fn prepare(
     tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), "Playback ready");
         state.touch();
         Ok(())
-    }).await.map_err(|_| Error::Code("provider_storage_unavailable"))?
+    }).await.map_err(|_| Error::Code("provider_storage_unavailable"))??;
+    Ok(Preparation::Ready)
 }
 pub(crate) async fn get(
     State(app): State<App>,

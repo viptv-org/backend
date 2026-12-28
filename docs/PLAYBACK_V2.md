@@ -212,15 +212,24 @@ request also requires video conversion. Explicit track indices, language and
 position continue to apply to both gateway variants.
 
 Android TV plays the original first. This covers `android_tv` and the older
-`android` platform sent with an `android-tv/` client header. When the release
-facts name the video codec, the resolution and only audio codecs the client
-lists, and its decoder covers them, delivery is `direct` and no gateway is
-contacted. When a fact is missing, or only some of the audio codecs are
-listed, a gateway inspects the source first; if none is configured, or none
-can take the source, delivery is `direct`. A codec, resolution or dynamic range
-the client cannot decode, an explicit conversion or track, `force_gateway` and
-torrents without a native grant require a gateway. Whenever a gateway serves
-Android TV, it gets the same audio policy and receiver facts as above.
+`android` platform sent with an `android-tv/` client header. The server knows a
+source only by its labels: the release name and what the add-on declares, not
+the file's tracks.
+
+- The labels name the video codec, the resolution and the audio, and the client
+  lists and decodes all of it: delivery is `direct` and no gateway is contacted.
+- A label is missing: a gateway inspects the source first. Without a gateway that
+  is reachable, usable and has room, delivery is `direct`. Any other failure
+  after a session was requested is final, because the gateway may hold the
+  provider connection or have judged the source.
+- The labels name any audio codec, or a video codec, resolution or dynamic range,
+  that the client cannot decode: a gateway is required. So it is for an explicit
+  conversion or track, `force_gateway` and torrents without a native grant.
+
+Labels don't prove that the TV can play the file. Only the player sees the real
+tracks of a `direct` source, and a wrong label can still give a picture without
+sound. Whenever a gateway serves Android TV, it gets the same audio policy and
+receiver facts as above.
 
 Other direct-capable clients use direct delivery when the source and request
 qualify. Browser and webOS HTML direct delivery requires HTTPS and empty

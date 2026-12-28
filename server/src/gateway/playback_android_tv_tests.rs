@@ -6,8 +6,7 @@ use axum::{
 };
 use tower::ServiceExt;
 
-/// How Android TV apps name themselves: `android_tv`, or `android` with a TV client header.
-const IDENTITIES: [(&str, Option<&str>); 2] =
+const ANDROID_TV_IDENTITIES: [(&str, Option<&str>); 2] =
     [("android_tv", None), ("android", Some("android-tv/0.1.2589+b006f28"))];
 
 async fn submit(app: &App, client: Option<&str>, input: Value) -> (StatusCode, Value) {
@@ -25,8 +24,7 @@ async fn submit(app: &App, client: Option<&str>, input: Value) -> (StatusCode, V
     let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
-/// The facts the current app sends from a 4K HDR television.
-fn tv(source: &str, id: &str, platform: &str) -> Value {
+fn hdr_tv_body(source: &str, id: &str, platform: &str) -> Value {
     json!({"request_id":id,"stream_id":source,"position":0,"client":{
         "platform":platform,"can_play_direct":true,"supports_required_audio_index":true,
         "containers":["hls_fmp4","hls_ts"],
@@ -60,27 +58,27 @@ fn untouched(peer: &Peer) -> bool {
 }
 
 #[tokio::test]
-async fn compatible_sources_play_natively_without_asking_the_gateway() {
+async fn sources_labelled_as_playable_go_to_the_player_without_asking_the_gateway() {
     let hdr = StreamMediaFacts {
         video_ten_bit: true,
         hdr_formats: vec!["hdr10".into()],
         ..facts("hevc", 2160, &["eac3"])
     };
-    for (platform, client) in IDENTITIES {
+    for (platform, client) in ANDROID_TV_IDENTITIES {
         for (name, facts) in [
             ("1080p H.264", facts("h264", 1080, &["aac"])),
             ("1080p x265", facts("x265", 1080, &["eac3"])),
             ("4K HDR10", hdr.clone()),
             ("two playable tracks", facts("avc", 1080, &["ac3", "aac"])),
         ] {
-            for mode in [None, Some(0), Some(GATEWAY_KEY_REJECTED)] {
+            for mode in [None, Some(GATEWAY_HEALTHY), Some(GATEWAY_KEY_REJECTED)] {
                 let (app, peer) = setup().await;
                 if let Some(mode) = mode {
                     gateway(&app, "first", 1);
                     peer.mode.store(mode, Ordering::SeqCst);
                 }
                 let source = described(&app, facts.clone());
-                let mut input = tv(&source, "tv-native-first", platform);
+                let mut input = hdr_tv_body(&source, "tv-native-first", platform);
                 input["position"] = json!(31.5);
                 let ready = play(&app, client, input).await;
                 assert_eq!(ready["status"], "ready", "{platform} {name} {mode:?}: {ready}");
@@ -93,7 +91,7 @@ async fn compatible_sources_play_natively_without_asking_the_gateway() {
 }
 
 #[tokio::test]
-async fn release_labels_are_enough_to_play_natively() {
+async fn real_release_names_go_to_the_player_without_asking_the_gateway() {
     let (app, peer) = setup().await;
     let _ = source(&app);
     gateway(&app, "first", 1);
@@ -109,25 +107,24 @@ async fn release_labels_are_enough_to_play_natively() {
     let (streams, error) = app.clone().with_lease(lease()).register("addon:1", raw, "movie");
     assert!(error.is_none(), "{error:?}");
     for (index, stream) in streams.iter().enumerate() {
-        let input = tv(stream["id"].as_str().unwrap(), &format!("tv-label-{index}"), "android");
-        let ready = play(&app, IDENTITIES[1].1, input).await;
+        let input = hdr_tv_body(stream["id"].as_str().unwrap(), &format!("tv-label-{index}"), "android");
+        let ready = play(&app, ANDROID_TV_IDENTITIES[1].1, input).await;
         assert_eq!(ready["delivery"]["kind"], "direct", "{}: {ready}", releases[index]);
     }
     assert!(untouched(&peer));
 }
 
 #[tokio::test]
-async fn uncertain_sources_are_inspected_when_a_gateway_can_do_it() {
+async fn incomplete_labels_are_inspected_when_a_gateway_can_do_it() {
     let dolby_vision = StreamMediaFacts {
         video_ten_bit: true,
         hdr_formats: vec!["dv".into()],
         ..facts("hevc", 2160, &["eac3"])
     };
-    for (platform, client) in IDENTITIES {
+    for (platform, client) in ANDROID_TV_IDENTITIES {
         for (name, facts) in [
             ("nothing known", StreamMediaFacts::default()),
             ("audio unknown", facts("h264", 1080, &[])),
-            ("one unplayable track", facts("h264", 1080, &["eac3", "truehd"])),
             ("resolution unknown", StreamMediaFacts { height: None, ..facts("h264", 1080, &["aac"]) }),
             ("video unknown", StreamMediaFacts { video_codec: None, ..facts("h264", 1080, &["aac"]) }),
             ("Dolby Vision with an unlisted base layer", dolby_vision.clone()),
@@ -135,7 +132,7 @@ async fn uncertain_sources_are_inspected_when_a_gateway_can_do_it() {
             let (app, peer) = setup().await;
             gateway(&app, "first", 1);
             let source = described(&app, facts);
-            let ready = play(&app, client, tv(&source, "tv-uncertain", platform)).await;
+            let ready = play(&app, client, hdr_tv_body(&source, "tv-uncertain", platform)).await;
             assert_eq!(ready["delivery"]["kind"], "gateway", "{platform} {name}: {ready}");
             assert_eq!(peer.outputs.lock().unwrap()[0]["audio_policy"], "stereo_aac", "{platform} {name}");
         }
@@ -143,16 +140,22 @@ async fn uncertain_sources_are_inspected_when_a_gateway_can_do_it() {
 }
 
 #[tokio::test]
-async fn uncertain_sources_play_natively_when_no_gateway_can_inspect_them() {
-    for (platform, client) in IDENTITIES {
-        for mode in [None, Some(GATEWAY_KEY_REJECTED), Some(GATEWAY_DOWN), Some(6), Some(7), Some(16)] {
+async fn unlabelled_sources_play_natively_when_no_gateway_can_inspect_them() {
+    for (platform, client) in ANDROID_TV_IDENTITIES {
+        for mode in [
+            None,
+            Some(GATEWAY_KEY_REJECTED),
+            Some(GATEWAY_SCOPES_MISSING),
+            Some(GATEWAY_DOWN),
+            Some(GATEWAY_CACHE_FULL),
+        ] {
             let (app, peer) = setup().await;
             if let Some(mode) = mode {
                 gateway(&app, "first", 1);
                 peer.mode.store(mode, Ordering::SeqCst);
             }
             let source = described(&app, StreamMediaFacts::default());
-            let ready = play(&app, client, tv(&source, "tv-uninspected", platform)).await;
+            let ready = play(&app, client, hdr_tv_body(&source, "tv-uninspected", platform)).await;
             assert_eq!(ready["status"], "ready", "{platform} {mode:?}: {ready}");
             assert_eq!(ready["delivery"]["kind"], "direct", "{platform} {mode:?}: {ready}");
             assert_eq!(ready["delivery"]["url"], "http://source.fixture.invalid/movie.mp4");
@@ -161,27 +164,50 @@ async fn uncertain_sources_play_natively_when_no_gateway_can_inspect_them() {
 }
 
 #[tokio::test]
-async fn a_gateway_that_reached_the_source_has_the_last_word() {
-    for (mode, code) in [
-        (1, "gateway_protocol_invalid"),
-        (2, "provider_connection_limit"),
-        (MPEG_TS_RECEIVER_VIDEO_ENCODE, "delivery_unsupported"),
-    ] {
+async fn a_gateway_that_may_hold_or_has_judged_the_source_has_the_last_word() {
+    let mut outcomes = Vec::new();
+    let expected = [
+        (SOURCE_CONNECTION_LIMIT, json!("provider_connection_limit"), 0),
+        (INPUT_CLEANUP_PENDING, json!("gateway_cleanup_pending"), 0),
+        (VIDEO_ENCODERS_FULL, json!("gateway_encoder_capacity"), 0),
+        (MPEG_TS_RECEIVER_VIDEO_ENCODE, json!("delivery_unsupported"), 0),
+    ];
+    for (mode, _, _) in &expected {
         let (app, peer) = setup().await;
         gateway(&app, "first", 1);
-        peer.mode.store(mode, Ordering::SeqCst);
+        peer.mode.store(*mode, Ordering::SeqCst);
         let source = described(&app, StreamMediaFacts::default());
-        let mut input = tv(&source, "tv-verdict", "android_tv");
+        let mut input = hdr_tv_body(&source, "tv-verdict", "android_tv");
         input["client"]["video"] = json!([{"codec":"h264","max_height":720,"max_level":31}]);
         let failed = play(&app, None, input).await;
-        assert_eq!(failed["error_code"], code, "{mode}: {failed}");
-        assert!(failed["delivery"].is_null(), "{mode}: {failed}");
-        assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0, "{mode}");
+        assert_eq!(peer.starts.lock().unwrap().len(), 1, "{mode}: {failed}");
+        outcomes.push((*mode, failed["error_code"].clone(), app.direct_probe.resolves.load(Ordering::SeqCst)));
     }
+    assert_eq!(outcomes, expected);
 }
 
 #[tokio::test]
-async fn verified_limits_need_the_gateway() {
+async fn a_malformed_gateway_answer_is_final_once_a_session_was_requested() {
+    let mut outcomes = Vec::new();
+    let expected = [
+        (MALFORMED_CAPABILITIES, 0, json!("direct"), Value::Null),
+        (MALFORMED_SESSION, 1, Value::Null, json!("gateway_protocol_invalid")),
+        (FOREIGN_MEDIA_URL, 1, Value::Null, json!("gateway_protocol_invalid")),
+    ];
+    for (mode, _, _, _) in &expected {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        peer.mode.store(*mode, Ordering::SeqCst);
+        let source = described(&app, StreamMediaFacts::default());
+        let settled = play(&app, None, hdr_tv_body(&source, "tv-malformed", "android_tv")).await;
+        let requested = peer.starts.lock().unwrap().len();
+        outcomes.push((*mode, requested, settled["delivery"]["kind"].clone(), settled["error_code"].clone()));
+    }
+    assert_eq!(outcomes, expected);
+}
+
+#[tokio::test]
+async fn labelled_limits_need_the_gateway() {
     let hdr = StreamMediaFacts {
         video_ten_bit: true,
         hdr_formats: vec!["hdr10".into()],
@@ -205,10 +231,10 @@ async fn verified_limits_need_the_gateway() {
         ("missing HDR", hdr, Some(sdr)),
         ("this decoder's height", facts("h264", 2160, &["aac"]), Some(split)),
     ] {
-        for (platform, client) in IDENTITIES {
+        for (platform, client) in ANDROID_TV_IDENTITIES {
             let (app, peer) = setup().await;
             let source = described(&app, facts.clone());
-            let mut input = tv(&source, "tv-limit-alone", platform);
+            let mut input = hdr_tv_body(&source, "tv-limit-alone", platform);
             if let Some(video) = &video {
                 input["client"]["video"] = video.clone();
             }
@@ -231,6 +257,36 @@ async fn verified_limits_need_the_gateway() {
 }
 
 #[tokio::test]
+async fn one_listed_audio_codec_the_television_lacks_never_plays_natively() {
+    for (platform, identity) in ANDROID_TV_IDENTITIES {
+        for audio in [["aac", "truehd"], ["truehd", "aac"]] {
+            let (mut app, peer) = setup().await;
+            let source = described(&app, facts("h264", 1080, &audio));
+            let (status, refused) = submit(&app, identity, hdr_tv_body(&source, "tv-mixed-alone", platform)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{platform} {audio:?}: {refused}");
+            assert_eq!(refused["error_code"], "gateway_required", "{platform} {audio:?}: {refused}");
+
+            gateway(&app, "first", 1);
+            let ready = play(&app, identity, hdr_tv_body(&source, "tv-mixed-healthy", platform)).await;
+            assert_eq!(ready["delivery"]["kind"], "gateway", "{platform} {audio:?}: {ready}");
+            for (mode, code) in [
+                (GATEWAY_KEY_REJECTED, "gateway_key_rejected"),
+                (GATEWAY_DOWN, "gateway_unavailable"),
+                (MALFORMED_CAPABILITIES, "gateway_protocol_invalid"),
+            ] {
+                peer.mode.store(mode, Ordering::SeqCst);
+                let failed = play(&app, identity, hdr_tv_body(&source, &format!("tv-mixed-{mode}"), platform)).await;
+                assert_eq!(failed["error_code"], code, "{platform} {audio:?}: {failed}");
+            }
+            app.gateway_client = client::Client::fixture("http://127.0.0.1:1/".parse().unwrap());
+            let failed = play(&app, identity, hdr_tv_body(&source, "tv-mixed-unreachable", platform)).await;
+            assert_eq!(failed["error_code"], "gateway_unavailable", "{platform} {audio:?}: {failed}");
+            assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn weaker_decoders_need_inspection_before_a_release_label_counts() {
     let hevc = |level: u32, ten_bit: bool| {
         json!([
@@ -244,13 +300,12 @@ async fn weaker_decoders_need_inspection_before_a_release_label_counts() {
         (facts("h264", 2160, &["aac"]), json!([{"codec":"h264","max_height":2160,"max_level":42}]), "gateway"),
         (facts("hevc", 1080, &["aac"]), hevc(123, true), "direct"),
         (facts("hevc", 2160, &["aac"]), hevc(123, true), "gateway"),
-        // An HEVC label without a bit depth can still be Main 10.
         (facts("hevc", 1080, &["aac"]), hevc(153, false), "gateway"),
     ] {
         let (app, peer) = setup().await;
         gateway(&app, "first", 1);
         let source = described(&app, facts);
-        let mut input = tv(&source, "tv-decoder", "android_tv");
+        let mut input = hdr_tv_body(&source, "tv-decoder", "android_tv");
         input["client"]["video"] = video.clone();
         let ready = play(&app, None, input).await;
         assert_eq!(ready["delivery"]["kind"], expected, "{video}: {ready}");
@@ -285,11 +340,11 @@ async fn explicit_server_work_goes_to_the_gateway() {
         ("audio_track", json!(2)),
         ("subtitle_track", json!(3)),
     ] {
-        for (platform, client) in IDENTITIES {
+        for (platform, client) in ANDROID_TV_IDENTITIES {
             let (app, peer) = setup().await;
             peer.mode.store(MPEG_TS_RECEIVER_CAPABILITY, Ordering::SeqCst);
             let source = described(&app, facts("h264", 1080, &["aac"]));
-            let mut input = tv(&source, "tv-explicit-alone", platform);
+            let mut input = hdr_tv_body(&source, "tv-explicit-alone", platform);
             input[field] = value.clone();
             let (status, refused) = submit(&app, client, input.clone()).await;
             assert_eq!(status, StatusCode::CONFLICT, "{field}: {refused}");
@@ -311,9 +366,9 @@ async fn a_required_track_is_named_when_every_track_is_playable() {
         gateway(&app, "first", 1);
         let source = described(&app, facts("h264", 1080, &["eac3", "aac"]));
         app.streams.lock().unwrap().get_mut(&source).unwrap().required_audio_index = Some(1);
-        let mut input = tv(&source, "tv-required-track", "android");
+        let mut input = hdr_tv_body(&source, "tv-required-track", "android");
         input["client"]["supports_required_audio_index"] = json!(supported);
-        let ready = play(&app, IDENTITIES[1].1, input).await;
+        let ready = play(&app, ANDROID_TV_IDENTITIES[1].1, input).await;
         assert_eq!(ready["delivery"]["kind"], expected, "{ready}");
         if supported {
             assert_eq!(ready["delivery"]["required_audio_index"], 1);
@@ -323,11 +378,11 @@ async fn a_required_track_is_named_when_every_track_is_playable() {
 
 #[tokio::test]
 async fn prepared_playback_keeps_the_native_plan() {
-    for (platform, client) in IDENTITIES {
+    for (platform, client) in ANDROID_TV_IDENTITIES {
         for (facts, mode, plan, delivery) in [
             (facts("h264", 1080, &["aac"]), Some(GATEWAY_KEY_REJECTED), "direct", "direct"),
             (StreamMediaFacts::default(), None, "direct", "direct"),
-            (StreamMediaFacts::default(), Some(0), "gateway", "gateway"),
+            (StreamMediaFacts::default(), Some(GATEWAY_HEALTHY), "gateway", "gateway"),
             (StreamMediaFacts::default(), Some(GATEWAY_DOWN), "gateway", "direct"),
         ] {
             let (app, peer) = setup().await;
@@ -336,7 +391,7 @@ async fn prepared_playback_keeps_the_native_plan() {
                 peer.mode.store(mode, Ordering::SeqCst);
             }
             let source = described(&app, facts);
-            let mut input = tv(&source, "tv-prepared", platform);
+            let mut input = hdr_tv_body(&source, "tv-prepared", platform);
             input["prepare"] = json!(true);
             let (status, prepared) = submit(&app, client, input).await;
             assert_eq!(status, StatusCode::CREATED, "{prepared}");
@@ -352,7 +407,7 @@ async fn prepared_playback_keeps_the_native_plan() {
 
 #[tokio::test]
 async fn live_channels_play_natively_when_no_gateway_can_inspect_them() {
-    for (platform, client) in IDENTITIES {
+    for (platform, client) in ANDROID_TV_IDENTITIES {
         for mode in [None, Some(GATEWAY_DOWN)] {
             let (app, peer) = setup().await;
             if let Some(mode) = mode {
@@ -360,7 +415,7 @@ async fn live_channels_play_natively_when_no_gateway_can_inspect_them() {
                 peer.mode.store(mode, Ordering::SeqCst);
             }
             let source = live_source_fixture(&app).await;
-            let ready = play(&app, client, tv(&source, "tv-live", platform)).await;
+            let ready = play(&app, client, hdr_tv_body(&source, "tv-live", platform)).await;
             assert_eq!(ready["delivery"]["kind"], "direct", "{platform} {mode:?}: {ready}");
             assert_eq!(ready["delivery"]["live"], true);
         }
@@ -369,7 +424,7 @@ async fn live_channels_play_natively_when_no_gateway_can_inspect_them() {
 
 #[tokio::test]
 async fn torrents_never_take_the_http_route() {
-    for (platform, client) in IDENTITIES {
+    for (platform, client) in ANDROID_TV_IDENTITIES {
         let (app, _peer) = setup().await;
         let source = described(&app, facts("h264", 1080, &["aac"]));
         {
@@ -379,11 +434,11 @@ async fn torrents_never_take_the_http_route() {
             source.info_hash = Some("1".repeat(40));
             source.requires_torrent_gateway = true;
         }
-        let (status, refused) = submit(&app, client, tv(&source, "tv-torrent-alone", platform)).await;
+        let (status, refused) = submit(&app, client, hdr_tv_body(&source, "tv-torrent-alone", platform)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert_eq!(refused["error_code"], "gateway_required");
         gateway(&app, "first", 1);
-        let ready = play(&app, client, tv(&source, "tv-torrent", platform)).await;
+        let ready = play(&app, client, hdr_tv_body(&source, "tv-torrent", platform)).await;
         assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
         assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
     }
@@ -396,11 +451,11 @@ async fn other_televisions_still_need_inspection() {
         gateway(&app, "first", 1);
         let source = described(&app, facts("h264", 1080, &["aac"]));
         app.streams.lock().unwrap().get_mut(&source).unwrap().url = "https://source.fixture.invalid/movie.mp4".into();
-        let ready = play(&app, None, tv(&source, "tv-other", platform)).await;
+        let ready = play(&app, None, hdr_tv_body(&source, "tv-other", platform)).await;
         assert_eq!(ready["delivery"]["kind"], "gateway", "{platform}: {ready}");
 
         peer.mode.store(GATEWAY_KEY_REJECTED, Ordering::SeqCst);
-        let failed = play(&app, None, tv(&source, "tv-other-rejected", platform)).await;
+        let failed = play(&app, None, hdr_tv_body(&source, "tv-other-rejected", platform)).await;
         assert_eq!(failed["error_code"], "gateway_key_rejected", "{platform}: {failed}");
     }
 }

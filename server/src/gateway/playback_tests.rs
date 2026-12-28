@@ -14,12 +14,21 @@ use std::{
     time::Duration,
 };
 
+const GATEWAY_HEALTHY: usize = 0;
+const FOREIGN_MEDIA_URL: usize = 1;
+const SOURCE_CONNECTION_LIMIT: usize = 2;
+const GATEWAY_SCOPES_MISSING: usize = 6;
+const GATEWAY_CACHE_FULL: usize = 7;
+const INPUT_CLEANUP_PENDING: usize = 16;
 const NATIVE_MP4_WITHOUT_STEREO_AAC: usize = 20;
 const MPEG_TS_RECEIVER_CAPABILITY: usize = 21;
 const MPEG_TS_RECEIVER_VIDEO_ENCODE: usize = 22;
 const SOURCE_WITHOUT_PICTURE: usize = 23;
 const GATEWAY_KEY_REJECTED: usize = 24;
 const GATEWAY_DOWN: usize = 25;
+const MALFORMED_CAPABILITIES: usize = 26;
+const MALFORMED_SESSION: usize = 27;
+const VIDEO_ENCODERS_FULL: usize = 28;
 
 struct Peer {
     frames: Arc<Mutex<Vec<String>>>,
@@ -1109,7 +1118,7 @@ async fn setup() -> (App, Peer) {
                 format!("viewer_{}", created.len())
             };
             events.lock().unwrap().push(format!("create:{id}"));
-            if state.load(Ordering::SeqCst) == 2 {
+            if state.load(Ordering::SeqCst) == SOURCE_CONNECTION_LIMIT {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(
@@ -1117,19 +1126,28 @@ async fn setup() -> (App, Peer) {
                     ),
                 );
             }
-            if state.load(Ordering::SeqCst) == 16 {
+            if state.load(Ordering::SeqCst) == INPUT_CLEANUP_PENDING {
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({"error":{"code":"input_cleanup_pending"}})),
                 );
             }
-            if state.load(Ordering::SeqCst) == 7 {
+            if state.load(Ordering::SeqCst) == GATEWAY_CACHE_FULL {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(
                         json!({"error":{"code":"torrent_cache_capacity","message":"never expose private torrent state"}}),
                     ),
                 );
+            }
+            if state.load(Ordering::SeqCst) == VIDEO_ENCODERS_FULL {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error":{"code":"encoder_capacity"}})),
+                );
+            }
+            if state.load(Ordering::SeqCst) == MALFORMED_SESSION {
+                return (StatusCode::CREATED, Json(json!({"id":id})));
             }
             if state.load(Ordering::SeqCst) == 3 {
                 waiting.notified().await;
@@ -1153,7 +1171,7 @@ async fn setup() -> (App, Peer) {
                 value["playback"]["audio_mode"] = json!("encode");
                 value["playback"]["mode"] = json!("transcode");
             }
-            if state.load(Ordering::SeqCst) == 1 {
+            if state.load(Ordering::SeqCst) == FOREIGN_MEDIA_URL {
                 value["playback"]["url"] = json!("https://foreign.invalid/private-path");
             }
             (StatusCode::CREATED, Json(value))
@@ -1164,11 +1182,12 @@ async fn setup() -> (App, Peer) {
         match mode.load(Ordering::SeqCst) {
             GATEWAY_KEY_REJECTED => return StatusCode::UNAUTHORIZED.into_response(),
             GATEWAY_DOWN => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            MALFORMED_CAPABILITIES => return Json(json!({"version":"one"})).into_response(),
             _ => {}
         }
         let first=headers.get("authorization").and_then(|value|value.to_str().ok()).is_some_and(|value|value.ends_with('a'));
-        let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==16{0}else{2};
-        let scopes=if mode.load(Ordering::SeqCst)==6 {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
+        let capacity=if (mode.load(Ordering::SeqCst)==4 && first)||mode.load(Ordering::SeqCst)==INPUT_CLEANUP_PENDING{0}else{2};
+        let scopes=if mode.load(Ordering::SeqCst)==GATEWAY_SCOPES_MISSING {json!(["capabilities","create"])}else{json!(["capabilities","create","read","renew","release"])};
         let mut value=json!({"version":1,"ready":true,"torrent":mode.load(Ordering::SeqCst)!=5,"required_audio_index":mode.load(Ordering::SeqCst)!=11,"demuxed_receiver_audio":mode.load(Ordering::SeqCst)!=11,"subtitle_mode":mode.load(Ordering::SeqCst)!=11,"protocols":if matches!(mode.load(Ordering::SeqCst),9|NATIVE_MP4_WITHOUT_STEREO_AAC|MPEG_TS_RECEIVER_CAPABILITY){json!(["hls","native_mp4"])}else{json!(["hls"])},"namespaces":["first","second"],"scopes":scopes,"available":{"inputs":capacity,"outputs":capacity,"viewers":5}});
         if !matches!(mode.load(Ordering::SeqCst),11|NATIVE_MP4_WITHOUT_STEREO_AAC) {value["stereo_aac"]=json!(true);}
         if matches!(mode.load(Ordering::SeqCst), MPEG_TS_RECEIVER_CAPABILITY | MPEG_TS_RECEIVER_VIDEO_ENCODE) {value["receiver_hls_ts"]=json!(true);}
