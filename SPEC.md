@@ -13,8 +13,9 @@ client protocol updates are tracked separately; this branch is not deployed.
 Add-on torrent/archive source adoption follows reviewed design contract
 [`SRC-TORRENT-GATEWAY-001`](https://github.com/viptv-org/design/blob/1742afa2b50d30638fa46f3abc8c1a76638a51e1/specs/behavior/torrent-gateway-sources.md):
 private validated input and file selection retain opaque source handles and
-always use account-authorized gateway HLS on web, desktop and Android. Native
-torrent delivery and progressive integration remain deferred. The visual/assets
+use account-authorized gateway HLS for web playback. Native apps require a
+negotiated local torrent grant or fail with an unsupported source. See
+[playback routing](docs/PLAYBACK_V2.md#authorization-and-routing). The visual/assets
 DESIGN_REF below remains unchanged; this is explicit non-visual contract adoption.
 The bundled viewing client adopts the corresponding reviewed source-picker copy
 and Core/design behavior pins; this does not establish layout or

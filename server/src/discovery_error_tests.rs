@@ -164,7 +164,7 @@ async fn torrent_source_fingerprints_match_private_payload_and_stay_stable_on_re
 }
 
 #[tokio::test]
-async fn addon_torrent_discovery_retains_an_opaque_source_and_requires_gateway_on_android() {
+async fn addon_torrent_discovery_retains_an_opaque_source_and_requires_native_negotiation_on_android() {
     let mut app = fixture();
     app.addons.allow_test_loopback = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -194,8 +194,8 @@ async fn addon_torrent_discovery_retains_an_opaque_source_and_requires_gateway_o
     assert!(rows[0].get("url").is_none());
     assert!(rows[0].get("infoHash").is_none());
     let (status, refused) = request(&app,"member-token-1","POST","/api/playback",json!({"request_id":"torrent-fixture","stream_id":id,"client":{"platform":"android","can_play_direct":true,"max_width":1920,"max_height":1080,"video_codecs":["h264"],"audio_codecs":["aac"]}})).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refused["error_code"], "gateway_required");
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(refused["error_code"], "source_format_unsupported");
     task.abort();
 }
 
