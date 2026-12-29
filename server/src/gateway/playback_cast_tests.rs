@@ -93,9 +93,9 @@ async fn receiver_facts_plan_gateway_output_for_the_device_and_never_direct() {
             assert!(!response.contains("\"headers\""), "{response}");
         }
     }
-    let phone = admit(&app, json!({"request_id":"phone-plan","stream_id":source,"force_gateway":true,"client":{"platform":"android","can_play_direct":false,"max_width":1920,"max_height":1080,"video_codecs":["h264","hevc"],"audio_codecs":["aac"]}})).await;
-    settled(&app, phone["id"].as_str().unwrap()).await;
-    assert!(phone.get("cast_token").is_none());
+    let web = admit(&app, body(&source, "web-plan", "web")).await;
+    settled(&app, web["id"].as_str().unwrap()).await;
+    assert!(web.get("cast_token").is_none());
     assert!(peer.outputs.lock().unwrap().last().unwrap().get("receiver").is_none());
 }
 
@@ -313,7 +313,7 @@ async fn unified_capabilities_forward_full_receiver_for_gateway_platforms() {
             {"codec":"hevc","max_width":3840,"max_height":2160,"max_level":153,"ten_bit":true,"hdr":true,"hdr_formats":["hdr10","hlg"]}
         ]
     });
-    for platform in ["roku", "webos", "tizen", "vizio", "android", "android_tv", "ios", "web"] {
+    for platform in ["roku", "webos", "tizen", "vizio", "web"] {
         let start = admit(
             &app,
             json!({
@@ -427,11 +427,16 @@ async fn unified_capabilities_forward_full_receiver_for_gateway_platforms() {
 }
 
 #[tokio::test]
-async fn unified_capabilities_preserve_direct_playback_on_android_and_desktop() {
-    let (app, peer) = setup().await;
+async fn unified_capabilities_preserve_direct_playback_on_native_clients() {
+    let (mut app, peer) = setup().await;
     gateway(&app, "first", 1);
     let source = source(&app);
-    for platform in ["android", "desktop"] {
+    let url = "https://source.fixture.invalid/movie.mp4".to_owned();
+    app.streams.lock().unwrap().get_mut(&source).unwrap().url = url.clone();
+    app.direct_probe = Arc::new(crate::gateway::direct_probe::Probe::fixture_with_containers(
+        [(url, crate::gateway::direct_probe::SniffedContainer::Mp4)].into(),
+    ));
+    for platform in NATIVE_PLATFORMS {
         let start = admit(
             &app,
             json!({
@@ -458,8 +463,14 @@ async fn unified_capabilities_preserve_direct_playback_on_android_and_desktop() 
         assert_eq!(ready["delivery"]["kind"], "direct", "{platform}: {ready}");
     }
     assert!(peer.outputs.lock().unwrap().is_empty());
+    assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
+}
 
-    // With force_gateway + native_mp4 capability, protocol is native_mp4 and receiver is still forwarded.
+#[tokio::test]
+async fn web_mp4_proxy_forwards_receiver_facts() {
+    let (app, peer) = setup().await;
+    gateway(&app, "first", 1);
+    let source = source(&app);
     peer.mode.store(9, Ordering::SeqCst);
     let native_mp4 = admit(
         &app,
@@ -468,7 +479,7 @@ async fn unified_capabilities_preserve_direct_playback_on_android_and_desktop() 
             "stream_id": source,
             "force_gateway": true,
             "client": {
-                "platform": "android",
+                "platform": "web",
                 "can_play_direct": true,
                 "max_width": 2560,
                 "max_height": 1440,
@@ -939,14 +950,14 @@ async fn direct_https_delivery_keeps_the_original_url_only_for_ip_pinned_non_res
 }
 
 #[tokio::test]
-async fn unknown_container_requires_inspection_on_tvs_and_browser() {
+async fn unknown_container_requires_inspection_on_tv_web_and_browser() {
     let (app, peer) = setup().await;
     gateway(&app, "first", 1);
     let source = register_fixture_source(
         &app,
         json!({"url": "https://source.fixture.invalid/opaque-no-extension", "name": "Opaque"}),
     );
-    for platform in ["roku", "android_tv", "tizen", "webos", "web"] {
+    for platform in ["roku", "vizio", "tizen", "webos", "web"] {
         let start = admit(
             &app,
             json!({
@@ -969,7 +980,7 @@ async fn unknown_container_requires_inspection_on_tvs_and_browser() {
     }
     assert_eq!(peer.outputs.lock().unwrap().len(), 5);
 
-    for platform in ["desktop", "android"] {
+    for platform in ["desktop", "android", "android_tv"] {
         let start = admit(
             &app,
             json!({

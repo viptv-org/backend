@@ -4,13 +4,14 @@ use super::*;
 async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway() {
     for (platform, supports, explicit, old_gateway) in [
         ("android", true, None, false),
-        ("android", false, None, false),
-        ("android", true, Some(3), false),
-        ("android", false, None, true),
-        ("android", false, Some(3), true),
-        ("android_tv", true, None, false),
         ("android_tv", true, None, true),
-        ("android_tv", true, Some(3), true),
+        ("web", false, None, false),
+        ("web", true, Some(3), false),
+        ("web", false, None, true),
+        ("web", false, Some(3), true),
+        ("webos", true, None, false),
+        ("webos", true, None, true),
+        ("webos", true, Some(3), true),
     ] {
         let (app, peer) = setup().await;
         let source = source(&app);
@@ -23,7 +24,7 @@ async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway(
         gateway(&app, "first", 0);
         let mode = match (old_gateway, platform) {
             (true, _) => 11,
-            (false, "android_tv") => MPEG_TS_RECEIVER_CAPABILITY,
+            (false, "webos") => MPEG_TS_RECEIVER_CAPABILITY,
             (false, _) => 9,
         };
         peer.mode.store(mode, Ordering::SeqCst);
@@ -42,21 +43,22 @@ async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway(
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{start}");
         let ready = settled(&app, start["id"].as_str().unwrap()).await;
-        if old_gateway && explicit.is_none() {
+        if NATIVE_PLATFORMS.contains(&platform) {
+            assert_eq!(ready["delivery"]["kind"], "direct");
+            assert_eq!(ready["delivery"]["required_audio_index"], 1);
+            assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
+            assert!(peer.outputs.lock().unwrap().is_empty());
+            let mut changed = input.clone();
+            changed["client"]["supports_required_audio_index"] = json!(false);
+            assert_eq!(request(&app, "member-token-1", "POST", "/api/playback", changed).await.0,
+                StatusCode::CONFLICT, "negotiation remains bound to the full admission hash");
+        } else if old_gateway && explicit.is_none() {
             assert_eq!(ready["status"], "failed");
             assert_eq!(ready["error_code"], "delivery_unsupported");
             assert!(
                 peer.outputs.lock().unwrap().is_empty(),
                 "old gateway must not silently drop the requirement"
             );
-        } else if platform == "android" && supports && explicit.is_none() {
-            assert_eq!(ready["delivery"]["kind"], "direct");
-            assert_eq!(ready["delivery"]["required_audio_index"], 1);
-            assert!(peer.outputs.lock().unwrap().is_empty());
-            let mut changed = input.clone();
-            changed["client"]["supports_required_audio_index"] = json!(false);
-            assert_eq!(request(&app, "member-token-1", "POST", "/api/playback", changed).await.0,
-                StatusCode::CONFLICT, "negotiation remains bound to the full admission hash");
         } else {
             assert_eq!(ready["delivery"]["kind"], "gateway", "{ready}");
             assert!(
@@ -65,7 +67,7 @@ async fn required_source_audio_is_negotiated_for_direct_and_enforced_by_gateway(
             );
             let outputs = peer.outputs.lock().unwrap();
             assert_eq!(outputs[0]["protocol"], "hls");
-            if platform == "android_tv" {
+            if platform == "webos" {
                 if old_gateway {
                     assert_eq!(outputs[0]["conversion"], "audio_video");
                 } else {

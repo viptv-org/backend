@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+const NATIVE_PLATFORMS: [&str; 4] = ["android_tv", "android", "ios", "desktop"];
 const GATEWAY_HEALTHY: usize = 0;
 const FOREIGN_MEDIA_URL: usize = 1;
 const SOURCE_CONNECTION_LIMIT: usize = 2;
@@ -95,7 +96,8 @@ async fn timing_release_survives_fresh_grants_for_the_same_input() {
 
     let mut releases = Vec::new();
     for (index, card) in cards.iter().enumerate() {
-        let mut input = body(card["id"].as_str().unwrap(), &format!("timing-release-{index}"), "android");
+        let platform = if index == 1 { "web" } else { "android" };
+        let mut input = body(card["id"].as_str().unwrap(), &format!("timing-release-{index}"), platform);
         input["position"] = json!(index as f64 * 24.5);
         input["prepare"] = json!(index == 1);
         input["force_gateway"] = json!(index == 1);
@@ -265,85 +267,95 @@ async fn desktop_playback_keeps_codec_and_display_adaptation_local() {
     }
 }
 #[tokio::test]
-async fn desktop_conflicting_server_work_is_rejected_before_preparation() {
-    for endpoint in ["/api/playback", "/api/playback-decoder-start"] {
-        for (field, value) in [
-            ("force_gateway", json!(true)),
-            ("conversion", json!("audio")),
-            ("conversion", json!("video")),
-            ("conversion", json!("audio_video")),
-            ("audio_track", json!(2)),
-            ("subtitle_track", json!(3)),
+async fn native_conflicting_server_work_is_rejected_before_preparation() {
+    for platform in NATIVE_PLATFORMS {
+        for endpoint in ["/api/playback", "/api/playback-decoder-start"] {
+            for (field, value) in [
+                ("force_gateway", json!(true)),
+                ("conversion", json!("audio")),
+                ("conversion", json!("video")),
+                ("conversion", json!("audio_video")),
+                ("audio_track", json!(2)),
+                ("subtitle_track", json!(3)),
+            ] {
+                let (app, peer) = setup().await;
+                gateway(&app, "first", 1);
+                let source = source(&app);
+                let mut input = body(&source, "native-conflict", platform);
+                input[field] = value;
+                let (status, error) = request(&app, "member-token-1", "POST", endpoint, input).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint} {field}: {error}");
+                assert_eq!(error["error_code"], "invalid_playback_request");
+                assert!(peer.events().is_empty());
+                assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
+                assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn native_unavailable_sources_never_allocate_gateway_on_start_or_promotion() {
+    for platform in NATIVE_PLATFORMS {
+        for prepare in [false, true] {
+            let (mut app, peer) = setup().await;
+            gateway(&app, "first", 1);
+            app.direct_probe = Arc::new(crate::gateway::direct_probe::Probe::default());
+            let source = source(&app);
+            app.streams.lock().unwrap().get_mut(&source).unwrap().url = "https://127.0.0.1/private.mp4".into();
+            let mut input = body(&source, "native-unavailable", platform);
+            input["prepare"] = json!(prepare);
+            let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+            assert_eq!(status, if prepare { StatusCode::CREATED } else { StatusCode::ACCEPTED }, "{start}");
+            let id = start["id"].as_str().unwrap();
+            if prepare {
+                assert_eq!(start["plan"]["kind"], "direct");
+                assert!(peer.events().is_empty());
+                let (status, promoted) = promote(&app, id, Value::Null).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{promoted}");
+            }
+            let failed = settled(&app, id).await;
+            assert_eq!(failed["status"], "failed", "{failed}");
+            assert_eq!(failed["error_code"], "delivery_unsupported", "{failed}");
+            assert!(failed["delivery"].is_null());
+            assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
+            assert!(peer.events().is_empty());
+            assert!(peer.inputs.lock().unwrap().is_empty());
+        }
+    }
+}
+#[tokio::test]
+async fn native_admission_requires_local_delivery_or_negotiated_torrent() {
+    for platform in NATIVE_PLATFORMS {
+        for (scenario, expected) in [
+            ("no-direct", "delivery_unsupported"),
+            ("required-audio", "delivery_unsupported"),
+            ("torrent", "source_format_unsupported"),
         ] {
             let (app, peer) = setup().await;
             gateway(&app, "first", 1);
             let source = source(&app);
-            let mut input = body(&source, "desktop-conflict", "desktop");
-            input[field] = value;
-            let (status, error) = request(&app, "member-token-1", "POST", endpoint, input).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint} {field}: {error}");
-            assert_eq!(error["error_code"], "invalid_playback_request");
+            app.streams.lock().unwrap().get_mut(&source).unwrap().url = "https://source.fixture.invalid/movie.mp4".into();
+            let mut input = body(&source, "native-local-required", platform);
+            input["prepare"] = json!(true);
+            match scenario {
+                "no-direct" => input["client"]["can_play_direct"] = json!(false),
+                "required-audio" => app.streams.lock().unwrap().get_mut(&source).unwrap().required_audio_index = Some(1),
+                "torrent" => {
+                    let mut streams = app.streams.lock().unwrap();
+                    let source = streams.get_mut(&source).unwrap();
+                    source.url = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into();
+                    source.info_hash = Some("1".repeat(40));
+                    source.requires_torrent_gateway = true;
+                }
+                _ => unreachable!(),
+            }
+            let (status, error) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
+            assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{scenario}: {error}");
+            assert_eq!(error["error_code"], expected);
+            assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
             assert!(peer.events().is_empty());
             assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
         }
-    }
-}
-#[tokio::test]
-async fn desktop_unavailable_sources_never_allocate_gateway_on_start_or_promotion() {
-    for prepare in [false, true] {
-        let (mut app, peer) = setup().await;
-        gateway(&app, "first", 1);
-        app.direct_probe = Arc::new(crate::gateway::direct_probe::Probe::default());
-        let source = source(&app);
-        app.streams.lock().unwrap().get_mut(&source).unwrap().url = "http://127.0.0.1/private.mp4".into();
-        let mut input = body(&source, "desktop-unavailable", "desktop");
-        input["prepare"] = json!(prepare);
-        let (status, start) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
-        assert_eq!(status, if prepare { StatusCode::CREATED } else { StatusCode::ACCEPTED }, "{start}");
-        let id = start["id"].as_str().unwrap();
-        if prepare {
-            assert_eq!(start["plan"]["kind"], "direct");
-            assert!(peer.events().is_empty());
-            let (status, promoted) = promote(&app, id, Value::Null).await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{promoted}");
-        }
-        let failed = settled(&app, id).await;
-        assert_eq!(failed["status"], "failed", "{failed}");
-        assert_eq!(failed["error_code"], "delivery_unsupported", "{failed}");
-        assert!(failed["delivery"].is_null());
-        assert!(peer.events().is_empty());
-        assert!(peer.inputs.lock().unwrap().is_empty());
-    }
-}
-#[tokio::test]
-async fn desktop_admission_requires_local_delivery_or_negotiated_torrent() {
-    for (scenario, expected) in [
-        ("no-direct", "delivery_unsupported"),
-        ("required-audio", "delivery_unsupported"),
-        ("torrent", "source_format_unsupported"),
-    ] {
-        let (app, peer) = setup().await;
-        gateway(&app, "first", 1);
-        let source = source(&app);
-        let mut input = body(&source, "desktop-local-required", "desktop");
-        input["prepare"] = json!(true);
-        match scenario {
-            "no-direct" => input["client"]["can_play_direct"] = json!(false),
-            "required-audio" => app.streams.lock().unwrap().get_mut(&source).unwrap().required_audio_index = Some(1),
-            "torrent" => {
-                let mut streams = app.streams.lock().unwrap();
-                let source = streams.get_mut(&source).unwrap();
-                source.url = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into();
-                source.info_hash = Some("1".repeat(40));
-                source.requires_torrent_gateway = true;
-            }
-            _ => unreachable!(),
-        }
-        let (status, error) = request(&app, "member-token-1", "POST", "/api/playback", input).await;
-        assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{scenario}: {error}");
-        assert_eq!(error["error_code"], expected);
-        assert!(peer.events().is_empty());
-        assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -384,7 +396,7 @@ async fn desktop_direct_tracks_are_available_for_local_discovery_only_during_the
 #[tokio::test]
 async fn network_tvs_inspect_audio_even_with_compatible_release_hints() {
     for (platform, audio, modern) in [
-        ("android_tv", vec![], false),
+        ("webos", vec![], false),
         ("tizen", vec!["aac", "dts"], true),
         ("webos", vec!["dts", "aac"], true),
         ("vizio", vec!["aac"], true),
@@ -420,7 +432,7 @@ async fn network_tvs_inspect_audio_even_with_compatible_release_hints() {
 #[tokio::test]
 async fn tv_decoder_envelope_is_independent_of_hls_transport() {
     for (mode, platform, mp4) in [
-        (MPEG_TS_RECEIVER_CAPABILITY, "android_tv", false),
+        (MPEG_TS_RECEIVER_CAPABILITY, "tizen", false),
         (MPEG_TS_RECEIVER_CAPABILITY, "webos", true),
         (9, "webos", true),
     ] {
@@ -504,7 +516,7 @@ async fn tv_rejects_h264_encode_above_its_decoder_level() {
 }
 
 #[tokio::test]
-async fn legacy_android_tv_identity_routes_playback_through_inspection() {
+async fn legacy_android_tv_identity_preserves_replay_scope_without_gateway_inspection() {
     use axum::{
         body::{to_bytes, Body},
         http::Request,
@@ -530,7 +542,7 @@ async fn legacy_android_tv_identity_routes_playback_through_inspection() {
     peer.mode.store(MPEG_TS_RECEIVER_CAPABILITY, Ordering::SeqCst);
     let source = source(&app);
     for (index, (identity, purpose, expected)) in [
-        ("android-tv/0.1.2589+b006f28", "playback", "gateway"),
+        ("android-tv/0.1.2589+b006f28", "playback", "direct"),
         ("android-phone/1.0", "playback", "direct"),
         ("android-tv/", "playback", "direct"),
         ("android-tv/1.0", "download", "direct"),
@@ -557,9 +569,8 @@ async fn legacy_android_tv_identity_routes_playback_through_inspection() {
         };
         assert_eq!(ready["delivery"]["kind"], expected, "{identity}, {purpose}: {ready}");
     }
-    let outputs = peer.outputs.lock().unwrap();
-    assert_eq!(outputs.len(), 1);
-    assert_eq!(outputs[0]["audio_policy"], "stereo_aac");
+    assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
+    assert!(peer.events().is_empty());
 }
 
 #[tokio::test]
@@ -603,8 +614,8 @@ async fn tv_audio_recovery_preserves_track_selection_and_clock_across_gateway_ve
         ("tizen", NATIVE_MP4_WITHOUT_STEREO_AAC, "audio", None),
         ("webos", NATIVE_MP4_WITHOUT_STEREO_AAC, "video", Some("audio_video")),
         ("vizio", NATIVE_MP4_WITHOUT_STEREO_AAC, "audio_video", Some("audio_video")),
-        ("android_tv", 0, "audio", Some("audio")),
-        ("android_tv", MPEG_TS_RECEIVER_VIDEO_ENCODE, "audio", None),
+        ("webos", 0, "audio", Some("audio")),
+        ("webos", MPEG_TS_RECEIVER_VIDEO_ENCODE, "audio", None),
         ("roku", MPEG_TS_RECEIVER_CAPABILITY, "audio", Some("audio")),
         ("roku", 0, "audio_video", Some("audio_video")),
     ] {
@@ -664,8 +675,8 @@ async fn tv_audio_recovery_preserves_track_selection_and_clock_across_gateway_ve
 async fn a_source_without_a_picture_starts_and_can_have_its_sound_converted() {
     for (platform, conversion, audio_mode) in [
         ("web", "auto", "copy"),
-        ("android_tv", "auto", "copy"),
-        ("android_tv", "audio", "encode"),
+        ("webos", "auto", "copy"),
+        ("webos", "audio", "encode"),
     ] {
         let (app, peer) = setup().await;
         gateway(&app, "first", 1);
@@ -673,7 +684,7 @@ async fn a_source_without_a_picture_starts_and_can_have_its_sound_converted() {
         let source = source(&app);
         let mut input = body(&source, "no-picture", platform);
         input["conversion"] = json!(conversion);
-        if platform == "android_tv" {
+        if platform == "webos" {
             input["client"]["containers"] = json!(["hls_fmp4", "mp4"]);
             input["client"]["video"] = json!([{"codec":"h264","max_height":1080}]);
             input["client"]["audio_codecs"] = json!(["aac"]);
@@ -898,13 +909,13 @@ async fn ready_live_admission_records_exact_profile_history_once_for_both_delive
 }
 
 #[tokio::test]
-async fn live_admission_defaults_to_direct_on_native_and_gateway_when_forced_without_probing_upstream() {
+async fn live_admission_keeps_native_playback_direct_without_probing_upstream() {
     for (platform, force_gateway, expected_kind) in [
         ("android", false, "direct"),
         ("desktop", false, "direct"),
-        ("android", true, "gateway"),
+        ("web", true, "gateway"),
         ("roku", false, "gateway"),
-        ("android_tv", false, "gateway"),
+        ("android_tv", false, "direct"),
         ("tizen", false, "gateway"),
         ("webos", false, "gateway"),
         ("vizio", false, "gateway"),
@@ -927,6 +938,7 @@ async fn live_admission_defaults_to_direct_on_native_and_gateway_when_forced_wit
         } else {
             assert_eq!(ready["delivery"]["live"], true);
             assert!(peer.inputs.lock().unwrap().is_empty());
+            assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
         }
         assert_eq!(app.direct_probe.resolves.load(Ordering::SeqCst), 0, "{platform} {force_gateway}");
     }
@@ -1338,7 +1350,7 @@ async fn addon_torrent_playback_forwards_file_selection_and_rechecks_gateway_aff
     assert_eq!(rejected["error_code"], "source_format_unsupported");
     assert!(peer.inputs.lock().unwrap().is_empty());
 
-    for platform in ["android", "web"] {
+    for platform in ["roku", "web"] {
         let (status, start) = request(
             &app,
             "member-token-1",
@@ -1365,7 +1377,7 @@ async fn addon_torrent_playback_forwards_file_selection_and_rechecks_gateway_aff
             "member-token-1",
             "POST",
             "/api/playback",
-            body(first, &format!("torrent-refused-{mode}"), "android"),
+            body(first, &format!("torrent-refused-{mode}"), "web"),
         )
         .await;
         let refused = settled(&app, start["id"].as_str().unwrap()).await;
@@ -1379,7 +1391,7 @@ async fn addon_torrent_playback_forwards_file_selection_and_rechecks_gateway_aff
         "member-token-1",
         "POST",
         "/api/playback",
-        body(second, "torrent-other-file", "android"),
+        body(second, "torrent-other-file", "web"),
     )
     .await;
     assert_eq!(
@@ -1394,7 +1406,7 @@ async fn addon_torrent_playback_forwards_file_selection_and_rechecks_gateway_aff
         "member-token-1",
         "POST",
         "/api/playback",
-        body(first, "torrent-cache-full", "android"),
+        body(first, "torrent-cache-full", "web"),
     )
     .await;
     let refused = settled(&app, start["id"].as_str().unwrap()).await;
@@ -1789,7 +1801,7 @@ async fn heartbeat_buffering_stats_reach_the_lease_log_and_stay_optional() {
 async fn conversion_and_track_choices_require_and_reach_the_authorized_gateway() {
     let (app, peer) = setup().await;
     let source = source(&app);
-    let mut input = body(&source, "selected_tracks", "android");
+    let mut input = body(&source, "selected_tracks", "web");
     input["conversion"] = json!("audio");
     input["audio_track"] = json!(2);
     input["preferred_audio_language"] = json!("pt-BR");
@@ -1831,7 +1843,7 @@ async fn conversion_and_track_choices_require_and_reach_the_authorized_gateway()
             .0,
         StatusCode::CONFLICT
     );
-    let mut bad = body(&source, "bad_tracks", "android");
+    let mut bad = body(&source, "bad_tracks", "web");
     bad["subtitles_off"] = json!(true);
     bad["subtitle_track"] = json!(3);
     assert_eq!(
@@ -1873,7 +1885,7 @@ async fn v2_profile_preferences_are_scoped_snapshots_without_quality_clamping() 
     assert_eq!(repeated["id"], id);
     assert_eq!(repeated["delivery"]["preferences"]["audio_language"], "ja");
     gateway(&app, "first", 0);
-    for (platform, width, height) in [("android", 3840, 2160), ("roku", 1920, 1080)] {
+    for (platform, width, height) in [("web", 3840, 2160), ("roku", 1920, 1080)] {
         let mut managed = body(&source, &format!("profile_new_{platform}"), platform);
         managed["force_gateway"] = json!(true);
         let (status, admission) =
@@ -2012,7 +2024,7 @@ async fn never_subtitle_mode_keeps_direct_play_and_turns_subtitles_off_on_gatewa
     preferences["preferred_subtitle_language"] = json!("en");
     preferences["subtitle_mode"] = json!("never");
     assert_eq!(request(&app,"member-token-1","PUT","/api/profiles/1/preferences",json!({"revision":0,"preferences":preferences})).await.0,StatusCode::OK);
-    for platform in ["android", "desktop", "web"] {
+    for platform in ["android", "android_tv", "desktop", "ios", "web"] {
         let (status, admission) = request(&app,"member-token-1","POST","/api/playback",body(&https_src,&format!("never_direct_{platform}"),platform)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{platform} {admission}");
         let ready = settled(&app,admission["id"].as_str().unwrap()).await;
@@ -2022,9 +2034,9 @@ async fn never_subtitle_mode_keeps_direct_play_and_turns_subtitles_off_on_gatewa
     }
     gateway(&app, "first", 0);
     for (index, (platform, can_play_direct, force_gateway)) in [
-        ("android", true, true),
+        ("web", true, true),
         ("roku", false, true),
-        ("android_tv", true, false),
+        ("webos", true, false),
     ].into_iter().enumerate() {
         let mut start = body(&https_src,&format!("never_gateway_{platform}"),platform);
         start["client"]["can_play_direct"] = json!(can_play_direct);
@@ -2043,8 +2055,8 @@ async fn foreign_subtitle_mode_reaches_gateways_that_advertise_it() {
     for (legacy, platform, expected, language) in [
         (false, "roku", json!("foreign"), json!("en")),
         (true, "roku", Value::Null, json!("en")),
-        (false, "android", json!("foreign"), json!("en")),
-        (true, "android", Value::Null, Value::Null),
+        (false, "web", json!("foreign"), json!("en")),
+        (true, "web", Value::Null, Value::Null),
     ] {
         let (app, peer) = setup().await;
         let source = source(&app);
@@ -2112,6 +2124,36 @@ async fn remote_actions_distinguish_live_delivery_from_vod_and_end_with_the_leas
     let ready = settled(&app,replaced["id"].as_str().unwrap()).await;
     assert_eq!(ready["delivery"]["position"],0.0);
     assert_eq!(ready["delivery"]["timeline_offset_seconds"],0.0);
+}
+
+#[tokio::test]
+async fn native_source_changes_reopen_locally_at_the_observed_position() {
+    for platform in NATIVE_PLATFORMS {
+        let (app, peer) = setup().await;
+        gateway(&app, "first", 1);
+        let first = source(&app);
+        let second = source(&app);
+        for id in [&first, &second] {
+            let mut streams = app.streams.lock().unwrap();
+            let source = streams.get_mut(id).unwrap();
+            source.media_id = Some("movie".into());
+            source.url = format!("https://source.fixture.invalid/{id}.mp4");
+        }
+        let post = |input| request(&app, "member-token-1", "POST", "/api/playback", input);
+        let (_, admitted) = post(body(&first, "original", platform)).await;
+        let previous = admitted["id"].as_str().unwrap();
+        assert_eq!(settled(&app, previous).await["delivery"]["kind"], "direct");
+        let mut change = body(&second, "replacement", platform);
+        change["replace_source"] = json!({"playback_id":previous, "observed_position":45.335});
+        let (status, start) = post(change.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{platform}: {start}");
+        let ready = settled(&app, start["id"].as_str().unwrap()).await;
+        assert_eq!(ready["delivery"]["kind"], "direct", "{platform}: {ready}");
+        assert_eq!(ready["delivery"]["position"], 45.335);
+        assert_eq!(post(change).await.1["id"], start["id"]);
+        assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
+        assert!(peer.events().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -3520,7 +3562,7 @@ async fn gateway_fallback_returns_delivery_unsupported_when_h264_or_aac_omitted(
         ("missing-h264", json!(["hevc"]), json!(["aac"])),
         ("missing-aac", json!(["h264"]), json!(["ac3"])),
     ] {
-        let mut input = body(&source, req_id, "android");
+        let mut input = body(&source, req_id, "web");
         input["force_gateway"] = json!(true);
         input["client"]["video_codecs"] = video;
         input["client"]["audio_codecs"] = audio;

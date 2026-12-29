@@ -104,7 +104,7 @@ pub(super) fn actions(entry: &Entry, state: &StateData) -> Value {
         .as_ref()
         .is_some_and(|d| d["subtitles_supported"] == true);
     let external = state.delivery.as_ref().is_some_and(|d| d["provider_subtitles_version"] == 1);
-    let local_tracks = entry.local_desktop
+    let local_tracks = entry.local_playback
         && state.delivery.as_ref().is_some_and(|delivery| delivery["kind"] == "direct");
     json!({
         "pause":ready && !entry.live,
