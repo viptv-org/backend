@@ -31,6 +31,100 @@ impl BufferingStats {
     };
 }
 
+#[derive(Default)]
+pub(super) struct NativeAudioTelemetry {
+    reported_codecs: u16,
+}
+
+impl NativeAudioTelemetry {
+    pub fn record(&mut self, stats: &BufferingStats) -> Option<NativeAudioCodec> {
+        let codec = NativeAudioCodec::from_decoder(stats.audio_decoder.as_deref()?)?;
+        let bit = codec as u16;
+        if self.reported_codecs & bit != 0 {
+            return None;
+        }
+        self.reported_codecs |= bit;
+        Some(codec)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u16)]
+pub(super) enum NativeAudioCodec {
+    Aac = 1 << 0,
+    Ac3 = 1 << 1,
+    Alac = 1 << 2,
+    AmrNb = 1 << 3,
+    AmrWb = 1 << 4,
+    Dts = 1 << 5,
+    Eac3 = 1 << 6,
+    Flac = 1 << 7,
+    Mp3 = 1 << 8,
+    Opus = 1 << 9,
+    Pcm = 1 << 10,
+    TrueHd = 1 << 11,
+    Vorbis = 1 << 12,
+}
+
+impl NativeAudioCodec {
+    fn from_decoder(name: &str) -> Option<Self> {
+        if let Some(codec) = name.strip_prefix("ffmpegLavc60.3.100-") {
+            return Some(match codec {
+                "aac" => Self::Aac,
+                "ac3" => Self::Ac3,
+                "alac" => Self::Alac,
+                "amrnb" => Self::AmrNb,
+                "amrwb" => Self::AmrWb,
+                "dca" => Self::Dts,
+                "eac3" => Self::Eac3,
+                "flac" => Self::Flac,
+                "mp3" => Self::Mp3,
+                "opus" => Self::Opus,
+                "pcm_mulaw" | "pcm_alaw" => Self::Pcm,
+                "truehd" => Self::TrueHd,
+                "vorbis" => Self::Vorbis,
+                _ => return None,
+            });
+        }
+        Some(match name {
+            "c2.android.aac.decoder" | "OMX.google.aac.decoder" => Self::Aac,
+            "c2.android.flac.decoder" | "OMX.google.flac.decoder" => Self::Flac,
+            "c2.android.mp3.decoder" | "OMX.google.mp3.decoder" => Self::Mp3,
+            "c2.android.opus.decoder" | "OMX.google.opus.decoder" => Self::Opus,
+            "c2.android.raw.decoder" | "OMX.google.raw.decoder" => Self::Pcm,
+            "c2.android.vorbis.decoder" | "OMX.google.vorbis.decoder" => Self::Vorbis,
+            _ => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+            Self::Ac3 => "ac3",
+            Self::Alac => "alac",
+            Self::AmrNb => "amrnb",
+            Self::AmrWb => "amrwb",
+            Self::Dts => "dts",
+            Self::Eac3 => "eac3",
+            Self::Flac => "flac",
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+            Self::Pcm => "pcm",
+            Self::TrueHd => "truehd",
+            Self::Vorbis => "vorbis",
+        }
+    }
+
+    pub async fn report(self) {
+        service_telemetry::in_context(
+            service_telemetry::Telemetry::default().background_context(),
+            async {
+                tracing::info!(target: crate::NATIVE_AUDIO_OTLP_TARGET, parent: None, audio_codec = self.label(), "Native playback audio decoder reported");
+            },
+        ).await;
+    }
+}
+
 pub(super) enum HeartbeatBody {
     Empty,
     EmptyObject,

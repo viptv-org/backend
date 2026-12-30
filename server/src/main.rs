@@ -1,11 +1,13 @@
 use std::{path::PathBuf, time::Duration};
 use viptv_server::{router_with_viewers, App};
 fn install_tracing(log_layer: Option<service_telemetry::logs::LogLayer>) {
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer};
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new("viptv_server=info,service_telemetry=warn")
     });
-    let fmt = tracing_subscriber::fmt::layer().with_ansi(false);
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_filter(filter_fn(viptv_server::stdout_event_enabled));
     match log_layer {
         Some(logs) => tracing_subscriber::registry()
             .with(filter)

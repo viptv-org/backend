@@ -82,6 +82,12 @@ pub fn start_card_art_backfill(app: App) {
 
 pub use routes::{router, router_with_viewers, validate_tv_dist};
 
+const NATIVE_AUDIO_OTLP_TARGET: &str = "viptv_server::native_audio_otlp";
+
+pub fn stdout_event_enabled(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target() != NATIVE_AUDIO_OTLP_TARGET
+}
+
 #[cfg(test)]
 mod remote_qa_fixture;
 

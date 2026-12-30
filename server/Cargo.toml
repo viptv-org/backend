@@ -54,6 +54,10 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
 
 [dev-dependencies]
+opentelemetry = { version = "0.33", default-features = false, features = ["logs"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["logs"] }
+prost = "0.14"
 rusqlite = { version = "0.32", features = ["functions", "hooks"] }
 tower = { version = "0.5", features = ["util"] }
 brotli = "9"
