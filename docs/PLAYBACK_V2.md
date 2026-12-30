@@ -29,16 +29,16 @@ POST /api/playback takes a backend-issued stream_id and a stable request_id:
 }
 ```
 
-Platforms: android, android_tv, desktop, web, tizen, webos, roku, vizio. Capability
+Platforms: android, android_tv, desktop, ios, web, tizen, webos, roku, vizio. Capability
 dimensions describe real decoder limits, not screen layout or a user quality cap.
 Codec lists use canonical families, not MIME codec strings. Track indices are
 absolute input indices. Live playback starts at zero.
 
 Optional `conversion` is `auto` (default), `audio`, `video`, or `audio_video`.
 Non-`auto` conversion and absolute track indices select managed playback on
-supported clients. Desktop playback returns `invalid_playback_request` for
+web clients. Native playback returns `invalid_playback_request` for
 non-`auto` conversion, non-null track indices or `force_gateway: true`. The
-desktop decoder discovers and selects its own tracks. `audio_language`,
+device discovers and selects its own tracks. `audio_language`,
 `preferred_audio_language`, `preferred_subtitle_language` and `subtitles_off`
 travel to gateway planning or direct-delivery preferences. Language tags allow
 up to 35 ASCII alphanumeric or hyphen characters. A subtitle index or preference
@@ -61,7 +61,7 @@ The initial 202 response includes the backend playback id, status, expires_at
 and renewal interval. Poll GET /api/playback/:id until ready or terminal.
 When ready, `delivery.kind` is `direct`, `gateway` or `native_torrent`. Direct
 delivery includes the authorized source URL and required headers. A ready,
-source-bound desktop direct lease exposes `actions.tracks` for local discovery
+source-bound native direct lease exposes `actions.tracks` for local discovery
 before the decoder has reported track lists. Gateway delivery uses a viewer URL
 under the registered gateway origin and path prefix. The backend keeps the
 integration credentials. Native torrent delivery carries a negotiated grant.
@@ -199,15 +199,24 @@ playable via v2. Arbitrary source URLs are not accepted in playback requests.
 Retired WARP/embedded-egress headers fail explicitly instead of being forwarded
 or silently bypassed; migrate the source's routing configuration first.
 
-Ordinary desktop playback uses authorized direct delivery or a negotiated
-native torrent grant. Source grants, egress checks, required audio index
-support, profile policy and provider connection limits still apply. Desktop
-codec and display adaptation happen in the local decoder. A missing local
-route returns `delivery_unsupported` or `source_format_unsupported`.
+Android, Android TV (including Fire TV), desktop and iOS play locally.
+This includes older Android TV clients sending platform `android`. A native
+client gets the authorized original or a negotiated local torrent grant.
+The device handles codecs, display adaptation and track discovery. Incomplete
+or incompatible release labels never route native playback to a gateway.
+Source grants, egress checks, required audio index support, profile policy
+and provider connection limits still apply. iOS requires HTTPS without custom
+upstream headers. A failed direct probe or unavailable local route returns
+`delivery_unsupported` or `source_format_unsupported`.
 
-Roku and Vizio playback require an authorized gateway. On Roku, release hints
-and container probes lack the selected-track and decoder evidence needed for
-automatic direct playback. A gateway advertising `stereo_aac` receives
+Only App Web and TV Web use managed playback. Browser direct delivery
+requires HTTPS and empty upstream headers. TV Web hosts (Tizen, webOS,
+Roku and Vizio) require an authorized gateway. Explicit casting targets a
+separate web receiver. A required gateway that is absent yields
+`gateway_required`.
+
+On Roku, release hints and container probes lack the selected-track and
+decoder evidence needed for automatic direct playback. A gateway advertising `stereo_aac` receives
 `output.audio_policy = "stereo_aac"` along with the client's decoder and
 receiver facts. It can serve an inspected original MP4 for headerless VOD when
 the client and gateway advertise support. Playlist URLs and sources with custom
@@ -216,32 +225,6 @@ as needed. An older gateway receives HLS with AAC as its
 only audio codec and `conversion` set to `audio`, or `audio_video` if the
 request also requires video conversion. Explicit track indices, language and
 position continue to apply to both gateway variants.
-
-Android TV plays the original first. This covers `android_tv` and the older
-`android` platform sent with an `android-tv/` client header. The server knows a
-source only by its labels: the release name and what the add-on declares, not
-the file's tracks.
-
-- The labels name the video codec, the resolution and the audio, and the client
-  lists and decodes all of it: delivery is `direct` and no gateway is contacted.
-- A label is missing: a gateway inspects the source first. Without a gateway that
-  is reachable, usable and has room, delivery is `direct`. Any other failure
-  after a session was requested is final, because the gateway may hold the
-  provider connection or have judged the source.
-- The labels name any audio codec, or a video codec, resolution or dynamic range,
-  that the client cannot decode: a gateway is required. So it is for an explicit
-  conversion or track, `force_gateway` and torrents without a native grant.
-
-Labels don't prove that the TV can play the file. Only the player sees the real
-tracks of a `direct` source, and a wrong label can still give a picture without
-sound. Whenever a gateway serves Android TV, it gets the same audio policy and
-receiver facts as above.
-
-Other direct-capable clients use direct delivery when the source and request
-qualify. Browser and webOS HTML direct delivery requires HTTPS and empty
-upstream headers. HTTP IPTV remains supported for native delivery and gateway
-input. A device or source that requires a gateway receives `gateway_required`
-when none is configured. Casting uses a separate cast receiver request.
 
 For managed playback, a currently authorized active session for the same account
 and source establishes gateway affinity. That precedes priority/capacity ranking.
@@ -366,8 +349,8 @@ native capability, and provide an authorized exact VOD source with explicit file
 selection. Account/profile/session, source ownership and current configuration
 proofs are revalidated on admission, poll and renewal. At most two active native
 grants are admitted per authenticated session: outgoing playback and one prepared
-candidate. Releasing or expiring a grant frees that session's capacity. Explicit
-server-side conversion and unsupported clients retain authorized gateway delivery.
+candidate. Releasing or expiring a grant frees that session's capacity. Native
+clients without a supported grant cannot start a torrent through the gateway.
 
 Default admission does not establish hardware, public-peer or distribution
 qualification. Unconditional two-second settlement under stalled OS IO remains

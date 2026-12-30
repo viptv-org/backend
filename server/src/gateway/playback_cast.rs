@@ -42,14 +42,6 @@ impl VideoFact {
         &self.codec
     }
 
-    pub(super) fn max_height(&self) -> u32 {
-        self.max_height
-    }
-
-    pub(super) fn max_level(&self) -> Option<u32> {
-        self.max_level
-    }
-
     pub(super) fn ten_bit(&self) -> bool {
         self.ten_bit
     }

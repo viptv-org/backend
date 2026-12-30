@@ -50,11 +50,11 @@ categories, native Xtream guide reads and exact-channel source resolution.
 Preserve provider ordering/IDs/logos; never reconstruct a full client playlist.
 There is no generic M3U/external XMLTV import or automatic family remapping.
 
-Playback uses /api/playback start/status/heartbeat/release. Only account-
-authorized gateways are eligible; Roku/Vizio require one. Other eligible native
-clients may receive direct source URLs/headers deliberately after authorization.
-Actual decoder limits remain; profile maximum quality is retired. The backend
-never falls back to embedded execution or another account's gateway.
+Playback uses /api/playback start/status/heartbeat/release. Android, Android TV,
+desktop and iOS use direct delivery or negotiated local torrent grants. Native
+playback cannot fall back to the gateway. Only web playback uses authorized
+gateways, including TV Web hosts and the explicit web cast receiver. See
+[playback routing](../docs/PLAYBACK_V2.md#authorization-and-routing).
 
 Serve frontend/API control on the same HTTPS origin. The watch reverse proxy's
 Host/Origin rewrites satisfy the single-origin policy and must remain. Media

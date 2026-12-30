@@ -70,12 +70,13 @@ async fn unsafe_direct_probe_falls_back_to_registered_gateway_or_fails_without_r
     let (mut app, peer) = setup().await;
     app.direct_probe = Arc::new(super::super::direct_probe::Probe::default());
     let source = source(&app);
+    app.streams.lock().unwrap().get_mut(&source).unwrap().url = "https://127.0.0.1/unsafe.mp4".into();
     let (_, start) = request(
         &app,
         "member-token-1",
         "POST",
         "/api/playback",
-        body(&source, "unsafe_without_gateway", "android"),
+        body(&source, "unsafe_without_gateway", "web"),
     )
     .await;
     let failed = settled(&app, start["id"].as_str().unwrap()).await;
@@ -89,7 +90,7 @@ async fn unsafe_direct_probe_falls_back_to_registered_gateway_or_fails_without_r
         "member-token-1",
         "POST",
         "/api/playback",
-        body(&source, "unsafe_with_gateway", "android"),
+        body(&source, "unsafe_with_gateway", "web"),
     )
     .await;
     let ready = settled(&app, start["id"].as_str().unwrap()).await;
@@ -102,7 +103,7 @@ async fn gateway_resume_reports_applied_source_clock_and_renew_retains_delivery(
     let (app, peer) = setup().await;
     gateway(&app, "first", 0);
     let source = source(&app);
-    let mut body = body(&source, "gateway_source_clock", "android");
+    let mut body = body(&source, "gateway_source_clock", "web");
     body["position"] = json!(48.6);
     body["force_gateway"] = json!(true);
     let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", body).await;
@@ -133,10 +134,9 @@ async fn negotiated_native_mp4_keeps_the_requested_client_position() {
     let source = source(&app);
     let mp4 = &["hls_fmp4", "mp4"][..];
     for (index, (platform, containers, force_gateway, expected, stereo)) in [
-        ("android", &[][..], true, "mp4", false),
-        ("android_tv", &[][..], false, "hls", true),
-        ("android_tv", mp4, false, "mp4", true),
-        ("android_tv", &["hls_ts"][..], false, "hls", true),
+        ("webos", &[][..], false, "hls", true),
+        ("webos", mp4, false, "mp4", true),
+        ("webos", &["hls_ts"][..], false, "hls", true),
         ("web", &[][..], true, "hls", false),
         ("roku", &[][..], false, "hls", true),
         ("roku", mp4, false, "mp4", true),
@@ -202,11 +202,10 @@ async fn subtitles_off_and_audio_language_allow_direct_play_and_web_mp4_unlocks_
     );
     let https_src = https_sources[0]["id"].as_str().unwrap().to_owned();
 
-    // iOS with http:// requires gateway (same HTTPS gate as Web/WebOS/Roku).
-    let ios_http = body(&http_src, "ios_http_requires_gw", "ios");
+    let ios_http = body(&http_src, "ios_http_denied", "ios");
     let (status, denied) = request(&app, "member-token-1", "POST", "/api/playback", ios_http).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
-    assert_eq!(denied["error_code"], "gateway_required");
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{denied}");
+    assert_eq!(denied["error_code"], "delivery_unsupported");
 
     // subtitles_off: true + audio_language: Some("fr") MUST allow Direct Play over HTTPS without a gateway.
     let mut direct_req = body(&https_src, "direct_subs_off_audio_lang", "web");
@@ -365,7 +364,7 @@ async fn tizen_release_codec_and_hdr_claims_require_inspection() {
 }
 
 #[tokio::test]
-async fn android_tv_without_flac_sends_debrid_flac_releases_with_unknown_media_facts_to_the_gateway() {
+async fn android_tv_handles_audio_labels_locally() {
     let (app, peer) = setup().await;
     let _ = source(&app);
     gateway(&app, "first", 0);
@@ -398,9 +397,10 @@ async fn android_tv_without_flac_sends_debrid_flac_releases_with_unknown_media_f
         let (status, created) = request(&app, "member-token-1", "POST", "/api/playback", start).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{index}: {created}");
         let ready = settled(&app, created["id"].as_str().unwrap()).await;
-        assert_eq!(ready["delivery"]["kind"], "gateway", "{index} {}: {ready}", releases[index]);
+        assert_eq!(ready["delivery"]["kind"], "direct", "{index} {}: {ready}", releases[index]);
     }
-    assert_eq!(peer.outputs.lock().unwrap().len(), releases.len());
+    assert_eq!(peer.capability_checks.load(Ordering::SeqCst), 0);
+    assert!(peer.events().is_empty());
 }
 
 #[tokio::test]

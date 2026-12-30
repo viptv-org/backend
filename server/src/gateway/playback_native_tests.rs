@@ -491,7 +491,7 @@ async fn runtime_request_never_substitutes_gateway_delivery() {
     let mut forced = runtime_body(&source, "runtime_forced", "android");
     forced["force_gateway"] = json!(true);
     let (_, value) = request(&app, "member-token-1", "POST", "/api/playback", forced).await;
-    assert_eq!(value["error_code"], "source_format_unsupported");
+    assert_eq!(value["error_code"], "invalid_playback_request");
     let (status, _) = request(
         &app,
         "member-token-1",
@@ -630,7 +630,10 @@ async fn native_negotiation_exact_selection_and_server_owned_controls_gate_admis
             request(&app, "member-token-1", "POST", "/api/playback", input)
                 .await
                 .1["error_code"],
-            "gateway_required"
+            match field {
+                "audio_language" | "subtitles_off" => "source_format_unsupported",
+                _ => "invalid_playback_request",
+            }
         );
     }
     let missing = torrent(&app, None);
@@ -644,7 +647,7 @@ async fn native_negotiation_exact_selection_and_server_owned_controls_gate_admis
         )
         .await
         .1["error_code"],
-        "gateway_required"
+        "source_format_unsupported"
     );
     let mut preferred = body(&source, "preferred");
     preferred["preferred_audio_language"] = json!("fr");
@@ -663,7 +666,7 @@ async fn native_negotiation_exact_selection_and_server_owned_controls_gate_admis
         )
         .await
         .1["error_code"],
-        "gateway_required"
+        "source_format_unsupported"
     );
 }
 #[tokio::test]
@@ -672,15 +675,16 @@ async fn conflicting_retries_and_other_scopes_cannot_change_source_file_or_trans
     let source = torrent(&app, Some(0));
     let other = torrent(&app, Some(1));
     let first = ready(&app, body(&source, "bound")).await;
-    for input in [body(&other, "bound"), {
-        let mut input = body(&source, "bound");
-        input["force_gateway"] = json!(true);
-        input
-    }] {
+    let mut forced = body(&source, "bound");
+    forced["force_gateway"] = json!(true);
+    for (input, status_code, expected) in [
+        (body(&other, "bound"), StatusCode::CONFLICT, "playback_conflict"),
+        (forced, StatusCode::BAD_REQUEST, "invalid_playback_request"),
+    ] {
         let (status, value) =
             request(&app, "member-token-1", "POST", "/api/playback", input).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(value["error_code"], "playback_conflict");
+        assert_eq!(status, status_code);
+        assert_eq!(value["error_code"], expected);
     }
     assert_eq!(
         request(
@@ -1031,7 +1035,7 @@ async fn exact_episode_proof_requires_explicit_context_and_survives_discovery_wi
         )
         .await
         .1["error_code"],
-        "gateway_required"
+        "source_format_unsupported"
     );
     let scoped = app.clone().with_lease(lease());
     let (cards,error)=scoped.register("addon:1",vec![json!({"url":"https://source.fixture.invalid/exact.torrent","infoHash":"0000000000000000000000000000000000000000","fileIdx":3})],"series");
