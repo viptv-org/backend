@@ -297,6 +297,7 @@ struct Remote {
 struct NativeState {
     expires_at: u64,
     last_server_time: u64,
+    audio_telemetry: buffering::NativeAudioTelemetry,
     grant: Option<NativeGrant>,
     position: f64,
     preferences: viptv_core::native_torrent::NativeTorrentPreferences,
@@ -849,7 +850,6 @@ fn response_with(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Va
     }
 }
 fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value {
-    let stats = stats.unwrap_or(&buffering::BufferingStats::EMPTY);
     let mut state = entry.state.lock().unwrap();
     if state.status == "ready" {
         if let Some(native) = state.native.as_mut() {
@@ -863,6 +863,9 @@ fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value
                 native.last_server_time = now;
                 if let Ok(body) = grant.ready(&entry.id, native.position, &native.preferences) {
                     if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                        if let Some(stats) = stats {
+                            native.audio_telemetry.record(stats);
+                        }
                         return value;
                     }
                 }
@@ -876,6 +879,7 @@ fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value
             entry.cancelled.store(true, Ordering::Release);
         }
     }
+    let stats = stats.filter(|_| state.native.is_none()).unwrap_or(&buffering::BufferingStats::EMPTY);
     let error = state.error.map(crate::account_api::description);
     let local_expiry = state.local_expires_at;
     let expires_at = if holds_lease(state.status) {
@@ -2018,6 +2022,7 @@ async fn start_mode(
                 native: native_candidate.then(|| NativeState {
                     expires_at: native_expiry,
                     last_server_time: issued_at,
+                    audio_telemetry: buffering::NativeAudioTelemetry::default(),
                     grant: None,
                     position: request.position,
                     preferences: viptv_core::native_torrent::NativeTorrentPreferences {

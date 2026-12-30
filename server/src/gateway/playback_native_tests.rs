@@ -272,6 +272,77 @@ async fn runtime_grants_support_local_platforms_automatic_selection_and_tracker_
 }
 
 #[tokio::test]
+async fn ready_native_heartbeat_logs_each_allowlisted_audio_codec_once() {
+    use tracing::instrument::WithSubscriber;
+
+    for runtime in [false, true] {
+        let app = setup().await;
+        let source = torrent(&app, Some(0));
+        let input = if runtime {
+            let (status, _) = request(
+                &app, "member-token-1", "GET", "/api/torrent-runtime-protocol", Value::Null,
+            ).await;
+            assert_eq!(status, StatusCode::OK);
+            runtime_body(&source, "native_audio", "android_tv")
+        } else {
+            body(&source, "native_audio")
+        };
+        let initial = ready(&app, input).await;
+        let path = format!("/api/playback/{}/heartbeat", initial["id"].as_str().unwrap());
+        let (subscriber, captured) = crate::test_support::capture_logs(tracing::Level::INFO);
+        let mut expected = Vec::new();
+        for (body, new_codec) in [
+            (Value::Null, None),
+            (json!({"buffering":{"rebuffer_count":1}}), None),
+            (json!({"buffering":{"audio_decoder":17}}), None),
+            (json!({"buffering":{"audio_decoder":"c2.android.aac.decoder.fixture"}}), None),
+            (json!({"buffering":{
+                "audio_decoder":"c2.android.aac.decoder",
+                "video_decoder":"fixture.video.decoder",
+                "subtitle_failure":"FixtureException",
+                "source_bitrate_kbps":12345,
+                "fixture_source":"fixture_source_value"
+            }}), Some("aac")),
+            (Value::Null, None),
+            (json!({"buffering":{"audio_decoder":"OMX.google.aac.decoder"}}), None),
+            (json!({"buffering":{"audio_decoder":"c2.android.opus.decoder"}}), Some("opus")),
+        ].into_iter().chain(std::iter::repeat_n(
+            (json!({"buffering":{"audio_decoder":"c2.android.aac.decoder"}}), None),
+            24,
+        )) {
+            let (status, response) = request(&app, "member-token-1", "POST", &path, body)
+                .with_subscriber(subscriber.clone())
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["status"], "ready");
+            assert_eq!(response["delivery"]["grant"]["id"], initial["delivery"]["grant"]["id"]);
+
+            expected.extend(new_codec);
+            let logs = captured.text();
+            let reported: Vec<_> = logs.lines()
+                .filter(|line| line.contains("Native playback audio decoder reported"))
+                .collect();
+            assert_eq!(reported.len(), expected.len(), "unexpected native audio event count");
+            for (line, codec) in reported.into_iter().zip(&expected) {
+                assert!(line.ends_with(&format!(" audio_codec=\"{codec}\"")));
+                for forbidden in [
+                    "trace=", "session_tag", "device_tag", "grant_id", "c2.android", "fixture",
+                    "source_bitrate_kbps", "rebuffer_count",
+                ] {
+                    assert!(!line.contains(forbidden), "unexpected field or fixture text: {forbidden}");
+                }
+            }
+            for forbidden in [
+                "Playback lease state", "c2.android.aac.decoder", "OMX.google.aac.decoder",
+                "fixture.video.decoder", "FixtureException", "fixture_source_value",
+            ] {
+                assert!(!logs.contains(forbidden));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn runtime_request_never_substitutes_gateway_delivery() {
     let app = setup().await;
     let source = torrent(&app, None);
