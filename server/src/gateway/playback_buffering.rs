@@ -119,7 +119,7 @@ impl NativeAudioCodec {
         service_telemetry::in_context(
             service_telemetry::Telemetry::default().background_context(),
             async {
-                tracing::info!(parent: None, audio_codec = self.label(), "Native playback audio decoder reported");
+                tracing::info!(target: crate::NATIVE_AUDIO_OTLP_TARGET, parent: None, audio_codec = self.label(), "Native playback audio decoder reported");
             },
         ).await;
     }

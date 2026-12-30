@@ -84,8 +84,10 @@ are dropped without failing the heartbeat. Native heartbeats before readiness
 retain bounded buffering counters without decoder or exception text. Ready native
 heartbeats report known platform and bundled FFmpeg decoders as fixed codec
 categories, once per category per playback. Unknown or absent decoders are
-unreported. The audio observation has no playback or request trace identifiers
-in stdout or OpenTelemetry. Decoder reports do not confirm audible output.
+unreported. The audio observation carries no playback or request trace identifiers
+and goes only to the bounded OpenTelemetry log queue. It is unavailable when
+export is disabled and is dropped without retry when the queue is full. It does
+not replace existing lease logs. Decoder reports do not confirm audible output.
 Never send URLs or file names. DELETE releases only that viewer. Status reads do
 not renew. Use a 20-second heartbeat and respect the
 returned expiry. Resuming after backgrounding should renew/validate before

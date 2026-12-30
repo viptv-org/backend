@@ -347,6 +347,173 @@ async fn ready_native_heartbeat_logs_each_allowlisted_audio_codec_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_native_heartbeat_does_not_enter_blocking_stdout_for_audio() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, Layer};
+
+    let (entered, wait_for_writer) = tokio::sync::oneshot::channel();
+    let (release_writer, blocked) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered, blocked))));
+    let writer_gate = gate.clone();
+    let (ordinary, mut saw_ordinary) = tokio::sync::oneshot::channel();
+    let ordinary = Arc::new(Mutex::new(Some(ordinary)));
+    let stdout = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(move || {
+            let gate = writer_gate.clone();
+            let ordinary = ordinary.clone();
+            StdoutProbe(move |line: &[u8]| {
+                if line.windows(b"Fixture ordinary stdout".len()).any(|part| part == b"Fixture ordinary stdout") {
+                    let _ = ordinary.lock().unwrap().take().unwrap().send(());
+                }
+                if line.windows(b"Native playback audio decoder reported".len()).any(|part| part == b"Native playback audio decoder reported") {
+                    let (entered, blocked) = gate.lock().unwrap().take().unwrap();
+                    let _ = entered.send(());
+                    let _ = blocked.recv();
+                }
+            })
+        })
+        .with_filter(filter_fn(crate::stdout_event_enabled));
+    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(stdout));
+    tracing::dispatcher::with_default(&subscriber, || tracing::info!("Fixture ordinary stdout"));
+    assert!(saw_ordinary.try_recv().is_ok());
+
+    let app = setup().await;
+    let source = torrent(&app, Some(0));
+    let initial = ready(&app, body(&source, "native_audio_stdout")).await;
+    let path = format!("/api/playback/{}/heartbeat", initial["id"].as_str().unwrap());
+    let mut renewal = tokio::spawn(async move {
+        request(&app, "member-token-1", "POST", &path,
+            json!({"buffering":{"audio_decoder":"c2.android.aac.decoder"}})).await
+    }.with_subscriber(subscriber));
+    let result = tokio::select! {
+        result = &mut renewal => Some(result.unwrap()),
+        result = wait_for_writer => {
+            assert!(result.is_ok());
+            None
+        }
+    };
+    drop(release_writer);
+    let Some((status, renewed)) = result else {
+        renewal.await.unwrap();
+        panic!("native heartbeat entered a blocked stdout writer before returning");
+    };
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renewed["status"], "ready");
+    assert_eq!(renewed["delivery"]["grant"]["id"], initial["delivery"]["grant"]["id"]);
+}
+
+struct StdoutProbe<F>(F);
+
+impl<F: FnMut(&[u8])> std::io::Write for StdoutProbe<F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_native_heartbeat_drops_audio_when_otlp_queue_is_full() {
+    use opentelemetry::logs::{Logger, LoggerProvider};
+    use opentelemetry_sdk::logs::{
+        BatchConfigBuilder, BatchLogProcessor, LogBatch, LogExporter, SdkLogger, SdkLoggerProvider,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::oneshot;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{filter::filter_fn, layer::{Context, SubscriberExt}, Layer};
+
+    #[derive(Debug)]
+    struct StalledExport {
+        first: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        exported: Arc<AtomicUsize>,
+    }
+    impl LogExporter for StalledExport {
+        async fn export(&self, batch: LogBatch<'_>) -> opentelemetry_sdk::error::OTelSdkResult {
+            let first = self.first.lock().unwrap().take();
+            if let Some((started, release)) = first {
+                let _ = started.send(());
+                let _ = release.await;
+            }
+            self.exported.fetch_add(batch.iter().count(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct AudioLogProbe {
+        logger: SdkLogger,
+        attempts: Arc<AtomicUsize>,
+    }
+    impl<S: tracing::Subscriber> Layer<S> for AudioLogProbe {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if !crate::stdout_event_enabled(event.metadata()) {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                self.logger.emit(self.logger.create_log_record());
+            }
+        }
+    }
+
+    let (started, exporting) = oneshot::channel();
+    let (release, stalled) = oneshot::channel();
+    let exported = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let processor = BatchLogProcessor::builder(StalledExport {
+        first: Mutex::new(Some((started, stalled))),
+        exported: exported.clone(),
+    }).with_batch_config(BatchConfigBuilder::default()
+        .with_max_queue_size(1)
+        .with_max_export_batch_size(1)
+        .build()).build();
+    let provider = SdkLoggerProvider::builder().with_log_processor(processor).build();
+    let stdout = tracing_subscriber::fmt::layer()
+        .with_writer(|| StdoutProbe(|line: &[u8]| {
+            assert!(!String::from_utf8_lossy(line).contains("Native playback audio decoder reported"));
+        }))
+        .with_filter(filter_fn(crate::stdout_event_enabled));
+    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(stdout).with(AudioLogProbe {
+        logger: provider.logger("fixture-audio-queue"), attempts: attempts.clone(),
+    }));
+
+    let app = setup().await;
+    let source = torrent(&app, Some(0));
+    let initial = ready(&app, body(&source, "native_audio_full_queue")).await;
+    let path = format!("/api/playback/{}/heartbeat", initial["id"].as_str().unwrap());
+    let renew = |decoder| {
+        let (app, path) = (app.clone(), path.clone());
+        let grant = initial["delivery"]["grant"]["id"].clone();
+        let request = tokio::spawn(async move {
+            request(&app, "member-token-1", "POST", &path,
+                json!({"buffering":{"audio_decoder":decoder}})).await
+        }.with_subscriber(subscriber.clone()));
+        async move {
+            let (status, renewed) = tokio::time::timeout(Duration::from_secs(10), request)
+                .await.expect("renewal must not wait for export").unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(renewed["status"], "ready");
+            assert_eq!(renewed["delivery"]["grant"]["id"], grant);
+        }
+    };
+    renew("c2.android.aac.decoder").await;
+    tokio::time::timeout(Duration::from_secs(10), exporting).await.unwrap().unwrap();
+    renew("c2.android.opus.decoder").await;
+    renew("ffmpegLavc60.3.100-ac3").await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(exported.load(Ordering::SeqCst), 0);
+
+    release.send(()).unwrap();
+    let flushed = provider.clone();
+    tokio::task::spawn_blocking(move || flushed.force_flush().unwrap()).await.unwrap();
+    assert_eq!(exported.load(Ordering::SeqCst), 2);
+    renew("ffmpegLavc60.3.100-ac3").await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 3, "dropped codec must not retry");
+    tokio::task::spawn_blocking(move || provider.shutdown().unwrap()).await.unwrap();
+}
+
 #[tokio::test]
 async fn native_audio_otlp_export_omits_generated_and_caller_trace_ids() {
     use opentelemetry_proto::tonic::{
@@ -425,7 +592,7 @@ async fn native_audio_otlp_export_omits_generated_and_caller_trace_ids() {
 #[ignore = "launched by the local OTLP collector regression with isolated configuration"]
 async fn native_audio_otlp_fixture() {
     use tracing::instrument::WithSubscriber;
-    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, Layer};
 
     let endpoint = reqwest::Url::parse(&std::env::var("OBSERVABILITY_OTLP_ENDPOINT").unwrap()).unwrap();
     assert_eq!(endpoint.scheme(), "http");
@@ -434,7 +601,11 @@ async fn native_audio_otlp_fixture() {
     let telemetry = service_telemetry::Telemetry::initialize(
         service_telemetry::Service::Api, dir.path().join("budget.json"),
     ).await.unwrap();
-    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(telemetry.log_layer().unwrap()));
+    let stdout = tracing_subscriber::fmt::layer().with_writer(std::io::sink)
+        .with_filter(filter_fn(crate::stdout_event_enabled));
+    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry()
+        .with(stdout)
+        .with(telemetry.log_layer().unwrap()));
     let app = setup().await;
     let source = torrent(&app, Some(0));
     let initial = ready(&app, body(&source, "native_audio_otlp")).await;
