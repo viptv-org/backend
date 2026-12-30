@@ -80,9 +80,12 @@ previous heartbeat. Ordinary direct/gateway stats go to the "Playback lease stat
 ≤ 10000000), `source_bitrate_kbps` (integer, ≤ 1000000), `video_decoder` and
 `audio_decoder` (≤ 64 chars of letters, digits, `.`, `_`, `-`, space) and
 `dropped_frames` (integer, ≤ 10000000). Unknown, mistyped or out-of-range stats
-are dropped without failing the heartbeat. Native ready heartbeats log only
-allowlisted decoder codec categories, once per category per playback, without
-playback or source identifiers. Decoder reports do not confirm audible output.
+are dropped without failing the heartbeat. Native heartbeats before readiness
+retain bounded buffering counters without decoder or exception text. Ready native
+heartbeats report known platform and bundled FFmpeg decoders as fixed codec
+categories, once per category per playback. Unknown or absent decoders are
+unreported. The audio observation has no playback or request trace identifiers
+in stdout or OpenTelemetry. Decoder reports do not confirm audible output.
 Never send URLs or file names. DELETE releases only that viewer. Status reads do
 not renew. Use a 20-second heartbeat and respect the
 returned expiry. Resuming after backgrounding should renew/validate before

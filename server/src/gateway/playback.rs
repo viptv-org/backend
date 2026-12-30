@@ -839,17 +839,24 @@ fn timing_release(
 }
 
 fn response(entry: &Entry) -> Value {
-    response_with(entry, None)
+    response_with(entry, None).0
 }
-fn response_with(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value {
-    let value = lease_body(entry, stats);
-    if value["status"].as_str().is_some_and(holds_lease) {
+fn response_with(
+    entry: &Entry,
+    stats: Option<&buffering::BufferingStats>,
+) -> (Value, Option<buffering::NativeAudioCodec>) {
+    let (value, audio_codec) = lease_body(entry, stats);
+    let value = if value["status"].as_str().is_some_and(holds_lease) {
         cast::admission(entry, value)
     } else {
         value
-    }
+    };
+    (value, audio_codec)
 }
-fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value {
+fn lease_body(
+    entry: &Entry,
+    stats: Option<&buffering::BufferingStats>,
+) -> (Value, Option<buffering::NativeAudioCodec>) {
     let mut state = entry.state.lock().unwrap();
     if state.status == "ready" {
         if let Some(native) = state.native.as_mut() {
@@ -863,10 +870,7 @@ fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value
                 native.last_server_time = now;
                 if let Ok(body) = grant.ready(&entry.id, native.position, &native.preferences) {
                     if let Ok(value) = serde_json::from_str::<Value>(&body) {
-                        if let Some(stats) = stats {
-                            native.audio_telemetry.record(stats);
-                        }
-                        return value;
+                        return (value, stats.and_then(|stats| native.audio_telemetry.record(stats)));
                     }
                 }
             }
@@ -879,7 +883,8 @@ fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value
             entry.cancelled.store(true, Ordering::Release);
         }
     }
-    let stats = stats.filter(|_| state.native.is_none()).unwrap_or(&buffering::BufferingStats::EMPTY);
+    let stats = stats.unwrap_or(&buffering::BufferingStats::EMPTY);
+    let decoder_stats = if state.native.is_none() { stats } else { &buffering::BufferingStats::EMPTY };
     let error = state.error.map(crate::account_api::description);
     let local_expiry = state.local_expires_at;
     let expires_at = if holds_lease(state.status) {
@@ -895,7 +900,7 @@ fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value
     } else {
         util::now() as u64
     };
-    tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), status = state.status, expires_at, error_code = state.error.unwrap_or("none"), gateway_session_tag = %state.remote.as_ref().map(|remote| super::diagnostics::tag(&remote.viewer)).unwrap_or_default(), rebuffer_count = stats.rebuffer_count, rebuffer_ms = stats.rebuffer_ms, buffered_ahead_seconds = stats.buffered_ahead_seconds, throughput_kbps = stats.throughput_kbps, source_bitrate_kbps = stats.source_bitrate_kbps, video_decoder = stats.video_decoder.as_deref(), audio_decoder = stats.audio_decoder.as_deref(), subtitle_renderer = stats.subtitle_renderer, subtitle_failure = stats.subtitle_failure.as_deref(), dropped_frames = stats.dropped_frames, "Playback lease state");
+    tracing::info!(session_tag = %super::diagnostics::tag(&entry.id), status = state.status, expires_at, error_code = state.error.unwrap_or("none"), gateway_session_tag = %state.remote.as_ref().map(|remote| super::diagnostics::tag(&remote.viewer)).unwrap_or_default(), rebuffer_count = stats.rebuffer_count, rebuffer_ms = stats.rebuffer_ms, buffered_ahead_seconds = stats.buffered_ahead_seconds, throughput_kbps = stats.throughput_kbps, source_bitrate_kbps = stats.source_bitrate_kbps, video_decoder = decoder_stats.video_decoder.as_deref(), audio_decoder = decoder_stats.audio_decoder.as_deref(), subtitle_renderer = stats.subtitle_renderer, subtitle_failure = decoder_stats.subtitle_failure.as_deref(), dropped_frames = stats.dropped_frames, "Playback lease state");
     let renew_after = state.viewer_lease.renew_after;
     let mut value = json!({"id":entry.id,"status":state.status,"delivery":state.delivery,"live":entry.live,"error_code":state.error,"error":error,"expires_at":expires_at,"renew_after_seconds":renew_after});
     if entry.cast_token.is_some()
@@ -907,7 +912,7 @@ fn lease_body(entry: &Entry, stats: Option<&buffering::BufferingStats>) -> Value
     }
     if let Some(prepared) = state.prepared.as_ref() { value["plan"] = prepared.plan(); }
     if state.native.is_none() { value["actions"] = viewing::actions(entry,&state); }
-    value
+    (value, None)
 }
 fn holds_lease(status: &str) -> bool {
     matches!(status, "prepared" | "starting" | "ready")
@@ -2895,7 +2900,11 @@ pub(crate) async fn renew(
             return Err(error);
         }
         refresh_grant(&app, &entry);
-        return Ok(Json(response_with(&entry, stats.as_ref())));
+        let (value, audio_codec) = response_with(&entry, stats.as_ref());
+        if let Some(codec) = audio_codec {
+            codec.report().await;
+        }
+        return Ok(Json(value));
     }
     entry.state.lock().unwrap().touch();
     let remote = entry.state.lock().unwrap().remote.clone();
@@ -2951,7 +2960,7 @@ pub(crate) async fn renew(
     let retained = entry.state.lock().unwrap().retained_subtitles.clone();
     app.subtitle_selections.keep_alive(&retained, &lease)?;
     refresh_grant(&app, &entry);
-    Ok(Json(response_with(&entry, stats.as_ref())))
+    Ok(Json(response_with(&entry, stats.as_ref()).0))
 }
 pub(crate) async fn stop(
     State(app): State<App>,
