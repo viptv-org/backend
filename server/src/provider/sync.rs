@@ -82,20 +82,38 @@ fn guide_id(entry: &Value) -> Option<String> {
     }
 }
 
-fn archive_declaration(entry: &Value) -> (&'static str, Option<u32>) {
-    match entry.get("tv_archive").and_then(scalar).as_deref() {
-        Some("0") => ("disabled", None),
-        Some("1") => {
-            let days = entry.get("tv_archive_duration").and_then(scalar)
-                .filter(|s| s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u32>().ok());
-            match days {
-                Some(days) if days > 0 => ("declared", Some(days)),
-                _ => ("unknown", None),
-            }
-        }
-        _ => ("unknown", None),
+fn archive_number(value: Option<&Value>, max_digits: usize) -> Result<u32, &'static str> {
+    let value = value.ok_or("missing")?;
+    if let Some(n) = value.as_i64() {
+        return if n < 0 {
+            Err("negative")
+        } else {
+            u32::try_from(n).map_err(|_| "malformed")
+        };
     }
+    let text = value.as_str().ok_or("malformed")?.trim();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || digits.len() > max_digits || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("malformed");
+    }
+    if text.starts_with('-') {
+        return Err("negative");
+    }
+    digits.parse().map_err(|_| "malformed")
+}
+
+fn archive_declaration(entry: &Value) -> (&'static str, Option<u32>) {
+    let flag = archive_number(entry.get("tv_archive"), 1);
+    let days = archive_number(entry.get("tv_archive_duration"), 10);
+    let status = match (flag, days) {
+        (Ok(1), Ok(0)) => "zero",
+        (Ok(1), Ok(n)) => return ("declared", Some(n)),
+        (Ok(0), Ok(1..)) => "conflict",
+        (Ok(0), _) => "disabled",
+        (Err(reason), _) | (Ok(1), Err(reason)) => reason,
+        _ => "malformed",
+    };
+    (status, None)
 }
 
 fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String, bool)>) -> bool {
@@ -543,6 +561,45 @@ mod tests {
             ("42".into(), "declared".into(), Some(2)),
             ("43".into(), "disabled".into(), None),
         ]);
+    }
+
+    #[test]
+    fn invalid_archive_metadata_never_grants_days_or_drops_live_channels() {
+        let service = service();
+        let mut cases = vec![
+            (json!({}), "missing"),
+            (json!({"tv_archive":1}), "missing"),
+            (json!({"tv_archive_duration":4}), "missing"),
+            (json!({"tv_archive":" 0 "}), "disabled"),
+            (json!({"tv_archive":0,"tv_archive_duration":2}), "conflict"),
+            (json!({"tv_archive":1,"tv_archive_duration":"0"}), "zero"),
+            (json!({"tv_archive":1,"tv_archive_duration":-1}), "negative"),
+            (json!({"tv_archive":1,"tv_archive_duration":"-3"}), "negative"),
+            (json!({"tv_archive":-1,"tv_archive_duration":2}), "negative"),
+        ];
+        for value in json!([null,true,false,1.0,2.5,"1.0","1e2","+2","1 day","",[],{},
+            4294967296u64,"4294967296","99999999999999999999999"]).as_array().unwrap()
+        {
+            cases.push((json!({"tv_archive":1,"tv_archive_duration":value}), "malformed"));
+            cases.push((json!({"tv_archive":value,"tv_archive_duration":1}), "malformed"));
+        }
+        for value in [json!("01"), json!(2)] {
+            cases.push((json!({"tv_archive":value,"tv_archive_duration":1}), "malformed"));
+        }
+        let rows = cases.iter().enumerate().map(|(i, (fields, _))| {
+            let mut row = fields.clone();
+            row["stream_id"] = json!(i + 1);
+            row["name"] = json!("News");
+            row
+        }).collect();
+        let index = live_index(Value::Array(rows));
+        let counts = service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(counts["live"], cases.len());
+        let stored = declarations(&service, 1);
+        assert_eq!(stored.len(), cases.len());
+        for ((fields, expected), (_, status, days)) in cases.iter().zip(stored) {
+            assert_eq!((status.as_str(), days), (*expected, None), "{fields}");
+        }
     }
 
     fn replay_index() -> [Value; 6] {
