@@ -661,7 +661,8 @@ async fn gap_private_playlists_require_an_assigned_current_unambiguous_stream() 
          #EXTINF:-1 group-title=\"USA | News;CA | Events\",CNBC\nhttps://media.example/foreign\n\
          #EXTINF:-1 group-title=\"USA | News;For Adults\",MSNBC\nhttps://media.example/adult\n\
          #EXTINF:-1 group-title=\"USA | News;USA | Sports West\",Newsmax\nhttps://media.example/west\n\
-         #EXTINF:-1 group-title=\"USA | News;Penthouse\",Bloomberg TV\nhttps://media.example/explicit\n",
+         #EXTINF:-1 group-title=\"USA | News;Penthouse\",Bloomberg TV\nhttps://media.example/explicit\n\
+         #EXTINF:-1 group-title=\"USA | News;Delay +1h\",ABC News Live\nhttps://media.example/shifted\n",
         &url::Url::parse("https://fixture.example/list.m3u").unwrap(),source
     ).unwrap();
     let hidden = entries[1].channel.group_ids[1].clone();
@@ -698,7 +699,7 @@ async fn gap_private_playlists_require_an_assigned_current_unambiguous_stream() 
     assert_eq!(choice["listing_now"], true);
     assert_eq!(gap(&body, 418)["choices"], json!([]));
     assert_eq!(gap(&body, 484)["choices"], json!([]));
-    for number in [113, 127, 130, 108] {
+    for number in [113, 127, 130, 108, 102] {
         assert_eq!(gap(&body, number)["choices"], json!([]));
     }
     assert!(!body.to_string().contains("media.example"));
@@ -859,6 +860,48 @@ async fn gap_review_hides_freeform_credential_markers_from_labels() {
         let body = review(&app).await;
         assert_eq!(gap(&body, 218)["choices"][0]["source"], "Live TV");
         assert!(!body.to_string().contains("demo-marker"));
+    }
+}
+
+#[tokio::test]
+async fn gap_review_withholds_delayed_replay_and_alternate_groups() {
+    let app = lineup();
+    for group in [
+        "News +1h",
+        "News +1hr",
+        "News + 3 hours",
+        "Sports -3h",
+        "News −3",
+        "Sports minus 3 hours",
+        "News (Time Shift)",
+        "Time-Shift",
+        "Live Delay",
+        "Delay",
+        "Timeshifted",
+        "Time Shifts",
+        "Catch-Up",
+        "Replays",
+        "Sports Regionals",
+        "Sports Alternates",
+        "Special Events",
+        "News (E)",
+        "Sports West",
+        "Samsung TV+",
+        "Sports+",
+        "Cinema+ 4K",
+    ] {
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE provider_live SET category='USA | '||?1 WHERE id='iptv:20:2'",
+                [group],
+            )
+            .unwrap();
+        let body = review(&app).await;
+        let choices = gap(&body, 218)["choices"].as_array().unwrap();
+        let allowed = matches!(group, "Samsung TV+" | "Sports+" | "Cinema+ 4K");
+        assert_eq!(choices.len(), usize::from(allowed), "{group}");
     }
 }
 

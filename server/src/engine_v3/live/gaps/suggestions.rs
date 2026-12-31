@@ -116,8 +116,30 @@ fn us_market(name: &str, group: &str, epg: Option<&str>) -> bool {
         && (stream.is_some() || guide.is_some() || group_markets(group).any(|cc| cc == "US"))
 }
 
+fn has_feed_offset(group: &str) -> bool {
+    group.match_indices(['+', '-', '−']).any(|(at, sign)| {
+        let offset = group[at + sign.len()..]
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        let unit = offset.trim_start_matches(|c: char| c.is_ascii_digit());
+        unit.len() < offset.len()
+            && !quality(offset)
+            && (sign == "+"
+                || matches!(unit, "h" | "hr" | "hrs" | "hour" | "hours")
+                || (unit.is_empty()
+                    && offset.len() <= 2
+                    && group[..at].ends_with(char::is_whitespace)))
+    })
+}
+
 pub(super) fn conflicting_group(group: &str) -> bool {
     let lower = group.to_ascii_lowercase();
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
     let regional = lower.split(['|', '┃', '│', ';']).any(|part| {
         let tail = part
             .rsplit(|c: char| !c.is_ascii_alphanumeric())
@@ -140,39 +162,56 @@ pub(super) fn conflicting_group(group: &str) -> bool {
         )
     });
     regional
-        || matcher::detect_timeshift(group).is_some()
+        || has_feed_offset(&lower)
+        || words.windows(2).any(|pair| match pair {
+            ["time", "shift" | "shifts" | "shifted"]
+            | ["catch", "up"]
+            | ["re", "play" | "plays"] => true,
+            ["minus", n] => n.starts_with(|c: char| c.is_ascii_digit()),
+            _ => false,
+        })
         || group_markets(group).any(|cc| cc != "US")
         || categories::is_adult_category(group)
         || crate::provider::adult_filter::is_adult_category(group)
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| {
-                matches!(
-                    word,
-                    "event"
-                        | "events"
-                        | "loop"
-                        | "loops"
-                        | "ppv"
-                        | "local"
-                        | "locals"
-                        | "regional"
-                        | "regionalized"
-                        | "timeshift"
-                        | "delayed"
-                        | "latam"
-                        | "intl"
-                        | "international"
-                        | "canadian"
-                        | "europe"
-                        | "eu"
-                        | "backup"
-                        | "replay"
-                        | "tve"
-                        | "alternate"
-                        | "alt"
-                )
-            })
+        || words.into_iter().any(|word| {
+            matches!(
+                word,
+                "event"
+                    | "events"
+                    | "loop"
+                    | "loops"
+                    | "ppv"
+                    | "local"
+                    | "locals"
+                    | "regional"
+                    | "regionals"
+                    | "regionalized"
+                    | "timeshift"
+                    | "timeshifts"
+                    | "timeshifted"
+                    | "delay"
+                    | "delays"
+                    | "delayed"
+                    | "catchup"
+                    | "latam"
+                    | "intl"
+                    | "international"
+                    | "canadian"
+                    | "europe"
+                    | "eu"
+                    | "backup"
+                    | "backups"
+                    | "replay"
+                    | "replays"
+                    | "tve"
+                    | "alternate"
+                    | "alternates"
+                    | "alternative"
+                    | "alternatives"
+                    | "alt"
+                    | "alts"
+            )
+        })
         || ["24/7", "24-7", "24x7"]
             .iter()
             .any(|prefix| lower.contains(prefix))
