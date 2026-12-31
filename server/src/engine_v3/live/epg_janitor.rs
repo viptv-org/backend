@@ -487,6 +487,12 @@ fn public_station(feed: &str, epg_id: &str, names_json: &str) -> Option<(String,
     Some((station, market))
 }
 
+pub(crate) fn restore_public_repairs(db: &Connection) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    revalidate_public_repairs(&tx)?;
+    tx.commit()
+}
+
 pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<()> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM public_guide_match_v2 WHERE source='epg_janitor')",
         [], |r| r.get::<_, bool>(0))? {
@@ -503,8 +509,10 @@ pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<()>
          FROM public_guide_match_v2 m
          LEFT JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id AND c.scheduled=1
          LEFT JOIN provider_live l ON l.id=m.live_id
-         LEFT JOIN provider_ownership o ON o.provider_id=l.provider_id
-         LEFT JOIN live_lineup_channels ch ON m.live_id LIKE 'lineup:%' AND ch.id=CAST(substr(m.live_id,8) AS INTEGER)
+         LEFT JOIN providers p ON p.id=l.provider_id AND p.enabled=1 AND p.enable_live=1
+         LEFT JOIN provider_ownership o ON o.provider_id=p.id
+         LEFT JOIN live_lineup_channels ch ON l.id IS NULL AND m.live_id LIKE 'lineup:%'
+            AND ch.id=CAST(substr(m.live_id,8) AS INTEGER) AND m.live_id='lineup:'||ch.id
          LEFT JOIN public_guide_repair_v1 r ON r.live_id=m.live_id
          WHERE m.source='epg_janitor'",
     )?;
@@ -534,7 +542,7 @@ pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<()>
         if guide.is_some_and(|(station, region)| {
             matcher::guide_station(&name).as_deref() == Some(station.as_str()) && market.compatible(&region)
         }) {
-            retained.push((id, source, account, epg));
+            retained.push((id, source, account, epg, name, group));
         } else {
             stale.push(id);
         }
@@ -546,8 +554,15 @@ pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<()>
     let mut remember = db.prepare(
         "INSERT OR IGNORE INTO public_guide_repair_v1(live_id,source,account_id,epg_id) VALUES(?1,?2,?3,?4)",
     )?;
-    for (id, source, account, epg) in retained {
+    let mut bind = db.prepare(
+        "INSERT OR IGNORE INTO public_guide_station_v1(live_id,source,name,epg_id,group_name)
+         VALUES(?1,?2,?3,?4,?5)",
+    )?;
+    for (id, source, account, epg, name, group) in retained {
         remember.execute(params![id, source, account, epg])?;
+        if source.starts_with("provider:") {
+            bind.execute(params![id, source, name, epg, group])?;
+        }
     }
     Ok(())
 }
@@ -805,6 +820,7 @@ pub(crate) fn scan_and_heal(
 
     if apply && !updates.is_empty() {
         let tx = db.transaction().map_err(db_error)?;
+        let mut changed_providers = HashSet::new();
         for (kind, channel_id, new_epg_id, public_feed) in updates {
             match kind {
                 TargetKind::Lineup(row_id) => {
@@ -832,14 +848,24 @@ pub(crate) fn scan_and_heal(
                         )
                         .map_err(db_error)?;
                     } else {
-                        tx.execute(
-                            "UPDATE provider_live SET epg_channel_id=?2 WHERE id=?1",
-                            params![raw_id, new_epg_id],
-                        )
-                        .map_err(db_error)?;
+                        let provider = tx.query_row(
+                            "UPDATE provider_live SET epg_channel_id=?2
+                             WHERE id=?1 AND epg_channel_id IS NOT ?2 RETURNING provider_id",
+                            params![raw_id, new_epg_id], |row| row.get::<_, i64>(0),
+                        ).optional().map_err(db_error)?;
+                        if let Some(provider) = provider {
+                            changed_providers.insert(provider);
+                        }
                     }
                 }
             }
+        }
+        for provider in changed_providers {
+            tx.execute(
+                "INSERT INTO provider_live_generations(provider_id,generation) VALUES(?1,1)
+                 ON CONFLICT(provider_id) DO UPDATE SET generation=generation+1",
+                [provider],
+            ).map_err(db_error)?;
         }
         revalidate_public_repairs(&tx).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
@@ -895,6 +921,54 @@ mod tests {
             params![epg, start, stop, title],
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgrade_validates_repairs_before_the_first_identical_catalog_replacement() {
+        let db = Connection::open_in_memory().unwrap();
+        let now = util::now();
+        db.execute_batch(
+            "CREATE TABLE providers(id INTEGER PRIMARY KEY,name TEXT,url TEXT,username TEXT,password TEXT,
+                enabled INTEGER,enable_live INTEGER,enable_movies INTEGER,enable_series INTEGER);
+             CREATE TABLE provider_live(id TEXT PRIMARY KEY,provider_id INTEGER,stream_id TEXT,name TEXT,
+                logo TEXT,category TEXT,category_id TEXT,epg_channel_id TEXT);
+             CREATE TABLE provider_ownership(provider_id INTEGER PRIMARY KEY,account_id INTEGER);
+             CREATE TABLE live_epg_pins(account_id INTEGER,channel_id TEXT,epg_id TEXT,PRIMARY KEY(account_id,channel_id));
+             CREATE TABLE public_guide_channel_v1(feed TEXT,guide_id TEXT,names TEXT,scheduled INTEGER,PRIMARY KEY(feed,guide_id));
+             CREATE TABLE public_guide_programme_v1(feed TEXT,guide_id TEXT,start INTEGER,stop INTEGER,title TEXT,
+                description TEXT,PRIMARY KEY(feed,guide_id,start));
+             CREATE TABLE public_guide_match_v2(live_id TEXT PRIMARY KEY,source TEXT,feed TEXT,guide_id TEXT,shift_seconds INTEGER);
+             INSERT INTO providers VALUES(10,'Enabled','https://fixture.invalid','u','p',1,1,0,0),
+                                         (20,'Disabled','https://fixture.invalid','u','p',0,1,0,0);
+             INSERT INTO provider_ownership VALUES(10,1),(20,1);
+             INSERT INTO live_epg_pins VALUES(1,'reused','manual.us');
+             INSERT INTO public_guide_channel_v1 VALUES('test/us','cedar.us','[\"Cedar Movies\"]',1);
+             INSERT INTO public_guide_match_v2 VALUES('valid','epg_janitor','test/us','cedar.us',0),
+                 ('reused','epg_janitor','test/us','cedar.us',0),('deleted','epg_janitor','test/us','cedar.us',0),
+                 ('inactive','epg_janitor','test/us','cedar.us',0),('foreign','epg_janitor','test/us','cedar.us',0);",
+        ).unwrap();
+        let catalog = "INSERT INTO provider_live(id,provider_id,stream_id,name,category) VALUES
+                ('valid',10,'1','Cedar Movies HD','US | Family'),
+                ('reused',10,'2','Different Station','US | Family'),
+                ('inactive',20,'3','Cedar Movies','US | Family'),
+                ('foreign',10,'4','Cedar Movies','CA | Family');";
+        db.execute_batch(catalog).unwrap();
+        db.execute("INSERT INTO public_guide_programme_v1 VALUES('test/us','cedar.us',?1,?2,'Cedar Show',NULL)",
+            [now - 60,now + 3600]).unwrap();
+        let app = crate::App::with_vault(db, reqwest::Client::new(), None).unwrap();
+        let db = app.db.lock().unwrap();
+        let guide = |id, source| crate::provider::public_guide::stored(&db, source, id, None, now, now+3600).unwrap();
+        assert_eq!(guide("valid", "provider:10").expect("valid repair on upgrade")[0]["title"], "Cedar Show");
+        assert!(guide("inactive", "provider:20").is_none());
+        assert!(guide("reused", "provider:10").is_none());
+        db.execute("DELETE FROM provider_live", []).unwrap();
+        db.execute_batch(catalog).unwrap();
+        assert_eq!(guide("valid", "provider:10").expect("valid repair after refresh")[0]["title"], "Cedar Show");
+        assert_eq!(pinned_epg_id(&db, 1, "reused").unwrap().as_deref(), Some("manual.us"));
+        assert!(guide("inactive", "provider:20").is_none());
+        for id in ["reused", "deleted", "foreign"] {
+            assert!(guide(id, "provider:10").is_none(), "{id}");
+        }
     }
 
     #[test]
@@ -975,6 +1049,11 @@ mod tests {
     #[test]
     fn heal_fills_missing_epg_and_never_overwrites_pins() {
         let mut db = test_db();
+        db.execute("INSERT INTO provider_live_generations VALUES(10,5)", []).unwrap();
+        let generation = |db: &Connection| db.query_row(
+            "SELECT generation FROM provider_live_generations WHERE provider_id=10",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap();
         insert_channel(&db, "iptv:10:1", "CNN", None);
         insert_channel(&db, "iptv:10:2", "CNN HD", Some("cnn.us"));
         insert_channel(&db, "iptv:10:3", "Pinned", None);
@@ -992,9 +1071,13 @@ mod tests {
         let sample = preview.samples.first().expect("heal sample");
         assert_eq!(sample.channel_id, "iptv:10:1");
         assert_eq!(sample.new_epg_id, "cnn.us");
+        assert_eq!(generation(&db), 5);
 
         let applied = scan_and_heal(&mut db, 1, &connections, true).unwrap();
         assert_eq!(applied.healed, 1);
+        assert_eq!(generation(&db), 6);
+        assert_eq!(scan_and_heal(&mut db, 1, &connections, true).unwrap().healed, 0);
+        assert_eq!(generation(&db), 6);
         let healed: Option<String> = db
             .query_row("SELECT epg_channel_id FROM provider_live WHERE id='iptv:10:1'", [], |r| r.get(0))
             .unwrap();
