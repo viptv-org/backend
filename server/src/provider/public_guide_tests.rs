@@ -327,13 +327,14 @@ async fn a_combined_guide_batch_reads_each_provider_directory_once() {
             INSERT INTO provider_ownership VALUES(1,1);
             INSERT INTO live_view_settings(account_id,mode) VALUES(1,'combined');
             INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id,ordinal)
-                VALUES('iptv:1:1',1,'1','USA Example Movies (E)','USA | Family','examplemovies.us',1),
-                      ('iptv:1:2',1,'2','USA Example Movies (W)','USA | Family','examplemovies.us',2);").unwrap();
+                VALUES('iptv:1:1',1,'1','US:* Example Channel East FHD','US | Family','examplechannel.us',1),
+                      ('iptv:1:2',1,'2','US:* Example Channel West HD','US | Family','examplechannel.us',2);").unwrap();
         db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
-            VALUES(1,'examplemovies.us',?1,?2,'Provider East')", [now - 60, now + 3600]).unwrap();
+            VALUES(1,'examplechannel.us',?1,?2,'Provider East')", [now - 60, now + 3600]).unwrap();
     }
     crate::test_support::encrypt_fixture_sources(&app);
-    let xml = feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)")]);
+    let xml = feed(now, &[("Example.Channel.HD.us2", "Example Channel HD"),
+                          ("The.Example.Channel.HD.(Pacific).us2", "The Example Channel HD (Pacific)")]);
     app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
     let (status, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -352,7 +353,8 @@ async fn a_combined_guide_batch_reads_each_provider_directory_once() {
     app.db.lock().unwrap().authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     assert_eq!(status, StatusCode::OK, "{batch}");
     assert_eq!(batch["guides"][0]["programs"][0]["title"], "Provider East");
-    assert_eq!(batch["guides"][1]["programs"][0]["title"], "Example Movies (Pacific) Now");
+    assert_eq!(batch["guides"][1]["programs"][0]["title"], "The Example Channel HD (Pacific) Now");
+    assert_eq!(batch["guides"][1]["programs"][0]["start_millis"], (now - 600) * 1000);
     assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
 
