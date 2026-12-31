@@ -79,6 +79,7 @@ pub(crate) struct CustomCategorySummary {
 pub(crate) struct LineupsResponse {
     pub presets: Vec<PresetSummary>,
     pub custom_categories: Vec<CustomCategorySummary>,
+    pub gap_review: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -314,7 +315,11 @@ pub(crate) fn list_custom_categories(
     Ok(rows)
 }
 
-pub(crate) fn list_lineups(db: &Connection, account_id: i64) -> Result<LineupsResponse, ApiError> {
+pub(crate) fn list_lineups(
+    db: &Connection,
+    account_id: i64,
+    gap_review: bool,
+) -> Result<LineupsResponse, ApiError> {
     let presets = lineup_presets::all_presets()
         .iter()
         .map(LoadedPreset::summary)
@@ -323,6 +328,7 @@ pub(crate) fn list_lineups(db: &Connection, account_id: i64) -> Result<LineupsRe
     Ok(LineupsResponse {
         presets,
         custom_categories,
+        gap_review,
     })
 }
 

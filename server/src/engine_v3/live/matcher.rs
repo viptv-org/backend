@@ -102,7 +102,7 @@ impl Sensitivity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamCandidate {
     pub source_id: String,
     pub raw_channel_id: String,
@@ -196,7 +196,7 @@ const US_MX_SHARED: &[&str] = &[
     "universonbc",
 ];
 
-fn normalize_country_token(token: &str) -> Option<&'static str> {
+pub(super) fn normalize_country_token(token: &str) -> Option<&'static str> {
     let upper = token.to_ascii_uppercase();
     if let Some(&code) = KNOWN_COUNTRY_CODES.iter().find(|&&c| c == upper) {
         return Some(code);
@@ -524,7 +524,7 @@ fn strip_trailing_country(input: &str) -> Option<(&str, &'static str)> {
     None
 }
 
-fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> {
+pub(super) fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> {
     let s = input.trim_start();
     if s.is_empty() {
         return None;
@@ -1081,7 +1081,7 @@ fn split_camel_and_digits(input: &str) -> String {
     out
 }
 
-fn number_word_to_digit(word: &str) -> Option<&'static str> {
+pub(super) fn number_word_to_digit(word: &str) -> Option<&'static str> {
     match word {
         "one" => Some("1"),
         "two" => Some("2"),
@@ -1809,6 +1809,12 @@ impl MatcherIndex {
             token_map,
             callsign_map,
         }
+    }
+
+    pub(super) fn exact_candidates(&self, name: &str) -> &[usize] {
+        self.nospace_map
+            .get(&nospace_key(&normalize_name(name)))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn match_channel(
