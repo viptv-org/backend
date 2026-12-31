@@ -73,6 +73,12 @@ fn replay_category(name: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case("replay") || word.eq_ignore_ascii_case("replays"))
 }
 
+fn has_guide_id(entry: &Value) -> bool {
+    entry.get("epg_channel_id").and_then(scalar).is_some_and(|id| {
+        id != "0" && !id.eq_ignore_ascii_case("null") && !id.eq_ignore_ascii_case("n/a")
+    })
+}
+
 fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String, bool)>) -> bool {
     const MAX_REPLAY_STREAMS: usize = 6;
     const MIN_OTHER_CATEGORIES: usize = 100;
@@ -81,7 +87,7 @@ fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String,
     }
     let mut group = None;
     for (ordinal, (_, entry, ..)) in live_entries(live).enumerate() {
-        if ordinal >= MAX_REPLAY_STREAMS || text(entry, "epg_channel_id").is_some() {
+        if ordinal >= MAX_REPLAY_STREAMS || has_guide_id(entry) {
             return false;
         }
         let Some(id) = entry.get("category_id").and_then(scalar) else {
@@ -501,6 +507,14 @@ mod tests {
         let service = service();
         assert_eq!(
             service.store_index_guarded(1, replay_index(), None, None),
+            Err("provider_refresh_incomplete".into())
+        );
+        let mut placeholders = replay_index();
+        placeholders[1][0]["epg_channel_id"] = json!(0);
+        placeholders[1][1]["epg_channel_id"] = json!(" Null ");
+        placeholders[1][2]["epg_channel_id"] = json!("n/a");
+        assert_eq!(
+            service.store_index_guarded(1, placeholders, None, None),
             Err("provider_refresh_incomplete".into())
         );
     }

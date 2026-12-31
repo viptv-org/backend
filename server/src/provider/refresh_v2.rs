@@ -252,6 +252,34 @@ mod tests {
     use axum::{extract::Query, response::IntoResponse, routing::get, Router};
     use base64::Engine;
     use std::sync::atomic::AtomicUsize;
+    const REPLAYS_ONLY: usize = 4;
+    const FULL_CATALOG: usize = 5;
+
+    fn sports_catalog(action: &str, mode: usize) -> Value {
+        let groups = if mode == FULL_CATALOG { 200 } else { 300 };
+        match action {
+            "get_live_categories" => Value::Array((1..=groups).map(|id| {
+                let name = if id == 1 {
+                    "Sports (Replay)".to_owned()
+                } else {
+                    format!("Group {id}")
+                };
+                json!({"category_id":id,"category_name":name})
+            }).collect()),
+            "get_live_streams" if mode == REPLAYS_ONLY => json!([
+                {"stream_id":1,"category_id":1,"name":"Private fixture A","epg_channel_id":" N/A "},
+                {"stream_id":2,"category_id":1,"name":"Private fixture B","epg_channel_id":"0"},
+                {"stream_id":3,"category_id":1,"name":"Private fixture C","epg_channel_id":null}
+            ]),
+            "get_live_streams" => Value::Array((1..=200).map(|id| {
+                json!({"stream_id":id,"category_id":id,"name":format!("Channel {id}")})
+            }).collect()),
+            "get_vod_streams" if mode == FULL_CATALOG => json!([{"stream_id":21,"name":"Film"}]),
+            "get_series" if mode == FULL_CATALOG => json!([{"series_id":31,"name":"Show"}]),
+            _ => json!([]),
+        }
+    }
+
     struct Fixture {
         app: App,
         base: String,
@@ -287,6 +315,7 @@ mod tests {
                     if mode==1 {return (axum::http::StatusCode::SERVICE_UNAVAILABLE,"private upstream diagnostic").into_response();}
                     if mode==2 {return Json(json!([])).into_response();}
                     if mode==3 && action=="get_live_streams" {entered.notify_one();release.notified().await;}
+                    if matches!(mode, REPLAYS_ONLY | FULL_CATALOG) {return Json(sports_catalog(action, mode)).into_response();}
                     Json(match action.as_str() {
                         "get_live_categories"=>json!([{"category_id":"9","category_name":"Zulu"},{"category_id":"1","category_name":"Alpha"}]),
                         "get_live_streams"=>json!([{"stream_id":9,"num":2,"name":"Z first","category_id":"9","stream_icon":"http://art.invalid/logo.png"},{"stream_id":1,"name":"A second","category_id":"1"}]),
@@ -332,6 +361,64 @@ mod tests {
         .await
         .unwrap()
     }
+    #[tokio::test]
+    async fn incomplete_live_catalog_fails_first_refresh_and_preserves_last_success() {
+        async fn refresh(f: &Fixture, id: i64, mode: usize) -> Value {
+            f.mode.store(mode, Ordering::Release);
+            let path = format!("/api/iptv/connections/{id}/refresh");
+            let (code, _) = http(&f.app, "member-token-1", "POST", &path, Value::Null).await;
+            assert_eq!(code, axum::http::StatusCode::ACCEPTED);
+            let guard = claim(&f.app.db.lock().unwrap()).unwrap().unwrap();
+            run(f.app.providers.clone(), guard).await;
+            let (code, result) = http(&f.app, "member-token-1", "GET", &path, Value::Null).await;
+            assert_eq!(code, axum::http::StatusCode::OK);
+            result
+        }
+
+        async fn channels(f: &Fixture) -> Value {
+            let (code, page) = http(
+                &f.app, "member-token-1", "GET", "/api/iptv/live/channels", Value::Null,
+            ).await;
+            assert_eq!(code, axum::http::StatusCode::OK);
+            page
+        }
+
+        let f = fixture().await;
+        let id = create(&f).await;
+        let first = refresh(&f, id, REPLAYS_ONLY).await;
+        assert_eq!(first["state"], "failed");
+        assert_eq!(first["error_code"], "provider_refresh_incomplete");
+        assert_eq!(first["error"], "The live channel list looks incomplete. Try syncing again later.");
+        assert!(first["counts"].is_null());
+        assert_eq!(channels(&f).await["generation"], 0);
+
+        let success = refresh(&f, id, FULL_CATALOG).await;
+        assert_eq!(success["state"], "succeeded");
+        assert_eq!(success["counts"]["live"], 200);
+        assert!(success["error_code"].is_null());
+        let before = channels(&f).await;
+        assert_eq!(before["generation"], 1);
+        f.app.db.lock().unwrap().execute(
+            "INSERT INTO provider_cache(provider_id,cache_key,expires_at,payload) VALUES(?1,'get_short_epg:1',?2,'listing')",
+            params![id, crate::util::now() + 300],
+        ).unwrap();
+
+        let failed = refresh(&f, id, REPLAYS_ONLY).await;
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["error_code"], "provider_refresh_incomplete");
+        assert_eq!(failed["counts"], success["counts"]);
+        assert_eq!(channels(&f).await, before);
+        let db = f.app.db.lock().unwrap();
+        let retained = db.query_row(
+            "SELECT (SELECT count(*) FROM provider_vod WHERE provider_id=?1),
+                    (SELECT count(*) FROM provider_live_categories_v2 WHERE provider_id=?1),
+                    (SELECT payload FROM provider_cache WHERE provider_id=?1 AND cache_key='get_short_epg:1')",
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        ).unwrap();
+        assert_eq!(retained, (2, 200, "listing".to_string()));
+    }
+
     #[tokio::test]
     async fn initial_background_refresh_is_atomic_and_failed_refresh_retains_snapshot() {
         let f = fixture().await;
