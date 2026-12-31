@@ -637,6 +637,39 @@ fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> 
     None
 }
 
+pub(super) fn guide_station(name: &str) -> Option<String> {
+    let label = detect_leading_country_and_rest(name).map_or(name, |(_, rest)| rest);
+    let label = strip_trailing_country(label).map_or(label, |(rest, _)| rest);
+    let folded = label.to_lowercase();
+    let mut words: Vec<_> = folded.split_whitespace().collect();
+    let mut edition = None;
+    while let Some(&word) = words.last() {
+        let token = word.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+            .or_else(|| word.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+            .unwrap_or(word);
+        if matches!(token, "hd" | "fhd" | "uhd" | "sd" | "4k" | "8k" | "720p" | "1080p" | "1080i") {
+            words.pop();
+            continue;
+        }
+        let feed = match word {
+            "west" | "(west)" | "(w)" | "pacific" | "(pacific)" => "west",
+            "east" | "(east)" | "(e)" => "east",
+            _ => break,
+        };
+        if edition.replace(feed).is_some() {
+            return None;
+        }
+        words.pop();
+    }
+    if words.is_empty() {
+        return None;
+    }
+    if let Some(feed) = edition {
+        words.push(feed);
+    }
+    Some(words.join(" "))
+}
+
 pub(crate) fn detect_stream_country(name: &str) -> Option<&'static str> {
     let cleaned = strip_zero_width(name);
     let trimmed = strip_leading_bar_tag(&cleaned);

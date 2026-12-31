@@ -37,6 +37,11 @@ pub(crate) struct GuideFetches {
 }
 
 impl GuideFetches {
+    pub(super) fn invalidate(&self, account: i64, channel: &str) {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| key.account != account || key.channel != channel);
+    }
+
     fn source_gate(&self, source: &str) -> Arc<Semaphore> {
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         sources

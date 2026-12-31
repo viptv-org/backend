@@ -440,6 +440,7 @@ pub(crate) async fn put_epg_pin(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_write(&db, &lease)?;
         let result = epg_janitor::set_pin(&db, account_id, &req.channel_id, req.epg_id.as_deref())?;
+        app.live_guide_fetches.invalidate(account_id, req.channel_id.trim());
         Ok(axum::Json(result))
     })
     .await

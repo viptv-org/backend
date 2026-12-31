@@ -54,6 +54,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         );
         CREATE TABLE IF NOT EXISTS live_source_index_v1 (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS live_source_channel_epg ON live_source_channel_v1(source,lower(epg_id));
+        CREATE INDEX IF NOT EXISTS provider_live_epg ON provider_live(provider_id,lower(epg_channel_id));
         CREATE TABLE IF NOT EXISTS live_source_schedule_v1 (
             source TEXT NOT NULL, epg_id TEXT NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
             title TEXT NOT NULL, description TEXT,
@@ -241,7 +242,7 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
     let mut index = live_match::GuideIndex::default();
     let order: HashMap<String, usize> = feeds().into_iter().enumerate().map(|(i, (feed, _))| (feed, i)).collect();
     let mut channels = channels;
-    channels.sort_by_key(|(feed, id, ..)| (order.get(feed).copied().unwrap_or(usize::MAX), id.clone()));
+    channels.sort_by_key(|(feed, id, _, scheduled)| (!scheduled, order.get(feed).copied().unwrap_or(usize::MAX), id.clone()));
     for (feed, id, names, scheduled) in channels {
         let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
         let channel = live_xmltv::GuideChannel { id: id.clone(), names, icon: None };

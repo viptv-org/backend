@@ -63,6 +63,7 @@ async fn a_bare_usa_west_stream_uses_the_native_pacific_programme_times() {
     let now = crate::util::now();
     {
         let db = app.db.lock().unwrap();
+        db.execute("INSERT INTO public_guide_channel_v1 VALUES('test/empty','Example.Movies.(Pacific).us2','[\"Example Movies (Pacific)\"]',0)", []).unwrap();
         db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
                 VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
             INSERT INTO provider_ownership VALUES(1,1);
@@ -131,6 +132,12 @@ async fn shared_provider_ids_keep_east_and_west_separate_in_raw_and_merged_guide
         assert_eq!(status, StatusCode::OK, "{pin}");
         let (_, guide) = request(&app, "member-token-1", "GET", &format!("/api/profiles/1/live/{id}/guide"), Value::Null).await;
         assert_eq!(guide["programs"][0]["title"], "Manual Choice", "{guide}");
+    }
+    let (status, pinned) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids": ids, "from": now, "to": now + 3600})).await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    for index in [1, 4] {
+        assert_eq!(pinned["guides"][index]["programs"][0]["title"], "Manual Choice", "{}", ids[index]);
     }
 }
 

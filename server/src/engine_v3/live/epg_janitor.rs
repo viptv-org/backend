@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine_v3::live::categories;
-use crate::engine_v3::live::matcher::{self, MatcherIndex, Sensitivity, StreamCandidate};
+use crate::engine_v3::live::matcher;
 use serde::{Deserialize, Serialize};
 
 const HEAL_WINDOW_SECONDS: i64 = 24 * 60 * 60;
@@ -212,15 +212,6 @@ fn compatible_editions(channel: &str, stream: &str) -> bool {
     !(target.east && (raw.west || raw.pacific) || (target.west || target.pacific) && raw.east)
 }
 
-fn same_station(channel: &str, candidate: &str) -> bool {
-    let target = matcher::detect_region(channel);
-    let raw = matcher::detect_region(candidate);
-    let name = matcher::normalize_name(channel);
-    !name.is_empty()
-        && name == matcher::normalize_name(candidate)
-        && (target.west || target.pacific) == (raw.west || raw.pacific)
-        && matcher::detect_timeshift(channel) == matcher::detect_timeshift(candidate)
-}
 
 pub(super) struct GuideBacking {
     pub source: String,
@@ -392,12 +383,38 @@ enum TargetKind {
     RawProvider(String),
 }
 
+#[derive(Default)]
+struct Market {
+    country: Option<String>,
+    conflicting: bool,
+}
+
+impl Market {
+    fn include(&mut self, hint: Option<&str>) {
+        if let Some(country) = hint {
+            let current = self.country.get_or_insert_with(|| country.to_owned());
+            self.conflicting |= !current.eq_ignore_ascii_case(country);
+        }
+    }
+
+    fn include_channel(&mut self, name: &str, group: Option<&str>, epg: Option<&str>) {
+        self.include(matcher::detect_stream_country(name));
+        self.include(group.and_then(matcher::detect_category_country));
+        self.include(epg.and_then(live_match::guide_country).as_deref());
+    }
+
+    fn compatible(&self, other: &Self) -> bool {
+        !self.conflicting && !other.conflicting && self.country.as_ref().zip(other.country.as_ref())
+            .is_none_or(|(left, right)| left.eq_ignore_ascii_case(right))
+    }
+}
+
 struct ScanChannel {
     kind: TargetKind,
     channel_id: String,
     name: String,
     current_epg_id: Option<String>,
-    country: Option<String>,
+    market: Market,
     pinned: bool,
     backing: Vec<GuideBacking>,
 }
@@ -406,7 +423,8 @@ struct WorkingEpgEntry {
     epg_id: String,
     source: String,
     public_feed: Option<String>,
-    match_name: String,
+    market: Market,
+    station: Option<String>,
 }
 
 fn load_working_epg_pool(
@@ -415,150 +433,66 @@ fn load_working_epg_pool(
     now: i64,
     until: i64,
 ) -> Result<Vec<WorkingEpgEntry>, ApiError> {
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-
-    // 1. Working provider_schedule_v1 entries across all enabled providers
-    let mut live_names: HashMap<(i64, String), String> = HashMap::new();
-    let mut ln_stmt = db
-        .prepare(
-            "SELECT l.provider_id, l.epg_channel_id, l.name
-             FROM provider_live l
-             JOIN providers p ON p.id=l.provider_id
-             JOIN provider_ownership o ON o.provider_id=p.id
-             WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1
-               AND l.epg_channel_id IS NOT NULL AND trim(l.epg_channel_id) != ''",
-        )
-        .map_err(db_error)?;
-    for row in ln_stmt
-        .query_map([account_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(db_error)?
-    {
-        let (pid, epg_id, name) = row.map_err(db_error)?;
-        live_names
-            .entry((pid, epg_id.to_ascii_lowercase()))
-            .or_insert(name);
-    }
-
-    let mut p_stmt = db
-        .prepare(
-            "SELECT DISTINCT s.provider_id, s.epg_id
-             FROM provider_schedule_v1 s
-             JOIN providers p ON p.id=s.provider_id
-             JOIN provider_ownership o ON o.provider_id=p.id
-             WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1
-               AND s.stop>?2 AND s.start<?3
-             ORDER BY s.provider_id, s.epg_id",
-        )
-        .map_err(db_error)?;
-    for row in p_stmt
-        .query_map(params![account_id, now, until], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(db_error)?
-    {
-        let (provider_id, epg_id) = row.map_err(db_error)?;
-        let lower_epg = epg_id.to_ascii_lowercase();
-        let name = live_names
-            .get(&(provider_id, lower_epg.clone()))
-            .cloned()
-            .unwrap_or_else(|| epg_id.clone());
-        let key = (format!("provider:{provider_id}"), lower_epg, name.to_ascii_lowercase());
-        if seen.insert(key) {
-            entries.push(WorkingEpgEntry {
-                epg_id,
-                source: format!("provider:{provider_id}"),
-                public_feed: None,
-                match_name: name,
-            });
+    let mut entries: HashMap<(String, String), WorkingEpgEntry> = HashMap::new();
+    let mut schedules = db.prepare(
+        "SELECT 'provider:'||s.provider_id,s.epg_id,l.name,l.category
+         FROM (SELECT DISTINCT s.provider_id,s.epg_id FROM provider_schedule_v1 s
+               JOIN providers p ON p.id=s.provider_id
+               JOIN provider_ownership o ON o.provider_id=p.id
+               WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1
+                 AND s.stop>?2 AND s.start<?3) s
+         LEFT JOIN provider_live l ON l.provider_id=s.provider_id AND lower(l.epg_channel_id)=lower(s.epg_id)
+         UNION ALL
+         SELECT s.source,s.epg_id,c.name,c.group_name
+         FROM (SELECT DISTINCT source,epg_id FROM live_source_schedule_v1
+               WHERE stop>?2 AND start<?3 AND source IN (
+                 SELECT 'xtream:'||id FROM engine_xtream_connections WHERE account_id=?1 AND enabled=1
+                 UNION ALL SELECT 'm3u:'||id FROM engine_m3u_connections WHERE account_id=?1 AND enabled=1
+               )) s
+         LEFT JOIN live_source_channel_v1 c ON c.source=s.source AND lower(c.epg_id)=lower(s.epg_id)",
+    ).map_err(db_error)?;
+    for row in schedules.query_map(params![account_id, now, until], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+    }).map_err(db_error)? {
+        let (source, epg_id, name, group) = row.map_err(db_error)?;
+        let match_name = name.unwrap_or_else(|| epg_id.replace('.', " "));
+        let station = matcher::guide_station(&match_name);
+        let entry = entries.entry((source.clone(), epg_id.to_ascii_lowercase())).or_insert_with(|| WorkingEpgEntry {
+            source, epg_id: epg_id.clone(), market: Market::default(), station: station.clone(), public_feed: None,
+        });
+        entry.market.include_channel(&match_name, group.as_deref(), Some(&epg_id));
+        if entry.station != station {
+            entry.station = None;
         }
     }
-
-    // 2. Working live_source_schedule_v1 entries owned by account
-    let mut s_stmt = db
-        .prepare(
-            "SELECT DISTINCT s.source, s.epg_id, COALESCE(c.name, s.epg_id)
-             FROM live_source_schedule_v1 s
-             LEFT JOIN live_source_channel_v1 c ON c.source=s.source AND lower(c.epg_id)=lower(s.epg_id)
-             WHERE s.stop>?1 AND s.start<?2
-               AND (
-                   (s.source LIKE 'm3u:%' AND CAST(substr(s.source,5) AS INTEGER) IN
-                       (SELECT id FROM engine_m3u_connections WHERE account_id=?3 AND enabled=1))
-                   OR (s.source LIKE 'xtream:%' AND CAST(substr(s.source,8) AS INTEGER) IN
-                       (SELECT id FROM engine_xtream_connections WHERE account_id=?3 AND enabled=1))
-               )",
-        )
-        .map_err(db_error)?;
-    for row in s_stmt
-        .query_map(params![now, until, account_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(db_error)?
-    {
-        let (source, epg_id, name) = row.map_err(db_error)?;
-        let key = (source.clone(), epg_id.to_ascii_lowercase(), name.to_ascii_lowercase());
-        if seen.insert(key) {
-            entries.push(WorkingEpgEntry {
-                epg_id,
-                source,
-                public_feed: None,
-                match_name: name,
-            });
-        }
-    }
-
-    // 3. Working public_guide entries with real programmes in the next 24h
-    let mut pub_stmt = db
-        .prepare(
-            "SELECT c.feed, c.guide_id, c.names
-             FROM public_guide_channel_v1 c
-             WHERE EXISTS(
-                 SELECT 1 FROM public_guide_programme_v1 p
-                 WHERE p.feed=c.feed AND p.guide_id=c.guide_id AND p.stop>?1 AND p.start<?2
-             )",
-        )
-        .map_err(db_error)?;
-    for row in pub_stmt
-        .query_map(params![now, until], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(db_error)?
-    {
-        let (feed, guide_id, names_json) = row.map_err(db_error)?;
+    let mut public = db.prepare(
+        "SELECT c.feed,c.guide_id,c.names FROM public_guide_channel_v1 c
+         WHERE c.scheduled=1 AND EXISTS(SELECT 1 FROM public_guide_programme_v1 p
+            WHERE p.feed=c.feed AND p.guide_id=c.guide_id AND p.stop>?1 AND p.start<?2)",
+    ).map_err(db_error)?;
+    for row in public.query_map(params![now, until], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    }).map_err(db_error)? {
+        let (feed, epg_id, names_json) = row.map_err(db_error)?;
         let names: Vec<String> = serde_json::from_str(&names_json).unwrap_or_default();
-        let display_names: Vec<String> = if names.is_empty() {
-            vec![guide_id.clone()]
-        } else {
-            names
-        };
-        for name in display_names {
-            let key = (format!("public:{feed}"), guide_id.to_ascii_lowercase(), name.to_ascii_lowercase());
-            if seen.insert(key) {
-                entries.push(WorkingEpgEntry {
-                    epg_id: guide_id.clone(),
-                    source: format!("public:{feed}"),
-                    public_feed: Some(feed.clone()),
-                    match_name: name,
-                });
-            }
+        let mut market = Market::default();
+        if let Some((_, region)) = feed.rsplit_once('/') {
+            market.include(live_match::guide_country(&format!("feed.{region}")).as_deref());
         }
+        for name in &names {
+            market.include_channel(name, None, Some(&epg_id));
+        }
+        let station = names.first().and_then(|name| matcher::guide_station(name));
+        if names.iter().skip(1).any(|name| matcher::guide_station(name) != station) {
+            continue;
+        }
+        let source = format!("public:{feed}");
+        entries.insert((source.clone(), epg_id.clone()), WorkingEpgEntry {
+            source, epg_id, market, station, public_feed: Some(feed),
+        });
     }
-
-    Ok(entries)
+    Ok(entries.into_values().collect())
 }
 
 
@@ -580,7 +514,7 @@ pub(crate) fn scan_and_heal(
                 .map(|p| p.country.clone());
             let mut stmt = db.prepare(
                 "SELECT ch.id, ch.channel_name, ch.epg_id, ch.pinned_epg_id, b.source_id, b.raw_channel_id,
-                        COALESCE(l.name,c.name), COALESCE(l.epg_channel_id,c.epg_id)
+                        COALESCE(l.name,c.name), COALESCE(l.epg_channel_id,c.epg_id), COALESCE(l.category,c.group_name)
                  FROM live_lineup_channels ch
                  JOIN live_lineup_channel_streams b ON b.channel_id=ch.id
                  LEFT JOIN provider_live l ON l.id=b.raw_channel_id AND 'iptv:'||l.provider_id=b.source_id
@@ -592,26 +526,30 @@ pub(crate) fn scan_and_heal(
             for row in stmt.query_map(params![account_id, lineup_id], |r| Ok((
                 r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?,
             ))).map_err(db_error)? {
-                let (id, name, epg_id, pin, source, live_id, raw_name, epg) = row.map_err(db_error)?;
+                let (id, name, epg_id, pin, source, live_id, raw_name, epg, group) = row.map_err(db_error)?;
                 let source = source.replacen("iptv:", "provider:", 1);
                 if !allowed.contains(&source) || !compatible_editions(&name, &raw_name) {
                     continue;
                 }
                 let channel_id = format!("lineup:{id}");
                 if targets.last().is_none_or(|ch| ch.channel_id != channel_id) {
+                    let mut market = Market::default();
+                    market.include(preset_country.as_deref());
+                    market.include_channel(&name, None, epg_id.as_deref());
                     targets.push(ScanChannel {
                         kind: TargetKind::Lineup(id),
                         channel_id,
                         name,
                         current_epg_id: epg_id,
-                        country: preset_country.clone(),
+                        market,
                         pinned: pin.is_some(),
                         backing: Vec::new(),
                     });
                 }
                 if let Some(ch) = targets.last_mut() {
+                    ch.market.include_channel(&raw_name, group.as_deref(), epg.as_deref());
                     ch.backing.push(GuideBacking { source, live_id, epg });
                 }
             }
@@ -645,9 +583,8 @@ pub(crate) fn scan_and_heal(
             if !allowed.contains(&source) {
                 continue;
             }
-            let country = matcher::detect_stream_country(&name)
-                .or_else(|| cat.as_deref().and_then(matcher::detect_category_country))
-                .map(str::to_owned);
+            let mut market = Market::default();
+            market.include_channel(&name, cat.as_deref(), epg_id.as_deref());
             targets.push(ScanChannel {
                 kind: TargetKind::RawProvider(id.clone()),
                 pinned: false,
@@ -655,7 +592,7 @@ pub(crate) fn scan_and_heal(
                 channel_id: id,
                 name,
                 current_epg_id: epg_id,
-                country,
+                market,
             });
         }
     }
@@ -685,23 +622,12 @@ pub(crate) fn scan_and_heal(
         .map_err(db_error)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db_error)?;
-    let candidates: Vec<StreamCandidate> = pool
-        .iter()
-        .enumerate()
-        .map(|(i, e)| StreamCandidate {
-            source_id: e.source.clone(),
-            raw_channel_id: i.to_string(),
-            name: e.match_name.clone(),
-            category_name: None,
-            logo_url: None,
-            epg_id: Some(e.epg_id.clone()),
-        })
-        .collect();
-    let index = if candidates.is_empty() {
-        None
-    } else {
-        Some(MatcherIndex::build(&candidates))
-    };
+    let mut index: HashMap<&str, Vec<&WorkingEpgEntry>> = HashMap::new();
+    for entry in &pool {
+        if let Some(station) = &entry.station {
+            index.entry(station).or_default().push(entry);
+        }
+    }
 
     let scanned = targets.len();
     let mut missing_before = 0usize;
@@ -724,24 +650,14 @@ pub(crate) fn scan_and_heal(
         }
         missing_before += 1;
 
-        let Some(ref idx) = index else {
-            continue;
-        };
-        let matches = idx.match_channel(
-            &ch.name,
-            None,
-            &[],
-            ch.country.as_deref(),
-            Sensitivity::Balanced,
-        );
-        let mut safe = matches.iter().filter(|candidate| {
-            let entry = &pool[candidate.candidate_index];
-            (entry.public_feed.is_some() || ch.backing.iter().any(|s| s.source == entry.source))
-                && same_station(&ch.name, &entry.match_name)
+        let Some(station) = matcher::guide_station(&ch.name) else { continue };
+        let Some(candidates) = index.get(station.as_str()) else { continue };
+        let mut safe = candidates.iter().copied().filter(|entry| {
+            ch.market.compatible(&entry.market)
+                && (entry.public_feed.is_some() || ch.backing.iter().any(|s| s.source == entry.source))
         });
-        let Some(best) = safe.next() else { continue };
-        let entry = &pool[best.candidate_index];
-        if safe.any(|other| !pool[other.candidate_index].epg_id.eq_ignore_ascii_case(&entry.epg_id)) {
+        let Some(entry) = safe.next() else { continue };
+        if safe.next().is_some() {
             continue;
         }
         healed += 1;
@@ -753,8 +669,8 @@ pub(crate) fn scan_and_heal(
                 epg_id: entry.epg_id.clone(),
                 new_epg_id: entry.epg_id.clone(),
                 source: entry.source.clone(),
-                method: best.method.into(),
-                score: best.score,
+                method: "exact".into(),
+                score: 100,
             });
         }
         if apply {
@@ -883,6 +799,52 @@ mod tests {
         assert!(resolve_pinned_guide(&db, 1, "iptv:10:1", &connections, "provider:10", now - 3600, now + 7200)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn repair_requires_the_exact_station_market_and_edition() {
+        let mut db = test_db();
+        super::super::lineup::init(&db).unwrap();
+        let now = util::now();
+        db.execute("INSERT INTO live_view_settings(account_id,mode,active_lineup_id) VALUES(1,'lineup','US_Combined')", []).unwrap();
+        for (id, name) in [
+            (1, "Quiz Show Central"),
+            (2, "Rolling News (Español)"),
+            (3, "Cedar Home"),
+            (4, "Bayside Kids"),
+            (5, "Daily Weather"),
+            (6, "Example Movies West"),
+        ] {
+            let raw = format!("iptv:10:{id}");
+            insert_channel(&db, &raw, name, None);
+            db.execute("INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number)
+                        VALUES(?1,1,'US_Combined','Fixture',?2,?1)", params![id, name]).unwrap();
+            db.execute("INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                        VALUES(?1,'iptv:10',?2,?3,'manual',100,1)", params![id, raw, name]).unwrap();
+        }
+        insert_channel(&db, "iptv:10:101", "US | Quiz Show Network", Some("quiz.us"));
+        insert_channel(&db, "iptv:10:102", "Rolling News", Some("news.us"));
+        insert_channel(&db, "iptv:10:103", "US | Daily Weather FHD", Some("weather.us"));
+        for id in ["quiz.us", "news.us", "weather.us"] {
+            schedule(&db, id, "On air", now - 60, now + 3600);
+        }
+        for (id, name) in [
+            ("cedar.ca2", "Cedar Home"),
+            ("bay1.us", "Bayside Kids"),
+            ("bay2.us", "Bayside Kids"),
+            ("movies.us", "Example Movies (E)"),
+        ] {
+            db.execute("INSERT INTO public_guide_channel_v1 VALUES('test/linear',?1,?2,1)",
+                params![id, json!([name]).to_string()]).unwrap();
+            db.execute("INSERT INTO public_guide_programme_v1(feed,guide_id,start,stop,title)
+                        VALUES('test/linear',?1,?2,?3,'On air')", params![id, now - 60, now + 3600]).unwrap();
+        }
+        let connections = super::super::configuration::connections(&db, 1, 1).unwrap();
+        for apply in [false, true] {
+            let report = scan_and_heal(&mut db, 1, &connections, apply).unwrap();
+            let links: Vec<_> = report.samples.iter().map(|s| (s.channel_name.as_str(), s.epg_id.as_str())).collect();
+            assert_eq!(links, [("Daily Weather", "weather.us")]);
+        }
     }
 
     #[test]
