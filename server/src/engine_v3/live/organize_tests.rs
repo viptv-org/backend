@@ -33,6 +33,31 @@ fn seed(app: &crate::App) {
 }
 
 #[tokio::test]
+async fn gap_review_is_advertised_only_for_the_active_us_lineup() {
+    let app = fixture();
+    for (mode, preset, available) in [
+        ("lineup", "UK_Combined", false),
+        ("lineup", "US_Combined", true),
+        ("combined", "US_Combined", false),
+        ("raw", "US_Combined", false),
+    ] {
+        let (status, _) = request(
+            &app,
+            "member-token-1",
+            "PUT",
+            "/api/iptv/live/settings",
+            json!({"mode":mode,"active_lineup_id":preset}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, lineups) =
+            request(&app, "member-token-1", "GET", "/api/iptv/live/lineups", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(lineups["gap_review"].as_bool().unwrap_or(false), available);
+    }
+}
+
+#[tokio::test]
 async fn settings_categories_and_lineups_routes_roundtrip() {
     let app = fixture();
     let (status, settings) =

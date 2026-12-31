@@ -18,10 +18,14 @@ fn authorize_read(db: &Connection, lease: &ResourceLease) -> Result<i64, ApiErro
     lease.principal.account_id().ok_or_else(auth::unauthorized)
 }
 
-fn authorize_write(db: &Connection, lease: &ResourceLease) -> Result<i64, ApiError> {
-    let account_id = authorize_read(db, lease)?;
+pub(super) fn can_write(lease: &ResourceLease) -> bool {
     let auth::Principal::Account { role, .. } = &lease.principal;
-    if !matches!(role.as_str(), "owner" | "member") {
+    matches!(role.as_str(), "owner" | "member")
+}
+
+pub(super) fn authorize_write(db: &Connection, lease: &ResourceLease) -> Result<i64, ApiError> {
+    let account_id = authorize_read(db, lease)?;
+    if !can_write(lease) {
         return Err(auth::forbidden());
     }
     Ok(account_id)
@@ -189,7 +193,8 @@ pub(crate) async fn get_lineups(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_read(&db, &lease)?;
-        let response = lineup::list_lineups(&db, account_id)?;
+        let gap_review = gaps::available(&db, &app, &lease, account_id)?;
+        let response = lineup::list_lineups(&db, account_id, gap_review)?;
         Ok(axum::Json(json!(response)))
     })
     .await

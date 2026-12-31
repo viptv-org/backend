@@ -9,6 +9,7 @@ mod configuration;
 pub(crate) mod epg_janitor;
 pub(crate) mod favorites;
 mod fetch_gates;
+pub(crate) mod gaps;
 mod guide_fetches;
 #[cfg(test)]
 #[path = "live/guide_fetches_tests.rs"]
