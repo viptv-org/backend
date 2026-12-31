@@ -374,20 +374,24 @@ fn rematch_current(service: &ProviderService, source: Option<&str>) -> Result<Op
         }
     }
     let repairs = crate::engine_v3::live::epg_janitor::revalidate_public_repairs(&tx).map_err(db_error)?;
-    tx.execute(
+    request_missing(&tx, &repairs, true)?;
+    tx.commit().map_err(db_error)?;
+    Ok(Some(Rematch { applied: matches.len(), repairs }))
+}
+
+fn request_missing(db: &Connection, repairs: &HashSet<(String, String)>, include_links: bool) -> Result<usize, String> {
+    db.execute(
         "WITH wanted(feed,guide_id) AS (
-            SELECT feed,guide_id FROM public_guide_match_v2
+            SELECT feed,guide_id FROM public_guide_match_v2 WHERE ?2
             UNION ALL SELECT value->>0,value->>1 FROM json_each(?1)
          )
          UPDATE public_guide_feed_v1 SET checked_at=CASE WHEN failure IS NULL THEN 0 ELSE checked_at END,
             etag=NULL,last_modified=NULL WHERE feed IN (
             SELECT DISTINCT m.feed FROM wanted m JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
             WHERE c.scheduled=1 AND NOT EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))",
-        [json!(repairs).to_string()],
+        params![json!(repairs).to_string(), include_links],
     )
-    .map_err(db_error)?;
-    tx.commit().map_err(db_error)?;
-    Ok(Some(Rematch { applied: matches.len(), repairs }))
+    .map_err(db_error)
 }
 
 fn due(db: &Connection, feed: &str, now: i64) -> Result<bool, String> {
@@ -413,6 +417,20 @@ fn record(db: &Connection, feed: &str, now: i64, failure: Option<&str>) {
 }
 
 impl ProviderService {
+    pub(crate) fn refresh_repair_candidates(&self) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let needed = service.blocking(|s| {
+                let db = s.lock()?;
+                let repairs = crate::engine_v3::live::epg_janitor::wanted_repair_guides(&db).map_err(db_error)?;
+                request_missing(&db, &repairs, false)
+            }).await;
+            if needed.is_ok_and(|count| count > 0) {
+                service.refresh_public_guide_if_due();
+            }
+        });
+    }
+
     pub(crate) fn rematch_public_guide(&self, source: Option<String>) {
         let service = self.clone();
         tokio::spawn(async move {

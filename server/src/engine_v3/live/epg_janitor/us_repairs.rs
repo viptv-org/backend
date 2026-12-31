@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const PRESET: &str = "US_Combined";
 
-pub(super) fn equivalence(name: &str) -> Option<(&'static str, &'static str)> {
+fn equivalence(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "ESPN8: The Ocho" => ("espn8 the ocho", "espn8 the ocho"),
         "STARZ Kids & Family" => ("starz kids & family", "starz kids"),
@@ -14,7 +14,7 @@ pub(super) fn equivalence(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-pub(super) fn corroborated(
+fn corroborated(
     preset: &str,
     label: &str,
     group: Option<&str>,
@@ -22,6 +22,7 @@ pub(super) fn corroborated(
 ) -> bool {
     let Some((stream, guide)) = equivalence(preset) else { return false };
     if matcher::detect_stream_country(label) != Some("US")
+        || matcher::strip_trailing_country(label).is_some_and(|(_, market)| market != "US")
         || matcher::guide_station(label).as_deref() != Some(stream)
         || group.is_some_and(gaps::conflicting_group)
     {
@@ -35,6 +36,66 @@ pub(super) fn corroborated(
     };
     let stem: String = witness.chars().filter(char::is_ascii_alphanumeric).collect();
     id.is_some_and(|id| id.eq_ignore_ascii_case(&format!("{stem}.us")))
+}
+
+fn exact_backing(
+    preset: &str,
+    label: &str,
+    group: Option<&str>,
+    epg: Option<&str>,
+) -> bool {
+    let Some(station) = matcher::guide_station(label) else { return false };
+    let mut market = Market::default();
+    market.include(Some("US"));
+    market.include_channel(label, group, epg);
+    if market.conflicting || group.is_some_and(gaps::conflicting_group) {
+        return false;
+    }
+    if matcher::guide_station(preset).as_deref() != Some(&station)
+        && !matches!((preset,station.as_str()),
+            ("beIN SPORTS en Español","bein sports en espanol") |
+            ("Paramount+ with SHOWTIME","paramount+ with showtime east"))
+    {
+        return false;
+    }
+    let Some(id) = epg.filter(|id| !id.is_empty()) else { return true };
+    if id.bytes().all(|b| b.is_ascii_digit()) {
+        return preset == "NBC Sports Now";
+    }
+    let stem: String = station.chars().filter(char::is_ascii_alphanumeric).collect();
+    id.eq_ignore_ascii_case(&format!("{stem}.us"))
+        || corroborated(preset, label, group, Some(id))
+}
+
+pub(super) fn current(
+    db: &Connection,
+    channel: &str,
+    backing: &[GuideBacking],
+) -> Result<bool, ApiError> {
+    let Some(id) = channel.strip_prefix("lineup:") else { return Ok(true) };
+    let mut stmt = db.prepare_cached(
+        "SELECT ch.channel_name,m.feed,m.guide_id,c.names FROM live_lineup_channels ch
+         JOIN public_guide_match_v2 m ON m.live_id=?1 AND m.source='epg_janitor'
+         JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
+         WHERE ch.id=?2 AND ch.lineup_id=?3",
+    ).map_err(db_error)?;
+    let listing = stmt.query_row(params![channel,id,PRESET], |r| {
+        Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))
+    }).optional().map_err(db_error)?;
+    let Some((name, feed, guide, names)) = listing else { return Ok(true) };
+    let Some((station, region)) = public_station(&feed, &guide, &names) else { return Ok(false) };
+    if region.conflicting || region.country.is_some_and(|country| !country.eq_ignore_ascii_case("US")) {
+        return Ok(false);
+    }
+    let exact = matcher::guide_station(&name).as_deref() == Some(&station);
+    Ok(backing.iter().any(|s| {
+        if exact {
+            exact_backing(&name, &s.name, s.group.as_deref(), s.epg.as_deref())
+        } else {
+            s.source.starts_with("provider:") && equivalence(&name).is_some_and(|(_, title)| title == station)
+                && corroborated(&name, &s.name, s.group.as_deref(), s.epg.as_deref())
+        }
+    }))
 }
 
 pub(super) struct Choice {
@@ -85,19 +146,16 @@ fn targets(db: &Connection) -> rusqlite::Result<HashMap<String, Target>> {
         let mut market = Market::default();
         market.include(Some("US"));
         market.include_channel(&stream, group.as_deref(), epg.as_deref());
-        market.include_channel(&name, None, current.as_deref());
+        market.include_channel(&name, None, None);
         if market.conflicting || !compatible_editions(&name, &stream) {
             targets.remove(&id);
             rejected.insert(id);
             continue;
         }
         let mut existing = None;
-        let station = if let Some((_, listing)) = equivalence(&name) {
-            if !corroborated(&name, &stream, group.as_deref(), epg.as_deref()) {
-                targets.remove(&id);
-                rejected.insert(id);
-                continue;
-            }
+        let station = if let Some((_, listing)) = equivalence(&name)
+            .filter(|_| corroborated(&name, &stream, group.as_deref(), epg.as_deref()))
+        {
             existing = current.filter(|id| {
                 !id.is_empty() && !epg.as_ref().is_some_and(|raw| {
                     raw.eq_ignore_ascii_case(id) || (name == "STARZ Kids & Family" &&
@@ -105,9 +163,13 @@ fn targets(db: &Connection) -> rusqlite::Result<HashMap<String, Target>> {
                 })
             });
             listing.to_owned()
-        } else {
+        } else if exact_backing(&name, &stream, group.as_deref(), epg.as_deref()) {
             let Some(station) = matcher::guide_station(&name) else { continue };
             station
+        } else {
+            targets.remove(&id);
+            rejected.insert(id);
+            continue;
         };
         targets.entry(id).or_insert_with(|| Target {
             station, existing, sources: HashSet::new(),
@@ -133,13 +195,17 @@ pub(super) fn candidates(db: &Connection) -> rusqlite::Result<HashMap<String, Ch
         let id: String = row.get(1)?;
         let lower = id.to_ascii_lowercase();
         let Some((stem, market)) = lower.rsplit_once('.') else { continue };
+        let region = matcher::detect_region(stem);
         if !market.strip_prefix("us").is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit()))
-            || matcher::detect_region(stem).any() || matcher::detect_timeshift(stem).is_some()
-            || stem.ends_with("west") || stem.ends_with("pacific")
+            || matcher::detect_timeshift(stem).is_some() || region.east || stem.ends_with("east")
         {
             continue;
         }
         let Some((station, market)) = public_station(&feed, &id, &row.get::<_, String>(2)?) else { continue };
+        let west = region.west || region.pacific || stem.ends_with("west") || stem.ends_with("pacific");
+        if west && !station.ends_with(" west") {
+            continue;
+        }
         if !wanted.contains(station.as_str()) || market.conflicting || live_match::guide_country(&id).as_deref() != Some("us") {
             continue;
         }

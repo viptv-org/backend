@@ -504,7 +504,6 @@ async fn saved_us_rows_retain_unique_repair_candidates_without_assigning_them() 
         db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
                 VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
             INSERT INTO provider_ownership VALUES(1,1);
-            INSERT INTO live_view_settings(account_id,mode,active_lineup_id) VALUES(1,'lineup','US_Combined');
             INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
                 VALUES('test-a',1,'1','USA TCM HD','USA | Movies','TurnerClassicMovies.us'),
                       ('test-b',1,'2','USA IndiePlex HD','USA | Movies',NULL),
@@ -518,8 +517,12 @@ async fn saved_us_rows_retain_unique_repair_candidates_without_assigning_them() 
                       (2,'iptv:1','test-b','USA IndiePlex HD','manual',100,1),
                       (3,'iptv:1','test-c','USA Other','manual',100,1);").unwrap();
     }
-    assert_eq!(rematch(&app.providers, None), Ok(0));
-    assert!(due(&app.db.lock().unwrap(), "test/linear", now).unwrap());
+    let (status, _) = request(&app, "member-token-1", "PUT", "/api/iptv/live/settings",
+        json!({"mode":"lineup","active_lineup_id":"US_Combined"})).await;
+    assert_eq!(status, StatusCode::OK);
+    crate::test_support::eventually("activation requests the missing public rows", async || {
+        due(&app.db.lock().unwrap(), "test/linear", now).unwrap().then_some(())
+    }).await;
     store().await.unwrap();
     assert_eq!(rematch(&app.providers, None), Ok(0));
     {
@@ -532,6 +535,42 @@ async fn saved_us_rows_retain_unique_repair_candidates_without_assigning_them() 
     }
     let (_, preview) = request(&app, "member-token-1", "POST", "/api/iptv/live/epg-heal", json!({"apply":false})).await;
     assert_eq!(preview["healed"], 2, "{preview}");
+    app.db.lock().unwrap().execute("UPDATE provider_live SET name='USA Unrelated HD' WHERE id='test-b'", []).unwrap();
+    let (_, changed) = request(&app, "member-token-1", "POST", "/api/iptv/live/epg-heal", json!({"apply":false})).await;
+    assert_eq!(changed["healed"], 1, "{changed}");
+    store().await.unwrap();
+    let db = app.db.lock().unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM public_guide_programme_v1 WHERE guide_id='indie.us2'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_exact_custom_station_keeps_its_guide_without_public_alias_evidence() {
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO live_view_settings(account_id,mode,active_lineup_id) VALUES(1,'lineup','US_Combined');
+            INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('test',1,'1','USA TCM HD');
+            INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number)
+                VALUES(1,1,'custom:1','Movies','TCM',1);
+            INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                VALUES(1,'iptv:1','test','USA TCM HD','manual',100,1);
+            INSERT INTO public_guide_channel_v1 VALUES('test/linear','film.us','[\"TCM\"]',1);").unwrap();
+        db.execute("INSERT INTO public_guide_programme_v1(feed,guide_id,start,stop,title)
+                    VALUES('test/linear','film.us',?1,?2,'Classic')", [now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:1',?1,?2)", params![now+600,json!({"epg_listings":[]}).to_string()]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (_, report) = request(&app, "member-token-1", "POST", "/api/iptv/live/epg-heal", json!({"apply":true})).await;
+    assert_eq!(report["healed"], 1, "{report}");
+    let (_, guide) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/lineup:1/guide", Value::Null).await;
+    assert_eq!(guide["programs"][0]["title"], "Classic");
+    let (_, batch) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids":["lineup:1"],"from":now,"to":now + 3600})).await;
+    assert_eq!(batch["guides"][0]["programs"], guide["programs"]);
 }
 
 #[tokio::test]

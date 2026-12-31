@@ -218,7 +218,8 @@ pub(super) struct GuideBacking {
     pub live_id: String,
     epg: Option<String>,
     pub compatible: bool,
-    reviewed_station: bool,
+    name: String,
+    group: Option<String>,
 }
 
 pub(super) fn guide_backings(
@@ -249,14 +250,13 @@ pub(super) fn guide_backings(
             (stream.source_id.clone(), row)
         };
         let Some((name, epg, group)) = row else { continue };
-        let reviewed_station = source.starts_with("provider:")
-            && us_repairs::corroborated(channel_name, &name, group.as_deref(), epg.as_deref());
         backing.push(GuideBacking {
             source,
             live_id: live_id.to_owned(),
             epg,
             compatible: compatible_editions(channel_name, &name),
-            reviewed_station,
+            name,
+            group,
         });
     }
     Ok(backing)
@@ -367,7 +367,7 @@ pub(super) fn resolve_borrowed_guide(
     if let Some(rows) = crate::provider::public_guide::stored(
         db, "epg_janitor", channel_id, None, from, to,
     )? {
-        if us_repairs::equivalence(channel_name).is_none() || backing.iter().any(|s| s.reviewed_station) {
+        if us_repairs::current(db, channel_id, backing)? {
             if let Some(guide) = available(&rows) {
                 return Ok(Some((guide, "public_guide")));
             }
@@ -450,6 +450,7 @@ impl Market {
 
     fn include_channel(&mut self, name: &str, group: Option<&str>, epg: Option<&str>) {
         self.include(matcher::detect_stream_country(name));
+        self.include(matcher::strip_trailing_country(name).map(|(_, country)| country));
         self.include(group.and_then(matcher::detect_category_country));
         self.include(epg.and_then(live_match::guide_country).as_deref());
     }
@@ -467,6 +468,7 @@ struct ScanChannel {
     current_epg_id: Option<String>,
     market: Market,
     pinned: bool,
+    us_preset: bool,
     backing: Vec<GuideBacking>,
 }
 
@@ -500,6 +502,10 @@ pub(crate) fn restore_public_repairs(db: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+pub(crate) fn wanted_repair_guides(db: &Connection) -> rusqlite::Result<HashSet<(String, String)>> {
+    Ok(us_repairs::candidates(db)?.into_values().map(|c| (c.feed, c.guide)).collect())
+}
+
 pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<HashSet<(String, String)>> {
     let candidates = us_repairs::candidates(db)?;
     let wanted = candidates.values().map(|choice| (choice.feed.clone(), choice.guide.clone())).collect();
@@ -516,7 +522,7 @@ pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<Has
                     r.source=CASE WHEN l.id IS NOT NULL THEN 'provider:'||l.provider_id ELSE 'epg_janitor' END AND
                     r.epg_id IS COALESCE(l.epg_channel_id,ch.epg_id))
          FROM public_guide_match_v2 m
-         LEFT JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id AND c.scheduled=1
+         LEFT JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id AND c.scheduled=1 AND m.shift_seconds=0
          LEFT JOIN provider_live l ON l.id=m.live_id
          LEFT JOIN providers p ON p.id=l.provider_id AND p.enabled=1 AND p.enable_live=1
          LEFT JOIN provider_ownership o ON o.provider_id=p.id
@@ -552,10 +558,14 @@ pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<Has
         let guide = public_station(&feed, &guide_id, &names);
         if guide.is_some_and(|(station, region)| {
             let exact = matcher::guide_station(&name).as_deref() == Some(station.as_str());
-            let reviewed = us_repairs::equivalence(&name).is_some() && candidates.get(&id).is_some_and(|c| {
+            let reviewed = candidates.get(&id).is_some_and(|c| {
                 c.feed == feed && c.guide == guide_id && c.station == station
             });
-            (exact || reviewed) && market.compatible(&region)
+            let saved_us = lineup.as_deref() == Some(us_repairs::PRESET)
+                && lineup_presets::find_preset(us_repairs::PRESET).is_some_and(|p| {
+                    p.categories.iter().any(|c| c.channels.iter().any(|s| s.name == name))
+                });
+            (reviewed || (exact && !saved_us)) && market.compatible(&region)
         }) {
             retained.push((id, source, account, epg, name, group));
         } else {
@@ -692,12 +702,13 @@ pub(crate) fn scan_and_heal(
                         current_epg_id: epg_id,
                         market,
                         pinned: pin.is_some(),
+                        us_preset: !custom && lineup_id == us_repairs::PRESET,
                         backing: Vec::new(),
                     });
                 }
                 if let Some(ch) = targets.last_mut() {
                     ch.market.include_channel(&raw_name, group.as_deref(), epg.as_deref());
-                    ch.backing.push(GuideBacking { source, live_id, epg, compatible: true, reviewed_station: false });
+                    ch.backing.push(GuideBacking { source, live_id, epg, compatible: true, name: raw_name, group });
                 }
             }
         }
@@ -735,7 +746,8 @@ pub(crate) fn scan_and_heal(
             targets.push(ScanChannel {
                 kind: TargetKind::RawProvider(id.clone()),
                 pinned: false,
-                backing: vec![GuideBacking { source, live_id: id.clone(), epg: epg_id.clone(), compatible: true, reviewed_station: false }],
+                us_preset: false,
+                backing: vec![GuideBacking { source, live_id: id.clone(), epg: epg_id.clone(), compatible: true, name: name.clone(), group: cat }],
                 channel_id: id,
                 name,
                 current_epg_id: epg_id,
@@ -796,7 +808,8 @@ pub(crate) fn scan_and_heal(
                     station.is_some() && station == entry.station && ch.market.compatible(&entry.market)
                 })
         });
-        if available || working_public.get(&ch.channel_id).is_some_and(|s| s == "epg_janitor") {
+        if available || (working_public.get(&ch.channel_id).is_some_and(|s| s == "epg_janitor")
+            && us_repairs::current(db, &ch.channel_id, &ch.backing)?) {
             continue;
         }
         missing_before += 1;
@@ -804,14 +817,17 @@ pub(crate) fn scan_and_heal(
         let Some(station) = station else { continue };
         let exact = index.get(station.as_str()).into_iter().flatten().copied();
         let matched = reviewed.get(&ch.channel_id).filter(|c| {
-            us_repairs::equivalence(&ch.name).is_some() && ch.backing.iter().any(|s| c.sources.contains(&s.source))
+            ch.backing.iter().any(|s| c.sources.contains(&s.source))
         });
-        let alternative = matched.into_iter().flat_map(|c| {
+        let alternative = matched.filter(|c| c.station != station).into_iter().flat_map(|c| {
             index.get(c.station.as_str()).into_iter().flatten().copied().filter(move |entry| {
                 entry.public_feed.as_ref() == Some(&c.feed) && entry.epg_id == c.guide
             })
         });
         let mut safe = exact.chain(alternative).filter(|entry| {
+            if ch.us_preset && entry.public_feed.is_some() {
+                return matched.is_some_and(|c| entry.public_feed.as_ref() == Some(&c.feed) && entry.epg_id == c.guide);
+            }
             ch.market.compatible(&entry.market)
                 && (entry.public_feed.is_some() || ch.backing.iter().any(|s| s.source == entry.source))
         });
@@ -1131,6 +1147,52 @@ mod tests {
         assert_eq!(reviewed_scan(&mut db, true).healed, 0);
         assert_eq!(pinned_epg_id(&db,1,"lineup:5").unwrap().as_deref(), Some("manual.us"));
         assert!(reviewed_guides(&db).is_empty());
+
+        let mut db = reviewed_lineup();
+        db.execute_batch(
+            "UPDATE provider_live SET name=name||' (CA)' WHERE id='fixture-1';
+             UPDATE provider_live SET category='USA | Family West' WHERE id='fixture-2';
+             UPDATE provider_live SET name=name||' [CA]' WHERE id='fixture-3';
+             UPDATE provider_live SET category='US | Replay' WHERE id='fixture-4';
+             UPDATE public_guide_channel_v1 SET names='[\"Pure Flix TV HD (CA)\"]' WHERE guide_id='listing-5.us2';
+             UPDATE public_guide_channel_v1 SET guide_id='TheWordNetworkEast.us' WHERE guide_id='listing-6.us2';
+             UPDATE public_guide_programme_v1 SET guide_id='TheWordNetworkEast.us' WHERE guide_id='listing-6.us2';",
+        ).unwrap();
+        assert_eq!(reviewed_scan(&mut db, true).healed, 0);
+    }
+
+    #[test]
+    fn a_saved_exact_west_repair_survives_restart_only_with_its_west_backing() {
+        let db = reviewed_lineup();
+        db.execute_batch(
+            "UPDATE live_lineup_channels SET channel_name='Cartoon Network (W)',epg_id='example.pacific.us2' WHERE id=1;
+             UPDATE provider_live SET name='USA Cartoon Network West',epg_channel_id='CartoonNetworkWest.us',
+                category='USA | Family & Kids' WHERE id='fixture-1';
+             UPDATE public_guide_channel_v1 SET names='[\"Cartoon Network (Pacific)\"]',guide_id='example.pacific.us2'
+                WHERE guide_id='listing-1.us2';
+             UPDATE public_guide_programme_v1 SET guide_id='example.pacific.us2' WHERE guide_id='listing-1.us2';
+             INSERT INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds)
+                VALUES('lineup:1','epg_janitor','test/linear','example.pacific.us2',0);",
+        ).unwrap();
+        restore_public_repairs(&db).unwrap();
+        assert_eq!(reviewed_guides(&db), ["Show 1"]);
+        db.execute("UPDATE provider_live SET name='USA Cartoon Network East',epg_channel_id='CartoonNetworkEast.us'
+                    WHERE id='fixture-1'", []).unwrap();
+        restore_public_repairs(&db).unwrap();
+        assert!(reviewed_guides(&db).is_empty());
+    }
+
+    #[test]
+    fn a_verified_us_backing_can_repair_an_obsolete_borrowed_guide_id() {
+        let mut db = reviewed_lineup();
+        db.execute_batch(
+            "UPDATE live_lineup_channels SET epg_id='StarzKids&Family.us' WHERE id=2;
+             UPDATE live_lineup_channels SET channel_name='Willow Cricket',epg_id='previous.uk' WHERE id=6;
+             UPDATE provider_live SET name='Willow Cricket HD',category='LIVE | CRICKET' WHERE id='fixture-6';
+             UPDATE public_guide_channel_v1 SET names='[\"Willow Cricket\"]' WHERE guide_id='listing-6.us2';",
+        ).unwrap();
+        assert_eq!(reviewed_scan(&mut db, true).healed, 6);
+        assert_eq!(reviewed_guides(&db).len(), 6);
     }
 
     #[test]

@@ -85,6 +85,7 @@ pub(crate) async fn put_settings(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_write(&db, &lease)?;
+        let previous = categories::get_settings(&db, account_id)?;
         let updated = categories::update_settings(
             &db,
             account_id,
@@ -95,6 +96,11 @@ pub(crate) async fn put_settings(
                 auto_epg_heal: patch.auto_epg_heal,
             },
         )?;
+        if updated.mode == "lineup" && updated.active_lineup_id.as_deref() == Some("US_Combined")
+            && (previous.mode != updated.mode || previous.active_lineup_id != updated.active_lineup_id)
+        {
+            app.providers.refresh_repair_candidates();
+        }
         Ok(axum::Json(json!(updated)))
     })
     .await
@@ -243,6 +249,9 @@ pub(crate) async fn apply_lineup(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_write(&db, &lease)?;
         let response = lineup::apply_lineup(&mut db, &live_cache, account_id, &req)?;
+        if req.lineup_id == "US_Combined" {
+            app.providers.refresh_repair_candidates();
+        }
         Ok(axum::Json(json!(response)))
     })
     .await

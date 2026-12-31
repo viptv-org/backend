@@ -497,7 +497,7 @@ fn match_delimited_prefix(input: &str) -> Option<(&str, &str)> {
     Some((inner, after))
 }
 
-fn strip_trailing_country(input: &str) -> Option<(&str, &'static str)> {
+pub(super) fn strip_trailing_country(input: &str) -> Option<(&str, &'static str)> {
     let s = input.trim_end();
     for (open, close) in [('(', ')'), ('[', ']')] {
         if let Some(stripped) = s.strip_suffix(close) {

@@ -69,6 +69,7 @@ pub(crate) async fn apply(
             params![context.account, epoch, json!(ids).to_string()],
         ).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        app.providers.refresh_repair_candidates();
         Ok(axum::Json(json!({"added":ids.len(), "undo":undo})))
     }).await
 }
