@@ -67,6 +67,13 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     )?;
     super::schedule::ensure_new_column(db, "public_guide_programme_v1")?;
     super::schedule::ensure_new_column(db, "live_source_schedule_v1")?;
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('public_guide_match_v2') WHERE name='shared_epg_id')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute("ALTER TABLE public_guide_match_v2 ADD COLUMN shared_epg_id TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -135,13 +142,23 @@ pub(super) fn parse(body: &[u8], now: i64) -> Result<Parsed, String> {
     Ok(Parsed { channels, rows })
 }
 
-pub(crate) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Result<Option<Vec<Value>>, String> {
-    let matched: Option<(String, String, i64)> = rusqlite::OptionalExtension::optional(db.query_row(
+pub(crate) fn stored(
+    db: &Connection,
+    source: &str,
+    live_id: &str,
+    working_epg: Option<&str>,
+    from: i64,
+    to: i64,
+) -> Result<Option<Vec<Value>>, String> {
+    let matched: Option<(String, String, i64)> = db.prepare_cached(
         "SELECT m.feed,m.guide_id,m.shift_seconds FROM public_guide_match_v2 m
-         WHERE m.live_id=?1 AND EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id)",
-        [live_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ))
+         WHERE m.live_id=?1 AND m.source IN (?2,'epg_janitor')
+           AND (?3 IS NULL OR (m.shared_epg_id=lower(?3) AND m.shift_seconds=0))
+           AND EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id)",
+    )
+    .map_err(db_error)?
+    .query_row(params![live_id, source, working_epg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    .optional()
     .map_err(db_error)?;
     let Some((feed, guide_id, shift)) = matched else {
         return Ok(None);
@@ -159,6 +176,28 @@ pub(crate) fn stored(db: &Connection, live_id: &str, from: i64, to: i64) -> Resu
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db_error)?;
     Ok(Some(rows))
+}
+
+pub(crate) fn stream_guide(
+    db: &Connection,
+    source: &str,
+    live_id: &str,
+    epg: Option<&str>,
+    from: i64,
+    to: i64,
+) -> Result<Option<(Vec<Value>, &'static str)>, String> {
+    let epg = epg.map(str::trim).filter(|id| !id.is_empty());
+    let direct = match epg {
+        Some(id) => super::schedule::stored(db, source, id, from, to)?,
+        None => None,
+    };
+    let working = epg.filter(|_| direct.as_ref().is_some_and(|rows| !rows.is_empty()));
+    let public = stored(db, source, live_id, working, from, to)?;
+    if let Some(rows) = public.filter(|rows| !rows.is_empty() || direct.is_none()) {
+        return Ok(Some((rows, "public_guide")));
+    }
+    let label = if source.starts_with("provider:") { "provider_guide" } else { "source_guide" };
+    Ok(direct.map(|rows| (rows, label)))
 }
 
 type GuideRow = (String, String, String, bool);
@@ -202,6 +241,11 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
             index.mark_scheduled(&id);
         }
     }
+    let east_ids: HashSet<_> = live.iter().filter_map(|(_, source, name, epg, _)| {
+        let epg = epg.as_deref()?;
+        let key = live_match::name_key(name);
+        (key.feed == live_match::Feed::East).then(|| (source.clone(), epg.to_ascii_lowercase(), key.base))
+    }).collect();
     let mut matches = Vec::new();
     for (id, origin, name, epg, group) in live {
         if live_events::parse(&name).is_some() {
@@ -215,7 +259,18 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
         if let Some(found) = live_match::best(&channel, &index)
             .filter(|m| m.confidence() == live_match::Confidence::High)
         {
-            matches.push((id, origin, found.guide.feed, found.guide.id, i64::from(found.shift_hours) * 3600));
+            let shared_epg = channel.tvg_id.as_deref().and_then(|epg| {
+                if found.matcher != live_match::Matcher::CountryName || found.shift_hours != 0
+                    || !index.is_scheduled(&found.guide.id) || found.guide.country.as_deref() != Some("us")
+                {
+                    return None;
+                }
+                let key = live_match::name_key(&channel.name);
+                let epg = epg.to_ascii_lowercase();
+                (key.feed == live_match::Feed::West && east_ids.contains(&(origin.clone(), epg.clone(), key.base)))
+                    .then_some(epg)
+            });
+            matches.push((id, origin, found.guide.feed, found.guide.id, i64::from(found.shift_hours) * 3600, shared_epg));
         }
     }
     let mut db = service.lock()?;
@@ -224,10 +279,10 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
         .map_err(db_error)?;
     {
         let mut insert = tx
-            .prepare("INSERT OR REPLACE INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds) VALUES(?1,?2,?3,?4,?5)")
+            .prepare("INSERT OR REPLACE INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds,shared_epg_id) VALUES(?1,?2,?3,?4,?5,?6)")
             .map_err(db_error)?;
-        for (id, origin, feed, guide_id, shift) in &matches {
-            insert.execute(params![id, origin, feed, guide_id, shift]).map_err(db_error)?;
+        for (id, origin, feed, guide_id, shift, shared_epg) in &matches {
+            insert.execute(params![id, origin, feed, guide_id, shift, shared_epg]).map_err(db_error)?;
         }
     }
     tx.execute(

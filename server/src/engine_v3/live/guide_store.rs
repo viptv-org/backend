@@ -97,12 +97,9 @@ pub(super) fn serve(app: &App, source: &str, channel: &PrivateChannel) -> Result
     let id = &channel.channel.id;
     {
         let db = app.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
-        if let Some(epg) = channel.epg_id.as_deref().filter(|e| !e.trim().is_empty()) {
-            if let Some(programs) = stored(&db, source, epg, now - PAST_SECONDS)? {
-                return Ok(Some(guide(id, &programs, "No programme guide for this channel")));
-            }
-        }
-        if let Some(programs) = public_guide::stored(&db, id, now - PAST_SECONDS, i64::MAX)? {
+        if let Some((programs, _)) = public_guide::stream_guide(
+            &db, source, id, channel.epg_id.as_deref(), now - PAST_SECONDS, i64::MAX,
+        )? {
             return Ok(Some(guide(id, &programs, "No programme guide for this channel")));
         }
     }
@@ -123,32 +120,6 @@ pub(super) fn fetched(app: &App, source: &str) -> bool {
     })
 }
 
-fn stored(db: &Connection, source: &str, epg: &str, from: i64) -> Result<Option<Vec<Value>>, ApiError> {
-    let epg = epg.to_lowercase();
-    let has: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM live_source_schedule_v1 WHERE source=?1 AND epg_id=?2)",
-            params![source, epg],
-            |r| r.get(0),
-        )
-        .map_err(db_error)?;
-    if !has {
-        return Ok(None);
-    }
-    let mut statement = db
-        .prepare("SELECT start,stop,title,description,is_new FROM live_source_schedule_v1 WHERE source=?1 AND epg_id=?2 AND stop>?3 ORDER BY start LIMIT 200")
-        .map_err(db_error)?;
-    let rows = statement
-        .query_map(params![source, epg, from], |r| {
-            let start: i64 = r.get(0)?;
-            Ok(json!({"id":format!("{epg}:{start}"),"title":r.get::<_,String>(2)?,
-                "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?,"new":r.get::<_,bool>(4)?}))
-        })
-        .map_err(db_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(db_error)?;
-    Ok(Some(rows))
-}
 
 pub(super) fn due(db: &Connection, source: &str, now: i64) -> bool {
     let guided = db

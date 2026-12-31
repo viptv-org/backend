@@ -2264,7 +2264,7 @@ pub(crate) async fn resolve_merged_guide(
     window: Option<(i64, i64)>,
 ) -> ApiResult {
     let account_id = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-    let (_, (name, epg_id, streams)) =
+    let (_, (name, _, streams)) =
         merged_channel(&app, &lease, profile, revision, account_id, &connections, &channel)
             .await?;
     let now = util::now();
@@ -2275,24 +2275,20 @@ pub(crate) async fn resolve_merged_guide(
             .db
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
-        let backing: Vec<(String, String)> = streams
-            .iter()
-            .map(|s| (s.source_id.clone(), s.raw_channel_id.clone()))
-            .collect();
+        let backing = epg_janitor::guide_backings(&db, account_id, &name, &streams)?;
         let resolved = epg_janitor::resolve_borrowed_guide(
             &db,
             account_id,
             &channel,
             &name,
-            epg_id.as_deref(),
             &backing,
             from,
             to,
         )?;
-        let primary_iptv = streams
+        let primary_iptv = backing
             .iter()
-            .find(|s| s.source_id.starts_with("iptv:"))
-            .map(|s| s.raw_channel_id.clone());
+            .find(|s| s.source.starts_with("provider:"))
+            .map(|s| s.live_id.to_owned());
         (resolved, primary_iptv)
     };
 
@@ -2380,21 +2376,17 @@ pub(crate) async fn resolve_merged_guides_batch(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let mut out = HashMap::with_capacity(channels.len());
         for channel in channels {
-            let Some((name, epg_id, streams)) =
+            let Some((name, _, streams)) =
                 load_merged_channel_details(&db, &live_cache, account_id, &connections, &channel)?
             else {
                 continue;
             };
-            let backing: Vec<(String, String)> = streams
-                .iter()
-                .map(|s| (s.source_id.clone(), s.raw_channel_id.clone()))
-                .collect();
+            let backing = epg_janitor::guide_backings(&db, account_id, &name, &streams)?;
             let guide = match epg_janitor::resolve_borrowed_guide(
                 &db,
                 account_id,
                 &channel,
                 &name,
-                epg_id.as_deref(),
                 &backing,
                 from,
                 to,

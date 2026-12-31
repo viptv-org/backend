@@ -335,23 +335,48 @@ pub(crate) fn programs_for_epg_id(
     Ok(None)
 }
 
-fn public_guide_for_live_id(
+pub(super) struct GuideBacking<'a> {
+    pub source: String,
+    pub live_id: &'a str,
+    epg: Option<String>,
+}
+
+pub(super) fn guide_backings<'a>(
     db: &Connection,
-    live_id: &str,
-    from: i64,
-    to: i64,
-) -> Result<Option<Vec<LiveProgram>>, ApiError> {
-    let Some(values) = crate::provider::public_guide::stored(db, live_id, from, to)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Database operation failed".into()))?
-    else {
-        return Ok(None);
-    };
-    let programs: Vec<LiveProgram> = values.iter().filter_map(value_to_program).collect();
-    if programs.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(programs))
+    account_id: i64,
+    channel_name: &str,
+    streams: &'a [lineup::BackingStream],
+) -> Result<Vec<GuideBacking<'a>>, ApiError> {
+    let mut backing = Vec::new();
+    let target = matcher::detect_region(channel_name);
+    for stream in streams {
+        let live_id = stream.raw_channel_id.as_str();
+        let (source, row) = if let Some(provider) = stream.source_id.strip_prefix("iptv:") {
+            let row = db.prepare_cached(
+                "SELECT l.name,l.epg_channel_id FROM provider_live l
+                 JOIN providers p ON p.id=l.provider_id
+                 JOIN provider_ownership o ON o.provider_id=p.id
+                 WHERE l.id=?1 AND p.id=?2 AND o.account_id=?3 AND p.enabled=1 AND p.enable_live=1",
+            ).map_err(db_error)?
+                .query_row(params![live_id, provider, account_id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
+                .optional().map_err(db_error)?;
+            (format!("provider:{provider}"), row)
+        } else {
+            let row = db.prepare_cached(
+                "SELECT name,epg_id FROM live_source_channel_v1 WHERE source=?1 AND channel_id=?2",
+            ).map_err(db_error)?
+                .query_row(params![stream.source_id, live_id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
+                .optional().map_err(db_error)?;
+            (stream.source_id.clone(), row)
+        };
+        let Some((name, epg)) = row else { continue };
+        let raw = matcher::detect_region(&name);
+        if (target.east && (raw.west || raw.pacific)) || ((target.west || target.pacific) && raw.east) {
+            continue;
+        }
+        backing.push(GuideBacking { source, live_id, epg });
     }
+    Ok(backing)
 }
 
 pub(crate) fn resolve_pinned_guide(
@@ -378,106 +403,44 @@ pub(crate) fn resolve_pinned_guide(
     Ok(None)
 }
 
-pub(crate) fn resolve_borrowed_guide(
+pub(super) fn resolve_borrowed_guide(
     db: &Connection,
     account_id: i64,
     channel_id: &str,
     channel_name: &str,
-    primary_epg_id: Option<&str>,
-    backing_streams: &[(String, String)],
+    backing: &[GuideBacking<'_>],
     from: i64,
     to: i64,
 ) -> Result<Option<(LiveGuide, &'static str)>, ApiError> {
+    if backing.is_empty() {
+        return Ok(None);
+    }
     if let Some(pinned) = resolve_pinned_guide(db, account_id, channel_id, from, to)? {
         return Ok(Some(pinned));
     }
-
-    if let Some(epg_id) = primary_epg_id.filter(|s| !s.trim().is_empty()) {
-        if let Some((programs, source)) = programs_for_epg_id(db, account_id, epg_id, from, to)? {
-            return Ok(Some((
-                LiveGuide {
-                    channel_id: channel_id.into(),
-                    programs,
-                    availability: Availability::Available,
-                    reason: None,
-                },
-                source,
-            )));
-        }
-    }
-
-    let mut tried_epgs: HashSet<String> = HashSet::new();
-    if let Some(epg_id) = primary_epg_id {
-        tried_epgs.insert(epg_id.trim().to_ascii_lowercase());
-    }
-
-    // Borrow EPG from any backing stream across all enabled providers
-    for (source_id, raw_channel_id) in backing_streams {
-        let stream_epg: Option<String> = if source_id.starts_with("iptv:") {
-            db.query_row(
-                "SELECT l.epg_channel_id
-                 FROM provider_live l
-                 JOIN providers p ON p.id=l.provider_id
-                 JOIN provider_ownership o ON o.provider_id=p.id
-                 WHERE l.id=?1 AND o.account_id=?2 AND p.enabled=1 AND p.enable_live=1",
-                params![raw_channel_id, account_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?
-            .flatten()
-        } else {
-            db.query_row(
-                "SELECT epg_id FROM live_source_channel_v1 WHERE source=?1 AND channel_id=?2",
-                params![source_id, raw_channel_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?
-            .flatten()
-        };
-
-        if let Some(epg) = stream_epg.filter(|s| !s.trim().is_empty()) {
-            let lower = epg.trim().to_ascii_lowercase();
-            if tried_epgs.insert(lower) {
-                if let Some((programs, _)) = programs_for_epg_id(db, account_id, &epg, from, to)? {
-                    return Ok(Some((
-                        LiveGuide {
-                            channel_id: channel_id.into(),
-                            programs,
-                            availability: Availability::Available,
-                            reason: None,
-                        },
-                        "borrowed_provider_guide",
-                    )));
-                }
+    let available = |values: &[Value]| {
+        let programs: Vec<_> = values.iter().filter_map(value_to_program).collect();
+        (!programs.is_empty()).then(|| LiveGuide {
+            channel_id: channel_id.into(),
+            programs,
+            availability: Availability::Available,
+            reason: None,
+        })
+    };
+    for stream in backing {
+        if let Some((rows, source)) = crate::provider::public_guide::stream_guide(
+            db, &stream.source, stream.live_id, stream.epg.as_deref(), from, to,
+        )? {
+            if let Some(guide) = available(&rows) {
+                return Ok(Some((guide, source)));
             }
         }
     }
-
-    // Public guide match on the merged channel_id itself or any backing raw_channel_id
-    if let Some(programs) = public_guide_for_live_id(db, channel_id, from, to)? {
-        return Ok(Some((
-            LiveGuide {
-                channel_id: channel_id.into(),
-                programs,
-                availability: Availability::Available,
-                reason: None,
-            },
-            "public_guide",
-        )));
-    }
-    for (_, raw_channel_id) in backing_streams {
-        if let Some(programs) = public_guide_for_live_id(db, raw_channel_id, from, to)? {
-            return Ok(Some((
-                LiveGuide {
-                    channel_id: channel_id.into(),
-                    programs,
-                    availability: Availability::Available,
-                    reason: None,
-                },
-                "borrowed_public_guide",
-            )));
+    if let Some(rows) = crate::provider::public_guide::stored(
+        db, "epg_janitor", channel_id, None, from, to,
+    )? {
+        if let Some(guide) = available(&rows) {
+            return Ok(Some((guide, "public_guide")));
         }
     }
 
@@ -694,30 +657,6 @@ fn load_working_epg_pool(
     Ok(entries)
 }
 
-fn has_working_guide(
-    db: &Connection,
-    account_id: i64,
-    ch: &ScanChannel,
-    now: i64,
-    until: i64,
-) -> Result<bool, ApiError> {
-    if let Some(pin) = pinned_epg_id(db, account_id, &ch.channel_id)? {
-        if programs_for_epg_id(db, account_id, &pin, now, until)?.is_some() {
-            return Ok(true);
-        }
-    }
-    if let Some(ref epg_id) = ch.current_epg_id {
-        if !epg_id.trim().is_empty()
-            && programs_for_epg_id(db, account_id, epg_id, now, until)?.is_some()
-        {
-            return Ok(true);
-        }
-    }
-    if public_guide_for_live_id(db, &ch.channel_id, now, until)?.is_some() {
-        return Ok(true);
-    }
-    Ok(false)
-}
 
 pub(crate) fn scan_and_heal(
     db: &mut Connection,
