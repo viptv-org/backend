@@ -35,12 +35,12 @@ fn token(key: &hmac::Key, value: Value) -> String {
     URL_SAFE_NO_PAD.encode(hmac::sign(key, value.to_string().as_bytes()).as_ref())
 }
 
-fn key(app: &App) -> Result<hmac::Key, ApiError> {
+fn key(app: &App, lease: &ResourceLease) -> Result<hmac::Key, ApiError> {
     Ok(app
         .secret_vault
         .as_ref()
         .ok_or_else(unavailable)?
-        .derived_key("lineup-gap-review"))
+        .derived_key(&format!("lineup-gap-review:{}", lease.principal.key())))
 }
 
 const PRESET: &str = "US_Combined";
@@ -80,7 +80,7 @@ impl Review {
             let candidates = context.streams(&tx, caches.as_deref(), None)?;
             Ok::<_, ApiError>((context, candidates))
         })??;
-        let key = key(app)?;
+        let key = key(app, lease)?;
         let gaps = suggestions::select(&context, &candidates, &key)?;
         let choices = gaps
             .iter()
@@ -95,6 +95,7 @@ impl Review {
                 lease.policy_revision,
                 context.epoch,
                 context.revision,
+                context.generations,
                 context.saved.fingerprint,
                 choices,
             ]),
@@ -156,25 +157,23 @@ impl Review {
             }
             self.listing_now(&tx)
         })??;
-        let gaps: Vec<_> =
-            self.gaps
-                .iter()
-                .map(|gap| {
-                    let choices: Vec<_> = gap.choices.iter().map(|choice| {
-                let stream = &self.candidates[choice.index].stream;
-                let name = &self.context.sources[&stream.source_id].0;
-                json!({
+        let mut gaps = Vec::with_capacity(self.gaps.len());
+        for gap in self.gaps {
+            let mut choices = Vec::with_capacity(gap.choices.len());
+            for choice in gap.choices {
+                choices.push(json!({
                     "id": choice.id,
-                    "stream": suggestions::label(&stream.name),
-                    "source": suggestions::label(name).unwrap_or_else(|| "Live TV".into()),
+                    "stream": choice.stream,
+                    "source": choice.source,
                     "evidence": choice.evidence,
                     "listing_now": listed.contains(&choice.index),
-                })
-            }).collect();
-                    json!({"number":gap.number, "name":gap.name, "category":gap.category,
-                   "conflict":gap.conflict, "choices":choices})
-                })
-                .collect();
+                }));
+            }
+            gaps.push(json!({
+                "number": gap.number, "name": gap.name, "category": gap.category,
+                "conflict": gap.conflict, "choices": choices,
+            }));
+        }
         Ok(axum::Json(
             json!({"lineup_id":PRESET, "revision":self.revision, "gaps":gaps}),
         ))

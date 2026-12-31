@@ -14,7 +14,7 @@ pub(super) struct Context {
     pub revision: u64,
     pub epoch: Option<String>,
     hidden: BTreeMap<String, BTreeSet<String>>,
-    generations: Vec<(i64, i64)>,
+    pub generations: BTreeMap<String, i64>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub(super) fn authorize(
         .map(|(_, value)| serde_json::from_str::<ProfileConfiguration>(&value))
         .transpose()
         .map_err(|_| auth::forbidden())?;
-    let sources = connections(db, account, profile)?
+    let sources: BTreeMap<_, _> = connections(db, account, profile)?
         .into_iter()
         .filter(|connection| {
             connection.enabled && connection.capabilities.contains(&Capability::LiveTv)
@@ -69,17 +69,17 @@ pub(super) fn authorize(
         })
         .map(|connection| (connection.id, (connection.name, connection.revision)))
         .collect();
-    let generations = db
+    let mut generations: BTreeMap<String, i64> = db
         .prepare(
-            "SELECT g.provider_id,g.generation FROM provider_live_generations g
-         JOIN provider_ownership o ON o.provider_id=g.provider_id WHERE o.account_id=?1
-         ORDER BY g.provider_id",
+            "SELECT 'iptv:'||g.provider_id,g.generation FROM provider_live_generations g
+             JOIN provider_ownership o ON o.provider_id=g.provider_id WHERE o.account_id=?1",
         )
         .map_err(db_error)?
-        .query_map([account], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([account], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
         .map_err(db_error)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db_error)?;
+    generations.retain(|id, _| sources.contains_key(id));
     let mut hidden = BTreeMap::<_, BTreeSet<_>>::new();
     for ((source, category), rule) in categories::load_rules(db, account)? {
         if rule.hidden {
@@ -207,7 +207,10 @@ impl Context {
             let stream_id: String = row.get(5).map_err(db_error)?;
             let group_id: Option<String> = row.get(6).map_err(db_error)?;
             let raw_channel_id: String = row.get(1).map_err(db_error)?;
-            if raw_channel_id != format!("{source_id}:{stream_id}") {
+            if raw_channel_id.is_empty()
+                || (raw_channel_id.starts_with("iptv:")
+                    && raw_channel_id != format!("{source_id}:{stream_id}"))
+            {
                 continue;
             }
             out.push(Candidate {

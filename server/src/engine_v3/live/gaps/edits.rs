@@ -222,7 +222,7 @@ fn undo_token(
         return Err(stale());
     }
     Ok(token(
-        &key(app)?,
+        &key(app, lease)?,
         json!([
             "undo",
             PRESET,

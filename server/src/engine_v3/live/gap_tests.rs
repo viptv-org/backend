@@ -175,7 +175,8 @@ async fn gap_review_requires_positive_us_evidence_and_consistent_ids() {
           ('iptv:10:14',10,'14','Localish','USA | News','localish.us'),
           ('iptv:10:15',10,'15','ACC Digital Network','USA | Sports','accdn.us'),
           ('iptv:10:16',10,'16','ACCDN','USA | Sports','accdn.us'),
-          ('iptv:10:17',10,'17','ACC Network','USA | Sports','acc.us'),
+          ('iptv:10:17',10,'17','ACC Network','USA | Sports','accnetwork.us'),
+          ('iptv:10:27',10,'27','ACC Network HD','USA | Sports','accdn.us.alt'),
           ('iptv:10:18',10,'18','HBO','Movies',NULL),
           ('iptv:10:19',10,'19','US | TLC','EU | FRANCE PLUTO',NULL);"
     ).unwrap();
@@ -464,4 +465,302 @@ async fn gap_review_scopes_platform_badges_and_vetted_spellings_to_us_slots() {
     assert_eq!(gap(&body, 270)["conflict"], true);
     assert_eq!(gap(&body, 335)["choices"], json!([]));
     assert_eq!(gap(&body, 237)["choices"], json!([]));
+}
+
+#[tokio::test]
+async fn gap_specific_variant_survives_reordering_and_a_changed_listing() {
+    let app = lineup();
+    app.db.lock().unwrap().execute_batch(
+        "INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+         VALUES('iptv:10:9',10,'9','US | ESPN SD','Sports','espn.us');
+         INSERT INTO public_guide_match_v2 VALUES('iptv:10:9','provider:10','synthetic','Sports.us',3600);"
+    ).unwrap();
+    let before = review(&app).await;
+    let choice = &gap(&before, 218)["choices"][1];
+    assert_eq!(choice["source"], "Provider A");
+    assert_eq!(choice["listing_now"], false);
+    let now = util::now();
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE provider_live SET ordinal=99-ordinal;
+         INSERT INTO public_guide_programme_v1(feed,guide_id,start,stop,title)
+          VALUES('synthetic','Sports.us',{now}-3610,{now}-3000,'Game');"
+        ))
+        .unwrap();
+    let current = review(&app).await;
+    assert_eq!(gap(&current, 218)["choices"][1]["listing_now"], true);
+    let selected = json!({"number":218, "id":choice["id"]});
+    let (status, added) = post(&app, "/apply", apply_body(&before, vec![selected])).await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let page = channels(&app).await;
+    let id = page[2]["id"].as_str().unwrap();
+    let (status, sources) = request(
+        &app,
+        OWNER,
+        "POST",
+        &format!("/api/profiles/1/live/{id}/sources"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sources}");
+    assert_eq!(sources["streams"].as_array().unwrap().len(), 1);
+    assert_eq!(sources["streams"][0]["source_id"], "iptv:10");
+    assert_eq!(sources["streams"][0]["quality"], "SD");
+}
+
+#[tokio::test]
+async fn gap_racing_submissions_commit_only_one_batch() {
+    let app = lineup();
+    another_station(&app);
+    let body = review(&app).await;
+    let batch = apply_body(&body, vec![selection(&body, 120), selection(&body, 218)]);
+    let (one, two) = tokio::join!(
+        post(&app, "/apply", batch.clone()),
+        post(&app, "/apply", batch)
+    );
+    let mut statuses = [one.0, two.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let page = channels(&app).await;
+    assert_eq!(page.as_array().unwrap().len(), 4);
+    assert_eq!(page[1]["number"], 120);
+    assert_eq!(page[3]["number"], 218);
+}
+
+#[tokio::test]
+async fn gap_new_occupant_prevents_an_entire_batch() {
+    let app = lineup();
+    another_station(&app);
+    let body = review(&app).await;
+    let batch = apply_body(&body, vec![selection(&body, 120), selection(&body, 218)]);
+    app.db.lock().unwrap().execute_batch(
+        "INSERT INTO live_lineup_channels(account_id,lineup_id,channel_name,category_name,channel_number)
+         VALUES(1,'US_Combined','Reserved','Manual',218)"
+    ).unwrap();
+    assert_eq!(post(&app, "/apply", batch).await.0, StatusCode::CONFLICT);
+    assert_eq!(gap(&review(&app).await, 120)["name"], "Fox News");
+}
+
+#[tokio::test]
+async fn gap_review_withholds_disjoint_shifted_regional_and_numbered_text_ids() {
+    let app = lineup();
+    let ids = [
+        "totallyunrelated.us",
+        "golfpass.w.us",
+        "golfpass2.us",
+        "GolfPass.us@West",
+        "golfpass.ca",
+        "GolfPass+1.us",
+        "GolfPass.TV.East.us",
+        "GolfPass.us",
+        "987654",
+    ];
+    for (index, id) in ids.iter().enumerate() {
+        let stream = 30 + index;
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+             VALUES('iptv:10:'||?1,10,?1,?2,'USA | Sports',?3)",
+                rusqlite::params![stream, format!("USA GolfPass{} HD", "!".repeat(index)), id],
+            )
+            .unwrap();
+    }
+    let review = review(&app).await;
+    let group = gap(&review, 233);
+    let choices = group["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 2, "{group}");
+    assert!(choices
+        .iter()
+        .all(|c| c["stream"].as_str().unwrap().contains("!!!!!!!")));
+    assert_eq!(group["conflict"], true);
+}
+
+#[tokio::test]
+async fn gap_review_bounds_choices_and_withholds_indistinguishable_sources() {
+    let app = lineup();
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE providers SET name='https://private.example/path?token=never' WHERE id=10;
+         INSERT INTO provider_live(id,provider_id,stream_id,name,category) VALUES
+           ('iptv:10:500',10,'500','US| HGTV','US'),
+           ('iptv:10:501',10,'501','US| HGTV','US'),
+           ('iptv:10:502',10,'502','US| TNT','US');",
+        )
+        .unwrap();
+    for i in 0..12 {
+        let stream = 1000 + i;
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO provider_live(id,provider_id,stream_id,name,category)
+             VALUES('iptv:20:'||?1,20,?1,?2,'USA | Sports')",
+                rusqlite::params![stream, format!("US | SportsGrid{} HD", "!".repeat(i))],
+            )
+            .unwrap();
+    }
+    let review = review(&app).await;
+    assert_eq!(gap(&review, 261)["choices"].as_array().unwrap().len(), 8);
+    assert_eq!(gap(&review, 710)["choices"], json!([]));
+    assert_eq!(gap(&review, 710)["conflict"], true);
+    assert_eq!(gap(&review, 656)["choices"][0]["source"], "Live TV");
+    assert!(!review.to_string().contains("private"));
+    assert!(!review.to_string().contains("never"));
+}
+
+#[tokio::test]
+async fn gap_review_expires_on_a_provider_generation_change_even_with_identical_rows() {
+    let app = lineup();
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO provider_live_generations(provider_id,generation) VALUES(20,2);",
+        )
+        .unwrap();
+    let body = review(&app).await;
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE provider_live_generations SET generation=3 WHERE provider_id=20",
+            [],
+        )
+        .unwrap();
+    let selected = apply_body(&body, vec![selection(&body, 218)]);
+    assert_eq!(post(&app, "/apply", selected).await.0, StatusCode::CONFLICT);
+    let fresh = review(&app).await;
+    assert_ne!(body["revision"], fresh["revision"]);
+    assert_eq!(
+        gap(&body, 218)["choices"][0]["id"],
+        gap(&fresh, 218)["choices"][0]["id"]
+    );
+}
+
+#[cfg(feature = "live-runtime")]
+#[tokio::test]
+async fn gap_private_playlists_require_an_assigned_current_unambiguous_stream() {
+    use std::time::{Duration, Instant};
+    let app = lineup();
+    let (status, _) = request(&app, OWNER, "PUT", "/api/profiles/1/source-integrations",
+        json!({"revision":0,"plugin_id":"m3u","configuration":{"playlist_url":"https://fixture.example/list.m3u"}})
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let source = "m3u:1";
+    let entries = viptv_engine::live::parse_m3u(
+        "#EXTM3U\n#EXTINF:-1 group-title=\"USA | News\" tvg-id=\"foxnews.us\",Fox News\nhttps://media.example/news\n\
+         #EXTINF:-1 group-title=\"USA | Movies;Hidden\",HBO\nhttps://media.example/a\n\
+         #EXTINF:-1 group-title=\"USA | Movies\",TCM\nhttps://media.example/b\n\
+         #EXTINF:-1 group-title=\"USA | Movies\",TCM\nhttps://media.example/c\n",
+        &url::Url::parse("https://fixture.example/list.m3u").unwrap(),source
+    ).unwrap();
+    let hidden = entries[1].channel.group_ids[1].clone();
+    let now = util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO live_category_rules(account_id,source_id,category_id,hidden)
+             VALUES(1,?1,?2,1)",
+            rusqlite::params![source, hidden],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO live_source_schedule_v1(source,epg_id,start,stop,title)
+             VALUES(?1,'foxnews.us',?2-10,?2+200,'News')",
+            rusqlite::params![source, now],
+        )
+        .unwrap();
+    }
+    app.live_cache.lock().await.insert(
+        source.to_owned(),
+        crate::engine_v3::live::Cache {
+            revision: 1,
+            expires: Instant::now() + Duration::from_secs(300),
+            channels: entries,
+            groups: Vec::new(),
+            guides: Default::default(),
+            xmltv: None,
+        },
+    );
+    let body = review(&app).await;
+    let choice = &gap(&body, 120)["choices"][0];
+    assert_eq!(choice["source"], "M3U live TV");
+    assert_eq!(choice["listing_now"], true);
+    assert_eq!(gap(&body, 418)["choices"], json!([]));
+    assert_eq!(gap(&body, 484)["choices"], json!([]));
+    assert!(!body.to_string().contains("media.example"));
+    app.live_cache
+        .lock()
+        .await
+        .get_mut(source)
+        .unwrap()
+        .channels[0]
+        .sources[0]
+        .url = "https://media.example/replaced".into();
+    assert_eq!(
+        post(
+            &app,
+            "/apply",
+            apply_body(&body, vec![selection(&body, 120)])
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    app.live_cache
+        .lock()
+        .await
+        .get_mut(source)
+        .unwrap()
+        .revision = 2;
+    assert_eq!(gap(&review(&app).await, 120)["choices"], json!([]));
+}
+
+#[tokio::test]
+async fn gap_fifty_distinct_choices_save_and_undo_together() {
+    let app = lineup();
+    let before = channels(&app).await;
+    let first = review(&app).await;
+    {
+        let db = app.db.lock().unwrap();
+        for group in first["gaps"].as_array().unwrap().iter().take(70) {
+            let number = group["number"].as_u64().unwrap();
+            db.execute(
+                "INSERT INTO provider_live(id,provider_id,stream_id,name,category)
+                 VALUES('iptv:20:'||?1,20,?1,?2,'USA | Channels')",
+                rusqlite::params![number, group["name"].as_str().unwrap()],
+            )
+            .unwrap();
+        }
+    }
+    let body = review(&app).await;
+    let mut choices: Vec<_> = body["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| group["choices"][0]["id"].is_string())
+        .take(51)
+        .map(|group| json!({"number":group["number"],"id":group["choices"][0]["id"]}))
+        .collect();
+    assert_eq!(choices.len(), 51);
+    assert_eq!(
+        post(&app, "/apply", apply_body(&body, choices.clone()))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    choices.pop();
+    let (status, added) = post(&app, "/apply", apply_body(&body, choices)).await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    assert_eq!(added["added"], 50);
+    let (status, undo) = post(&app, "/undo", undo_body(&added)).await;
+    assert_eq!(status, StatusCode::OK, "{undo}");
+    assert_eq!(undo["removed"], 50);
+    assert_eq!(channels(&app).await, before);
 }

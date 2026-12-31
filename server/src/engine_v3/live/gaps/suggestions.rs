@@ -14,6 +14,8 @@ pub(super) struct Gap {
 pub(super) struct Choice {
     pub index: usize,
     pub id: String,
+    pub source: String,
+    pub stream: String,
     pub evidence: &'static str,
 }
 
@@ -123,43 +125,67 @@ fn conflicting_group(group: &str) -> bool {
         .any(|prefix| lower.contains(prefix))
 }
 
-fn conflicting_id(id: &str, station: &str, keys: &HashMap<String, u32>, number: u32) -> bool {
+fn conflicting_id(id: &str, keys: &HashMap<String, u32>, number: u32) -> bool {
     let lower = id.to_ascii_lowercase();
-    let base = lower.split('@').next().unwrap_or_default();
+    let base = match lower.split_once('@') {
+        Some((base, "hd" | "sd" | "fhd" | "uhd" | "4k")) => base,
+        Some(_) => return true,
+        None => lower.as_str(),
+    };
     let base = if live_match::guide_country(base).is_some() {
+        if lower.contains("us_locals") {
+            return true;
+        }
         base.rsplit_once('.').map_or(base, |(value, _)| value)
     } else {
         base
     };
-    let key = station_key(base);
-    keys.get(&key).is_some_and(|target| *target != number)
-        || [
-            "east",
-            "west",
-            "pacific",
-            "tve",
-            "alternate",
-            "plus",
-            "central",
-            "international",
-        ]
-        .iter()
-        .any(|marker| key.ends_with(marker) && !station.ends_with(marker))
-        || matcher::detect_timeshift(id).is_some()
-        || lower.contains("us_locals")
-        || lower.contains("@west")
+    if !base.is_empty() && base.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    keys.get(&station_key(base)) != Some(&number)
 }
 
 pub(super) fn label(name: &str) -> Option<String> {
     let clean = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = clean.to_ascii_lowercase();
+    let unsafe_character = |c: char| {
+        !(c.is_ascii_graphic()
+            || c.is_alphanumeric()
+            || is_combining_mark(c)
+            || matches!(c, ' ' | '▪' | '┃' | '│' | '–' | '—' | '·' | '’'))
+    };
     if clean.is_empty()
-        || clean.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        || clean.chars().any(unsafe_character)
         || clean.contains(['@', '?', '=', '\\', '%'])
         || clean.contains("//")
         || clean.contains("::")
-        || lower.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|s| matches!(s, "password" | "passwd" | "username" | "token" | "bearer" | "secret" | "apikey" | "http" | "https" | "ftp" | "localhost"))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "password"
+                        | "passwd"
+                        | "username"
+                        | "user"
+                        | "pwd"
+                        | "auth"
+                        | "authorization"
+                        | "token"
+                        | "bearer"
+                        | "secret"
+                        | "apikey"
+                        | "http"
+                        | "https"
+                        | "ftp"
+                        | "localhost"
+                )
+            })
+        || lower.contains("pass:")
+        || lower.contains("xtream:")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
         || lower.split_whitespace().any(|s| {
             let word = s.trim_end_matches(['.', ':']);
             word.contains('.') || word.contains(':') || (word.contains('/') && word != "20/20")
@@ -255,11 +281,10 @@ pub(super) fn select(
             || categories::is_adult_category(group)
             || crate::provider::adult_filter::is_adult_category(group)
             || live_events::parse(name).is_some()
-            || epg.is_some_and(|id| conflicting_id(id, &key, &keys, gap.number))
+            || epg.is_some_and(|id| conflicting_id(id, &keys, gap.number))
             || saved
                 .used
                 .contains(&(s.source_id.clone(), s.raw_channel_id.clone()))
-            || label(&s.name).is_none()
         {
             gap.conflict = true;
             continue;
@@ -302,7 +327,13 @@ pub(super) fn select(
                 } else {
                     "name"
                 };
-                let key = (&s.source_id, label(&s.name).unwrap().to_lowercase());
+                let Some(stream) = label(&s.name) else {
+                    gap.conflict = true;
+                    continue;
+                };
+                let source =
+                    label(&context.sources[&s.source_id].0).unwrap_or_else(|| "Live TV".into());
+                let key = (source.to_lowercase(), stream.to_lowercase());
                 let id = token(
                     signing_key,
                     json!([
@@ -324,6 +355,8 @@ pub(super) fn select(
                     .or_insert(Some(Choice {
                         index: candidate,
                         id,
+                        source,
+                        stream,
                         evidence,
                     }));
             }
