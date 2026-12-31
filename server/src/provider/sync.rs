@@ -116,6 +116,27 @@ fn archive_declaration(entry: &Value) -> (&'static str, Option<u32>) {
     (status, None)
 }
 
+fn archive_conflicts(live: &[Value]) -> HashSet<String> {
+    let mut first = HashMap::<String, &Value>::new();
+    let mut conflicts = HashSet::new();
+    for row in live {
+        let Some(stream) = stream_id(row, "stream_id") else { continue };
+        let Some(prior) = first.get(&stream) else {
+            first.insert(stream, row);
+            continue;
+        };
+        if archive_declaration(prior) != archive_declaration(row)
+            || guide_id(prior) != guide_id(row)
+            || ["name", "direct_source", "is_adult", "category_id"]
+                .iter()
+                .any(|key| prior.get(*key) != row.get(*key))
+        {
+            conflicts.insert(stream);
+        }
+    }
+    conflicts
+}
+
 fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String, bool)>) -> bool {
     const MAX_REPLAY_STREAMS: usize = 6;
     const MIN_OTHER_CATEGORIES: usize = 100;
@@ -316,6 +337,7 @@ impl ProviderService {
         let series = array(if series.is_null() { &empty } else { &series })?;
         let live_category_map = category_map(live_categories);
         let incomplete_live = incomplete_live_catalog(live, &live_category_map);
+        let archive_conflicts = archive_conflicts(live);
         let movie_category_map = category_map(vod_categories);
         let series_category_map = category_map(series_categories);
         let mut candidates = Vec::new();
@@ -407,7 +429,11 @@ impl ProviderService {
                     category_adult,
                     super::adult_filter::is_adult_flag(value),
                 );
-                let (archive_status, archive_days) = archive_declaration(value);
+                let (archive_status, archive_days) = if archive_conflicts.contains(&stream) {
+                    ("conflict", None)
+                } else {
+                    archive_declaration(value)
+                };
                 stmt.execute(params![
                     format!("iptv:{id}:{stream}"),
                     id,
@@ -600,6 +626,48 @@ mod tests {
         for ((fields, expected), (_, status, days)) in cases.iter().zip(stored) {
             assert_eq!((status.as_str(), days), (*expected, None), "{fields}");
         }
+    }
+
+    #[test]
+    fn conflicting_archive_rows_never_override_the_first_live_channel() {
+        let service = service();
+        let index = live_index(json!([
+            {"stream_id":1,"name":"One","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":"1","name":"One","tv_archive":0,"tv_archive_duration":0},
+            {"stream_id":1,"name":"One","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":2,"name":"Two","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":2,"name":"Two","tv_archive":"1","tv_archive_duration":" 2 "},
+            {"stream_id":3,"name":"Three","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":3,"name":"Three","tv_archive":1,"tv_archive_duration":5},
+            {"stream_id":4,"name":"East","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":4,"name":"West","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":5,"name":"Five","epg_channel_id":"East","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":5,"name":"Five","epg_channel_id":"West","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":6,"tv_archive":0},
+            {"stream_id":6,"name":"Six","tv_archive":1,"tv_archive_duration":2}
+        ]));
+        let counts = service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(counts["live"], 6);
+        assert_eq!(declarations(&service, 1), [
+            ("1".into(), "conflict".into(), None),
+            ("2".into(), "declared".into(), Some(2)),
+            ("3".into(), "conflict".into(), None),
+            ("4".into(), "conflict".into(), None),
+            ("5".into(), "conflict".into(), None),
+            ("6".into(), "conflict".into(), None),
+        ]);
+        let db = service.lock().unwrap();
+        v2::init(&db).unwrap();
+        db.execute_batch(
+            "INSERT INTO auth_accounts VALUES(1,0);
+             INSERT INTO provider_ownership VALUES(1,1);",
+        ).unwrap();
+        let page = catalog_v2::page(
+            &db, 1, catalog_v2::Kind::Channels, Default::default(), None, 10,
+        ).unwrap();
+        assert_eq!(page.items[3]["name"], "East");
+        assert_eq!(page.items[4]["epg_channel_id"], "East");
+        assert!(!serde_json::to_string(&page).unwrap().contains("archive"));
     }
 
     fn replay_index() -> [Value; 6] {
