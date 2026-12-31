@@ -20,6 +20,8 @@ pub(crate) struct GuideKey {
     pub account: i64,
     pub profile: i64,
     pub revision: u64,
+    pub connections: Arc<[(String, u64)]>,
+    pub source: String,
     pub channel: String,
     pub from: i64,
     pub to: i64,

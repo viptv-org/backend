@@ -139,6 +139,13 @@ async fn shared_provider_ids_keep_east_and_west_separate_in_raw_and_merged_guide
     for index in [1, 4] {
         assert_eq!(pinned["guides"][index]["programs"][0]["title"], "Manual Choice", "{}", ids[index]);
     }
+    app.db.lock().unwrap().execute("UPDATE providers SET enabled=0 WHERE id=1", []).unwrap();
+    let (status, visible) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids": ids, "from": now, "to": now + 3600})).await;
+    assert_eq!(status, StatusCode::OK, "{visible}");
+    let visible: Vec<_> = visible["guides"].as_array().unwrap().iter()
+        .map(|g| g["channel_id"].as_str().unwrap()).collect();
+    assert_eq!(visible, ["iptv:2:1", "lineup:13"]);
 }
 
 #[tokio::test]
@@ -170,6 +177,8 @@ async fn an_unassigned_schedule_cannot_supply_a_bare_id_or_a_manual_pin() {
     let (status, saved) = request(&app, "member-token-1", "PUT", "/api/profiles/1/integrations",
         json!({"revision":0,"browsing_plugin":"stremio","assignments":[{"connection_id":"iptv:2","enabled":["LiveTv"]}]})).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, unassigned) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/iptv:1:1/guide", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unassigned}");
     let xml = feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)"),
                           ("another.us2", "Example Movies (W)")]);
     app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
@@ -305,6 +314,47 @@ async fn a_new_public_match_refetches_the_body_and_respects_failure_backoff() {
     let guide = service.guide("iptv:1:1".into()).await.unwrap();
     assert_eq!(guide["programs"][0]["title"], "Example Movies (Pacific) Now");
     assert_eq!(guide["programs"][0]["start"], now - 600);
+}
+
+#[tokio::test]
+async fn a_combined_guide_batch_reads_each_provider_directory_once() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO live_view_settings(account_id,mode) VALUES(1,'combined');
+            INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id,ordinal)
+                VALUES('iptv:1:1',1,'1','USA Example Movies (E)','USA | Family','examplemovies.us',1),
+                      ('iptv:1:2',1,'2','USA Example Movies (W)','USA | Family','examplemovies.us',2);").unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
+            VALUES(1,'examplemovies.us',?1,?2,'Provider East')", [now - 60, now + 3600]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let xml = feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)")]);
+    app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
+    let (status, page) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/channels", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let ids: Vec<_> = page["channels"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
+    assert_eq!(ids.len(), 2);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    app.db.lock().unwrap().authorizer(Some(move |ctx: AuthContext<'_>| {
+        if let AuthAction::Read { table_name: "provider_live", column_name: "logo", .. } = ctx.action {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    }));
+    let (status, batch) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids": ids, "from": now, "to": now + 3600})).await;
+    app.db.lock().unwrap().authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    assert_eq!(batch["guides"][0]["programs"][0]["title"], "Provider East");
+    assert_eq!(batch["guides"][1]["programs"][0]["title"], "Example Movies (Pacific) Now");
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

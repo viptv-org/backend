@@ -2377,12 +2377,24 @@ pub(crate) async fn resolve_merged_guides_batch(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let mut out = HashMap::with_capacity(channels.len());
+        let mut combined = HashMap::new();
+        if needs_cache {
+            let wanted: HashSet<_> = channels.iter().map(String::as_str).collect();
+            let rules = categories::load_rules(&db, account_id)?;
+            let (_, entries) = build_combined_directory(&db, &live_cache, account_id, &connections, &rules)?;
+            for entry in entries {
+                if wanted.contains(entry.id.as_str()) {
+                    combined.insert(entry.id, (entry.display_title, entry.epg_id, entry.streams));
+                }
+            }
+        }
         for channel in channels {
-            let Some((name, epg_id, streams)) =
+            let details = if channel.starts_with("combined:") {
+                combined.remove(&channel)
+            } else {
                 load_merged_channel_details(&db, &live_cache, account_id, &connections, &channel)?
-            else {
-                continue;
             };
+            let Some((name, epg_id, streams)) = details else { continue };
             let backing = epg_janitor::guide_backings(&db, account_id, &name, &streams)?;
             let guide = match epg_janitor::resolve_borrowed_guide(
                 &db,

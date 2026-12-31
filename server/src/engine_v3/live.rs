@@ -643,6 +643,9 @@ pub(crate) async fn guides(
     }
     let app = app.with_lease(lease.clone());
     let (config, connections) = scope(&app, &lease, profile)?;
+    let active: Arc<[(String, u64)]> = connections.iter()
+        .map(|connection| (connection.id.clone(), connection.revision))
+        .collect();
     let merged_ids: Vec<String> = ids
         .iter()
         .filter(|id| id.starts_with("lineup:") || id.starts_with("combined:"))
@@ -673,15 +676,17 @@ pub(crate) async fn guides(
     let account = lease.principal.account_id().unwrap_or(-1);
     let raw_guides: Vec<(String, Option<LiveGuide>)> =
         futures::future::join_all(raw_ids.into_iter().map(|channel| {
+            let source = sources.get(&channel).cloned().unwrap_or_default();
             let key = GuideKey {
                 account,
                 profile,
                 revision: config.scope.revision,
+                connections: active.clone(),
+                source: source.clone(),
                 channel: channel.clone(),
                 from,
                 to,
             };
-            let source = sources.get(&channel).cloned().unwrap_or_default();
             let (app, lease) = (app.clone(), lease.clone());
             let fetch = app.live_guide_fetches.clone().start(key, &source, {
                 let channel = channel.clone();
@@ -748,11 +753,9 @@ fn guide_sources(app: &App, channels: &[String]) -> Result<HashMap<String, Strin
             .query_row([channel], |r| r.get(0))
             .optional()
             .map_err(db_error)?;
-        let source = match provider {
-            Some(id) => format!("iptv:{id}"),
-            None => channel.rsplit_once(':').map_or("", |(source, _)| source).to_owned(),
-        };
-        sources.insert(channel.clone(), source);
+        if let Some(id) = provider {
+            sources.insert(channel.clone(), format!("iptv:{id}"));
+        }
     }
     Ok(sources)
 }
