@@ -172,167 +172,38 @@ fn value_to_program(value: &Value) -> Option<LiveProgram> {
     })
 }
 
-pub(crate) fn programs_for_epg_id(
+fn pin_programmes(
     db: &Connection,
-    account_id: i64,
+    connections: &[IntegrationConnection],
+    preferred_source: &str,
     epg_id: &str,
     from: i64,
     to: i64,
-) -> Result<Option<(Vec<LiveProgram>, &'static str)>, ApiError> {
-    let epg_lower = epg_id.trim().to_ascii_lowercase();
-    if epg_lower.is_empty() {
-        return Ok(None);
-    }
-
-    // 1. Cross-provider provider_schedule_v1 across all enabled providers owned by account
-    let mut stmt = db
-        .prepare(
-            "SELECT s.start, s.stop, s.title, s.description, s.is_new
-             FROM provider_schedule_v1 s
-             JOIN providers p ON p.id=s.provider_id
-             JOIN provider_ownership o ON o.provider_id=p.id
-             WHERE o.account_id=?1 AND p.enabled=1 AND p.enable_live=1
-               AND lower(s.epg_id)=?2 AND s.stop>?3 AND s.start<?4
-             ORDER BY s.provider_id, s.start
-             LIMIT 200",
-        )
-        .map_err(db_error)?;
-    let mut seen_starts = HashSet::new();
-    let mut rows: Vec<LiveProgram> = Vec::new();
-    for row in stmt
-        .query_map(params![account_id, epg_lower, from, to], |r| {
-            let start: i64 = r.get(0)?;
-            let stop: i64 = r.get(1)?;
-            let title: String = r.get(2)?;
-            let description: Option<String> = r.get(3)?;
-            let is_new: bool = r.get(4)?;
-            Ok((start, stop, title, description, is_new))
-        })
-        .map_err(db_error)?
-    {
-        let (start, stop, title, description, is_new) = row.map_err(db_error)?;
-        if stop <= start || !seen_starts.insert(start) {
-            continue;
-        }
-        if let (Ok(s_ms), Ok(e_ms)) = (u64::try_from(start), u64::try_from(stop)) {
-            if let (Some(start_millis), Some(end_millis)) =
-                (s_ms.checked_mul(1000), e_ms.checked_mul(1000))
-            {
-                rows.push(LiveProgram {
-                    id: format!("{epg_lower}:{start}"),
-                    title,
-                    description,
-                    start_millis,
-                    end_millis,
-                    new: is_new,
-                });
+) -> Result<Option<Vec<LiveProgram>>, ApiError> {
+    let mut sources: Vec<_> = connections.iter()
+        .map(|connection| connection.id.replacen("iptv:", "provider:", 1))
+        .collect();
+    sources.sort_by_key(|id| id != preferred_source);
+    for source in sources {
+        if let Some(rows) = crate::provider::stored_schedule(db, &source, epg_id, from, to)? {
+            let programs: Vec<_> = rows.iter().filter_map(value_to_program).collect();
+            if !programs.is_empty() {
+                return Ok(Some(programs));
             }
         }
     }
-    if !rows.is_empty() {
-        rows.sort_by_key(|p| p.start_millis);
-        return Ok(Some((rows, "provider_guide")));
-    }
-
-    // 2. Private live_source_schedule_v1 owned by account
-    let mut src_stmt = db
-        .prepare(
-            "SELECT s.start, s.stop, s.title, s.description, s.is_new
-             FROM live_source_schedule_v1 s
-             WHERE lower(s.epg_id)=?1 AND s.stop>?2 AND s.start<?3
-               AND (
-                   (s.source LIKE 'm3u:%' AND CAST(substr(s.source,5) AS INTEGER) IN
-                       (SELECT id FROM engine_m3u_connections WHERE account_id=?4 AND enabled=1))
-                   OR (s.source LIKE 'xtream:%' AND CAST(substr(s.source,8) AS INTEGER) IN
-                       (SELECT id FROM engine_xtream_connections WHERE account_id=?4 AND enabled=1))
-               )
-             ORDER BY s.start
-             LIMIT 200",
-        )
-        .map_err(db_error)?;
-    for row in src_stmt
-        .query_map(params![epg_lower, from, to, account_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, bool>(4)?,
-            ))
-        })
-        .map_err(db_error)?
-    {
-        let (start, stop, title, description, is_new) = row.map_err(db_error)?;
-        if stop <= start || !seen_starts.insert(start) {
-            continue;
-        }
-        if let (Ok(s_ms), Ok(e_ms)) = (u64::try_from(start), u64::try_from(stop)) {
-            if let (Some(start_millis), Some(end_millis)) =
-                (s_ms.checked_mul(1000), e_ms.checked_mul(1000))
-            {
-                rows.push(LiveProgram {
-                    id: format!("{epg_lower}:{start}"),
-                    title,
-                    description,
-                    start_millis,
-                    end_millis,
-                    new: is_new,
-                });
-            }
-        }
-    }
-    if !rows.is_empty() {
-        rows.sort_by_key(|p| p.start_millis);
-        return Ok(Some((rows, "source_guide")));
-    }
-
-    // 3. Public guide programme table by guide_id
-    let mut pub_stmt = db
-        .prepare(
-            "SELECT start, stop, title, description, is_new
-             FROM public_guide_programme_v1
-             WHERE lower(guide_id)=?1 AND stop>?2 AND start<?3
-             ORDER BY start
-             LIMIT 200",
-        )
-        .map_err(db_error)?;
-    for row in pub_stmt
-        .query_map(params![epg_lower, from, to], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, bool>(4)?,
-            ))
-        })
-        .map_err(db_error)?
-    {
-        let (start, stop, title, description, is_new) = row.map_err(db_error)?;
-        if stop <= start || !seen_starts.insert(start) {
-            continue;
-        }
-        if let (Ok(s_ms), Ok(e_ms)) = (u64::try_from(start), u64::try_from(stop)) {
-            if let (Some(start_millis), Some(end_millis)) =
-                (s_ms.checked_mul(1000), e_ms.checked_mul(1000))
-            {
-                rows.push(LiveProgram {
-                    id: format!("{epg_lower}:public:{start}"),
-                    title,
-                    description,
-                    start_millis,
-                    end_millis,
-                    new: is_new,
-                });
-            }
-        }
-    }
-    if !rows.is_empty() {
-        rows.sort_by_key(|p| p.start_millis);
-        return Ok(Some((rows, "public_guide")));
-    }
-
-    Ok(None)
+    let mut stmt = db.prepare_cached(
+        "SELECT feed,guide_id FROM public_guide_programme_v1
+         WHERE lower(guide_id)=lower(?1) AND stop>?2 AND start<?3
+         GROUP BY feed,guide_id LIMIT 2",
+    ).map_err(db_error)?;
+    let guides = stmt.query_map(params![epg_id, from, to], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+    let [(feed, id)] = guides.as_slice() else { return Ok(None) };
+    let rows = crate::provider::public_guide::programmes(db, epg_id, feed, id, 0, from, to)?;
+    let programs: Vec<_> = rows.iter().filter_map(value_to_program).collect();
+    Ok((!programs.is_empty()).then_some(programs))
 }
 
 pub(super) struct GuideBacking<'a> {
@@ -383,13 +254,15 @@ pub(crate) fn resolve_pinned_guide(
     db: &Connection,
     account_id: i64,
     channel_id: &str,
+    connections: &[IntegrationConnection],
+    preferred_source: &str,
     from: i64,
     to: i64,
 ) -> Result<Option<(LiveGuide, &'static str)>, ApiError> {
     let Some(epg_id) = pinned_epg_id(db, account_id, channel_id)? else {
         return Ok(None);
     };
-    if let Some((programs, _)) = programs_for_epg_id(db, account_id, &epg_id, from, to)? {
+    if let Some(programs) = pin_programmes(db, connections, preferred_source, &epg_id, from, to)? {
         return Ok(Some((
             LiveGuide {
                 channel_id: channel_id.into(),
@@ -408,6 +281,7 @@ pub(super) fn resolve_borrowed_guide(
     account_id: i64,
     channel_id: &str,
     channel_name: &str,
+    connections: &[IntegrationConnection],
     backing: &[GuideBacking<'_>],
     from: i64,
     to: i64,
@@ -415,7 +289,7 @@ pub(super) fn resolve_borrowed_guide(
     if backing.is_empty() {
         return Ok(None);
     }
-    if let Some(pinned) = resolve_pinned_guide(db, account_id, channel_id, from, to)? {
+    if let Some(pinned) = resolve_pinned_guide(db, account_id, channel_id, connections, &backing[0].source, from, to)? {
         return Ok(Some(pinned));
     }
     let available = |values: &[Value]| {
@@ -942,7 +816,8 @@ mod tests {
         let response = set_pin(&db, 1, "iptv:10:1", Some("pin.epg")).unwrap();
         assert_eq!(response["pinned"], true);
         assert_eq!(pinned_epg_id(&db, 1, "iptv:10:1").unwrap().as_deref(), Some("pin.epg"));
-        let (guide, source) = resolve_pinned_guide(&db, 1, "iptv:10:1", now - 3600, now + 7200)
+        let connections = super::super::configuration::connections(&db, 1, 1).unwrap();
+        let (guide, source) = resolve_pinned_guide(&db, 1, "iptv:10:1", &connections, "provider:10", now - 3600, now + 7200)
             .unwrap()
             .expect("pinned guide");
         assert_eq!(source, "pinned");
@@ -951,7 +826,7 @@ mod tests {
 
         set_pin(&db, 1, "iptv:10:1", None).unwrap();
         assert_eq!(pinned_epg_id(&db, 1, "iptv:10:1").unwrap(), None);
-        assert!(resolve_pinned_guide(&db, 1, "iptv:10:1", now - 3600, now + 7200)
+        assert!(resolve_pinned_guide(&db, 1, "iptv:10:1", &connections, "provider:10", now - 3600, now + 7200)
             .unwrap()
             .is_none());
     }

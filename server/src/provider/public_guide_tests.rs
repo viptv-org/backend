@@ -135,6 +135,52 @@ async fn shared_provider_ids_keep_east_and_west_separate_in_raw_and_merged_guide
 }
 
 #[tokio::test]
+async fn an_unassigned_schedule_cannot_supply_a_bare_id_or_a_manual_pin() {
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Unassigned','https://first.invalid','u','p',1,1,0,0),
+                      (2,'Assigned','https://second.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1),(2,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+                VALUES('iptv:1:1',1,'1','USA Example Movies (E)','USA | Family','examplemovies.us'),
+                      ('iptv:2:1',2,'1','USA Example Movies (W)','USA | Family','examplemovies.us');
+            INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number,epg_id)
+                VALUES(1,1,'custom:1','Family','Example Movies West',12,'examplemovies.us');
+            INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                VALUES(1,'iptv:1','iptv:1:1','USA Example Movies (E)','manual',100,1),
+                      (1,'iptv:2','iptv:2:1','USA Example Movies (W)','manual',100,1),
+                      (1,'iptv:2','iptv:1:1','Stale mapping','manual',100,1);").unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(2,?1,?1)", [now]).unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
+            VALUES(1,'examplemovies.us',?1,?2,'Unassigned East'),(1,'manual.us',?1,?2,'Unassigned Choice'),
+                  (2,'manual.us',?1,?2,'Assigned Choice')", [now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO provider_cache VALUES(2,'get_short_epg:1',?1,?2)", params![now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let (status, saved) = request(&app, "member-token-1", "PUT", "/api/profiles/1/integrations",
+        json!({"revision":0,"browsing_plugin":"stremio","assignments":[{"connection_id":"iptv:2","enabled":["LiveTv"]}]})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let xml = feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)"),
+                          ("another.us2", "Example Movies (W)")]);
+    app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
+    for id in ["iptv:2:1", "lineup:1"] {
+        let path = format!("/api/profiles/1/live/{id}/guide");
+        let (status, guide) = request(&app, "member-token-1", "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{guide}");
+        assert_eq!(guide["programs"], json!([]), "{id}");
+        let (status, pin) = request(&app, "member-token-1", "PUT", "/api/iptv/live/epg-pin",
+            json!({"channel_id":id,"epg_id":"manual.us"})).await;
+        assert_eq!(status, StatusCode::OK, "{pin}");
+        let (_, guide) = request(&app, "member-token-1", "GET", &path, Value::Null).await;
+        assert_eq!(guide["programs"][0]["title"], "Assigned Choice", "{id}");
+    }
+}
+
+
+#[tokio::test]
 async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
     let mut app = fixture();
     app.providers.allow_test_loopback = true;

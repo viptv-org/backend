@@ -163,6 +163,18 @@ pub(crate) fn stored(
     let Some((feed, guide_id, shift)) = matched else {
         return Ok(None);
     };
+    programmes(db, live_id, &feed, &guide_id, shift, from, to).map(Some)
+}
+
+pub(crate) fn programmes(
+    db: &Connection,
+    live_id: &str,
+    feed: &str,
+    guide_id: &str,
+    shift: i64,
+    from: i64,
+    to: i64,
+) -> Result<Vec<Value>, String> {
     let mut statement = db
         .prepare_cached("SELECT start+?3,stop+?3,title,description,is_new FROM public_guide_programme_v1 WHERE feed=?1 AND guide_id=?2 AND stop>(?4-?3) AND start<(?5-?3) ORDER BY start LIMIT 200")
         .map_err(db_error)?;
@@ -175,7 +187,7 @@ pub(crate) fn stored(
         .map_err(db_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db_error)?;
-    Ok(Some(rows))
+    Ok(rows)
 }
 
 pub(crate) fn stream_guide(

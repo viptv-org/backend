@@ -120,7 +120,6 @@ pub(super) fn fetched(app: &App, source: &str) -> bool {
     })
 }
 
-
 pub(super) fn due(db: &Connection, source: &str, now: i64) -> bool {
     let guided = db
         .query_row(
