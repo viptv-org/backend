@@ -526,7 +526,7 @@ impl ProviderService {
         }
         let counts = json!({"provider_id":id,"live":if active[0] {live_count} else {0},"vod":if active[1] {vod_count} else {0},"series":if active[2] {series_count} else {0}});
         if let Some(SyncGuard::Account(guard)) = guard {
-            guard.complete(&tx, &counts)?;
+            guard.complete(&tx, &counts, active[0])?;
         }
         tx.commit().map_err(db_error)?;
         Ok(counts)
@@ -582,6 +582,12 @@ mod tests {
         ]));
         let counts = service.store_index_guarded(1, index, None, None).unwrap();
         assert_eq!(counts, json!({"provider_id":1,"live":3,"vod":0,"series":0}));
+        let other = service.add(json!({})).unwrap()["id"].as_i64().unwrap();
+        let denied = live_index(json!([
+            {"stream_id":42,"name":"West","epg_channel_id":"shared","tv_archive":0,"tv_archive_duration":0}
+        ]));
+        service.store_index_guarded(other, denied, None, None).unwrap();
+        assert_eq!(declarations(&service, other), [("42".into(), "disabled".into(), None)]);
         assert_eq!(declarations(&service, 1), [
             ("0042".into(), "declared".into(), Some(5)),
             ("42".into(), "declared".into(), Some(2)),

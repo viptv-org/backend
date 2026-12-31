@@ -12,12 +12,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS provider_refresh_v2(
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS provider_refresh_v2(
       provider_id INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
       account_id INTEGER NOT NULL,token TEXT NOT NULL,state TEXT NOT NULL,
       requested_at INTEGER NOT NULL,started_at INTEGER,finished_at INTEGER,
       next_at INTEGER,error_code TEXT,counts TEXT);
-      CREATE INDEX IF NOT EXISTS provider_refresh_due_v2 ON provider_refresh_v2(state,next_at,requested_at);")
+      CREATE INDEX IF NOT EXISTS provider_refresh_due_v2 ON provider_refresh_v2(state,next_at,requested_at);")?;
+    let has_generation: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('provider_refresh_v2') WHERE name='live_generation')",
+        [], |row| row.get(0),
+    )?;
+    if !has_generation {
+        tx.execute_batch(
+            "ALTER TABLE provider_refresh_v2 ADD COLUMN live_generation INTEGER;
+             ALTER TABLE provider_refresh_v2 ADD COLUMN live_configuration BLOB;
+             ALTER TABLE provider_refresh_v2 ADD COLUMN live_observed_at INTEGER;",
+        )?;
+    }
+    tx.commit()
 }
 fn storage(_: rusqlite::Error) -> &'static str {
     "provider_storage_unavailable"
@@ -75,9 +88,23 @@ impl Guard {
         }
         Ok(())
     }
-    pub(super) fn complete(&self, db: &Connection, counts: &Value) -> Result<(), String> {
+    pub(super) fn complete(
+        &self,
+        db: &Connection,
+        counts: &Value,
+        refreshed_live: bool,
+    ) -> Result<(), String> {
         self.validate(db)?;
         let now = crate::util::now();
+        if refreshed_live {
+            db.execute(
+                "UPDATE provider_refresh_v2 SET
+                   live_generation=(SELECT generation FROM provider_live_generations WHERE provider_id=?1),
+                   live_configuration=?3,live_observed_at=?4
+                 WHERE provider_id=?1 AND token=?2 AND state='running'",
+                params![self.provider, self.token, self.configuration, now],
+            ).map_err(storage)?;
+        }
         db.execute("UPDATE provider_refresh_v2 SET state='succeeded',finished_at=?3,next_at=?3+21600,error_code=NULL,counts=?4 WHERE provider_id=?1 AND token=?2 AND state='running'",params![self.provider,self.token,now,counts.to_string()]).map_err(storage)?;
         Ok(())
     }
@@ -255,6 +282,7 @@ mod tests {
 
     const REPLAYS_ONLY: usize = 4;
     const FULL_CATALOG: usize = 5;
+    const ARCHIVE_DECLARED: usize = 6;
 
     fn sports_catalog(action: &str, mode: usize) -> Value {
         let groups = if mode == FULL_CATALOG { 200 } else { 300 };
@@ -320,7 +348,13 @@ mod tests {
                     if matches!(mode, REPLAYS_ONLY | FULL_CATALOG) {return Json(sports_catalog(action, mode)).into_response();}
                     Json(match action.as_str() {
                         "get_live_categories"=>json!([{"category_id":"9","category_name":"Zulu"},{"category_id":"1","category_name":"Alpha"}]),
-                        "get_live_streams"=>json!([{"stream_id":9,"num":2,"name":"Z first","category_id":"9","stream_icon":"http://art.invalid/logo.png"},{"stream_id":1,"name":"A second","category_id":"1"}]),
+                        "get_live_streams"=>json!([
+                            {"stream_id":9,"num":2,"name":"Z first","category_id":"9",
+                             "stream_icon":"http://art.invalid/logo.png",
+                             "tv_archive":u8::from(mode == ARCHIVE_DECLARED),
+                             "tv_archive_duration":if mode == ARCHIVE_DECLARED { 3 } else { 0 }},
+                            {"stream_id":1,"name":"A second","category_id":"1"}
+                        ]),
                         "get_vod_streams"=>json!([{"stream_id":21,"name":"Film (2020)","imdb_id":"tt1234567","container_extension":"mp4"}]),
                         "get_series"=>json!([{"series_id":31,"name":"Show (2021)","imdb_id":"tt7654321"}]),
                         _=>json!({}),
@@ -362,6 +396,64 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_live_refresh_replaces_the_archive_observation() {
+        let f = fixture().await;
+        let id = create(&f).await;
+        let guard = claim(&f.app.db.lock().unwrap()).unwrap().unwrap();
+        let account = guard.account;
+        let configuration = guard.configuration;
+        let snapshot = || {
+            f.app.db.lock().unwrap().query_row(
+                "SELECT r.live_generation,r.live_configuration,r.live_observed_at,l.archive_status,l.archive_days
+                 FROM provider_refresh_v2 r JOIN provider_live l ON l.provider_id=r.provider_id
+                 JOIN provider_live_generations g ON g.provider_id=r.provider_id AND g.generation=r.live_generation
+                 WHERE r.account_id=?1 AND r.provider_id=?2 AND l.stream_id='9'",
+                params![account,id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?, r.get::<_, Option<u32>>(4)?)),
+            ).unwrap()
+        };
+        let refresh = async |mode| {
+            f.mode.store(mode, Ordering::Release);
+            let guard = {
+                let db = f.app.db.lock().unwrap();
+                enqueue(&db, account, id, true).unwrap();
+                claim(&db).unwrap().unwrap()
+            };
+            run(f.app.providers.clone(), guard).await;
+        };
+        f.mode.store(ARCHIVE_DECLARED, Ordering::Release);
+        run(f.app.providers.clone(), guard).await;
+        let before = snapshot();
+        assert_eq!(before.0, 1);
+        assert_eq!(before.1, configuration);
+        assert!(before.2 > 0);
+        assert_eq!((before.3.as_str(), before.4), ("declared", Some(3)));
+        let channels = || http(&f.app, "member-token-1", "GET", "/api/iptv/live/channels", Value::Null);
+        let (_, live) = channels().await;
+        refresh(REPLAYS_ONLY).await;
+        assert_eq!(snapshot(), before);
+        let enable_live = |enabled| {
+            f.app.db.lock().unwrap().execute(
+                "UPDATE providers SET enable_live=?2 WHERE id=?1", params![id, enabled],
+            ).unwrap();
+        };
+        enable_live(false);
+        refresh(0).await;
+        assert_eq!(snapshot(), before);
+        enable_live(true);
+        refresh(0).await;
+        let denied = snapshot();
+        assert_eq!(denied.0, 2);
+        assert_eq!((denied.3.as_str(), denied.4), ("disabled", None));
+        let (_, after) = channels().await;
+        assert_eq!(live["items"], after["items"]);
+        assert!(!live.to_string().contains("archive"));
+        refresh(2).await;
+        assert_eq!(channels().await.1["items"], json!([]));
     }
 
     #[tokio::test]
@@ -591,7 +683,13 @@ mod tests {
         second.validate(&db).unwrap();
         db.execute("UPDATE providers SET enable_movies=0 WHERE id=?1", [id])
             .unwrap();
-        assert!(second.complete(&db, &json!({})).is_err());
+        assert!(second.complete(&db, &json!({}), true).is_err());
+        let unobserved: bool = db.query_row(
+            "SELECT live_configuration IS NULL AND live_observed_at IS NULL
+             FROM provider_refresh_v2 WHERE provider_id=?1",
+            [id], |row| row.get(0),
+        ).unwrap();
+        assert!(unobserved);
         enqueue(&db, 1, id, true).unwrap();
         assert_eq!(status(&db, id).unwrap()["state"], "queued");
     }

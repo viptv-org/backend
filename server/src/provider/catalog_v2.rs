@@ -395,6 +395,11 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(rows, vec!["z", "a"]);
+        let unknown: i64 = db.query_row(
+            "SELECT count(*) FROM provider_live WHERE archive_status='unknown' AND archive_days IS NULL",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(unknown, 2);
         let categories = db
             .prepare("SELECT id FROM provider_live_categories_v2 ORDER BY ordinal,id")
             .unwrap()
