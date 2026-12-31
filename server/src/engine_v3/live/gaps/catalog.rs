@@ -224,6 +224,14 @@ impl Context {
             let source_id = format!("iptv:{}", row.get::<_, i64>(0).map_err(db_error)?);
             let category: Option<String> = row.get(3).map_err(db_error)?;
             let saved_category: Option<String> = row.get(7).map_err(db_error)?;
+            if let (Some(raw), Some(saved)) = (&category, &saved_category) {
+                if raw != saved
+                    && (suggestions::conflicting_group(raw)
+                        || suggestions::conflicting_group(saved))
+                {
+                    continue;
+                }
+            }
             let stream_id: String = row.get(5).map_err(db_error)?;
             let group_id: Option<String> = row.get(6).map_err(db_error)?;
             let raw_channel_id: String = row.get(1).map_err(db_error)?;

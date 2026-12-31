@@ -167,7 +167,10 @@ pub(super) fn conflicting_group(group: &str) -> bool {
             ["time", "shift" | "shifts" | "shifted"]
             | ["catch", "up"]
             | ["re", "play" | "plays"] => true,
-            ["minus", n] => n.starts_with(|c: char| c.is_ascii_digit()),
+            ["minus", n] => {
+                n.starts_with(|c: char| c.is_ascii_digit())
+                    || matcher::number_word_to_digit(n).is_some()
+            }
             _ => false,
         })
         || group_markets(group).any(|cc| cc != "US")

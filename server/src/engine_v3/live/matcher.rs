@@ -1040,7 +1040,7 @@ fn split_camel_and_digits(input: &str) -> String {
     out
 }
 
-fn number_word_to_digit(word: &str) -> Option<&'static str> {
+pub(super) fn number_word_to_digit(word: &str) -> Option<&'static str> {
     match word {
         "one" => Some("1"),
         "two" => Some("2"),

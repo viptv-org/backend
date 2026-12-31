@@ -470,11 +470,16 @@ async fn gap_review_scopes_platform_badges_and_vetted_spellings_to_us_slots() {
 #[tokio::test]
 async fn gap_specific_variant_survives_reordering_and_a_changed_listing() {
     let app = lineup();
-    app.db.lock().unwrap().execute_batch(
-        "INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
          VALUES('iptv:10:9',10,'9','US | ESPN SD','Sports','espn.us');
-         INSERT INTO public_guide_match_v2 VALUES('iptv:10:9','provider:10','synthetic','Sports.us',3600);"
-    ).unwrap();
+         INSERT INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds)
+          VALUES('iptv:10:9','provider:10','synthetic','Sports.us',3600);",
+        )
+        .unwrap();
     let before = review(&app).await;
     let choice = &gap(&before, 218)["choices"][1];
     assert_eq!(choice["source"], "Provider A");
@@ -864,6 +869,54 @@ async fn gap_review_hides_freeform_credential_markers_from_labels() {
 }
 
 #[tokio::test]
+async fn gap_conflicting_category_labels_cannot_hide_an_ineligible_group() {
+    let app = lineup();
+    let original = review(&app).await;
+    for (raw, saved) in [
+        ("USA | Sports", "CA | Sports"),
+        ("US | Sports", "Penthouse"),
+        ("USA | Replays", "Sports"),
+    ] {
+        {
+            let db = app.db.lock().unwrap();
+            db.execute(
+                "UPDATE provider_live SET category=?1 WHERE id='iptv:20:2'",
+                [raw],
+            )
+            .unwrap();
+            db.execute("UPDATE provider_live_categories_v2 SET name=?1 WHERE provider_id=20 AND id='sports'", [saved]).unwrap();
+        }
+        assert_eq!(
+            gap(&review(&app).await, 218)["choices"],
+            json!([]),
+            "{raw} / {saved}"
+        );
+    }
+    let selected = apply_body(&original, vec![selection(&original, 218)]);
+    assert_eq!(post(&app, "/apply", selected).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn gap_identical_display_labels_across_providers_are_ambiguous() {
+    let app = lineup();
+    another_station(&app);
+    app.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE providers SET name='Same   Source' WHERE id=10;
+         UPDATE providers SET name='same source' WHERE id=20;
+         INSERT INTO provider_live(id,provider_id,stream_id,name,category)
+         VALUES('iptv:10:50',10,'50','us:  fox NEWS HD','News');",
+        )
+        .unwrap();
+    let body = review(&app).await;
+    let station = gap(&body, 120);
+    assert_eq!(station["choices"], json!([]));
+    assert_eq!(station["conflict"], true);
+}
+
+#[tokio::test]
 async fn gap_review_withholds_delayed_replay_and_alternate_groups() {
     let app = lineup();
     for group in [
@@ -873,6 +926,7 @@ async fn gap_review_withholds_delayed_replay_and_alternate_groups() {
         "Sports -3h",
         "News −3",
         "Sports minus 3 hours",
+        "Family minus three",
         "News (Time Shift)",
         "Time-Shift",
         "Live Delay",
