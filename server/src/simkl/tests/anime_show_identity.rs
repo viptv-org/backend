@@ -77,9 +77,13 @@ async fn stack() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
 }
 
 pub(super) async fn stack_with_seasons() -> (App, tokio::task::JoinHandle<()>) {
-    let manifest = json!({"id":"seasons","name":"Season Metadata","resources":["meta"],"types":["series"],"idPrefixes":["simkl:"]});
-    let (app, task, _) = stack_with(Some((16, "Season Metadata", manifest))).await;
+    let (app, task, _) = tracked_seasons().await;
     (app, task)
+}
+
+async fn tracked_seasons() -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+    let manifest = json!({"id":"seasons","name":"Season Metadata","resources":["meta"],"types":["series"],"idPrefixes":["simkl:"]});
+    stack_with(Some((16, "Season Metadata", manifest))).await
 }
 
 async fn stack_with(addon: Option<(i64, &str, Value)>) -> (App, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
@@ -345,12 +349,16 @@ pub(super) fn scoped_keys(app: &App) -> Vec<(String, String)> {
 }
 
 async fn play_season_episode(app: &App, number: u64, position: u64) {
+    save_season_episode(app, number, position, 100_000, false).await;
+}
+
+async fn save_season_episode(app: &App, number: u64, position: u64, duration: u64, ended: bool) {
     let card = season_episode(&season_detail(app).await, number);
     call(
         app,
         "PUT",
         "/api/profiles/1/progress",
-        json!({"ended":false,"record":{"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":card["metadata_origin"],"provider_id":card["provider_id"],"title":"Attack on Titan","poster":null,"landscape":null,"position_millis":position,"duration_millis":100_000,"updated_at_millis":0,"completed_at_millis":null,"presentation":card}}),
+        json!({"ended":ended,"record":{"identity":card["identity"],"parent_identity":card["parent_identity"],"metadata_origin":card["metadata_origin"],"provider_id":card["provider_id"],"title":"Attack on Titan","poster":null,"landscape":null,"position_millis":position,"duration_millis":duration,"updated_at_millis":0,"completed_at_millis":null,"presentation":card}}),
     )
     .await;
 }
@@ -372,6 +380,21 @@ async fn a_season_played_from_simkl_stays_one_series_with_its_show() {
         scoped_keys(&app),
         [13, 14].map(|number| ("playback".to_owned(), format!("{SHOW}:3:{number}")))
     );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_season_episode_that_ended_without_a_length_is_exported() {
+    let (app, task, writes) = tracked_seasons().await;
+    save_season_episode(&app, 13, 42_125, 0, false).await;
+    assert_eq!(app.simkl.tracking.pending_count(), 0);
+    assert!(writes.lock().unwrap().is_empty());
+    save_season_episode(&app, 13, 42_125, 0, true).await;
+    receipt(&app, &format!("{SEASON}:3:13"), "done").await;
+    let history = writes.lock().unwrap().clone();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(history[0]["body"]["shows"][0]["seasons"][0]["number"], 3);
+    assert_eq!(history[0]["body"]["shows"][0]["seasons"][0]["episodes"][0]["number"], 13);
     task.abort();
 }
 

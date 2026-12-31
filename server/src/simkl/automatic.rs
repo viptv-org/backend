@@ -71,10 +71,11 @@ pub(super) fn reserve(service: Arc<Service>, key: String) -> Option<Reservation>
 }
 
 pub(crate) async fn schedule_progress(app: App, profile: i64, value: Value, explicit_watched: bool) {
-    let completed = value["position"]
-        .as_f64()
-        .zip(value["duration"].as_f64())
-        .is_some_and(|(p, d)| viptv_engine::playback::reached_completion_seconds(p, d));
+    let completed = value["ended"] == true
+        || value["position"]
+            .as_f64()
+            .zip(value["duration"].as_f64())
+            .is_some_and(|(p, d)| viptv_engine::playback::reached_completion_seconds(p, d));
     if !completed && !explicit_watched {
         return;
     }

@@ -36,6 +36,7 @@ pub(crate) async fn progress(
         .as_ref()
         .or(q.record.parent_identity.as_ref());
     let mut value = lifecycle::identity_value(&q.record.identity, parent)?;
+    value["ended"] = json!(q.ended);
     value["name"] = json!(q.record.title);
     value["poster"] = json!(q.record.poster);
     value["background"] = json!(q.record.landscape);
@@ -134,6 +135,5 @@ pub(crate) async fn progress(
         return Ok(axum::Json(json!({"ok":true})));
     }
     value["updated_at_millis"] = json!(q.record.updated_at_millis);
-    value["ended"] = json!(q.ended);
     crate::handlers_profiles::save_progress(State(app), Path(profile), axum::Json(value)).await
 }

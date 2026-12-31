@@ -192,7 +192,12 @@ pub(crate) async fn playback(
             ));
         }
     };
-    if q.duration_millis == 0 && (q.event != "start" || q.position_millis != 0 || q.ended) {
+    if q.duration_millis == 0 && !q.ended && (q.event != "start" || q.position_millis != 0) {
+        let db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        admit_unreported(&app, &db, &lease, profile, &q);
         return Ok(axum::Json(
             json!({"state":"unavailable","provider_id":"simkl","reason":"runtime_unavailable"}),
         ));

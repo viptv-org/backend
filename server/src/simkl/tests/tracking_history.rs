@@ -212,41 +212,6 @@ async fn typed_simkl_episode_parent_coordinates_are_authoritative_before_history
 }
 
 #[tokio::test]
-async fn ended_unknown_runtime_retains_observed_position_without_completion_or_tracking() {
-    let (app, task, writes) = tracking_server().await;
-    let mut body = history_body("simkl:movie:10", 42_125, 0);
-    body["ended"] = json!(true);
-    assert_eq!(
-        request(
-            &app,
-            "member-token-1",
-            "PUT",
-            "/api/profiles/1/progress",
-            body
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let item: Value = app
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT position,duration FROM progress WHERE id='simkl:movie:10'",
-            [],
-            |row| Ok(json!({"position":row.get::<_,f64>(0)?,"duration":row.get::<_,f64>(1)?})),
-        )
-        .unwrap();
-    assert_eq!(item["position"], 42.125);
-    assert_eq!(item["duration"], 0.0);
-    assert!(!library::watched(&item, &json!({})));
-    assert_eq!(app.simkl.tracking.pending_count(), 0);
-    assert!(writes.lock().unwrap().is_empty());
-    task.abort();
-}
-
-#[tokio::test]
 async fn anime_progress_preserves_tvdb_identity_and_history_uses_verified_native_number() {
     let (app, task, writes) = tracking_server().await;
     let mut body = history_body("simkl:anime:40:2:1", 94_000, 100_000);
