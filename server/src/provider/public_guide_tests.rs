@@ -195,7 +195,6 @@ async fn an_unassigned_schedule_cannot_supply_a_bare_id_or_a_manual_pin() {
     }
 }
 
-
 #[tokio::test]
 async fn repair_keeps_scheduled_backings_and_prior_repairs_without_guessing_the_edition() {
     let app = fixture();
@@ -212,10 +211,11 @@ async fn repair_keeps_scheduled_backings_and_prior_repairs_without_guessing_the_
                       ('iptv:1:2',1,'2','Example Movies','Family',NULL),
                       ('iptv:1:3',1,'3','US | Weather Desk HD','News',NULL),
                       ('iptv:1:4',1,'4','Evening Arts','Arts',NULL),
+                      ('iptv:1:5',1,'5','Other Station','Arts','reused.us'),
                       ('iptv:2:1',2,'1','US | Example Movies','Family','examplemovies.us');
             INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number,epg_id)
                 VALUES(11,1,'US_Combined','Family','Example Movies West',11,'examplemovieswest.us'),
-                      (12,1,'US_Combined','Family','Example Movies',12,NULL),
+                      (12,1,'US_Combined','Family','Example Movies',12,'reused.us'),
                       (13,1,'US_Combined','News','Weather Desk',13,'weather.desk'),
                       (14,1,'US_Combined','Arts','Evening Arts',14,'Arts.us');
             INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
@@ -229,7 +229,7 @@ async fn repair_keeps_scheduled_backings_and_prior_repairs_without_guessing_the_
                 VALUES('lineup:14','epg_janitor','test/us','Arts.us',0);").unwrap();
         db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
         db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
-            VALUES(1,'weather.desk',?1,?2,'Local Forecast')", [now - 60, now + 3600]).unwrap();
+            VALUES(1,'weather.desk',?1,?2,'Local Forecast'),(1,'reused.us',?1,?2,'Wrong Station')", [now - 60, now + 3600]).unwrap();
         for n in 1..=4 {
             db.execute("INSERT INTO provider_cache VALUES(1,?1,?2,?3)", params![format!("get_short_epg:{n}"), now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
         }
@@ -258,7 +258,6 @@ async fn repair_keeps_scheduled_backings_and_prior_repairs_without_guessing_the_
     assert_eq!(guides[2]["programs"][0]["title"], "Local Forecast");
     assert_eq!(guides[3]["programs"][0]["title"], "Evening Arts Now");
 }
-
 
 #[tokio::test]
 async fn a_new_public_match_refetches_the_body_and_respects_failure_backoff() {

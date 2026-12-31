@@ -103,6 +103,7 @@ pub(crate) fn stored(
         ),
     };
     let epg = epg_id.to_lowercase();
+    let epg_id = if provider.is_some() { epg_id } else { &epg };
     let mut statement = db.prepare_cached(query).map_err(db_error)?;
     let rows = statement
         .query_map(params![key, epg, from, to], |r| {

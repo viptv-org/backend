@@ -212,7 +212,6 @@ fn compatible_editions(channel: &str, stream: &str) -> bool {
     !(target.east && (raw.west || raw.pacific) || (target.west || target.pacific) && raw.east)
 }
 
-
 pub(super) struct GuideBacking {
     pub source: String,
     pub live_id: String,
@@ -281,6 +280,43 @@ pub(crate) fn resolve_pinned_guide(
     Ok(None)
 }
 
+fn verified_lineup_schedule(
+    db: &Connection,
+    source: &str,
+    epg: &str,
+    channel_name: &str,
+) -> Result<bool, ApiError> {
+    const MAX_NAMES: i64 = 16;
+    let Some(station) = matcher::guide_station(channel_name) else { return Ok(false) };
+    let (sql, key) = match source.strip_prefix("provider:") {
+        Some(id) => (
+            "SELECT DISTINCT name,category FROM provider_live
+             WHERE provider_id=?1 AND lower(epg_channel_id)=lower(?2) LIMIT ?3",
+            id,
+        ),
+        None => (
+            "SELECT DISTINCT name,group_name FROM live_source_channel_v1
+             WHERE source=?1 AND lower(epg_id)=lower(?2) LIMIT ?3",
+            source,
+        ),
+    };
+    let mut stmt = db.prepare_cached(sql).map_err(db_error)?;
+    let mut rows = stmt.query(params![key, epg, MAX_NAMES + 1]).map_err(db_error)?;
+    let mut market = Market::default();
+    market.include_channel(channel_name, None, Some(epg));
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let name: String = row.get(0).map_err(db_error)?;
+        let group: Option<String> = row.get(1).map_err(db_error)?;
+        count += 1;
+        if count > MAX_NAMES || matcher::guide_station(&name).as_deref() != Some(station.as_str()) {
+            return Ok(false);
+        }
+        market.include_channel(&name, group.as_deref(), Some(epg));
+    }
+    Ok(!market.conflicting && (count > 0 || matcher::guide_station(&epg.replace('.', " ")).as_deref() == Some(station.as_str())))
+}
+
 pub(super) fn resolve_borrowed_guide(
     db: &Connection,
     account_id: i64,
@@ -324,13 +360,14 @@ pub(super) fn resolve_borrowed_guide(
         }
     }
 
-    if let Some(epg) = primary_epg.filter(|id| !id.trim().is_empty()) {
+    if let Some(epg) = primary_epg.filter(|id| channel_id.starts_with("lineup:") && !id.trim().is_empty()) {
         for stream in backing {
             if stream.epg.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(epg)) {
                 continue;
             }
             if let Some(rows) = crate::provider::stored_schedule(db, &stream.source, epg, from, to)? {
-                if let Some(guide) = available(&rows) {
+                if verified_lineup_schedule(db, &stream.source, epg, channel_name)? {
+                    let Some(guide) = available(&rows) else { continue };
                     return Ok(Some((guide, "borrowed_provider_guide")));
                 }
             }
@@ -495,7 +532,6 @@ fn load_working_epg_pool(
     Ok(entries.into_values().collect())
 }
 
-
 pub(crate) fn scan_and_heal(
     db: &mut Connection,
     account_id: i64,
@@ -599,9 +635,9 @@ pub(crate) fn scan_and_heal(
 
     let mut pool = load_working_epg_pool(db, account_id, now, until)?;
     pool.retain(|e| e.public_feed.is_some() || allowed.contains(&e.source));
-    let working_epg_ids: HashSet<_> = pool
+    let working_epgs: HashMap<_, _> = pool
         .iter()
-        .map(|e| (e.source.as_str(), e.epg_id.to_ascii_lowercase()))
+        .map(|e| ((e.source.as_str(), e.epg_id.to_ascii_lowercase()), e))
         .collect();
     let pinned_channels: HashSet<String> = db
         .prepare("SELECT channel_id FROM live_epg_pins WHERE account_id=?1")
@@ -639,10 +675,13 @@ pub(crate) fn scan_and_heal(
         if ch.pinned || pinned_channels.contains(&ch.channel_id) {
             continue;
         }
+        let station = matcher::guide_station(&ch.name);
         let available = ch.backing.iter().any(|stream| {
+            let working = |id: &String| working_epgs.get(&(stream.source.as_str(), id.trim().to_ascii_lowercase()));
             working_public.get(&stream.live_id).is_some_and(|s| s == &stream.source || s == "epg_janitor")
-                || stream.epg.iter().chain(&ch.current_epg_id).any(|epg| {
-                    working_epg_ids.contains(&(stream.source.as_str(), epg.trim().to_ascii_lowercase()))
+                || stream.epg.as_ref().and_then(working).is_some()
+                || ch.current_epg_id.as_ref().and_then(working).is_some_and(|entry| {
+                    station.is_some() && station == entry.station && ch.market.compatible(&entry.market)
                 })
         });
         if available || working_public.get(&ch.channel_id).is_some_and(|s| s == "epg_janitor") {
@@ -650,7 +689,7 @@ pub(crate) fn scan_and_heal(
         }
         missing_before += 1;
 
-        let Some(station) = matcher::guide_station(&ch.name) else { continue };
+        let Some(station) = station else { continue };
         let Some(candidates) = index.get(station.as_str()) else { continue };
         let mut safe = candidates.iter().copied().filter(|entry| {
             ch.market.compatible(&entry.market)

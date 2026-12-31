@@ -242,7 +242,7 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
     let mut index = live_match::GuideIndex::default();
     let order: HashMap<String, usize> = feeds().into_iter().enumerate().map(|(i, (feed, _))| (feed, i)).collect();
     let mut channels = channels;
-    channels.sort_by_key(|(feed, id, _, scheduled)| (!scheduled, order.get(feed).copied().unwrap_or(usize::MAX), id.clone()));
+    channels.sort_by_cached_key(|(feed, id, _, scheduled)| (!scheduled, order.get(feed).copied().unwrap_or(usize::MAX), id.clone()));
     for (feed, id, names, scheduled) in channels {
         let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
         let channel = live_xmltv::GuideChannel { id: id.clone(), names, icon: None };
