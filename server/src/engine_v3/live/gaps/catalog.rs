@@ -6,10 +6,15 @@ use viptv_engine::profile::ProfileConfiguration;
 const MAX_STREAMS: usize = 250_000;
 const MAX_LINEUP_ROWS: usize = 32_768;
 
+pub(super) const CHANNEL_PROOF: &str = "json_array(
+    c.id,c.lineup_id,c.channel_number,c.sort_order,c.channel_name,c.category_name,
+    c.logo_url,c.epg_id,c.pinned_epg_id,s.source_id,s.raw_channel_id,
+    s.stream_name,s.match_method,s.match_score,s.quality_rank,s.priority)";
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Context {
     pub account: i64,
-    pub sources: BTreeMap<String, (String, u64)>,
+    pub sources: BTreeMap<String, (String, [u8; 32])>,
     pub saved: Saved,
     pub revision: u64,
     pub epoch: Option<String>,
@@ -19,7 +24,8 @@ pub(super) struct Context {
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Saved {
-    pub numbers: BTreeMap<u32, i32>,
+    pub occupied: HashSet<u32>,
+    pub preset_order: BTreeMap<u32, i32>,
     pub names: HashSet<String>,
     pub used: HashSet<(String, String)>,
     pub fingerprint: String,
@@ -67,8 +73,12 @@ pub(super) fn authorize(
                 },
             )
         })
-        .map(|connection| (connection.id, (connection.name, connection.revision)))
-        .collect();
+        .map(|connection| {
+            let proof =
+                crate::sources::source_configuration(db, &connection.id)?.ok_or_else(stale)?;
+            Ok((connection.id, (connection.name, proof)))
+        })
+        .collect::<Result<_, ApiError>>()?;
     let mut generations: BTreeMap<String, i64> = db
         .prepare(
             "SELECT 'iptv:'||g.provider_id,g.generation FROM provider_live_generations g
@@ -108,15 +118,14 @@ pub(super) fn authorize(
 fn saved(db: &Connection, account: i64) -> Result<Saved, ApiError> {
     let mut saved = Saved::default();
     let mut statement = db
-        .prepare(
+        .prepare(&format!(
             "SELECT c.channel_number,c.sort_order,c.channel_name,s.source_id,s.raw_channel_id,
-                json_array(c.id,c.channel_number,c.sort_order,c.channel_name,c.category_name,
-                           c.logo_url,c.epg_id,c.pinned_epg_id,s.source_id,s.raw_channel_id,
-                           s.stream_name,s.match_method,s.match_score,s.quality_rank,s.priority)
+                {CHANNEL_PROOF},c.lineup_id=?2
          FROM live_lineup_channels c LEFT JOIN live_lineup_channel_streams s ON s.channel_id=c.id
-         WHERE c.account_id=?1 AND c.lineup_id=?2 ORDER BY c.id,s.source_id,s.raw_channel_id
+         WHERE c.account_id=?1 AND (c.lineup_id=?2 OR c.lineup_id LIKE 'custom:%')
+         ORDER BY c.id,s.source_id,s.raw_channel_id
          LIMIT ?3",
-        )
+        ))
         .map_err(db_error)?;
     let mut rows = statement
         .query(params![account, PRESET, MAX_LINEUP_ROWS + 1])
@@ -128,9 +137,13 @@ fn saved(db: &Connection, account: i64) -> Result<Saved, ApiError> {
         if count > MAX_LINEUP_ROWS {
             return Err(unavailable());
         }
-        saved
-            .numbers
-            .insert(row.get(0).map_err(db_error)?, row.get(1).map_err(db_error)?);
+        let number = row.get(0).map_err(db_error)?;
+        saved.occupied.insert(number);
+        if row.get::<_, bool>(6).map_err(db_error)? {
+            saved
+                .preset_order
+                .insert(number, row.get(1).map_err(db_error)?);
+        }
         let name: String = row.get(2).map_err(db_error)?;
         saved.names.insert(name.trim().to_lowercase());
         if let Some(source) = row.get::<_, Option<String>>(3).map_err(db_error)? {
@@ -143,18 +156,25 @@ fn saved(db: &Connection, account: i64) -> Result<Saved, ApiError> {
 }
 
 impl Context {
-    pub fn has_private(&self) -> bool {
-        self.sources.keys().any(|s| !s.starts_with("iptv:"))
+    pub fn caches<'a>(
+        &self,
+        app: &'a App,
+    ) -> Result<Option<tokio::sync::MutexGuard<'a, HashMap<String, Cache>>>, ApiError> {
+        self.sources
+            .keys()
+            .any(|s| !s.starts_with("iptv:"))
+            .then(|| app.live_cache.try_lock())
+            .transpose()
+            .map_err(|_| stale())
     }
 
     fn hidden(&self, source: &str, id: &str) -> bool {
         self.hidden.get(source).is_some_and(|set| set.contains(id))
     }
 
-    pub fn streams(
+    pub fn providers(
         &self,
         db: &Connection,
-        private: Option<&HashMap<String, Cache>>,
         wanted: Option<&HashSet<&str>>,
     ) -> Result<Vec<Candidate>, ApiError> {
         let ids: Vec<i64> = self
@@ -225,6 +245,15 @@ impl Context {
                 },
             });
         }
+        Ok(out)
+    }
+
+    pub fn append_private(
+        &self,
+        private: Option<&HashMap<String, Cache>>,
+        wanted: Option<&HashSet<&str>>,
+        out: &mut Vec<Candidate>,
+    ) -> Result<(), ApiError> {
         if let Some(caches) = private {
             for source in self.sources.keys().filter(|s| !s.starts_with("iptv:")) {
                 let Some(cache) = caches
@@ -233,6 +262,18 @@ impl Context {
                 else {
                     continue;
                 };
+                let blocked = |g: &LiveGroup| {
+                    g.is_adult == Some(true)
+                        || g.hidden == Some(true)
+                        || self.hidden(source, &g.id)
+                        || suggestions::conflicting_group(&g.label)
+                };
+                let excluded: HashSet<_> = cache
+                    .groups
+                    .iter()
+                    .filter(|g| blocked(g))
+                    .map(|g| &g.id)
+                    .collect();
                 for entry in &cache.channels {
                     let ch = &entry.channel;
                     if wanted.is_some_and(|ids| !ids.contains(ch.id.as_str()))
@@ -242,21 +283,27 @@ impl Context {
                             .group_id
                             .iter()
                             .chain(&ch.group_ids)
-                            .any(|id| self.hidden(source, id))
-                        || entry.groups.iter().any(|g| {
-                            g.is_adult == Some(true)
-                                || self.hidden(source, &g.id)
-                                || categories::is_adult_category(&g.label)
-                        })
+                            .any(|id| self.hidden(source, id) || excluded.contains(id))
+                        || entry.groups.iter().any(blocked)
                     {
                         continue;
                     }
                     if out.len() == MAX_STREAMS {
                         return Err(unavailable());
                     }
-                    let proof =
-                        serde_json::to_vec(&(&entry.stream_id, &entry.sources, &ch.group_ids))
-                            .map_err(|_| unavailable())?;
+                    let proof = serde_json::to_vec(&(
+                        source,
+                        &ch.id,
+                        &ch.card.title,
+                        &entry.epg_id,
+                        &entry.stream_id,
+                        &entry.sources,
+                        &ch.group_name,
+                        &ch.group_id,
+                        &ch.group_ids,
+                        &entry.groups,
+                    ))
+                    .map_err(|_| unavailable())?;
                     out.push(Candidate {
                         identity: format!("{:x}", Sha256::digest(proof)),
                         stream: StreamCandidate {
@@ -271,6 +318,22 @@ impl Context {
                 }
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    pub fn private_snapshot(
+        &self,
+        private: Option<&HashMap<String, Cache>>,
+        out: &mut Vec<Candidate>,
+    ) -> Result<String, ApiError> {
+        let start = out.len();
+        self.append_private(private, None, out)?;
+        let mut identities: Vec<_> = out[start..].iter().map(|c| &c.identity).collect();
+        identities.sort_unstable();
+        let mut hash = Sha256::new();
+        for identity in identities {
+            hash.update(identity);
+        }
+        Ok(format!("{:x}", hash.finalize()))
     }
 }

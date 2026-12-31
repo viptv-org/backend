@@ -62,6 +62,7 @@ pub(super) fn available(
 
 struct Review {
     context: Context,
+    private_snapshot: String,
     candidates: Vec<Candidate>,
     gaps: Vec<suggestions::Gap>,
     revision: String,
@@ -69,17 +70,14 @@ struct Review {
 
 impl Review {
     fn build(app: &App, lease: &ResourceLease) -> Result<Self, ApiError> {
-        let (context, candidates) = app.read_pool.with(|db| {
+        let (context, mut candidates) = app.read_pool.with(|db| {
             let tx = db.unchecked_transaction().map_err(db_error)?;
             let context = catalog::authorize(&tx, app, lease)?;
-            let caches = context
-                .has_private()
-                .then(|| app.live_cache.try_lock())
-                .transpose()
-                .map_err(|_| stale())?;
-            let candidates = context.streams(&tx, caches.as_deref(), None)?;
+            let candidates = context.providers(&tx, None)?;
             Ok::<_, ApiError>((context, candidates))
         })??;
+        let private_snapshot =
+            context.private_snapshot(context.caches(app)?.as_deref(), &mut candidates)?;
         let key = key(app, lease)?;
         let gaps = suggestions::select(&context, &candidates, &key)?;
         let choices = gaps
@@ -96,16 +94,33 @@ impl Review {
                 context.epoch,
                 context.revision,
                 context.generations,
+                private_snapshot,
                 context.saved.fingerprint,
                 choices,
             ]),
         );
         Ok(Self {
             context,
+            private_snapshot,
             candidates,
             gaps,
             revision,
         })
+    }
+
+    fn checked_caches<'a>(
+        &self,
+        app: &'a App,
+    ) -> Result<Option<tokio::sync::MutexGuard<'a, HashMap<String, Cache>>>, ApiError> {
+        let caches = self.context.caches(app)?;
+        if self
+            .context
+            .private_snapshot(caches.as_deref(), &mut Vec::new())?
+            != self.private_snapshot
+        {
+            return Err(stale());
+        }
+        Ok(caches)
     }
 
     fn listing_now(&self, db: &Connection) -> Result<HashSet<usize>, ApiError> {
@@ -150,6 +165,7 @@ impl Review {
     }
 
     fn response(self, app: &App, lease: &ResourceLease) -> ApiResult {
+        let caches = self.checked_caches(app)?;
         let listed = app.read_pool.with(|db| {
             let tx = db.unchecked_transaction().map_err(db_error)?;
             if self.context != catalog::authorize(&tx, app, lease)? {
@@ -157,6 +173,7 @@ impl Review {
             }
             self.listing_now(&tx)
         })??;
+        drop(caches);
         let mut gaps = Vec::with_capacity(self.gaps.len());
         for gap in self.gaps {
             let mut choices = Vec::with_capacity(gap.choices.len());

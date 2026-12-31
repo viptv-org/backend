@@ -53,14 +53,13 @@ pub(crate) async fn apply(
             return Err(stale());
         }
         let (rows, expected) = review.selections(&req.choices)?;
+        let caches = review.checked_caches(&app)?;
         let mut db = app.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
         let context = catalog::authorize(&tx, &app, &lease)?;
         if review.context != context {
             return Err(stale());
         }
-        let caches = context.has_private().then(|| app.live_cache.try_lock())
-            .transpose().map_err(|_| stale())?;
         let ids = insert(&tx, context.account, rows)?;
         let epoch = Uuid::new_v4().simple().to_string();
         let undo = undo_token(&tx, &app, &lease, &context, caches.as_deref(), &ids, &epoch, Some(expected))?;
@@ -81,7 +80,7 @@ impl Review {
     ) -> Result<(Vec<Value>, HashMap<&str, &Candidate>), ApiError> {
         let mut rows = Vec::new();
         let mut expected = HashMap::new();
-        let numbers = &self.context.saved.numbers;
+        let numbers = &self.context.saved.preset_order;
         for selected in choices {
             let gap = self
                 .gaps
@@ -156,11 +155,8 @@ fn undo_token(
     expected: Option<HashMap<&str, &Candidate>>,
 ) -> Result<String, ApiError> {
     let mut statement = db
-        .prepare(
-            "SELECT c.id,s.raw_channel_id,s.source_id,
-                json_array(c.id,c.channel_number,c.sort_order,c.channel_name,c.category_name,
-                           c.logo_url,c.epg_id,c.pinned_epg_id,s.source_id,s.raw_channel_id,
-                           s.stream_name,s.match_method,s.match_score,s.quality_rank,s.priority)
+        .prepare(&format!(
+            "SELECT c.id,s.raw_channel_id,s.source_id,{}
          FROM live_lineup_channels c JOIN live_lineup_channel_streams s ON s.channel_id=c.id
          WHERE c.account_id=?1 AND c.lineup_id=?2
            AND c.id IN (SELECT value FROM json_each(?3)) AND c.pinned_epg_id IS NULL
@@ -170,7 +166,8 @@ fn undo_token(
                            ON f.profile_id=o.profile_id AND f.channel_id='lineup:'||c.id
                            WHERE o.account_id=c.account_id)
          LIMIT ?4",
-        )
+            catalog::CHANNEL_PROOF
+        ))
         .map_err(db_error)?;
     let mut rows = statement
         .query(params![
@@ -193,7 +190,8 @@ fn undo_token(
         return Err(stale());
     }
     let wanted = saved.keys().map(String::as_str).collect();
-    let current = context.streams(db, private, Some(&wanted))?;
+    let mut current = context.providers(db, Some(&wanted))?;
+    context.append_private(private, Some(&wanted), &mut current)?;
     let mut proofs = BTreeMap::new();
     for candidate in &current {
         let s = &candidate.stream;
@@ -278,11 +276,7 @@ pub(crate) async fn undo(
         if !(1..=MAX_ADDITIONS).contains(&ids.len()) {
             return Err(stale());
         }
-        let caches = context
-            .has_private()
-            .then(|| app.live_cache.try_lock())
-            .transpose()
-            .map_err(|_| stale())?;
+        let caches = context.caches(&app)?;
         let expected = undo_token(
             &tx,
             &app,

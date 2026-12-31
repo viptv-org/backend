@@ -51,6 +51,13 @@ fn platform<'a>(name: &'a str, group: &str) -> Option<&'a str> {
     })
 }
 
+fn quality(word: &str) -> bool {
+    matches!(
+        word,
+        "hd" | "fhd" | "sd" | "uhd" | "4k" | "hevc" | "720p" | "1080p" | "1080i" | "2160p"
+    )
+}
+
 fn station_key(label: &str) -> String {
     let folded = label
         .nfkd()
@@ -59,12 +66,7 @@ fn station_key(label: &str) -> String {
         .to_ascii_lowercase();
     folded
         .split(|c: char| !c.is_alphanumeric() && c != '+')
-        .filter(|s| {
-            !matches!(
-                *s,
-                "hd" | "fhd" | "sd" | "uhd" | "4k" | "hevc" | "720p" | "1080p" | "1080i" | "2160p"
-            )
-        })
+        .filter(|s| !quality(s))
         .collect()
 }
 
@@ -74,71 +76,123 @@ fn title(name: &str) -> &str {
         .trim()
 }
 
-fn us_market(name: &str, group: &str, epg: Option<&str>) -> bool {
-    let mut us = false;
-    let stream = matcher::detect_leading_country_and_rest(name)
-        .map(|(country, _)| country)
-        .or_else(|| matcher::detect_stream_country(name));
-    let groups = group.split(['|', '┃', '│']).filter_map(|part| {
+fn group_markets(group: &str) -> impl Iterator<Item = &'static str> + '_ {
+    group.split(['|', '┃', '│', ';']).filter_map(|part| {
         let part = part.trim();
         matcher::detect_category_country(part).or_else(|| {
             let first = part.split_whitespace().next()?;
             matcher::normalize_country_token(first)
         })
-    });
-    for country in stream.into_iter().chain(groups) {
-        if country != "US" {
-            return false;
-        }
-        us = true;
-    }
-    match epg.and_then(live_match::guide_country).as_deref() {
-        Some(cc) => cc == "us",
-        None => us,
-    }
+    })
 }
 
-fn conflicting_group(group: &str) -> bool {
+fn us_market(name: &str, group: &str, epg: Option<&str>) -> bool {
+    let stream = matcher::detect_leading_country_and_rest(name)
+        .map(|(country, _)| country)
+        .or_else(|| matcher::detect_stream_country(name));
+    let guide = epg.and_then(live_match::guide_country);
+    if name.contains('*') {
+        let marker = name
+            .trim_start()
+            .split_once(':')
+            .is_some_and(|(tag, rest)| {
+                tag.eq_ignore_ascii_case("US")
+                    && rest.trim_start().starts_with('*')
+                    && rest.matches('*').count() == 1
+            });
+        if !marker
+            || guide.as_deref() != Some("us")
+            || !epg.is_some_and(|id| {
+                id.split('.')
+                    .next()
+                    .is_some_and(|base| base.chars().any(char::is_alphabetic))
+            })
+        {
+            return false;
+        }
+    }
+    stream.is_none_or(|cc| cc == "US")
+        && guide.as_deref().is_none_or(|cc| cc == "us")
+        && (stream.is_some() || guide.is_some() || group_markets(group).any(|cc| cc == "US"))
+}
+
+pub(super) fn conflicting_group(group: &str) -> bool {
     let lower = group.to_ascii_lowercase();
-    let tokens = lower.split(|c: char| !c.is_ascii_alphanumeric());
-    tokens.into_iter().any(|word| {
+    let regional = lower.split(['|', '┃', '│', ';']).any(|part| {
+        let tail = part
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .find(|s| !s.is_empty() && !quality(s));
         matches!(
-            word,
-            "event"
-                | "events"
-                | "loop"
-                | "loops"
-                | "ppv"
-                | "local"
-                | "locals"
-                | "regional"
-                | "regionalized"
-                | "timeshift"
-                | "backup"
-                | "replay"
-                | "tve"
-                | "alternate"
-                | "alt"
+            tail,
+            Some(
+                "west"
+                    | "east"
+                    | "eastern"
+                    | "western"
+                    | "pacific"
+                    | "w"
+                    | "e"
+                    | "pt"
+                    | "et"
+                    | "pst"
+                    | "est"
+            )
         )
-    }) || ["24/7", "24-7", "24x7"]
-        .iter()
-        .any(|prefix| lower.contains(prefix))
+    });
+    regional
+        || matcher::detect_timeshift(group).is_some()
+        || group_markets(group).any(|cc| cc != "US")
+        || categories::is_adult_category(group)
+        || crate::provider::adult_filter::is_adult_category(group)
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "event"
+                        | "events"
+                        | "loop"
+                        | "loops"
+                        | "ppv"
+                        | "local"
+                        | "locals"
+                        | "regional"
+                        | "regionalized"
+                        | "timeshift"
+                        | "delayed"
+                        | "latam"
+                        | "intl"
+                        | "international"
+                        | "canadian"
+                        | "europe"
+                        | "eu"
+                        | "backup"
+                        | "replay"
+                        | "tve"
+                        | "alternate"
+                        | "alt"
+                )
+            })
+        || ["24/7", "24-7", "24x7"]
+            .iter()
+            .any(|prefix| lower.contains(prefix))
 }
 
 fn conflicting_id(id: &str, keys: &HashMap<String, u32>, number: u32) -> bool {
     let lower = id.to_ascii_lowercase();
     let base = match lower.split_once('@') {
-        Some((base, "hd" | "sd" | "fhd" | "uhd" | "4k")) => base,
+        Some((base, tag)) if quality(tag) => base,
         Some(_) => return true,
         None => lower.as_str(),
     };
-    let base = if live_match::guide_country(base).is_some() {
-        if lower.contains("us_locals") {
-            return true;
+    let base = match base.rsplit_once('.') {
+        Some((station, suffix)) if suffix.starts_with("us") => {
+            if !suffix[2..].bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+            station
         }
-        base.rsplit_once('.').map_or(base, |(value, _)| value)
-    } else {
-        base
+        _ => base,
     };
     if !base.is_empty() && base.bytes().all(|b| b.is_ascii_digit()) {
         return false;
@@ -146,9 +200,13 @@ fn conflicting_id(id: &str, keys: &HashMap<String, u32>, number: u32) -> bool {
     keys.get(&station_key(base)) != Some(&number)
 }
 
-pub(super) fn label(name: &str) -> Option<String> {
+fn label(name: &str) -> Option<String> {
     let clean = name.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = clean.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect();
     let unsafe_character = |c: char| {
         !(c.is_ascii_graphic()
             || c.is_alphanumeric()
@@ -182,14 +240,25 @@ pub(super) fn label(name: &str) -> Option<String> {
                         | "localhost"
                 )
             })
-        || lower.contains("pass:")
-        || lower.contains("xtream:")
-        || lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.split_whitespace().any(|s| {
-            let word = s.trim_end_matches(['.', ':']);
-            word.contains('.') || word.contains(':') || (word.contains('/') && word != "20/20")
+        || [
+            "apikey", "username", "password", "passwd", "login:", "pass:", "token:", "secret:",
+            "xtream:",
+        ]
+        .iter()
+        .any(|marker| compact.contains(marker))
+        || lower.match_indices(':').any(|(end, _)| {
+            let prefix = lower[..end].trim_end();
+            let last = prefix.rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
+            matches!(last, Some("u" | "p" | "key"))
         })
+        || lower
+            .strip_prefix("us:*")
+            .unwrap_or(&lower)
+            .split_whitespace()
+            .any(|s| {
+                let word = s.trim_end_matches(['.', ':']);
+                word.contains('.') || word.contains(':') || (word.contains('/') && word != "20/20")
+            })
     {
         return None;
     }
@@ -216,7 +285,7 @@ pub(super) fn select(
                     })
                     .or_insert(channel.number);
             }
-            if !saved.numbers.contains_key(&channel.number)
+            if !saved.occupied.contains(&channel.number)
                 && !saved.names.contains(&channel.name.to_lowercase())
             {
                 gaps.insert(
@@ -278,8 +347,6 @@ pub(super) fn select(
             || matcher::detect_timeshift(name).is_some()
             || matcher::is_group_header(name)
             || conflicting_group(group)
-            || categories::is_adult_category(group)
-            || crate::provider::adult_filter::is_adult_category(group)
             || live_events::parse(name).is_some()
             || epg.is_some_and(|id| conflicting_id(id, &keys, gap.number))
             || saved

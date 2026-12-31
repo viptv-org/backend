@@ -657,7 +657,11 @@ async fn gap_private_playlists_require_an_assigned_current_unambiguous_stream() 
         "#EXTM3U\n#EXTINF:-1 group-title=\"USA | News\" tvg-id=\"foxnews.us\",Fox News\nhttps://media.example/news\n\
          #EXTINF:-1 group-title=\"USA | Movies;Hidden\",HBO\nhttps://media.example/a\n\
          #EXTINF:-1 group-title=\"USA | Movies\",TCM\nhttps://media.example/b\n\
-         #EXTINF:-1 group-title=\"USA | Movies\",TCM\nhttps://media.example/c\n",
+         #EXTINF:-1 group-title=\"USA | Movies\",TCM\nhttps://media.example/c\n\
+         #EXTINF:-1 group-title=\"USA | News;CA | Events\",CNBC\nhttps://media.example/foreign\n\
+         #EXTINF:-1 group-title=\"USA | News;For Adults\",MSNBC\nhttps://media.example/adult\n\
+         #EXTINF:-1 group-title=\"USA | News;USA | Sports West\",Newsmax\nhttps://media.example/west\n\
+         #EXTINF:-1 group-title=\"USA | News;Penthouse\",Bloomberg TV\nhttps://media.example/explicit\n",
         &url::Url::parse("https://fixture.example/list.m3u").unwrap(),source
     ).unwrap();
     let hidden = entries[1].channel.group_ids[1].clone();
@@ -694,7 +698,26 @@ async fn gap_private_playlists_require_an_assigned_current_unambiguous_stream() 
     assert_eq!(choice["listing_now"], true);
     assert_eq!(gap(&body, 418)["choices"], json!([]));
     assert_eq!(gap(&body, 484)["choices"], json!([]));
+    for number in [113, 127, 130, 108] {
+        assert_eq!(gap(&body, number)["choices"], json!([]));
+    }
     assert!(!body.to_string().contains("media.example"));
+    {
+        let mut cache = app.live_cache.lock().await;
+        let entries = &mut cache.get_mut(source).unwrap().channels;
+        let mut alternative = entries[0].clone();
+        alternative.channel.id.push_str("-alternate");
+        entries.push(alternative);
+    }
+    let selected = apply_body(&body, vec![selection(&body, 120)]);
+    assert_eq!(post(&app, "/apply", selected).await.0, StatusCode::CONFLICT);
+    app.live_cache
+        .lock()
+        .await
+        .get_mut(source)
+        .unwrap()
+        .channels
+        .pop();
     app.live_cache
         .lock()
         .await
@@ -763,4 +786,157 @@ async fn gap_fifty_distinct_choices_save_and_undo_together() {
     assert_eq!(status, StatusCode::OK, "{undo}");
     assert_eq!(undo["removed"], 50);
     assert_eq!(channels(&app).await, before);
+}
+
+#[tokio::test]
+async fn gap_custom_channels_reserve_names_numbers_and_raw_streams_but_not_preset_order() {
+    let app = lineup();
+    another_station(&app);
+    let before = review(&app).await;
+    app.db.lock().unwrap().execute_batch(
+        "INSERT INTO live_custom_categories(id, account_id,name) VALUES(5,1,'Custom');
+         INSERT INTO live_lineup_channels(id,account_id,lineup_id,channel_name,category_name,channel_number,sort_order)
+          VALUES(50,1,'custom:5','HBO','Custom',121,99),
+                (51,1,'custom:5','Reserved','Custom',245,100);
+         INSERT INTO live_lineup_channel_streams VALUES
+          (50,'iptv:20','iptv:20:2','US| ESPN 4K','manual',100,5,1),
+          (51,'iptv:20','iptv:20:3','Local Weather','manual',100,0,1);"
+    ).unwrap();
+    let old = apply_body(&before, vec![selection(&before, 218)]);
+    assert_eq!(post(&app, "/apply", old).await.0, StatusCode::CONFLICT);
+    let fresh = review(&app).await;
+    assert!(fresh["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|g| g["number"] != 418 && g["number"] != 245));
+    assert_eq!(gap(&fresh, 218)["choices"], json!([]));
+    let initial = channels(&app).await;
+    let added = add(&app, &[120]).await;
+    let page = channels(&app).await;
+    assert_eq!(page[1]["number"], 120);
+    assert_eq!(page[2]["number"], 123);
+    assert_eq!(
+        post(&app, "/undo", undo_body(&added)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(channels(&app).await, initial);
+}
+
+#[tokio::test]
+async fn gap_replacement_configuration_invalidates_an_unchanged_catalog() {
+    let app = lineup();
+    let before = review(&app).await;
+    let body = apply_body(&before, vec![selection(&before, 218)]);
+    app.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE provider_credentials_v2 SET secret=secret||'changed' WHERE provider_id=20",
+            [],
+        )
+        .unwrap();
+    assert_eq!(post(&app, "/apply", body).await.0, StatusCode::CONFLICT);
+    assert_ne!(before["revision"], review(&app).await["revision"]);
+}
+
+#[tokio::test]
+async fn gap_review_hides_freeform_credential_markers_from_labels() {
+    let app = lineup();
+    for unsafe_name in [
+        "API Key: demo-marker",
+        "Login: viewer Pass : demo-marker",
+        "Test U: demo-marker P: demo-marker",
+        "aPi_kEy : demo-marker",
+        "API Key demo-marker",
+        "P a s s : demo-marker",
+    ] {
+        app.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE providers SET name=?1 WHERE id=20", [unsafe_name])
+            .unwrap();
+        let body = review(&app).await;
+        assert_eq!(gap(&body, 218)["choices"][0]["source"], "Live TV");
+        assert!(!body.to_string().contains("demo-marker"));
+    }
+}
+
+#[tokio::test]
+async fn gap_review_checks_the_whole_market_suffix_group_and_starred_marker() {
+    let app = lineup();
+    let aliases = [
+        ("US:* GolfPass HD", "USA | Sports", Some("GolfPass.us@HD")),
+        ("US: GolfPass UHD", "USA | Sports", Some("GolfPass.us2")),
+        ("US: GolfPass SD", "USA | Sports", Some("GolfPass.us")),
+        (
+            "US: GolfPass FHD",
+            "US | West Virginia",
+            Some("GolfPass.us"),
+        ),
+        ("US: GolfPass 4K", "US | East Lansing", Some("GolfPass.us")),
+        ("US:* GolfPass", "USA | Sports", None),
+        ("US:* GolfPass 4K", "USA | Sports", Some("123456")),
+        (
+            "US:* GolfPass FHD",
+            "USA | Sports",
+            Some("GolfPass.us-west"),
+        ),
+    ];
+    {
+        let db = app.db.lock().unwrap();
+        let insert = |id, title: &str, category: &str, guide: Option<&str>| {
+            db.execute(
+                "INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+                 VALUES('iptv:10:'||?1,10,?1,?2,?3,?4)",
+                rusqlite::params![id, title, category, guide],
+            )
+            .unwrap();
+        };
+        for (i, (title, group, guide)) in aliases.into_iter().enumerate() {
+            insert(100 + i, title, group, guide);
+        }
+        for (i, suffix) in [
+            "-west", "_west", "+1", "-ca", "-ES", "-west2", " Pacific", "?lang=fr", "/hd", ":3",
+            "[W]", "(w)", "-pt", "|plus", "_west@HD",
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert(
+                200 + i,
+                &format!("US | GolfPass{}", "!".repeat(i)),
+                "USA | Sports",
+                Some(&format!("GolfPass.us{suffix}")),
+            );
+        }
+        for (i, group) in [
+            "USA | News +1",
+            "US | Sports West",
+            "US | Sports West HD",
+            "LATAM | US Deportes",
+            "USA | East",
+            "US | Canadian Events",
+            "USA | Pacific",
+            "US | CA | Sports",
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert(
+                300 + i,
+                &format!("US | GolfPass HD{}", "!".repeat(i)),
+                group,
+                None,
+            );
+        }
+    }
+    let body = review(&app).await;
+    let group = gap(&body, 233);
+    assert_eq!(group["conflict"], true);
+    let choices = group["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 5, "{group}");
+    for (label, _, _) in &aliases[..5] {
+        assert!(choices.iter().any(|c| c["stream"] == *label), "{group}");
+    }
 }
