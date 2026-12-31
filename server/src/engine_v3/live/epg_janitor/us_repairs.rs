@@ -105,8 +105,44 @@ pub(super) struct Choice {
     pub sources: HashSet<String>,
 }
 
+pub(super) fn existing_private_backing(
+    db: &Connection,
+    account: i64,
+    channel: &str,
+    name: &str,
+) -> rusqlite::Result<bool> {
+    let Some(id) = channel.strip_prefix("lineup:") else { return Ok(false) };
+    let mut query = db.prepare_cached(
+        "WITH active(source,profile) AS (
+            SELECT 'm3u:'||id,profile_id FROM engine_m3u_connections WHERE account_id=?1 AND enabled=1
+            UNION ALL
+            SELECT 'xtream:'||id,profile_id FROM engine_xtream_connections WHERE account_id=?1 AND enabled=1
+         )
+         SELECT c.name,c.group_name,c.epg_id
+         FROM live_lineup_channel_streams b
+         JOIN active a ON a.source=b.source_id
+         JOIN engine_profile_configuration pc ON pc.profile_id=a.profile AND pc.account_id=?1
+         JOIN live_source_channel_v1 c ON c.source=b.source_id AND c.channel_id=b.raw_channel_id
+         WHERE b.channel_id=?2 AND EXISTS(
+             SELECT 1 FROM json_each(pc.value,'$.assignments') assignment,
+                           json_each(assignment.value,'$.enabled') feature
+             WHERE assignment.value->>'connection_id'=a.source AND feature.value='LiveTv')",
+    )?;
+    let mut rows = query.query(params![account, id])?;
+    while let Some(row) = rows.next()? {
+        let label: String = row.get(0)?;
+        let group: Option<String> = row.get(1)?;
+        let epg: Option<String> = row.get(2)?;
+        if exact_backing(name, &label, group.as_deref(), epg.as_deref()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 struct Target {
     station: String,
+    exact: Option<String>,
     sources: HashSet<String>,
     existing: Option<String>,
 }
@@ -153,6 +189,8 @@ fn targets(db: &Connection) -> rusqlite::Result<HashMap<String, Target>> {
             continue;
         }
         let mut existing = None;
+        let exact = exact_backing(&name, &stream, group.as_deref(), epg.as_deref())
+            .then(|| matcher::guide_station(&name)).flatten();
         let station = if let Some((_, listing)) = equivalence(&name)
             .filter(|_| corroborated(&name, &stream, group.as_deref(), epg.as_deref()))
         {
@@ -163,16 +201,15 @@ fn targets(db: &Connection) -> rusqlite::Result<HashMap<String, Target>> {
                 })
             });
             listing.to_owned()
-        } else if exact_backing(&name, &stream, group.as_deref(), epg.as_deref()) {
-            let Some(station) = matcher::guide_station(&name) else { continue };
-            station
+        } else if let Some(station) = &exact {
+            station.clone()
         } else {
             targets.remove(&id);
             rejected.insert(id);
             continue;
         };
         targets.entry(id).or_insert_with(|| Target {
-            station, existing, sources: HashSet::new(),
+            station, exact, existing, sources: HashSet::new(),
         }).sources.insert(source);
     }
     Ok(targets)
@@ -183,7 +220,9 @@ pub(super) fn candidates(db: &Connection) -> rusqlite::Result<HashMap<String, Ch
     if targets.is_empty() {
         return Ok(HashMap::new());
     }
-    let wanted: HashSet<_> = targets.values().map(|t| t.station.as_str()).collect();
+    let wanted: HashSet<_> = targets.values()
+        .flat_map(|t| std::iter::once(t.station.as_str()).chain(t.exact.as_deref()))
+        .collect();
     let mut unique = HashMap::new();
     let mut query = db.prepare(
         "SELECT feed,guide_id,names FROM public_guide_channel_v1
@@ -213,12 +252,17 @@ pub(super) fn candidates(db: &Connection) -> rusqlite::Result<HashMap<String, Ch
     }
     let mut choices = HashMap::new();
     for (channel, target) in targets {
-        let Some(Some((feed, id))) = unique.get(&target.station) else { continue };
+        let station = target.exact.filter(|name| {
+            !unique.contains_key(&target.station) || unique.get(name).is_some_and(|listing| {
+                listing.as_ref().is_some_and(|(_, id)| target.existing.as_ref() == Some(id))
+            })
+        }).unwrap_or(target.station);
+        let Some(Some((feed, id))) = unique.get(&station) else { continue };
         if target.existing.as_ref().is_some_and(|current| current != id) {
             continue;
         }
         choices.insert(channel, Choice {
-            feed: feed.clone(), guide: id.clone(), station: target.station, sources: target.sources,
+            feed: feed.clone(), guide: id.clone(), station, sources: target.sources,
         });
     }
     Ok(choices)

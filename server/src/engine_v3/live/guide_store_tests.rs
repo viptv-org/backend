@@ -226,6 +226,40 @@ async fn m3u(app: &App) -> (String, Vec<String>) {
 }
 
 #[tokio::test]
+async fn an_authorized_playlist_keeps_an_exact_public_repair_on_upgrade() {
+    let app = fixture();
+    let connection = connect(&app, "m3u", json!({"playlist_url":"https://fixture.example/list.m3u"})).await;
+    let channels = viptv_engine::live::parse_m3u(
+        "#EXTM3U\n#EXTINF:-1 group-title=\"US | Movies\",USA TCM HD\nhttps://media.example/one.m3u8\n",
+        &url::Url::parse("https://fixture.example/list.m3u").unwrap(), &connection,
+    ).unwrap();
+    let raw = channels[0].channel.id.clone();
+    seed(&app, &connection, channels).await;
+    let now = util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO live_view_settings(account_id,mode,active_lineup_id) VALUES(1,'lineup','US_Combined');
+            INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number,epg_id)
+                VALUES(1,1,'US_Combined','Movies','TCM',1,'exact.us2');
+            INSERT INTO public_guide_channel_v1 VALUES('test/linear','exact.us2','[\"TCM HD\"]',1);
+            INSERT INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds)
+                VALUES('lineup:1','epg_janitor','test/linear','exact.us2',0);").unwrap();
+        db.execute("INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                    VALUES(1,?1,?2,'USA TCM HD','manual',100,1)", params![connection,raw]).unwrap();
+        db.execute("INSERT INTO public_guide_programme_v1(feed,guide_id,start,stop,title)
+                    VALUES('test/linear','exact.us2',?1,?2,'Classic')", [now-60,now+3600]).unwrap();
+        super::epg_janitor::restore_public_repairs(&db).unwrap();
+    }
+    assert_eq!(guide(&app, "lineup:1").await["programs"][0]["title"], "Classic");
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("UPDATE live_source_channel_v1 SET name='USA Other' WHERE source=?1", [&connection]).unwrap();
+        super::epg_janitor::restore_public_repairs(&db).unwrap();
+    }
+    assert_eq!(guide(&app, "lineup:1").await["programs"], json!([]));
+}
+
+#[tokio::test]
 async fn a_busy_xtream_directory_does_not_block_an_authorized_m3u_guide() {
     let app = fixture();
     let (m3u, ids) = m3u(&app).await;

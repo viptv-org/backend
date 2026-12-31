@@ -555,8 +555,7 @@ pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<Has
         market.include_channel(&name, group.as_deref(), epg.as_deref());
         let feed: String = row.get(1)?;
         let guide_id: String = row.get(2)?;
-        let guide = public_station(&feed, &guide_id, &names);
-        if guide.is_some_and(|(station, region)| {
+        let keep = if let Some((station, region)) = public_station(&feed, &guide_id, &names) {
             let exact = matcher::guide_station(&name).as_deref() == Some(station.as_str());
             let reviewed = candidates.get(&id).is_some_and(|c| {
                 c.feed == feed && c.guide == guide_id && c.station == station
@@ -565,8 +564,12 @@ pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<Has
                 && lineup_presets::find_preset(us_repairs::PRESET).is_some_and(|p| {
                     p.categories.iter().any(|c| c.channels.iter().any(|s| s.name == name))
                 });
-            (reviewed || (exact && !saved_us)) && market.compatible(&region)
-        }) {
+            market.compatible(&region) && (reviewed || (exact && (!saved_us
+                || us_repairs::existing_private_backing(db, account, &id, &name)?)))
+        } else {
+            false
+        };
+        if keep {
             retained.push((id, source, account, epg, name, group));
         } else {
             stale.push(id);
@@ -927,6 +930,7 @@ mod tests {
     fn test_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         crate::provider::init(&db).unwrap();
+        crate::engine_v3::configuration::init(&db).unwrap();
         super::super::configuration::init(&db).unwrap();
         super::init(&db).unwrap();
         categories::init(&db).unwrap();
@@ -1159,6 +1163,21 @@ mod tests {
              UPDATE public_guide_programme_v1 SET guide_id='TheWordNetworkEast.us' WHERE guide_id='listing-6.us2';",
         ).unwrap();
         assert_eq!(reviewed_scan(&mut db, true).healed, 0);
+    }
+
+    #[test]
+    fn an_exact_public_name_survives_a_longer_provider_id_without_an_alias_listing() {
+        let mut db = reviewed_lineup();
+        db.execute_batch(
+            "UPDATE public_guide_channel_v1 SET names='[\"TCM\"]' WHERE guide_id='listing-3.us2';
+             UPDATE live_lineup_channels SET epg_id='listing-3.us2' WHERE id=3;
+             INSERT INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds)
+                 VALUES('lineup:3','epg_janitor','test/linear','listing-3.us2',0);",
+        ).unwrap();
+        restore_public_repairs(&db).unwrap();
+        assert_eq!(reviewed_guides(&db), ["Show 3"]);
+        db.execute("DELETE FROM public_guide_match_v2", []).unwrap();
+        assert_eq!(reviewed_scan(&mut db, false).healed, 6);
     }
 
     #[test]
