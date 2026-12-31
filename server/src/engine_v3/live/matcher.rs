@@ -196,7 +196,7 @@ const US_MX_SHARED: &[&str] = &[
     "universonbc",
 ];
 
-fn normalize_country_token(token: &str) -> Option<&'static str> {
+pub(super) fn normalize_country_token(token: &str) -> Option<&'static str> {
     let upper = token.to_ascii_uppercase();
     if let Some(&code) = KNOWN_COUNTRY_CODES.iter().find(|&&c| c == upper) {
         return Some(code);

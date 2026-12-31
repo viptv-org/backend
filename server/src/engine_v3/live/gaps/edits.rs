@@ -234,3 +234,85 @@ fn undo_token(
         ]),
     ))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UndoRequest {
+    lineup_id: String,
+    undo: String,
+}
+
+pub(crate) async fn undo(
+    State(app): State<App>,
+    Extension(lease): Extension<ResourceLease>,
+    body: Result<axum::Json<UndoRequest>, JsonRejection>,
+) -> ApiResult {
+    let axum::Json(req) = body.map_err(|_| invalid())?;
+    if req.lineup_id != PRESET {
+        return Err(unavailable());
+    }
+    if !opaque(&req.undo) {
+        return Err(invalid());
+    }
+    blocking(move || {
+        let mut db = app
+            .db
+            .lock()
+            .map_err(|_| ApiError::from("Database unavailable"))?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let context = catalog::authorize(&tx, &app, &lease)?;
+        let epoch = context.epoch.as_deref().ok_or_else(stale)?;
+        let batch: String = tx
+            .query_row(
+                "SELECT additions FROM live_lineup_gap_batch
+             WHERE account_id=?1 AND epoch=?2 AND additions IS NOT NULL",
+                params![context.account, epoch],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(stale)?;
+        let ids: Vec<i64> = serde_json::from_str(&batch).map_err(|_| stale())?;
+        if !(1..=MAX_ADDITIONS).contains(&ids.len()) {
+            return Err(stale());
+        }
+        let caches = context
+            .has_private()
+            .then(|| app.live_cache.try_lock())
+            .transpose()
+            .map_err(|_| stale())?;
+        let expected = undo_token(
+            &tx,
+            &app,
+            &lease,
+            &context,
+            caches.as_deref(),
+            &ids,
+            epoch,
+            None,
+        )?;
+        if expected != req.undo {
+            return Err(stale());
+        }
+        let removed = tx
+            .execute(
+                "DELETE FROM live_lineup_channels WHERE account_id=?1 AND lineup_id=?2
+             AND id IN (SELECT value FROM json_each(?3))",
+                params![context.account, PRESET, batch],
+            )
+            .map_err(db_error)?;
+        if removed != ids.len() {
+            return Err(stale());
+        }
+        tx.execute(
+            "UPDATE live_lineup_gap_batch SET epoch=?2,additions=NULL WHERE account_id=?1",
+            params![context.account, Uuid::new_v4().simple().to_string()],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(axum::Json(json!({"removed":removed})))
+    })
+    .await
+}

@@ -19,6 +19,8 @@ pub(super) struct Choice {
 
 fn alias(name: &str) -> Option<&'static str> {
     Some(match name {
+        "ABC Localish" => "Localish",
+        "ACC Digital Network" => "ACCDN",
         "MLB Network Strike Zone" => "MLB Strike Zone",
         "SEC Network" => "ESPN SEC Network",
         "TNA" => "TNA Wrestling",
@@ -30,6 +32,9 @@ fn alias(name: &str) -> Option<&'static str> {
 }
 
 fn platform<'a>(name: &'a str, group: &str) -> Option<&'a str> {
+    if !name.trim_end().ends_with([']', '▪']) {
+        return None;
+    }
     let suffixes = match station_key(group).as_str() {
         "ussamsungtv+" | "usasamsungtv+" => ["[sᴛᴠ+]", "[stv+]"],
         "usplex" | "usaplex" => ["▪ᴘʟᴇx▪", "▪plex▪"],
@@ -67,39 +72,58 @@ fn title(name: &str) -> &str {
         .trim()
 }
 
+fn us_market(name: &str, group: &str, epg: Option<&str>) -> bool {
+    let mut us = false;
+    let stream = matcher::detect_leading_country_and_rest(name)
+        .map(|(country, _)| country)
+        .or_else(|| matcher::detect_stream_country(name));
+    let groups = group.split(['|', '┃', '│']).filter_map(|part| {
+        let part = part.trim();
+        matcher::detect_category_country(part).or_else(|| {
+            let first = part.split_whitespace().next()?;
+            matcher::normalize_country_token(first)
+        })
+    });
+    for country in stream.into_iter().chain(groups) {
+        if country != "US" {
+            return false;
+        }
+        us = true;
+    }
+    match epg.and_then(live_match::guide_country).as_deref() {
+        Some(cc) => cc == "us",
+        None => us,
+    }
+}
+
 fn conflicting_group(group: &str) -> bool {
     let lower = group.to_ascii_lowercase();
     let tokens = lower.split(|c: char| !c.is_ascii_alphanumeric());
-    matcher::detect_category_country(group).is_some_and(|cc| cc != "US")
-        || tokens.into_iter().any(|word| {
-            matches!(
-                word,
-                "event"
-                    | "events"
-                    | "loop"
-                    | "loops"
-                    | "ppv"
-                    | "local"
-                    | "locals"
-                    | "regional"
-                    | "regionalized"
-                    | "timeshift"
-                    | "backup"
-                    | "replay"
-                    | "tve"
-                    | "alternate"
-                    | "alt"
-            )
-        })
-        || ["24/7", "24-7", "24x7"]
-            .iter()
-            .any(|prefix| lower.contains(prefix))
+    tokens.into_iter().any(|word| {
+        matches!(
+            word,
+            "event"
+                | "events"
+                | "loop"
+                | "loops"
+                | "ppv"
+                | "local"
+                | "locals"
+                | "regional"
+                | "regionalized"
+                | "timeshift"
+                | "backup"
+                | "replay"
+                | "tve"
+                | "alternate"
+                | "alt"
+        )
+    }) || ["24/7", "24-7", "24x7"]
+        .iter()
+        .any(|prefix| lower.contains(prefix))
 }
 
 fn conflicting_id(id: &str, station: &str, keys: &HashMap<String, u32>, number: u32) -> bool {
-    if live_match::guide_country(id).is_some_and(|country| country != "us") {
-        return true;
-    }
     let lower = id.to_ascii_lowercase();
     let base = lower.split('@').next().unwrap_or_default();
     let base = if live_match::guide_country(base).is_some() {
@@ -224,7 +248,7 @@ pub(super) fn select(
             }
             continue;
         };
-        if matcher::detect_stream_country(&s.name).is_some_and(|cc| cc != "US")
+        if !us_market(&s.name, group, epg)
             || matcher::detect_timeshift(name).is_some()
             || matcher::is_group_header(name)
             || conflicting_group(group)

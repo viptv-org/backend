@@ -7,7 +7,7 @@ mod catalog;
 mod edits;
 mod suggestions;
 use catalog::{Candidate, Context};
-pub(crate) use edits::apply;
+pub(crate) use edits::{apply, undo};
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
