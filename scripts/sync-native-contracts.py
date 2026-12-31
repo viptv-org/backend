@@ -22,7 +22,7 @@ def sources(root):
     return {
         'core': ((root / 'CORE_REF').read_text().strip(), ['Cargo.toml', 'crates/viptv-core', 'LICENSE']),
         'playback-gateway': ('f318d6df9bb3d4d03a4c81c3ea2e524e6f5405d1', ['torrent-policy', 'LICENSE']),
-        'live': ('d74842e5067671103cbd5fda014bcb50646945a9', ['Cargo.toml', 'crates/live-model', 'crates/live-events', 'crates/live-match', 'crates/live-xmltv']),
+        'live': ('1eb018806eb854990d4be542ca342849a2890150', ['Cargo.toml', 'crates/live-model', 'crates/live-events', 'crates/live-match', 'crates/live-xmltv']),
     }
 
 def digest(path):

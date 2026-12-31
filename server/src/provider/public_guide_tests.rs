@@ -58,6 +58,29 @@ fn parse_reads_gzip_channels_and_marks_scheduled_ones() {
 }
 
 #[tokio::test]
+async fn a_bare_usa_west_stream_uses_the_native_pacific_programme_times() {
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+                VALUES('iptv:1:1',1,'1','USA Example Movies West','USA | Family','examplemovieswest.us');").unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+        db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:1',?1,?2)", params![now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let xml = feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)")]);
+    app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
+    let (status, guide) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/iptv:1:1/guide", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{guide}");
+    assert_eq!(guide["programs"][0]["title"], "Example Movies (Pacific) Now", "{guide}");
+    assert_eq!(guide["programs"][0]["start_millis"], (now - 600) * 1000);
+}
+
+#[tokio::test]
 async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
     let mut app = fixture();
     app.providers.allow_test_loopback = true;

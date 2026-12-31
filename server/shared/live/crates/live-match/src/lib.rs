@@ -3,6 +3,7 @@ mod country;
 mod index;
 mod name;
 mod overrides;
+mod us;
 
 use live_model::Channel;
 use serde::Serialize;
@@ -100,8 +101,13 @@ pub fn best(channel: &Channel, index: &GuideIndex) -> Option<Match> {
 }
 
 pub fn candidates(channel: &Channel, index: &GuideIndex) -> Vec<Match> {
+    let key = name_key(&channel.name);
+    let evidence = us::Evidence::new(channel, index);
     let mut out: Vec<Match> = Vec::new();
-    let mut add = |guide: &GuideRef, matcher, shift_hours| {
+    let mut add = |guide: &GuideRef, matcher: Matcher, shift_hours| {
+        if !evidence.allows(index, guide, matcher, shift_hours) {
+            return;
+        }
         if !out.iter().any(|m| m.guide.id == guide.id) {
             out.push(Match {
                 guide: guide.clone(),
@@ -118,6 +124,9 @@ pub fn candidates(channel: &Channel, index: &GuideIndex) -> Vec<Match> {
         {
             add(g, Matcher::TvgId, 0);
         }
+        if let Some(g) = evidence.native {
+            add(g, Matcher::CountryName, 0);
+        }
         if let Some(base) = west_base(tvg_id) {
             for g in index
                 .by_id(&base)
@@ -133,15 +142,14 @@ pub fn candidates(channel: &Channel, index: &GuideIndex) -> Vec<Match> {
             add(g, Matcher::CallSign, 0);
         }
     }
-    let key = name_key(&channel.name);
     if key.key.is_empty() {
         return out;
     }
     let mut keys = vec![(key.key.clone(), 0)];
-    if key.feed == Feed::West {
+    let country = channel_country(&channel.name);
+    if evidence.allows_name_shift() && (channel.tvg_id.is_none() || country != Some("us")) {
         keys.push((key.base.clone(), WEST_SHIFT_HOURS));
     }
-    let country = channel_country(&channel.name);
     for (k, shift) in &keys {
         for g in index.by_name(k) {
             if country.is_some() && g.country.as_deref() == country {

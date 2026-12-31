@@ -48,13 +48,20 @@ pub fn channel_country(name: &str) -> Option<&'static str> {
         let canadian = call_sign(name).is_some_and(|c| c.starts_with('C'));
         return Some(if canadian { "ca" } else { "us" });
     }
-    if let Some((_, country)) = ALIASES.iter().find(|(alias, _)| *alias == code) {
+    prefix_country(&code)
+}
+
+pub(crate) fn prefix_country(code: &str) -> Option<&'static str> {
+    if let Some((_, country)) = ALIASES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(code))
+    {
         return Some(country);
     }
     COUNTRIES
         .iter()
         .copied()
-        .find(|c| c.eq_ignore_ascii_case(&code))
+        .find(|c| c.eq_ignore_ascii_case(code))
 }
 
 pub fn guide_country(id: &str) -> Option<String> {
