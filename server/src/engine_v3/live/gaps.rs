@@ -4,8 +4,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::hmac;
 
 mod catalog;
+mod edits;
 mod suggestions;
 use catalog::{Candidate, Context};
+pub(crate) use edits::apply;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(

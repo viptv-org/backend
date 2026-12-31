@@ -101,3 +101,44 @@ async fn gap_review_uses_saved_occupancy_and_the_selected_streams_own_listings()
     assert!(!body.to_string().contains("iptv:"));
     assert!(!body.to_string().contains("://"));
 }
+
+async fn channels(app: &crate::App) -> Value {
+    let (status, page) = request(
+        app,
+        OWNER,
+        "GET",
+        "/api/profiles/1/live/channels",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["channels"].clone()
+}
+
+fn selection(body: &Value, number: u32) -> Value {
+    json!({"number":number, "id":gap(body, number)["choices"][0]["id"]})
+}
+
+fn apply_body(body: &Value, choices: Vec<Value>) -> Value {
+    json!({"lineup_id":US, "revision":body["revision"], "choices":choices})
+}
+
+#[tokio::test]
+async fn gap_apply_preserves_manual_channels_and_adds_only_the_chosen_source() {
+    let app = lineup();
+    let before = channels(&app).await;
+    let review = review(&app).await;
+    let body = apply_body(&review, vec![selection(&review, 218)]);
+    let (status, applied) = post(&app, "/apply", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["added"], 1);
+    assert!(opaque(&applied["undo"]));
+    assert_eq!(post(&app, "/apply", body).await.0, StatusCode::CONFLICT);
+    let after = channels(&app).await;
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[1], before[1]);
+    assert_eq!(after[2]["card"]["title"], "ESPN");
+    assert_eq!(after[2]["number"], 218);
+    assert_eq!(after[2]["source_count"], 1);
+    assert_eq!(after[2]["connection_id"], "iptv:20");
+}
