@@ -406,7 +406,7 @@ pub(crate) async fn post_epg_heal(
     blocking(move || {
         let profile = lease.principal.profile_id().ok_or_else(auth::forbidden)?;
         let app = app.with_lease(lease.clone());
-        let (_, connections) = super::scope(&app, &lease, profile)?;
+        let (config, connections) = super::scope(&app, &lease, profile)?;
         let mut db = app
             .db
             .lock()
@@ -416,6 +416,7 @@ pub(crate) async fn post_epg_heal(
         } else {
             authorize_read(&db, &lease)?
         };
+        super::super::configuration::validate_revision_locked(&app, &db, profile, config.scope.revision)?;
         let report = epg_janitor::scan_and_heal(&mut db, account_id, &connections, req.apply)?;
         Ok(axum::Json(json!(report)))
     })

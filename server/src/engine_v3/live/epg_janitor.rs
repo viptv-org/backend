@@ -216,6 +216,7 @@ pub(super) struct GuideBacking {
     pub source: String,
     pub live_id: String,
     epg: Option<String>,
+    pub compatible: bool,
 }
 
 pub(super) fn guide_backings(
@@ -246,10 +247,12 @@ pub(super) fn guide_backings(
             (stream.source_id.clone(), row)
         };
         let Some((name, epg)) = row else { continue };
-        if !compatible_editions(channel_name, &name) {
-            continue;
-        }
-        backing.push(GuideBacking { source, live_id: live_id.to_owned(), epg });
+        backing.push(GuideBacking {
+            source,
+            live_id: live_id.to_owned(),
+            epg,
+            compatible: compatible_editions(channel_name, &name),
+        });
     }
     Ok(backing)
 }
@@ -334,6 +337,10 @@ pub(super) fn resolve_borrowed_guide(
     if let Some(pinned) = resolve_pinned_guide(db, account_id, channel_id, connections, &backing[0].source, from, to)? {
         return Ok(Some(pinned));
     }
+    let compatible = backing.iter().filter(|stream| stream.compatible);
+    if compatible.clone().next().is_none() {
+        return Ok(None);
+    }
     let available = |values: &[Value]| {
         let programs: Vec<_> = values.iter().filter_map(value_to_program).collect();
         (!programs.is_empty()).then(|| LiveGuide {
@@ -343,7 +350,7 @@ pub(super) fn resolve_borrowed_guide(
             reason: None,
         })
     };
-    for stream in backing {
+    for stream in compatible.clone() {
         if let Some((rows, source)) = crate::provider::public_guide::stream_guide(
             db, &stream.source, &stream.live_id, stream.epg.as_deref(), from, to,
         )? {
@@ -361,7 +368,7 @@ pub(super) fn resolve_borrowed_guide(
     }
 
     if let Some(epg) = primary_epg.filter(|id| channel_id.starts_with("lineup:") && !id.trim().is_empty()) {
-        for stream in backing {
+        for stream in compatible {
             if stream.epg.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(epg)) {
                 continue;
             }
@@ -464,6 +471,87 @@ struct WorkingEpgEntry {
     station: Option<String>,
 }
 
+fn public_station(feed: &str, epg_id: &str, names_json: &str) -> Option<(String, Market)> {
+    let names: Vec<String> = serde_json::from_str(names_json).ok()?;
+    let station = matcher::guide_station(names.first()?)?;
+    let mut market = Market::default();
+    if let Some((_, region)) = feed.rsplit_once('/') {
+        market.include(live_match::guide_country(&format!("feed.{region}")).as_deref());
+    }
+    for name in &names {
+        if matcher::guide_station(name)? != station {
+            return None;
+        }
+        market.include_channel(name, None, Some(epg_id));
+    }
+    Some((station, market))
+}
+
+pub(crate) fn revalidate_public_repairs(db: &Connection) -> rusqlite::Result<()> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM public_guide_match_v2 WHERE source='epg_janitor')",
+        [], |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let mut stmt = db.prepare(
+        "SELECT m.live_id,m.feed,m.guide_id,c.names,COALESCE(l.name,ch.channel_name),l.category,
+                COALESCE(l.epg_channel_id,ch.epg_id),ch.lineup_id,
+                CASE WHEN l.id IS NOT NULL THEN 'provider:'||l.provider_id ELSE 'epg_janitor' END AS origin,
+                COALESCE(o.account_id,ch.account_id) AS owner,
+                r.live_id IS NULL OR (r.account_id=COALESCE(o.account_id,ch.account_id) AND
+                    r.source=CASE WHEN l.id IS NOT NULL THEN 'provider:'||l.provider_id ELSE 'epg_janitor' END AND
+                    r.epg_id IS COALESCE(l.epg_channel_id,ch.epg_id))
+         FROM public_guide_match_v2 m
+         LEFT JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id AND c.scheduled=1
+         LEFT JOIN provider_live l ON l.id=m.live_id
+         LEFT JOIN provider_ownership o ON o.provider_id=l.provider_id
+         LEFT JOIN live_lineup_channels ch ON m.live_id LIKE 'lineup:%' AND ch.id=CAST(substr(m.live_id,8) AS INTEGER)
+         LEFT JOIN public_guide_repair_v1 r ON r.live_id=m.live_id
+         WHERE m.source='epg_janitor'",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut stale = Vec::new();
+    let mut retained = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let names: Option<String> = row.get(3)?;
+        let name: Option<String> = row.get(4)?;
+        let group: Option<String> = row.get(5)?;
+        let epg: Option<String> = row.get(6)?;
+        let lineup: Option<String> = row.get(7)?;
+        let source: String = row.get(8)?;
+        let owner: Option<i64> = row.get(9)?;
+        let unchanged: Option<bool> = row.get(10)?;
+        let (Some(names), Some(name), Some(account), Some(true)) = (names, name, owner, unchanged) else {
+            stale.push(id);
+            continue;
+        };
+        let mut market = Market::default();
+        if let Some(preset) = lineup.as_deref().and_then(lineup_presets::find_preset) {
+            market.include(Some(&preset.country));
+        }
+        market.include_channel(&name, group.as_deref(), epg.as_deref());
+        let guide = public_station(&row.get::<_, String>(1)?, &row.get::<_, String>(2)?, &names);
+        if guide.is_some_and(|(station, region)| {
+            matcher::guide_station(&name).as_deref() == Some(station.as_str()) && market.compatible(&region)
+        }) {
+            retained.push((id, source, account, epg));
+        } else {
+            stale.push(id);
+        }
+    }
+    let mut remove = db.prepare("DELETE FROM public_guide_match_v2 WHERE live_id=?1 AND source='epg_janitor'")?;
+    for id in stale {
+        remove.execute([id])?;
+    }
+    let mut remember = db.prepare(
+        "INSERT OR IGNORE INTO public_guide_repair_v1(live_id,source,account_id,epg_id) VALUES(?1,?2,?3,?4)",
+    )?;
+    for (id, source, account, epg) in retained {
+        remember.execute(params![id, source, account, epg])?;
+    }
+    Ok(())
+}
+
 fn load_working_epg_pool(
     db: &Connection,
     account_id: i64,
@@ -512,21 +600,10 @@ fn load_working_epg_pool(
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
     }).map_err(db_error)? {
         let (feed, epg_id, names_json) = row.map_err(db_error)?;
-        let names: Vec<String> = serde_json::from_str(&names_json).unwrap_or_default();
-        let mut market = Market::default();
-        if let Some((_, region)) = feed.rsplit_once('/') {
-            market.include(live_match::guide_country(&format!("feed.{region}")).as_deref());
-        }
-        for name in &names {
-            market.include_channel(name, None, Some(&epg_id));
-        }
-        let station = names.first().and_then(|name| matcher::guide_station(name));
-        if names.iter().skip(1).any(|name| matcher::guide_station(name) != station) {
-            continue;
-        }
+        let Some((station, market)) = public_station(&feed, &epg_id, &names_json) else { continue };
         let source = format!("public:{feed}");
         entries.insert((source.clone(), epg_id.clone()), WorkingEpgEntry {
-            source, epg_id, market, station, public_feed: Some(feed),
+            source, epg_id, market, station: Some(station), public_feed: Some(feed),
         });
     }
     Ok(entries.into_values().collect())
@@ -550,7 +627,8 @@ pub(crate) fn scan_and_heal(
                 .map(|p| p.country.clone());
             let mut stmt = db.prepare(
                 "SELECT ch.id, ch.channel_name, ch.epg_id, ch.pinned_epg_id, b.source_id, b.raw_channel_id,
-                        COALESCE(l.name,c.name), COALESCE(l.epg_channel_id,c.epg_id), COALESCE(l.category,c.group_name)
+                        COALESCE(l.name,c.name), COALESCE(l.epg_channel_id,c.epg_id), COALESCE(l.category,c.group_name),
+                        ch.lineup_id LIKE 'custom:%'
                  FROM live_lineup_channels ch
                  JOIN live_lineup_channel_streams b ON b.channel_id=ch.id
                  LEFT JOIN provider_live l ON l.id=b.raw_channel_id AND 'iptv:'||l.provider_id=b.source_id
@@ -563,8 +641,9 @@ pub(crate) fn scan_and_heal(
                 r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?,
+                r.get::<_, bool>(9)?,
             ))).map_err(db_error)? {
-                let (id, name, epg_id, pin, source, live_id, raw_name, epg, group) = row.map_err(db_error)?;
+                let (id, name, epg_id, pin, source, live_id, raw_name, epg, group, custom) = row.map_err(db_error)?;
                 let source = source.replacen("iptv:", "provider:", 1);
                 if !allowed.contains(&source) || !compatible_editions(&name, &raw_name) {
                     continue;
@@ -572,7 +651,9 @@ pub(crate) fn scan_and_heal(
                 let channel_id = format!("lineup:{id}");
                 if targets.last().is_none_or(|ch| ch.channel_id != channel_id) {
                     let mut market = Market::default();
-                    market.include(preset_country.as_deref());
+                    if !custom {
+                        market.include(preset_country.as_deref());
+                    }
                     market.include_channel(&name, None, epg_id.as_deref());
                     targets.push(ScanChannel {
                         kind: TargetKind::Lineup(id),
@@ -586,7 +667,7 @@ pub(crate) fn scan_and_heal(
                 }
                 if let Some(ch) = targets.last_mut() {
                     ch.market.include_channel(&raw_name, group.as_deref(), epg.as_deref());
-                    ch.backing.push(GuideBacking { source, live_id, epg });
+                    ch.backing.push(GuideBacking { source, live_id, epg, compatible: true });
                 }
             }
         }
@@ -624,7 +705,7 @@ pub(crate) fn scan_and_heal(
             targets.push(ScanChannel {
                 kind: TargetKind::RawProvider(id.clone()),
                 pinned: false,
-                backing: vec![GuideBacking { source, live_id: id.clone(), epg: epg_id.clone() }],
+                backing: vec![GuideBacking { source, live_id: id.clone(), epg: epg_id.clone(), compatible: true }],
                 channel_id: id,
                 name,
                 current_epg_id: epg_id,
@@ -760,6 +841,7 @@ pub(crate) fn scan_and_heal(
                 }
             }
         }
+        revalidate_public_repairs(&tx).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
     }
 
@@ -853,6 +935,7 @@ mod tests {
             (4, "Bayside Kids"),
             (5, "Daily Weather"),
             (6, "Example Movies West"),
+            (7, "Maple Village"),
         ] {
             let raw = format!("iptv:10:{id}");
             insert_channel(&db, &raw, name, None);
@@ -862,6 +945,8 @@ mod tests {
                         VALUES(?1,'iptv:10',?2,?3,'manual',100,1)", params![id, raw, name]).unwrap();
         }
         insert_channel(&db, "iptv:10:101", "US | Quiz Show Network", Some("quiz.us"));
+        db.execute("UPDATE live_lineup_channels SET lineup_id='custom:1' WHERE id=7", []).unwrap();
+        db.execute("UPDATE provider_live SET category='CA | Family' WHERE id='iptv:10:7'", []).unwrap();
         insert_channel(&db, "iptv:10:102", "Rolling News", Some("news.us"));
         insert_channel(&db, "iptv:10:103", "US | Daily Weather FHD", Some("weather.us"));
         for id in ["quiz.us", "news.us", "weather.us"] {
@@ -869,6 +954,7 @@ mod tests {
         }
         for (id, name) in [
             ("cedar.ca2", "Cedar Home"),
+            ("maple.ca2", "Maple Village"),
             ("bay1.us", "Bayside Kids"),
             ("bay2.us", "Bayside Kids"),
             ("movies.us", "Example Movies (E)"),
@@ -882,7 +968,7 @@ mod tests {
         for apply in [false, true] {
             let report = scan_and_heal(&mut db, 1, &connections, apply).unwrap();
             let links: Vec<_> = report.samples.iter().map(|s| (s.channel_name.as_str(), s.epg_id.as_str())).collect();
-            assert_eq!(links, [("Daily Weather", "weather.us")]);
+            assert_eq!(links, [("Daily Weather", "weather.us"), ("Maple Village", "maple.ca2")]);
         }
     }
 

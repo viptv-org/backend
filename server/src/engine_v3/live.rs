@@ -26,7 +26,7 @@ mod xtream_configuration;
 pub(crate) use configuration::{available_m3u, configure, connections, remove};
 pub(crate) use fetch_gates::FetchGates;
 pub(crate) use guide_fetches::GuideFetches;
-use guide_fetches::{GuideKey, GUIDE_BUDGET};
+use guide_fetches::{GuideKey, GuideSource, GUIDE_BUDGET};
 pub(crate) use lineup::LiveChannelEnrichment;
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     configuration::init(db)?;
@@ -671,24 +671,23 @@ pub(crate) async fn guides(
         .filter(|id| !id.starts_with("lineup:") && !id.starts_with("combined:"))
         .cloned()
         .collect();
-    let sources = guide_sources(&app, &raw_ids)?;
+    let sources = guide_sources(&app, &raw_ids, &active)?;
     let deadline = tokio::time::Instant::now() + GUIDE_BUDGET;
     let account = lease.principal.account_id().unwrap_or(-1);
     let raw_guides: Vec<(String, Option<LiveGuide>)> =
-        futures::future::join_all(raw_ids.into_iter().map(|channel| {
-            let source = sources.get(&channel).cloned().unwrap_or_default();
+        futures::future::join_all(raw_ids.iter().cloned().map(|channel| {
             let key = GuideKey {
                 account,
                 profile,
                 revision: config.scope.revision,
                 connections: active.clone(),
-                source: source.clone(),
+                source: sources.get(&channel).cloned().unwrap_or_default(),
                 channel: channel.clone(),
                 from,
                 to,
             };
             let (app, lease) = (app.clone(), lease.clone());
-            let fetch = app.live_guide_fetches.clone().start(key, &source, {
+            let fetch = app.live_guide_fetches.clone().start(key, {
                 let channel = channel.clone();
                 async move {
                     match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
@@ -712,8 +711,10 @@ pub(crate) async fn guides(
             }
         }))
         .await;
+    let current = guide_sources(&app, &raw_ids, &active)?;
     let mut raw_map: std::collections::HashMap<String, LiveGuide> = raw_guides
         .into_iter()
+        .filter(|(id, _)| sources.get(id) == current.get(id))
         .filter_map(|(id, g)| g.map(|guide| (id, guide)))
         .collect();
     let mut merged_map = merged_map;
@@ -739,25 +740,34 @@ fn unavailable_guide(channel: &str) -> LiveGuide {
         reason: Some("Guide temporarily unavailable".into()),
     }
 }
-fn guide_sources(app: &App, channels: &[String]) -> Result<HashMap<String, String>, ApiError> {
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let mut query = db
-        .prepare_cached("SELECT provider_id FROM provider_live WHERE id=?1")
-        .map_err(db_error)?;
-    let mut sources = HashMap::with_capacity(channels.len());
-    for channel in channels {
-        let provider: Option<i64> = query
-            .query_row([channel], |r| r.get(0))
-            .optional()
-            .map_err(db_error)?;
-        if let Some(id) = provider {
-            sources.insert(channel.clone(), format!("iptv:{id}"));
-        }
+fn guide_sources(
+    app: &App,
+    channels: &[String],
+    active: &[(String, u64)],
+) -> Result<HashMap<String, GuideSource>, ApiError> {
+    if channels.is_empty() {
+        return Ok(HashMap::new());
     }
-    Ok(sources)
+    let db = app.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
+    let mut query = db.prepare_cached(
+        "WITH requested(id) AS (SELECT value FROM json_each(?1)),
+              allowed(source) AS (SELECT json_extract(value,'$[0]') FROM json_each(?2))
+         SELECT l.id,'iptv:'||l.provider_id,CAST(COALESCE(g.generation,0) AS TEXT)
+         FROM requested r CROSS JOIN provider_live l
+         JOIN providers p ON p.id=l.provider_id AND p.enabled=1 AND p.enable_live=1
+         LEFT JOIN provider_live_generations g ON g.provider_id=l.provider_id
+         WHERE l.id=r.id AND 'iptv:'||l.provider_id IN (SELECT source FROM allowed)
+         UNION ALL
+         SELECT c.channel_id,c.source,COALESCE(i.digest,'')
+         FROM allowed a CROSS JOIN requested r CROSS JOIN live_source_channel_v1 c
+         LEFT JOIN live_source_index_v1 i ON i.source=c.source
+         WHERE (a.source LIKE 'm3u:%' OR a.source LIKE 'xtream:%')
+           AND c.source=a.source AND c.channel_id=r.id",
+    ).map_err(db_error)?;
+    let rows = query.query_map(params![json!(channels).to_string(), json!(active).to_string()], |r| {
+        Ok((r.get(0)?, GuideSource { id: r.get(1)?, revision: r.get(2)? }))
+    }).map_err(db_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_error)
 }
 fn windowed(mut guide: LiveGuide, from: i64, to: i64) -> LiveGuide {
     let (from, to) = (from.max(0) as u64 * 1000, to.max(0) as u64 * 1000);

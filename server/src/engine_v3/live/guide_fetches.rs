@@ -15,13 +15,19 @@ const PER_SOURCE: usize = 4;
 pub(crate) type GuideResult = Option<LiveGuide>;
 type Fetch = Shared<BoxFuture<'static, GuideResult>>;
 
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct GuideSource {
+    pub id: String,
+    pub revision: String,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct GuideKey {
     pub account: i64,
     pub profile: i64,
     pub revision: u64,
     pub connections: Arc<[(String, u64)]>,
-    pub source: String,
+    pub(super) source: GuideSource,
     pub channel: String,
     pub from: i64,
     pub to: i64,
@@ -55,7 +61,6 @@ impl GuideFetches {
     pub(crate) fn start(
         self: &Arc<Self>,
         key: GuideKey,
-        source: &str,
         fetch: impl std::future::Future<Output = GuideResult> + Send + 'static,
     ) -> Fetch {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -64,7 +69,7 @@ impl GuideFetches {
         if let Some(entry) = entries.get(&key) {
             return entry.fetch.clone();
         }
-        let gate = self.source_gate(source);
+        let gate = self.source_gate(&key.source.id);
         let fetch: Fetch = async move {
             let _permit = gate.acquire_owned().await.ok();
             fetch.await

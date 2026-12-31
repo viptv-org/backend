@@ -637,6 +637,14 @@ fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> 
     None
 }
 
+pub(crate) fn us_guide_key(name: &str, group: Option<&str>) -> Option<live_match::NameKey> {
+    let (country, station) = detect_leading_country_and_rest(name)?;
+    if country != "US" || group.and_then(detect_category_country).is_some_and(|market| market != "US") {
+        return None;
+    }
+    Some(live_match::name_key(station))
+}
+
 pub(super) fn guide_station(name: &str) -> Option<String> {
     let label = detect_leading_country_and_rest(name).map_or(name, |(_, rest)| rest);
     let label = strip_trailing_country(label).map_or(label, |(rest, _)| rest);

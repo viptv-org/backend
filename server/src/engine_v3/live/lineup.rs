@@ -2289,7 +2289,7 @@ pub(crate) async fn resolve_merged_guide(
         )?;
         let primary_iptv = backing
             .iter()
-            .find(|s| s.source.starts_with("provider:"))
+            .find(|s| s.compatible && s.source.starts_with("provider:"))
             .map(|s| s.live_id.to_owned());
         (resolved, primary_iptv)
     };

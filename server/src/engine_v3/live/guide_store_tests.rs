@@ -226,6 +226,41 @@ async fn m3u(app: &App) -> (String, Vec<String>) {
 }
 
 #[tokio::test]
+async fn a_busy_xtream_directory_does_not_block_an_authorized_m3u_guide() {
+    let app = fixture();
+    let (m3u, ids) = m3u(&app).await;
+    let now = util::now();
+    let config = json!({"server_url":"https://fixture.example","username":"u","password":"p"});
+    let (status, body) = request(&app, "member-token-1", "PUT", "/api/profiles/1/source-integrations",
+        json!({"revision":1,"plugin_id":"xtream","configuration":config})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let xtream = body["configuration"]["assignments"].as_array().unwrap().iter()
+        .filter_map(|a| a["connection_id"].as_str()).find(|id| id.starts_with("xtream:")).unwrap();
+    let rows: Vec<_> = (1..=4).map(|n| json!({"stream_id":n,"name":format!("Blocked {n}")})).collect();
+    let channels = viptv_engine::live::parse_xtream(
+        &json!(rows).to_string(), xtream, &serde_json::from_value(config).unwrap(),
+    ).unwrap();
+    let mut requested: Vec<_> = channels.iter().map(|c| c.channel.id.clone()).collect();
+    requested.push(ids[0].clone());
+    seed(&app, xtream, channels).await;
+    for cache in app.live_cache.lock().await.values_mut() {
+        cache.revision = 2;
+    }
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("INSERT INTO live_source_schedule_v1(source,epg_id,start,stop,title)
+                    VALUES(?1,'one',?2,?3,'Independent Show')", params![m3u,now - 60,now + 3600]).unwrap();
+        db.execute("INSERT INTO live_source_fetch_v1(source,checked_at,fetched_at) VALUES(?1,?2,?2)", params![m3u, now]).unwrap();
+    }
+    let gate = app.live_fetch_gates.connection(xtream).unwrap();
+    let _held = gate.lock().await;
+    let (status, batch) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids":requested,"from":now,"to":now + 3600})).await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    assert_eq!(batch["guides"][4]["programs"][0]["title"], "Independent Show", "{batch}");
+}
+
+#[tokio::test]
 async fn native_empty_feed_keeps_the_last_guide_and_retries() {
     let app = fixture();
     let (connection, ids) = m3u(&app).await;

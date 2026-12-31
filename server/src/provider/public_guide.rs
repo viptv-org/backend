@@ -48,6 +48,10 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS public_guide_match_source ON public_guide_match_v2(source);
         CREATE INDEX IF NOT EXISTS idx_public_guide_match_feed_guide ON public_guide_match_v2(feed, guide_id);
+        CREATE TABLE IF NOT EXISTS public_guide_repair_v1 (
+            live_id TEXT PRIMARY KEY REFERENCES public_guide_match_v2(live_id) ON DELETE CASCADE,
+            source TEXT NOT NULL, account_id INTEGER NOT NULL, epg_id TEXT
+        );
         CREATE TABLE IF NOT EXISTS live_source_channel_v1 (
             source TEXT NOT NULL, channel_id TEXT NOT NULL, name TEXT NOT NULL, epg_id TEXT, group_name TEXT,
             PRIMARY KEY(source,channel_id)
@@ -154,7 +158,8 @@ pub(crate) fn stored(
 ) -> Result<Option<Vec<Value>>, String> {
     let matched: Option<(String, String, i64)> = db.prepare_cached(
         "SELECT m.feed,m.guide_id,m.shift_seconds FROM public_guide_match_v2 m
-         WHERE m.live_id=?1 AND m.source IN (?2,'epg_janitor')
+         WHERE m.live_id=?1 AND (m.source=?2 OR (m.source='epg_janitor' AND EXISTS(
+            SELECT 1 FROM public_guide_repair_v1 r WHERE r.live_id=m.live_id AND r.source=?2)))
            AND (?3 IS NULL OR (m.shared_epg_id=lower(?3) AND m.shift_seconds=0))
            AND EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id)",
     )
@@ -255,9 +260,9 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
             index.mark_scheduled(&id);
         }
     }
-    let east_ids: HashSet<_> = live.iter().filter_map(|(_, source, name, epg, _)| {
+    let east_ids: HashSet<_> = live.iter().filter_map(|(_, source, name, epg, group)| {
         let epg = epg.as_deref()?;
-        let key = live_match::name_key(name);
+        let key = crate::engine_v3::live::matcher::us_guide_key(name, group.as_deref())?;
         (key.feed == live_match::Feed::East).then(|| (source.clone(), epg.to_ascii_lowercase(), key.base))
     }).collect();
     let mut matches = Vec::new();
@@ -279,7 +284,7 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
                 {
                     return None;
                 }
-                let key = live_match::name_key(&channel.name);
+                let key = crate::engine_v3::live::matcher::us_guide_key(&channel.name, channel.group.as_deref())?;
                 let epg = epg.to_ascii_lowercase();
                 (key.feed == live_match::Feed::West && east_ids.contains(&(origin.clone(), epg.clone(), key.base)))
                     .then_some(epg)
@@ -289,9 +294,7 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
     }
     let mut db = service.lock()?;
     let tx = db.transaction().map_err(db_error)?;
-    tx.execute("DELETE FROM public_guide_match_v2 AS m WHERE (?1 IS NULL OR source=?1)
-        AND (source<>'epg_janitor' OR NOT EXISTS(SELECT 1 FROM public_guide_channel_v1 c
-            WHERE c.feed=m.feed AND c.guide_id=m.guide_id AND c.scheduled=1))", [source])
+    tx.execute("DELETE FROM public_guide_match_v2 WHERE (?1 IS NULL OR source=?1) AND source<>'epg_janitor'", [source])
         .map_err(db_error)?;
     {
         let mut insert = tx
@@ -301,6 +304,7 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
             insert.execute(params![id, origin, feed, guide_id, shift, shared_epg]).map_err(db_error)?;
         }
     }
+    crate::engine_v3::live::epg_janitor::revalidate_public_repairs(&tx).map_err(db_error)?;
     tx.execute(
         "UPDATE public_guide_feed_v1 SET checked_at=CASE WHEN failure IS NULL THEN 0 ELSE checked_at END,
             etag=NULL,last_modified=NULL WHERE feed IN (

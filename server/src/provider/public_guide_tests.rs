@@ -92,7 +92,7 @@ async fn shared_provider_ids_keep_east_and_west_separate_in_raw_and_merged_guide
                       (2,'Second','https://second.invalid','u','p',1,1,0,0);
             INSERT INTO provider_ownership VALUES(1,1),(2,1);
             INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
-                VALUES('iptv:1:1',1,'1','USA Example Movies (E)','USA | Family','ExampleMovies.us'),
+                VALUES('iptv:1:1',1,'1','US | Example Movies (E)','USA | Family','ExampleMovies.us'),
                       ('iptv:1:2',1,'2','USA Example Movies (W)','USA | Family','examplemovies.us'),
                       ('iptv:2:1',2,'1','USA Example Movies West','USA | Family','examplemovies.us');
             INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number,epg_id)
@@ -100,7 +100,7 @@ async fn shared_provider_ids_keep_east_and_west_separate_in_raw_and_merged_guide
                       (12,1,'custom:1','Family','Example Movies West',12,'examplemovies.us'),
                       (13,1,'custom:1','Family','Example Movies West',13,'examplemovies.us');
             INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
-                VALUES(11,'iptv:1','iptv:1:1','USA Example Movies (E)','manual',100,1),
+                VALUES(11,'iptv:1','iptv:1:1','US | Example Movies (E)','manual',100,1),
                       (12,'iptv:1','iptv:1:2','USA Example Movies (W)','manual',100,1),
                       (13,'iptv:2','iptv:2:1','USA Example Movies West','manual',100,1);").unwrap();
         db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1),(2,?1,?1)", [now]).unwrap();
@@ -133,6 +133,7 @@ async fn shared_provider_ids_keep_east_and_west_separate_in_raw_and_merged_guide
         let (_, guide) = request(&app, "member-token-1", "GET", &format!("/api/profiles/1/live/{id}/guide"), Value::Null).await;
         assert_eq!(guide["programs"][0]["title"], "Manual Choice", "{guide}");
     }
+    app.db.lock().unwrap().execute("UPDATE provider_live SET name='USA Example Movies East' WHERE id='iptv:1:2'", []).unwrap();
     let (status, pinned) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
         json!({"channel_ids": ids, "from": now, "to": now + 3600})).await;
     assert_eq!(status, StatusCode::OK, "{pinned}");
@@ -257,6 +258,10 @@ async fn repair_keeps_scheduled_backings_and_prior_repairs_without_guessing_the_
     assert_eq!(guides[1]["programs"], json!([]));
     assert_eq!(guides[2]["programs"][0]["title"], "Local Forecast");
     assert_eq!(guides[3]["programs"][0]["title"], "Evening Arts Now");
+    app.db.lock().unwrap().execute("UPDATE live_lineup_channels SET channel_name='Different Station' WHERE id=14", []).unwrap();
+    rematch(&app.providers, None).unwrap();
+    let (_, guide) = request(&app, "member-token-1", "GET", "/api/profiles/1/live/lineup:14/guide", Value::Null).await;
+    assert_eq!(guide["programs"], json!([]), "{guide}");
 }
 
 #[tokio::test]
@@ -356,6 +361,61 @@ async fn a_combined_guide_batch_reads_each_provider_directory_once() {
     assert_eq!(batch["guides"][1]["programs"][0]["title"], "The Example Channel HD (Pacific) Now");
     assert_eq!(batch["guides"][1]["programs"][0]["start_millis"], (now - 600) * 1000);
     assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_raw_public_repair_survives_rematching_only_while_the_station_is_current() {
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('opaque',1,'1','Cedar Movies');
+            INSERT INTO public_guide_channel_v1 VALUES('test/us','cedar.us','[\"Cedar Movies\"]',1);").unwrap();
+        db.execute("INSERT INTO public_guide_programme_v1(feed,guide_id,start,stop,title)
+                    VALUES('test/us','cedar.us',?1,?2,'Cedar Show')", [now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:1',?1,?2)", params![now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let scan = |apply| request(&app, "member-token-1", "POST", "/api/iptv/live/epg-heal", json!({"apply":apply}));
+    let (_, applied) = scan(true).await;
+    assert_eq!(applied["healed"], 1, "{applied}");
+    rematch(&app.providers, None).unwrap();
+    assert_eq!(app.providers.guide("opaque".into()).await.unwrap()["programs"][0]["title"], "Cedar Show");
+    app.db.lock().unwrap().execute("UPDATE provider_live SET name='Another Station' WHERE id='opaque'", []).unwrap();
+    rematch(&app.providers, None).unwrap();
+    assert_eq!(app.providers.guide("opaque".into()).await.unwrap()["programs"], json!([]));
+    let (_, preview) = scan(false).await;
+    assert_eq!(preview["missing_before"], 1);
+    assert_eq!(preview["healed"], 0);
+}
+
+#[tokio::test]
+async fn a_raw_batch_refreshes_when_the_provider_reuses_a_channel_id() {
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO provider_live_generations VALUES(1,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name,epg_channel_id)
+                VALUES('opaque',1,'1','First','first.us');").unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
+                    VALUES(1,'first.us',?1,?2,'First Show'),(1,'second.us',?1,?2,'Second Show')", [now - 60, now + 3600]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let ask = || request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids":["opaque"], "from":now, "to":now + 3600}));
+    assert_eq!(ask().await.1["guides"][0]["programs"][0]["title"], "First Show");
+    app.db.lock().unwrap().execute_batch(
+        "UPDATE provider_live SET name='Second',epg_channel_id='second.us' WHERE id='opaque';
+         UPDATE provider_live_generations SET generation=2 WHERE provider_id=1;").unwrap();
+    assert_eq!(ask().await.1["guides"][0]["programs"][0]["title"], "Second Show");
 }
 
 #[tokio::test]
