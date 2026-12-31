@@ -47,6 +47,7 @@ pub(crate) fn provider(raw: &str) -> Option<&'static str> {
         | "Provider database worker stopped"
         | "Provider database operation failed" => "provider_storage_unavailable",
         "provider_refresh_cancelled" => "provider_refresh_cancelled",
+        "provider_refresh_incomplete" => "provider_refresh_incomplete",
         "provider_refresh_timeout" => "provider_refresh_timeout",
         _ => return None,
     })

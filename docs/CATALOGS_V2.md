@@ -54,6 +54,8 @@ generation. Existing rows retain their insertion order until the next provider
 refresh; absent historical category ordering cannot be reconstructed exactly.
 Fresh imports preserve stream-array and category-array order. Unlisted category
 IDs referenced by channels are retained after the supplied category list.
+Guide IDs keep trimmed strings, including leading zeros. Positive integer IDs
+are stored as decimal text.
 
 Network fetches finish before replacement. Channel rows, category rows and the
 generation increment commit in one transaction. Failure rolls all three back;
@@ -61,6 +63,12 @@ unfetched/disabled scopes retain their previous snapshot. Empty successful
 snapshots still increment the generation. Page queries hold a single database
 transaction, filter before `LIMIT + 1`, and use `(ordinal,id)` keyset positions.
 Only a bounded result is materialized, without an offset or count query.
+
+An Xtream refresh reports `provider_refresh_incomplete` if it yields one to six
+distinct usable channels in a single advertised replay group, none has a usable
+guide ID, and the provider lists at least 100 named non-replay groups. This
+check also applies on first sync. A failed refresh keeps any previous counts,
+catalogs and cached listings.
 
 ## Evidence and remaining work
 
