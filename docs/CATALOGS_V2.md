@@ -62,6 +62,12 @@ snapshots still increment the generation. Page queries hold a single database
 transaction, filter before `LIMIT + 1`, and use `(ordinal,id)` keyset positions.
 Only a bounded result is materialized, without an offset or count query.
 
+An Xtream refresh reports `provider_refresh_incomplete` if it yields one to six
+distinct usable channels in a single advertised replay group, none has a usable
+guide ID, and the provider lists at least 100 named non-replay groups. This
+check also applies on first sync. A failed refresh keeps any previous counts,
+catalogs and cached listings.
+
 ## Evidence and remaining work
 
 In-process route fixtures cover account isolation, default/override/fallback,

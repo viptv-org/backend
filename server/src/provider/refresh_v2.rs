@@ -252,6 +252,7 @@ mod tests {
     use axum::{extract::Query, response::IntoResponse, routing::get, Router};
     use base64::Engine;
     use std::sync::atomic::AtomicUsize;
+
     const REPLAYS_ONLY: usize = 4;
     const FULL_CATALOG: usize = 5;
 
@@ -275,6 +276,7 @@ mod tests {
                 json!({"stream_id":id,"category_id":id,"name":format!("Channel {id}")})
             }).collect()),
             "get_vod_streams" if mode == FULL_CATALOG => json!([{"stream_id":21,"name":"Film"}]),
+            "get_vod_streams" => json!([{"stream_id":22,"name":"Replacement"}]),
             "get_series" if mode == FULL_CATALOG => json!([{"series_id":31,"name":"Show"}]),
             _ => json!([]),
         }
@@ -361,6 +363,7 @@ mod tests {
         .await
         .unwrap()
     }
+
     #[tokio::test]
     async fn incomplete_live_catalog_fails_first_refresh_and_preserves_last_success() {
         async fn refresh(f: &Fixture, id: i64, mode: usize) -> Value {
@@ -388,7 +391,10 @@ mod tests {
         let first = refresh(&f, id, REPLAYS_ONLY).await;
         assert_eq!(first["state"], "failed");
         assert_eq!(first["error_code"], "provider_refresh_incomplete");
-        assert_eq!(first["error"], "The live channel list looks incomplete. Try syncing again later.");
+        assert_eq!(
+            first["error"],
+            "The live channel list looks incomplete. Try syncing again later."
+        );
         assert!(first["counts"].is_null());
         assert_eq!(channels(&f).await["generation"], 0);
 
@@ -410,7 +416,7 @@ mod tests {
         assert_eq!(channels(&f).await, before);
         let db = f.app.db.lock().unwrap();
         let retained = db.query_row(
-            "SELECT (SELECT count(*) FROM provider_vod WHERE provider_id=?1),
+            "SELECT (SELECT count(*) FROM provider_vod WHERE provider_id=?1 AND stream_id IN ('21','31')),
                     (SELECT count(*) FROM provider_live_categories_v2 WHERE provider_id=?1),
                     (SELECT payload FROM provider_cache WHERE provider_id=?1 AND cache_key='get_short_epg:1')",
             [id],
