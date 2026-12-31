@@ -2,6 +2,9 @@ use crate::{auth_integration_tests::fixture, test_support::request, util};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
+#[path = "gap_tests.rs"]
+mod gap_tests;
+
 fn seed(app: &crate::App) {
     let now = util::now();
     app.db

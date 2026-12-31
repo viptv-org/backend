@@ -1,0 +1,320 @@
+use super::*;
+use crate::engine_v3::live::matcher::{self, MatcherIndex, StreamCandidate};
+use std::collections::BTreeMap;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+pub(super) struct Gap {
+    pub number: u32,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub conflict: bool,
+    pub choices: Vec<Choice>,
+}
+
+pub(super) struct Choice {
+    pub index: usize,
+    pub id: String,
+    pub evidence: &'static str,
+}
+
+fn alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "MLB Network Strike Zone" => "MLB Strike Zone",
+        "SEC Network" => "ESPN SEC Network",
+        "TNA" => "TNA Wrestling",
+        "Spectrum SportsNet LA" => "Spectrum SportsNet LA Dodgers",
+        "Family Feud (Steve Harvey)" => "Family Feud Steve Harvey",
+        "RVTV" => "RV TV",
+        _ => return None,
+    })
+}
+
+fn platform<'a>(name: &'a str, group: &str) -> Option<&'a str> {
+    let suffixes = match station_key(group).as_str() {
+        "ussamsungtv+" | "usasamsungtv+" => ["[sᴛᴠ+]", "[stv+]"],
+        "usplex" | "usaplex" => ["▪ᴘʟᴇx▪", "▪plex▪"],
+        _ => return None,
+    };
+    let trimmed = name.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    suffixes.iter().find_map(|s| {
+        lower
+            .strip_suffix(s)
+            .map(|prefix| trimmed[..prefix.len()].trim_end())
+    })
+}
+
+fn station_key(label: &str) -> String {
+    let folded = label
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    folded
+        .split(|c: char| !c.is_alphanumeric() && c != '+')
+        .filter(|s| {
+            !matches!(
+                *s,
+                "hd" | "fhd" | "sd" | "uhd" | "4k" | "hevc" | "720p" | "1080p" | "1080i" | "2160p"
+            )
+        })
+        .collect()
+}
+
+fn title(name: &str) -> &str {
+    matcher::detect_leading_country_and_rest(name)
+        .map_or(name, |(_, rest)| rest)
+        .trim()
+}
+
+fn conflicting_group(group: &str) -> bool {
+    let lower = group.to_ascii_lowercase();
+    let tokens = lower.split(|c: char| !c.is_ascii_alphanumeric());
+    matcher::detect_category_country(group).is_some_and(|cc| cc != "US")
+        || tokens.into_iter().any(|word| {
+            matches!(
+                word,
+                "event"
+                    | "events"
+                    | "loop"
+                    | "loops"
+                    | "ppv"
+                    | "local"
+                    | "locals"
+                    | "regional"
+                    | "regionalized"
+                    | "timeshift"
+                    | "backup"
+                    | "replay"
+                    | "tve"
+                    | "alternate"
+                    | "alt"
+            )
+        })
+        || ["24/7", "24-7", "24x7"]
+            .iter()
+            .any(|prefix| lower.contains(prefix))
+}
+
+fn conflicting_id(id: &str, station: &str, keys: &HashMap<String, u32>, number: u32) -> bool {
+    if live_match::guide_country(id).is_some_and(|country| country != "us") {
+        return true;
+    }
+    let lower = id.to_ascii_lowercase();
+    let base = lower.split('@').next().unwrap_or_default();
+    let base = if live_match::guide_country(base).is_some() {
+        base.rsplit_once('.').map_or(base, |(value, _)| value)
+    } else {
+        base
+    };
+    let key = station_key(base);
+    keys.get(&key).is_some_and(|target| *target != number)
+        || [
+            "east",
+            "west",
+            "pacific",
+            "tve",
+            "alternate",
+            "plus",
+            "central",
+            "international",
+        ]
+        .iter()
+        .any(|marker| key.ends_with(marker) && !station.ends_with(marker))
+        || matcher::detect_timeshift(id).is_some()
+        || lower.contains("us_locals")
+        || lower.contains("@west")
+}
+
+pub(super) fn label(name: &str) -> Option<String> {
+    let clean = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = clean.to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        || clean.contains(['@', '?', '=', '\\', '%'])
+        || clean.contains("//")
+        || clean.contains("::")
+        || lower.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| matches!(s, "password" | "passwd" | "username" | "token" | "bearer" | "secret" | "apikey" | "http" | "https" | "ftp" | "localhost"))
+        || lower.split_whitespace().any(|s| {
+            let word = s.trim_end_matches(['.', ':']);
+            word.contains('.') || word.contains(':') || (word.contains('/') && word != "20/20")
+        })
+    {
+        return None;
+    }
+    Some(clean.chars().take(160).collect())
+}
+
+pub(super) fn select(
+    context: &Context,
+    candidates: &[Candidate],
+    signing_key: &hmac::Key,
+) -> Result<Vec<Gap>, ApiError> {
+    let saved = &context.saved;
+    let preset = lineup_presets::find_preset(PRESET).ok_or_else(unavailable)?;
+    let mut gaps = BTreeMap::new();
+    let mut keys = HashMap::new();
+    for category in &preset.categories {
+        for channel in &category.channels {
+            for name in std::iter::once(channel.name.as_str()).chain(alias(&channel.name)) {
+                keys.entry(station_key(name))
+                    .and_modify(|other| {
+                        if *other != channel.number {
+                            *other = 0;
+                        }
+                    })
+                    .or_insert(channel.number);
+            }
+            if !saved.numbers.contains_key(&channel.number)
+                && !saved.names.contains(&channel.name.to_lowercase())
+            {
+                gaps.insert(
+                    channel.number,
+                    Gap {
+                        number: channel.number,
+                        name: &channel.name,
+                        category: &category.name,
+                        conflict: false,
+                        choices: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut shortlist = Vec::new();
+    let mut origins = Vec::new();
+    let mut epg_names = HashMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let s = &candidate.stream;
+        let group = s.category_name.as_deref().unwrap_or_default();
+        let stripped = platform(&s.name, group);
+        let name = title(stripped.unwrap_or(&s.name));
+        let key = station_key(name);
+        let target = keys.get(&key).copied();
+        let epg = s.epg_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = epg {
+            let entry = epg_names
+                .entry((&s.source_id, id.to_ascii_lowercase()))
+                .or_insert(target);
+            if *entry != target {
+                *entry = None;
+            }
+        }
+        let Some(gap) = target.and_then(|number| gaps.get_mut(&number)) else {
+            for suffix in [
+                "+",
+                "+1",
+                "+2",
+                "west",
+                "east",
+                "pacific",
+                "tve",
+                "alternate",
+                "central",
+            ] {
+                if let Some(gap) = key
+                    .strip_suffix(suffix)
+                    .and_then(|base| keys.get(base))
+                    .and_then(|n| gaps.get_mut(n))
+                {
+                    gap.conflict = true;
+                }
+            }
+            continue;
+        };
+        if matcher::detect_stream_country(&s.name).is_some_and(|cc| cc != "US")
+            || matcher::detect_timeshift(name).is_some()
+            || matcher::is_group_header(name)
+            || conflicting_group(group)
+            || categories::is_adult_category(group)
+            || crate::provider::adult_filter::is_adult_category(group)
+            || live_events::parse(name).is_some()
+            || epg.is_some_and(|id| conflicting_id(id, &key, &keys, gap.number))
+            || saved
+                .used
+                .contains(&(s.source_id.clone(), s.raw_channel_id.clone()))
+            || label(&s.name).is_none()
+        {
+            gap.conflict = true;
+            continue;
+        }
+        shortlist.push(StreamCandidate {
+            name: name.into(),
+            ..s.clone()
+        });
+        origins.push((index, gap.number, stripped.is_some()));
+    }
+
+    let index = MatcherIndex::build(&shortlist);
+    for gap in gaps.values_mut() {
+        let mut labels = HashMap::new();
+        let mut seen = HashSet::new();
+        for spelling in std::iter::once(gap.name).chain(alias(gap.name)) {
+            for &position in index.exact_candidates(spelling) {
+                let (candidate, number, platform) = origins[position];
+                if number != gap.number || !seen.insert(candidate) {
+                    continue;
+                }
+                let s = &candidates[candidate].stream;
+                if let Some(epg) = s
+                    .epg_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    if epg_names.get(&(&s.source_id, epg.to_ascii_lowercase()))
+                        != Some(&Some(number))
+                    {
+                        gap.conflict = true;
+                        continue;
+                    }
+                }
+                let evidence = if platform {
+                    "platform"
+                } else if spelling != gap.name {
+                    "alias"
+                } else {
+                    "name"
+                };
+                let key = (&s.source_id, label(&s.name).unwrap().to_lowercase());
+                let id = token(
+                    signing_key,
+                    json!([
+                        "choice",
+                        number,
+                        s.source_id,
+                        s.raw_channel_id,
+                        s.name,
+                        s.category_name,
+                        s.epg_id,
+                        candidates[candidate].identity,
+                        context.sources[&s.source_id],
+                        evidence,
+                    ]),
+                );
+                labels
+                    .entry(key)
+                    .and_modify(|choice| *choice = None)
+                    .or_insert(Some(Choice {
+                        index: candidate,
+                        id,
+                        evidence,
+                    }));
+            }
+        }
+        gap.conflict |= labels.values().any(Option::is_none);
+        gap.choices = labels.into_values().flatten().collect();
+        gap.choices.sort_by_cached_key(|choice| {
+            let s = &candidates[choice.index].stream;
+            (
+                std::cmp::Reverse(matcher::extract_quality(&s.name)),
+                &s.source_id,
+                &s.raw_channel_id,
+            )
+        });
+        gap.choices.truncate(8);
+    }
+    Ok(gaps.into_values().collect())
+}

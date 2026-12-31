@@ -102,7 +102,7 @@ impl Sensitivity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamCandidate {
     pub source_id: String,
     pub raw_channel_id: String,
@@ -524,7 +524,7 @@ fn strip_trailing_country(input: &str) -> Option<(&str, &'static str)> {
     None
 }
 
-fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> {
+pub(super) fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> {
     let s = input.trim_start();
     if s.is_empty() {
         return None;
@@ -1768,6 +1768,12 @@ impl MatcherIndex {
             token_map,
             callsign_map,
         }
+    }
+
+    pub(super) fn exact_candidates(&self, name: &str) -> &[usize] {
+        self.nospace_map
+            .get(&nospace_key(&normalize_name(name)))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn match_channel(

@@ -34,6 +34,7 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     favorites::init(db)?;
     categories::init(db)?;
     lineup::init(db)?;
+    gaps::init(db)?;
     health::init(db)?;
     epg_janitor::init(db)
 }
