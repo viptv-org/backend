@@ -2264,7 +2264,7 @@ pub(crate) async fn resolve_merged_guide(
     window: Option<(i64, i64)>,
 ) -> ApiResult {
     let account_id = lease.principal.account_id().ok_or_else(auth::forbidden)?;
-    let (_, (name, _, streams)) =
+    let (_, (name, epg_id, streams)) =
         merged_channel(&app, &lease, profile, revision, account_id, &connections, &channel)
             .await?;
     let now = util::now();
@@ -2282,6 +2282,7 @@ pub(crate) async fn resolve_merged_guide(
             &channel,
             &name,
             &connections,
+            epg_id.as_deref(),
             &backing,
             from,
             to,
@@ -2377,7 +2378,7 @@ pub(crate) async fn resolve_merged_guides_batch(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let mut out = HashMap::with_capacity(channels.len());
         for channel in channels {
-            let Some((name, _, streams)) =
+            let Some((name, epg_id, streams)) =
                 load_merged_channel_details(&db, &live_cache, account_id, &connections, &channel)?
             else {
                 continue;
@@ -2389,6 +2390,7 @@ pub(crate) async fn resolve_merged_guides_batch(
                 &channel,
                 &name,
                 &connections,
+                epg_id.as_deref(),
                 &backing,
                 from,
                 to,

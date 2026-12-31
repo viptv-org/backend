@@ -206,20 +206,35 @@ fn pin_programmes(
     Ok((!programs.is_empty()).then_some(programs))
 }
 
-pub(super) struct GuideBacking<'a> {
+fn compatible_editions(channel: &str, stream: &str) -> bool {
+    let target = matcher::detect_region(channel);
+    let raw = matcher::detect_region(stream);
+    !(target.east && (raw.west || raw.pacific) || (target.west || target.pacific) && raw.east)
+}
+
+fn same_station(channel: &str, candidate: &str) -> bool {
+    let target = matcher::detect_region(channel);
+    let raw = matcher::detect_region(candidate);
+    let name = matcher::normalize_name(channel);
+    !name.is_empty()
+        && name == matcher::normalize_name(candidate)
+        && (target.west || target.pacific) == (raw.west || raw.pacific)
+        && matcher::detect_timeshift(channel) == matcher::detect_timeshift(candidate)
+}
+
+pub(super) struct GuideBacking {
     pub source: String,
-    pub live_id: &'a str,
+    pub live_id: String,
     epg: Option<String>,
 }
 
-pub(super) fn guide_backings<'a>(
+pub(super) fn guide_backings(
     db: &Connection,
     account_id: i64,
     channel_name: &str,
-    streams: &'a [lineup::BackingStream],
-) -> Result<Vec<GuideBacking<'a>>, ApiError> {
+    streams: &[lineup::BackingStream],
+) -> Result<Vec<GuideBacking>, ApiError> {
     let mut backing = Vec::new();
-    let target = matcher::detect_region(channel_name);
     for stream in streams {
         let live_id = stream.raw_channel_id.as_str();
         let (source, row) = if let Some(provider) = stream.source_id.strip_prefix("iptv:") {
@@ -241,11 +256,10 @@ pub(super) fn guide_backings<'a>(
             (stream.source_id.clone(), row)
         };
         let Some((name, epg)) = row else { continue };
-        let raw = matcher::detect_region(&name);
-        if (target.east && (raw.west || raw.pacific)) || ((target.west || target.pacific) && raw.east) {
+        if !compatible_editions(channel_name, &name) {
             continue;
         }
-        backing.push(GuideBacking { source, live_id, epg });
+        backing.push(GuideBacking { source, live_id: live_id.to_owned(), epg });
     }
     Ok(backing)
 }
@@ -282,7 +296,8 @@ pub(super) fn resolve_borrowed_guide(
     channel_id: &str,
     channel_name: &str,
     connections: &[IntegrationConnection],
-    backing: &[GuideBacking<'_>],
+    primary_epg: Option<&str>,
+    backing: &[GuideBacking],
     from: i64,
     to: i64,
 ) -> Result<Option<(LiveGuide, &'static str)>, ApiError> {
@@ -303,7 +318,7 @@ pub(super) fn resolve_borrowed_guide(
     };
     for stream in backing {
         if let Some((rows, source)) = crate::provider::public_guide::stream_guide(
-            db, &stream.source, stream.live_id, stream.epg.as_deref(), from, to,
+            db, &stream.source, &stream.live_id, stream.epg.as_deref(), from, to,
         )? {
             if let Some(guide) = available(&rows) {
                 return Ok(Some((guide, source)));
@@ -315,6 +330,19 @@ pub(super) fn resolve_borrowed_guide(
     )? {
         if let Some(guide) = available(&rows) {
             return Ok(Some((guide, "public_guide")));
+        }
+    }
+
+    if let Some(epg) = primary_epg.filter(|id| !id.trim().is_empty()) {
+        for stream in backing {
+            if stream.epg.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(epg)) {
+                continue;
+            }
+            if let Some(rows) = crate::provider::stored_schedule(db, &stream.source, epg, from, to)? {
+                if let Some(guide) = available(&rows) {
+                    return Ok(Some((guide, "borrowed_provider_guide")));
+                }
+            }
         }
     }
 
@@ -370,6 +398,8 @@ struct ScanChannel {
     name: String,
     current_epg_id: Option<String>,
     country: Option<String>,
+    pinned: bool,
+    backing: Vec<GuideBacking>,
 }
 
 struct WorkingEpgEntry {
@@ -386,7 +416,7 @@ fn load_working_epg_pool(
     until: i64,
 ) -> Result<Vec<WorkingEpgEntry>, ApiError> {
     let mut entries = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen = HashSet::new();
 
     // 1. Working provider_schedule_v1 entries across all enabled providers
     let mut live_names: HashMap<(i64, String), String> = HashMap::new();
@@ -439,7 +469,7 @@ fn load_working_epg_pool(
             .get(&(provider_id, lower_epg.clone()))
             .cloned()
             .unwrap_or_else(|| epg_id.clone());
-        let key = (lower_epg, name.to_ascii_lowercase());
+        let key = (format!("provider:{provider_id}"), lower_epg, name.to_ascii_lowercase());
         if seen.insert(key) {
             entries.push(WorkingEpgEntry {
                 epg_id,
@@ -476,7 +506,7 @@ fn load_working_epg_pool(
         .map_err(db_error)?
     {
         let (source, epg_id, name) = row.map_err(db_error)?;
-        let key = (epg_id.to_ascii_lowercase(), name.to_ascii_lowercase());
+        let key = (source.clone(), epg_id.to_ascii_lowercase(), name.to_ascii_lowercase());
         if seen.insert(key) {
             entries.push(WorkingEpgEntry {
                 epg_id,
@@ -516,7 +546,7 @@ fn load_working_epg_pool(
             names
         };
         for name in display_names {
-            let key = (guide_id.to_ascii_lowercase(), name.to_ascii_lowercase());
+            let key = (format!("public:{feed}"), guide_id.to_ascii_lowercase(), name.to_ascii_lowercase());
             if seen.insert(key) {
                 entries.push(WorkingEpgEntry {
                     epg_id: guide_id.clone(),
@@ -535,51 +565,63 @@ fn load_working_epg_pool(
 pub(crate) fn scan_and_heal(
     db: &mut Connection,
     account_id: i64,
+    connections: &[IntegrationConnection],
     apply: bool,
 ) -> Result<EpgHealReport, ApiError> {
     let now = util::now();
     let until = now + HEAL_WINDOW_SECONDS;
     let settings = categories::get_settings(db, account_id)?;
+    let allowed: HashSet<_> = connections.iter().map(|c| c.id.replacen("iptv:", "provider:", 1)).collect();
 
     let mut targets: Vec<ScanChannel> = Vec::new();
     if settings.mode == "lineup" {
         if let Some(ref lineup_id) = settings.active_lineup_id {
             let preset_country = crate::engine_v3::live::lineup_presets::find_preset(lineup_id)
                 .map(|p| p.country.clone());
-            let mut stmt = db
-                .prepare(
-                    "SELECT id, channel_name, epg_id
-                     FROM live_lineup_channels
-                     WHERE account_id=?1 AND (lineup_id=?2 OR lineup_id LIKE 'custom:%')
-                     ORDER BY sort_order, channel_number, id",
-                )
-                .map_err(db_error)?;
-            for row in stmt
-                .query_map(params![account_id, lineup_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .map_err(db_error)?
-            {
-                let (id, name, epg_id) = row.map_err(db_error)?;
-                targets.push(ScanChannel {
-                    kind: TargetKind::Lineup(id),
-                    channel_id: format!("lineup:{id}"),
-                    name,
-                    current_epg_id: epg_id,
-                    country: preset_country.clone(),
-                });
+            let mut stmt = db.prepare(
+                "SELECT ch.id, ch.channel_name, ch.epg_id, ch.pinned_epg_id, b.source_id, b.raw_channel_id,
+                        COALESCE(l.name,c.name), COALESCE(l.epg_channel_id,c.epg_id)
+                 FROM live_lineup_channels ch
+                 JOIN live_lineup_channel_streams b ON b.channel_id=ch.id
+                 LEFT JOIN provider_live l ON l.id=b.raw_channel_id AND 'iptv:'||l.provider_id=b.source_id
+                 LEFT JOIN live_source_channel_v1 c ON c.source=b.source_id AND c.channel_id=b.raw_channel_id
+                 WHERE ch.account_id=?1 AND (ch.lineup_id=?2 OR ch.lineup_id LIKE 'custom:%')
+                   AND (l.id IS NOT NULL OR c.channel_id IS NOT NULL)
+                 ORDER BY ch.sort_order, ch.channel_number, ch.id",
+            ).map_err(db_error)?;
+            for row in stmt.query_map(params![account_id, lineup_id], |r| Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?,
+            ))).map_err(db_error)? {
+                let (id, name, epg_id, pin, source, live_id, raw_name, epg) = row.map_err(db_error)?;
+                let source = source.replacen("iptv:", "provider:", 1);
+                if !allowed.contains(&source) || !compatible_editions(&name, &raw_name) {
+                    continue;
+                }
+                let channel_id = format!("lineup:{id}");
+                if targets.last().is_none_or(|ch| ch.channel_id != channel_id) {
+                    targets.push(ScanChannel {
+                        kind: TargetKind::Lineup(id),
+                        channel_id,
+                        name,
+                        current_epg_id: epg_id,
+                        country: preset_country.clone(),
+                        pinned: pin.is_some(),
+                        backing: Vec::new(),
+                    });
+                }
+                if let Some(ch) = targets.last_mut() {
+                    ch.backing.push(GuideBacking { source, live_id, epg });
+                }
             }
         }
     }
 
-    if targets.is_empty() {
+    if settings.mode != "lineup" {
         let mut stmt = db
             .prepare(
-                "SELECT l.id, l.name, l.epg_channel_id, l.category
+                "SELECT l.id, l.name, l.epg_channel_id, l.category, 'provider:'||l.provider_id
                  FROM provider_live l
                  JOIN providers p ON p.id=l.provider_id
                  JOIN provider_ownership o ON o.provider_id=p.id
@@ -594,16 +636,22 @@ pub(crate) fn scan_and_heal(
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })
             .map_err(db_error)?
         {
-            let (id, name, epg_id, cat) = row.map_err(db_error)?;
+            let (id, name, epg_id, cat, source) = row.map_err(db_error)?;
+            if !allowed.contains(&source) {
+                continue;
+            }
             let country = matcher::detect_stream_country(&name)
                 .or_else(|| cat.as_deref().and_then(matcher::detect_category_country))
                 .map(str::to_owned);
             targets.push(ScanChannel {
                 kind: TargetKind::RawProvider(id.clone()),
+                pinned: false,
+                backing: vec![GuideBacking { source, live_id: id.clone(), epg: epg_id.clone() }],
                 channel_id: id,
                 name,
                 current_epg_id: epg_id,
@@ -612,10 +660,11 @@ pub(crate) fn scan_and_heal(
         }
     }
 
-    let pool = load_working_epg_pool(db, account_id, now, until)?;
-    let working_epg_ids: HashSet<String> = pool
+    let mut pool = load_working_epg_pool(db, account_id, now, until)?;
+    pool.retain(|e| e.public_feed.is_some() || allowed.contains(&e.source));
+    let working_epg_ids: HashSet<_> = pool
         .iter()
-        .map(|e| e.epg_id.to_ascii_lowercase())
+        .map(|e| (e.source.as_str(), e.epg_id.to_ascii_lowercase()))
         .collect();
     let pinned_channels: HashSet<String> = db
         .prepare("SELECT channel_id FROM live_epg_pins WHERE account_id=?1")
@@ -624,18 +673,17 @@ pub(crate) fn scan_and_heal(
         .map_err(db_error)?
         .collect::<rusqlite::Result<HashSet<_>>>()
         .map_err(db_error)?;
-    let working_public_live_ids: HashSet<String> = db
+    let working_public: HashMap<String, String> = db
         .prepare(
-            "SELECT DISTINCT m.live_id
-             FROM public_guide_match_v2 m
-             JOIN public_guide_programme_v1 p
-               ON p.feed=m.feed AND p.guide_id=m.guide_id
-             WHERE p.stop+m.shift_seconds>?1 AND p.start+m.shift_seconds<?2",
+            "SELECT m.live_id,m.source FROM public_guide_match_v2 m
+             WHERE EXISTS(SELECT 1 FROM public_guide_programme_v1 p
+                WHERE p.feed=m.feed AND p.guide_id=m.guide_id
+                  AND p.stop>(?1-m.shift_seconds) AND p.start<(?2-m.shift_seconds))",
         )
         .map_err(db_error)?
-        .query_map(params![now, until], |r| r.get::<_, String>(0))
+        .query_map(params![now, until], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(db_error)?
-        .collect::<rusqlite::Result<HashSet<_>>>()
+        .collect::<rusqlite::Result<_>>()
         .map_err(db_error)?;
     let candidates: Vec<StreamCandidate> = pool
         .iter()
@@ -662,16 +710,16 @@ pub(crate) fn scan_and_heal(
     let mut updates: Vec<(TargetKind, String, String, Option<String>)> = Vec::new();
 
     for ch in &targets {
-        if pinned_channels.contains(&ch.channel_id) {
+        if ch.pinned || pinned_channels.contains(&ch.channel_id) {
             continue;
         }
-        let has_current = ch
-            .current_epg_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|id| working_epg_ids.contains(&id.to_ascii_lowercase()));
-        if has_current || working_public_live_ids.contains(&ch.channel_id) {
+        let available = ch.backing.iter().any(|stream| {
+            working_public.get(&stream.live_id).is_some_and(|s| s == &stream.source || s == "epg_janitor")
+                || stream.epg.iter().chain(&ch.current_epg_id).any(|epg| {
+                    working_epg_ids.contains(&(stream.source.as_str(), epg.trim().to_ascii_lowercase()))
+                })
+        });
+        if available || working_public.get(&ch.channel_id).is_some_and(|s| s == "epg_janitor") {
             continue;
         }
         missing_before += 1;
@@ -686,10 +734,16 @@ pub(crate) fn scan_and_heal(
             ch.country.as_deref(),
             Sensitivity::Balanced,
         );
-        let Some(best) = matches.first() else {
-            continue;
-        };
+        let mut safe = matches.iter().filter(|candidate| {
+            let entry = &pool[candidate.candidate_index];
+            (entry.public_feed.is_some() || ch.backing.iter().any(|s| s.source == entry.source))
+                && same_station(&ch.name, &entry.match_name)
+        });
+        let Some(best) = safe.next() else { continue };
         let entry = &pool[best.candidate_index];
+        if safe.any(|other| !pool[other.candidate_index].epg_id.eq_ignore_ascii_case(&entry.epg_id)) {
+            continue;
+        }
         healed += 1;
         if samples.len() < 100 {
             samples.push(EpgHealSample {
@@ -842,7 +896,8 @@ mod tests {
         schedule(&db, "pin.epg", "Pinned Show", now - 100, now + 3600);
         set_pin(&db, 1, "iptv:10:3", Some("pin.epg")).unwrap();
 
-        let preview = scan_and_heal(&mut db, 1, false).unwrap();
+        let connections = super::super::configuration::connections(&db, 1, 1).unwrap();
+        let preview = scan_and_heal(&mut db, 1, &connections, false).unwrap();
         assert_eq!(preview.scanned, 3);
         assert_eq!(preview.missing_before, 1);
         assert_eq!(preview.healed, 1);
@@ -851,7 +906,7 @@ mod tests {
         assert_eq!(sample.channel_id, "iptv:10:1");
         assert_eq!(sample.new_epg_id, "cnn.us");
 
-        let applied = scan_and_heal(&mut db, 1, true).unwrap();
+        let applied = scan_and_heal(&mut db, 1, &connections, true).unwrap();
         assert_eq!(applied.healed, 1);
         let healed: Option<String> = db
             .query_row("SELECT epg_channel_id FROM provider_live WHERE id='iptv:10:1'", [], |r| r.get(0))

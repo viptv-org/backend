@@ -181,6 +181,70 @@ async fn an_unassigned_schedule_cannot_supply_a_bare_id_or_a_manual_pin() {
 
 
 #[tokio::test]
+async fn repair_keeps_scheduled_backings_and_prior_repairs_without_guessing_the_edition() {
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0),
+                      (2,'Offline','https://disabled.invalid','u','p',0,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1),(2,1);
+            INSERT INTO live_view_settings(account_id,mode,active_lineup_id) VALUES(1,'lineup','US_Combined');
+            INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+                VALUES('iptv:1:1',1,'1','USA Example Movies West','USA | Family','examplemovieswest.us'),
+                      ('iptv:1:2',1,'2','Example Movies','Family',NULL),
+                      ('iptv:1:3',1,'3','US | Weather Desk HD','News',NULL),
+                      ('iptv:1:4',1,'4','Evening Arts','Arts',NULL),
+                      ('iptv:2:1',2,'1','US | Example Movies','Family','examplemovies.us');
+            INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number,epg_id)
+                VALUES(11,1,'US_Combined','Family','Example Movies West',11,'examplemovieswest.us'),
+                      (12,1,'US_Combined','Family','Example Movies',12,NULL),
+                      (13,1,'US_Combined','News','Weather Desk',13,'weather.desk'),
+                      (14,1,'US_Combined','Arts','Evening Arts',14,'Arts.us');
+            INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                VALUES(11,'iptv:1','iptv:1:1','Example Movies West','manual',100,1),
+                      (12,'iptv:1','iptv:1:2','Example Movies','manual',100,1),
+                      (12,'iptv:2','iptv:2:1','Disabled','manual',100,1),
+                      (12,'iptv:1','missing','Stale stream','manual',100,1),
+                      (13,'iptv:1','iptv:1:3','Weather Desk','manual',100,1),
+                      (14,'iptv:1','iptv:1:4','Evening Arts','manual',100,1);
+            INSERT INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds)
+                VALUES('lineup:14','epg_janitor','test/us','Arts.us',0);").unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
+            VALUES(1,'weather.desk',?1,?2,'Local Forecast')", [now - 60, now + 3600]).unwrap();
+        for n in 1..=4 {
+            db.execute("INSERT INTO provider_cache VALUES(1,?1,?2,?3)", params![format!("get_short_epg:{n}"), now + 600, json!({"epg_listings":[]}).to_string()]).unwrap();
+        }
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let xml = feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)"), ("Arts.us", "Evening Arts")]);
+    app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
+    app.db.lock().unwrap().execute_batch(
+        "INSERT INTO public_guide_match_v2(live_id,source,feed,guide_id,shift_seconds) VALUES
+             ('missing','provider:1','test/us','Example.Movies.(Pacific).us2',0),
+             ('iptv:2:1','provider:2','test/us','Example.Movies.(Pacific).us2',0);").unwrap();
+    for apply in [false, true] {
+        let (status, report) = request(&app, "member-token-1", "POST", "/api/iptv/live/epg-heal", json!({"apply":apply})).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["scanned"], 4);
+        assert_eq!(report["missing_before"], 1, "{report}");
+        assert_eq!(report["healed"], 0, "{report}");
+    }
+    rematch(&app.providers, None).unwrap();
+    let (status, batch) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids":["lineup:11","lineup:12","lineup:13","lineup:14"], "from": now, "to": now + 3600})).await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let guides = &batch["guides"];
+    assert_eq!(guides[0]["programs"][0]["title"], "Example Movies (Pacific) Now");
+    assert_eq!(guides[1]["programs"], json!([]));
+    assert_eq!(guides[2]["programs"][0]["title"], "Local Forecast");
+    assert_eq!(guides[3]["programs"][0]["title"], "Evening Arts Now");
+}
+
+
+#[tokio::test]
 async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
     let mut app = fixture();
     app.providers.allow_test_loopback = true;

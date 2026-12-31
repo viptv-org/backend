@@ -53,6 +53,7 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(source,channel_id)
         );
         CREATE TABLE IF NOT EXISTS live_source_index_v1 (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS live_source_channel_epg ON live_source_channel_v1(source,lower(epg_id));
         CREATE TABLE IF NOT EXISTS live_source_schedule_v1 (
             source TEXT NOT NULL, epg_id TEXT NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
             title TEXT NOT NULL, description TEXT,
@@ -287,7 +288,9 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
     }
     let mut db = service.lock()?;
     let tx = db.transaction().map_err(db_error)?;
-    tx.execute("DELETE FROM public_guide_match_v2 WHERE ?1 IS NULL OR source=?1", [source])
+    tx.execute("DELETE FROM public_guide_match_v2 AS m WHERE (?1 IS NULL OR source=?1)
+        AND (source<>'epg_janitor' OR NOT EXISTS(SELECT 1 FROM public_guide_channel_v1 c
+            WHERE c.feed=m.feed AND c.guide_id=m.guide_id AND c.scheduled=1))", [source])
         .map_err(db_error)?;
     {
         let mut insert = tx
