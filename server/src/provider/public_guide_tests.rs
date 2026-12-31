@@ -245,6 +245,62 @@ async fn repair_keeps_scheduled_backings_and_prior_repairs_without_guessing_the_
 
 
 #[tokio::test]
+async fn a_new_public_match_refetches_the_body_and_respects_failure_backoff() {
+    let mut app = fixture();
+    app.providers.allow_test_loopback = true;
+    let now = crate::util::now();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let served = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/test.xml", listener.local_addr().unwrap());
+    let _task = crate::test_support::spawn(async move {
+        axum::serve(listener, Router::new().route("/test.xml", any(move |method: Method, headers: HeaderMap| {
+            let served = served.clone();
+            async move {
+                if method != Method::GET {
+                    return StatusCode::OK.into_response();
+                }
+                if served.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                if headers.contains_key("if-none-match") {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                ([("etag", "\"v1\"")], feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)")])).into_response()
+            }
+        }))).await.unwrap();
+    });
+    let service = &app.providers;
+    assert_eq!(service.refresh_feed("test/us", &url).await, Ok(true));
+    assert_eq!(rematch(service, None), Ok(0));
+    assert_eq!(service.refresh_feed("test/us", &url).await, Ok(false));
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+                VALUES('iptv:1:1',1,'1','USA Example Movies West','USA | Family','examplemovieswest.us');").unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    assert_eq!(rematch(service, Some("provider:1")), Ok(1));
+    assert_eq!(service.refresh_feed("test/us", &url).await, Err("provider_unavailable".into()));
+    assert_eq!(rematch(service, None), Ok(1));
+    assert_eq!(service.refresh_feed("test/us", &url).await, Ok(false));
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+    app.db.lock().unwrap().execute(
+        "UPDATE public_guide_feed_v1 SET checked_at=checked_at-?1 WHERE feed='test/us'", [RETRY_SECONDS]).unwrap();
+    assert_eq!(service.refresh_feed("test/us", &url).await, Ok(true));
+    assert_eq!(rematch(service, None), Ok(1));
+    assert_eq!(service.refresh_feed("test/us", &url).await, Ok(false));
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
+    let guide = service.guide("iptv:1:1".into()).await.unwrap();
+    assert_eq!(guide["programs"][0]["title"], "Example Movies (Pacific) Now");
+    assert_eq!(guide["programs"][0]["start"], now - 600);
+}
+
+#[tokio::test]
 async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
     let mut app = fixture();
     app.providers.allow_test_loopback = true;

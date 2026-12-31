@@ -301,7 +301,8 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
         }
     }
     tx.execute(
-        "UPDATE public_guide_feed_v1 SET checked_at=0,etag=NULL,last_modified=NULL WHERE feed IN (
+        "UPDATE public_guide_feed_v1 SET checked_at=CASE WHEN failure IS NULL THEN 0 ELSE checked_at END,
+            etag=NULL,last_modified=NULL WHERE feed IN (
             SELECT DISTINCT m.feed FROM public_guide_match_v2 m JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
             WHERE c.scheduled=1 AND NOT EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))",
         [],
@@ -412,6 +413,9 @@ impl ProviderService {
         .await
         .map_err(|e| e.provider_code().to_owned())?;
         let body = match fetched {
+            Fetched::NotModified if validators.etag.is_none() && validators.last_modified.is_none() => {
+                return Err("public_guide_invalid".into());
+            }
             Fetched::NotModified => {
                 record(&*self.lock()?, feed, now, None);
                 return Ok(false);

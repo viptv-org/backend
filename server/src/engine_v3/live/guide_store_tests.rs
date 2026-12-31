@@ -35,7 +35,7 @@ async fn connect(app: &App, plugin: &str, configuration: Value) -> String {
 async fn seed(app: &App, connection: &str, channels: Vec<viptv_engine::live::PrivateChannel>) {
     let rows: Vec<crate::provider::public_guide::IndexedChannel> = channels
         .iter()
-        .map(|c| (c.channel.id.clone(), c.channel.card.title.clone(), c.epg_id.clone(), None))
+        .map(|c| (c.channel.id.clone(), c.channel.card.title.clone(), c.epg_id.clone(), c.channel.group_name.clone()))
         .collect();
     crate::provider::public_guide::index_source(&mut app.db.lock().unwrap(), connection, &rows).unwrap();
     app.live_cache.lock().await.insert(connection.into(), crate::engine_v3::live::Cache {
@@ -144,6 +144,47 @@ async fn native_xtream_uses_stored_schedule_public_matches_and_event_names() {
     fetched(&app, &connection, 3).await;
     assert_eq!(failed(&app, &connection).await, "guide_unavailable");
     assert_eq!(guide(&app, &ids[0]).await["programs"][0]["title"], "Provider News", "last good schedule kept");
+}
+
+#[tokio::test]
+async fn native_shared_ids_resolve_the_same_edition_on_backing_and_lineup_rows() {
+    let app = fixture();
+    let connection = connect(&app, "m3u", json!({"playlist_url":"https://fixture.example/list.m3u","epg_url":"https://fixture.example/guide.xml"})).await;
+    let channels = viptv_engine::live::parse_m3u(
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"examplemovies.us\" group-title=\"USA | Family\",USA Example Movies (E)\nhttps://fixture.example/1\n\
+         #EXTINF:-1 tvg-id=\"examplemovies.us\" group-title=\"USA | Family\",USA Example Movies (W)\nhttps://fixture.example/2\n",
+        &url::Url::parse("https://fixture.example/list.m3u").unwrap(),
+        &connection,
+    ).unwrap();
+    let ids: Vec<_> = channels.iter().map(|c| c.channel.id.clone()).collect();
+    seed(&app, &connection, channels).await;
+    let now = util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO public_guide_channel_v1 VALUES('test/us','Example.Movies.(Pacific).us2','[\"Example Movies (Pacific)\"]',1);
+            INSERT INTO live_view_settings(account_id,mode,active_lineup_id) VALUES(1,'lineup','US_Combined');
+            INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number)
+                VALUES(1,1,'US_Combined','Family','Example Movies West',1);").unwrap();
+        db.execute("INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                    VALUES(1,?1,?2,'Example Movies West','manual',100,1)", params![connection, ids[1]]).unwrap();
+        db.execute("INSERT INTO public_guide_programme_v1(feed,guide_id,start,stop,title)
+                    VALUES('test/us','Example.Movies.(Pacific).us2',?1,?2,'Pacific Now')", [now - 120, now + 3600]).unwrap();
+        db.execute("INSERT INTO live_source_schedule_v1(source,epg_id,start,stop,title)
+                    VALUES(?1,'examplemovies.us',?2,?3,'Private East')", params![connection, now - 60, now + 3600]).unwrap();
+        db.execute("INSERT INTO live_source_fetch_v1(source,checked_at,fetched_at) VALUES(?1,?2,?2)", params![connection, now]).unwrap();
+    }
+    crate::provider::public_guide::rematch(&app.providers, Some(&connection)).unwrap();
+    let (status, batch) = request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids":[ids[0],ids[1],"lineup:1"],"from":now,"to":now + 3600})).await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    assert_eq!(batch["guides"][0]["programs"][0]["title"], "Private East");
+    for (index, id) in [(1, ids[1].as_str()), (2, "lineup:1")] {
+        let selected = guide(&app, id).await;
+        assert_eq!(selected["programs"][0]["title"], "Pacific Now", "{selected}");
+        assert_eq!(selected["programs"][0]["start_millis"], (now - 120) * 1000);
+        assert_eq!(batch["guides"][index]["programs"], selected["programs"]);
+    }
+    assert!(TEST_REQUESTS.with(|r| r.borrow().is_empty()));
 }
 
 #[tokio::test]
