@@ -9,6 +9,7 @@ mod configuration;
 pub(crate) mod epg_janitor;
 pub(crate) mod favorites;
 mod fetch_gates;
+pub(crate) mod gaps;
 mod guide_fetches;
 #[cfg(test)]
 #[path = "live/guide_fetches_tests.rs"]
@@ -33,6 +34,7 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     favorites::init(db)?;
     categories::init(db)?;
     lineup::init(db)?;
+    gaps::init(db)?;
     health::init(db)?;
     epg_janitor::init(db)
 }

@@ -380,6 +380,18 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
             get(engine_v3::live::organize_http::get_lineups),
         )
         .route(
+            "/iptv/live/lineups/gaps",
+            post(engine_v3::live::gaps::review),
+        )
+        .route(
+            "/iptv/live/lineups/gaps/apply",
+            post(engine_v3::live::gaps::apply),
+        )
+        .route(
+            "/iptv/live/lineups/gaps/undo",
+            post(engine_v3::live::gaps::undo),
+        )
+        .route(
             "/iptv/live/lineups/preview",
             post(engine_v3::live::organize_http::preview_lineup),
         )
