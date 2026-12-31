@@ -113,7 +113,8 @@ impl ProviderService {
         };
         let cache_key = key.clone();
         let snapshot = provider.clone();
-        let cached = self.blocking(move |s| {
+        let live = action == "get_short_epg";
+        let (cached, generation) = self.blocking(move |s| {
             s.provider_for_kind(provider_id, kind)?;
             let db=s.lock()?;
             s.require_owner(&db, provider_id)?;
@@ -122,12 +123,13 @@ impl ProviderService {
                 "SELECT payload FROM provider_cache WHERE provider_id=?1 AND cache_key=?2 AND expires_at>?3",
                 params![provider_id,cache_key,now], |r|r.get(0)
             ).optional().map_err(db_error)?;
-            Ok(cached.and_then(|body| {
+            let generation = live.then(|| guide_generation(&db, provider_id)).transpose()?;
+            Ok((cached.and_then(|body| {
                 if let Some((account,_))=&snapshot.sealed {
                     let plain=s.vault.as_ref()?.open(*account,"xtream-cache",&credentials_v2::cache_record(provider_id,&cache_key),&body).ok()?;
                     serde_json::from_slice::<Value>(plain.expose()).ok()
                 } else {serde_json::from_str::<Value>(&body).ok()}
-            }))
+            }), generation))
         }).await?;
         if let Some(value) = cached {
             return Ok(value);
@@ -160,6 +162,11 @@ impl ProviderService {
             let db=s.lock()?;
             s.require_owner(&db, provider_id)?;
             snapshot.ensure_current(&db)?;
+            if let Some(previous) = generation {
+                if guide_generation(&db, provider_id)? != previous {
+                    return Err("source_configuration_changed".into());
+                }
+            }
             if let Some(payload)=payload {
                 let _ = db.execute("DELETE FROM provider_cache WHERE expires_at<=?1", [now]);
                 let _=db.execute("INSERT INTO provider_cache(provider_id,cache_key,expires_at,payload)
@@ -170,4 +177,11 @@ impl ProviderService {
             Ok(value)
         }).await
     }
+}
+
+fn guide_generation(db: &Connection, provider: i64) -> Result<i64, String> {
+    db.query_row(
+        "SELECT COALESCE((SELECT generation FROM provider_live_generations WHERE provider_id=?1),0)",
+        [provider], |row| row.get(0),
+    ).map_err(db_error)
 }

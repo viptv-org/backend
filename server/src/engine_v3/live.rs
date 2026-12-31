@@ -27,7 +27,7 @@ mod xtream_configuration;
 pub(crate) use configuration::{available_m3u, configure, connections, remove};
 pub(crate) use fetch_gates::FetchGates;
 pub(crate) use guide_fetches::GuideFetches;
-use guide_fetches::{GuideKey, GUIDE_BUDGET};
+use guide_fetches::{GuideKey, GuideSource, GUIDE_BUDGET};
 pub(crate) use lineup::LiveChannelEnrichment;
 pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
     configuration::init(db)?;
@@ -504,13 +504,15 @@ pub(crate) async fn channels(
         &favorite_ids,
     )
 }
+#[cfg_attr(not(feature = "live-runtime"), allow(unused_variables))]
 async fn connection_for(
     app: &App,
     lease: &ResourceLease,
     profile: i64,
+    revision: u64,
+    connections: &[IntegrationConnection],
     channel: &str,
-) -> Result<(u64, IntegrationConnection), ApiError> {
-    let (config, connections) = scope(app, lease, profile)?;
+) -> Result<IntegrationConnection, ApiError> {
     {
         let db = app.db.lock().unwrap();
         let provider: Option<i64> = db
@@ -526,7 +528,7 @@ async fn connection_for(
                 .iter()
                 .find(|c| c.id == format!("iptv:{provider}"))
             {
-                return Ok((config.scope.revision, connection.clone()));
+                return Ok(connection.clone());
             }
         }
     }
@@ -541,14 +543,14 @@ async fn connection_for(
             .cloned()
     };
     if let Some(connection) = cached(&*app.live_cache.lock().await) {
-        return Ok((config.scope.revision, connection));
+        return Ok(connection);
     }
     #[cfg(feature = "live-runtime")]
     {
-        native::warm_cold(app, lease, profile, config.scope.revision, &connections).await;
+        native::warm_cold(app, lease, profile, revision, connections).await;
         let caches = app.live_cache.lock().await;
         if let Some(connection) = cached(&caches) {
-            return Ok((config.scope.revision, connection));
+            return Ok(connection);
         }
         if connections
             .iter()
@@ -643,6 +645,9 @@ pub(crate) async fn guides(
     }
     let app = app.with_lease(lease.clone());
     let (config, connections) = scope(&app, &lease, profile)?;
+    let active: Arc<[(String, u64)]> = connections.iter()
+        .map(|connection| (connection.id.clone(), connection.revision))
+        .collect();
     let merged_ids: Vec<String> = ids
         .iter()
         .filter(|id| id.starts_with("lineup:") || id.starts_with("combined:"))
@@ -668,22 +673,23 @@ pub(crate) async fn guides(
         .filter(|id| !id.starts_with("lineup:") && !id.starts_with("combined:"))
         .cloned()
         .collect();
-    let sources = guide_sources(&app, &raw_ids)?;
+    let sources = guide_sources(&app, &raw_ids, &active)?;
     let deadline = tokio::time::Instant::now() + GUIDE_BUDGET;
     let account = lease.principal.account_id().unwrap_or(-1);
     let raw_guides: Vec<(String, Option<LiveGuide>)> =
-        futures::future::join_all(raw_ids.into_iter().map(|channel| {
+        futures::future::join_all(raw_ids.iter().cloned().map(|channel| {
             let key = GuideKey {
                 account,
                 profile,
                 revision: config.scope.revision,
+                connections: active.clone(),
+                source: sources.get(&channel).cloned().unwrap_or_default(),
                 channel: channel.clone(),
                 from,
                 to,
             };
-            let source = sources.get(&channel).cloned().unwrap_or_default();
             let (app, lease) = (app.clone(), lease.clone());
-            let fetch = app.live_guide_fetches.clone().start(key, &source, {
+            let fetch = app.live_guide_fetches.clone().start(key, {
                 let channel = channel.clone();
                 async move {
                     match live_guide(app, lease, profile, channel.clone(), Some((from, to))).await {
@@ -707,8 +713,10 @@ pub(crate) async fn guides(
             }
         }))
         .await;
+    let current = guide_sources(&app, &raw_ids, &active)?;
     let mut raw_map: std::collections::HashMap<String, LiveGuide> = raw_guides
         .into_iter()
+        .filter(|(id, _)| sources.get(id) == current.get(id))
         .filter_map(|(id, g)| g.map(|guide| (id, guide)))
         .collect();
     let mut merged_map = merged_map;
@@ -734,27 +742,40 @@ fn unavailable_guide(channel: &str) -> LiveGuide {
         reason: Some("Guide temporarily unavailable".into()),
     }
 }
-fn guide_sources(app: &App, channels: &[String]) -> Result<HashMap<String, String>, ApiError> {
-    let db = app
-        .db
-        .lock()
-        .map_err(|_| ApiError::from("Database unavailable"))?;
-    let mut query = db
-        .prepare_cached("SELECT provider_id FROM provider_live WHERE id=?1")
-        .map_err(db_error)?;
-    let mut sources = HashMap::with_capacity(channels.len());
-    for channel in channels {
-        let provider: Option<i64> = query
-            .query_row([channel], |r| r.get(0))
-            .optional()
-            .map_err(db_error)?;
-        let source = match provider {
-            Some(id) => format!("iptv:{id}"),
-            None => channel.rsplit_once(':').map_or("", |(source, _)| source).to_owned(),
-        };
-        sources.insert(channel.clone(), source);
+fn guide_sources(
+    app: &App,
+    channels: &[String],
+    active: &[(String, u64)],
+) -> Result<HashMap<String, GuideSource>, ApiError> {
+    if channels.is_empty() {
+        return Ok(HashMap::new());
     }
-    Ok(sources)
+    let db = app.db.lock().map_err(|_| ApiError::from("Database unavailable"))?;
+    let mut query = db.prepare_cached(
+        "WITH requested(id) AS (SELECT value FROM json_each(?1)),
+              allowed(source) AS (SELECT json_extract(value,'$[0]') FROM json_each(?2))
+         SELECT l.id,'iptv:'||l.provider_id,
+                json_array(COALESCE(g.generation,0),l.epg_channel_id,m.feed,m.guide_id,m.shift_seconds,m.shared_epg_id,
+                    EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))
+         FROM requested r CROSS JOIN provider_live l
+         JOIN providers p ON p.id=l.provider_id AND p.enabled=1 AND p.enable_live=1
+         LEFT JOIN provider_live_generations g ON g.provider_id=l.provider_id
+         LEFT JOIN public_guide_match_v2 m ON m.live_id=l.id
+         WHERE l.id=r.id AND 'iptv:'||l.provider_id IN (SELECT source FROM allowed)
+         UNION ALL
+         SELECT c.channel_id,c.source,
+                json_array(i.digest,c.epg_id,m.feed,m.guide_id,m.shift_seconds,m.shared_epg_id,
+                    EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))
+         FROM allowed a CROSS JOIN requested r CROSS JOIN live_source_channel_v1 c
+         LEFT JOIN live_source_index_v1 i ON i.source=c.source
+         LEFT JOIN public_guide_match_v2 m ON m.live_id=c.channel_id AND m.source=c.source
+         WHERE (a.source LIKE 'm3u:%' OR a.source LIKE 'xtream:%')
+           AND c.source=a.source AND c.channel_id=r.id",
+    ).map_err(db_error)?;
+    let rows = query.query_map(params![json!(channels).to_string(), json!(active).to_string()], |r| {
+        Ok((r.get(0)?, GuideSource { id: r.get(1)?, revision: r.get(2)? }))
+    }).map_err(db_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_error)
 }
 fn windowed(mut guide: LiveGuide, from: i64, to: i64) -> LiveGuide {
     let (from, to) = (from.max(0) as u64 * 1000, to.max(0) as u64 * 1000);
@@ -775,8 +796,8 @@ async fn live_guide(
     channel: String,
     window: Option<(i64, i64)>,
 ) -> ApiResult {
+    let (config, connections) = scope(&app, &lease, profile)?;
     if channel.starts_with("lineup:") || channel.starts_with("combined:") {
-        let (config, connections) = scope(&app, &lease, profile)?;
         return lineup::resolve_merged_guide(
             app,
             lease,
@@ -788,7 +809,8 @@ async fn live_guide(
         )
         .await;
     }
-    let (revision, connection) = connection_for(&app, &lease, profile, &channel).await?;
+    let revision = config.scope.revision;
+    let connection = connection_for(&app, &lease, profile, revision, &connections, &channel).await?;
     if let Some(account_id) = lease.principal.account_id() {
         let now = util::now();
         let (from, to) = window.unwrap_or((now - 2 * 60 * 60, i64::MAX));
@@ -797,7 +819,9 @@ async fn live_guide(
                 .db
                 .lock()
                 .map_err(|_| ApiError::from("Database unavailable"))?;
-            epg_janitor::resolve_pinned_guide(&db, account_id, &channel, from, to)?
+            epg_janitor::resolve_pinned_guide(
+                &db, account_id, &channel, &connections, &connection.id.replacen("iptv:", "provider:", 1), from, to,
+            )?
         };
         if let Some((guide, _)) = pinned {
             super::configuration::validate_revision(&app, profile, revision)?;
@@ -865,43 +889,6 @@ async fn live_guide(
             reason: Some("Guide temporarily unavailable".into()),
         },
     };
-    if guide.programs.is_empty() {
-        if let Some(account_id) = lease.principal.account_id() {
-            let now = util::now();
-            let (from, to) = window.unwrap_or((now - 2 * 60 * 60, i64::MAX));
-            let borrowed = {
-                let db = app
-                    .db
-                    .lock()
-                    .map_err(|_| ApiError::from("Database unavailable"))?;
-                let epg_id: Option<String> = db
-                    .query_row(
-                        "SELECT epg_channel_id FROM provider_live WHERE id=?1",
-                        [&channel],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?
-                    .flatten();
-                epg_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .and_then(|epg| {
-                        epg_janitor::programs_for_epg_id(&db, account_id, epg, from, to)
-                            .ok()
-                            .flatten()
-                    })
-            };
-            if let Some((programs, _)) = borrowed {
-                return Ok(axum::Json(json!(LiveGuide {
-                    channel_id: channel,
-                    programs,
-                    availability: Availability::Available,
-                    reason: None,
-                })));
-            }
-        }
-    }
     Ok(axum::Json(json!(guide)))
 }
 #[cfg(feature = "live-runtime")]
@@ -917,8 +904,8 @@ pub(crate) async fn sources(
     Path((profile, channel)): Path<(i64, String)>,
 ) -> ApiResult {
     let app = app.with_lease(lease.clone());
+    let (config, connections) = scope(&app, &lease, profile)?;
     if channel.starts_with("lineup:") || channel.starts_with("combined:") {
-        let (config, connections) = scope(&app, &lease, profile)?;
         return lineup::resolve_merged_sources(
             app,
             lease,
@@ -929,7 +916,8 @@ pub(crate) async fn sources(
         )
         .await;
     }
-    let (revision, connection) = connection_for(&app, &lease, profile, &channel).await?;
+    let revision = config.scope.revision;
+    let connection = connection_for(&app, &lease, profile, revision, &connections, &channel).await?;
     if connection.plugin_id == "m3u" || connection.id.starts_with("xtream:") {
         #[cfg(feature = "live-runtime")]
         return bounded(native::sources(

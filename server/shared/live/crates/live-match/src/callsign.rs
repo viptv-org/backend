@@ -27,8 +27,13 @@ pub fn call_sign(name: &str) -> Option<String> {
     let upper = name.to_uppercase();
     [&AFTER_DASH, &IN_BRACKETS]
         .iter()
-        .find_map(|re| re.captures(&upper))
-        .and_then(|c| c.name("call").map(|m| m.as_str().to_owned()))
+        .flat_map(|re| re.captures_iter(&upper))
+        .find_map(|c| station_call(&c).map(str::to_owned))
+}
+
+fn station_call<'a>(captures: &regex::Captures<'a>) -> Option<&'a str> {
+    let call = captures.name("call")?.as_str();
+    (call != "WEST").then_some(call)
 }
 
 pub(crate) struct GuideCallSign {
@@ -59,7 +64,10 @@ pub(crate) fn guide_call_signs(id: &str, names: &[String]) -> Vec<GuideCallSign>
         }
     }
     for name in names {
-        if let Some(c) = IN_BRACKETS.captures(&name.to_uppercase()) {
+        if let Some(c) = IN_BRACKETS
+            .captures_iter(&name.to_uppercase())
+            .find(|c| station_call(c).is_some())
+        {
             push(&mut found, &c);
         }
     }
@@ -67,17 +75,14 @@ pub(crate) fn guide_call_signs(id: &str, names: &[String]) -> Vec<GuideCallSign>
 }
 
 fn push(found: &mut Vec<GuideCallSign>, c: &regex::Captures<'_>) {
-    let Some(call) = c.name("call") else { return };
+    let Some(call) = station_call(c) else { return };
     let sub = c
         .name("sub")
         .and_then(|s| s.as_str().parse().ok())
         .unwrap_or(0);
-    if !found
-        .iter()
-        .any(|f| f.call == call.as_str() && f.sub == sub)
-    {
+    if !found.iter().any(|f| f.call == call && f.sub == sub) {
         found.push(GuideCallSign {
-            call: call.as_str().to_owned(),
+            call: call.to_owned(),
             sub,
         });
     }

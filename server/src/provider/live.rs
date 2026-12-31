@@ -111,27 +111,14 @@ impl ProviderService {
                 && p["end"].as_i64().is_some_and(|end| end > from)
         };
         let now = crate::util::now();
-        if let Some(epg) = row.epg.clone() {
-            let provider_id = row.provider.id;
-            let stored = self
-                .blocking(move |s| {
-                    let db = s.lock()?;
-                    if !schedule::has(&db, provider_id, &epg)? {
-                        return Ok(None);
-                    }
-                    schedule::stored(&db, provider_id, &epg, from, to).map(Some)
-                })
-                .await?;
-            if let Some(programs) = stored {
-                return Ok(json!({"programs":programs,"source":"provider_guide"}));
-            }
-        }
+        let source = format!("provider:{}", row.provider.id);
         let live_id = row.channel_id.clone();
-        if let Some(programs) = self
-            .blocking(move |s| super::public_guide::stored(&*s.lock()?, &live_id, from, to))
+        let epg = row.epg.clone();
+        if let Some((programs, source)) = self
+            .blocking(move |s| super::public_guide::stream_guide(&*s.lock()?, &source, &live_id, epg.as_deref(), from, to))
             .await?
         {
-            return Ok(json!({"programs":programs,"source":"public_guide"}));
+            return Ok(json!({"programs":programs,"source":source}));
         }
         if let Some(mut guide) = event_guide(&row.channel_id, &row.name, now) {
             if let Some(programs) = guide["programs"].as_array_mut() {
