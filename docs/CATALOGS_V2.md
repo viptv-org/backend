@@ -54,6 +54,8 @@ generation. Existing rows retain their insertion order until the next provider
 refresh; absent historical category ordering cannot be reconstructed exactly.
 Fresh imports preserve stream-array and category-array order. Unlisted category
 IDs referenced by channels are retained after the supplied category list.
+Guide IDs keep trimmed strings, including leading zeros. Positive integer IDs
+are stored as decimal text.
 
 Network fetches finish before replacement. Channel rows, category rows and the
 generation increment commit in one transaction. Failure rolls all three back;

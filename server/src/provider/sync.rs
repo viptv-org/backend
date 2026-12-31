@@ -73,10 +73,13 @@ fn replay_category(name: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case("replay") || word.eq_ignore_ascii_case("replays"))
 }
 
-fn has_guide_id(entry: &Value) -> bool {
-    entry
-        .get("epg_channel_id")
-        .is_some_and(|id| (id.is_string() || id.is_number()) && !is_placeholder_value(id))
+fn guide_id(entry: &Value) -> Option<String> {
+    let id = entry.get("epg_channel_id")?;
+    if id.is_string() || id.as_u64().is_some_and(|number| number > 0) {
+        scalar(id)
+    } else {
+        None
+    }
 }
 
 fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String, bool)>) -> bool {
@@ -87,7 +90,9 @@ fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String,
     }
     let mut group = None;
     for (ordinal, (_, entry, ..)) in live_entries(live).enumerate() {
-        if ordinal >= MAX_REPLAY_STREAMS || has_guide_id(entry) {
+        if ordinal >= MAX_REPLAY_STREAMS
+            || guide_id(entry).is_some_and(|id| !is_placeholder_str(&id))
+        {
             return false;
         }
         let Some(id) = entry.get("category_id").and_then(scalar) else {
@@ -372,7 +377,7 @@ impl ProviderService {
                     text(value, "stream_icon"),
                     category,
                     category_id,
-                    text(value, "epg_channel_id"),
+                    guide_id(value),
                     ordinal,
                     provider_numbers[index],
                     numbers[index],
@@ -525,6 +530,42 @@ mod tests {
     }
 
     #[test]
+    fn numeric_guide_ids_must_survive_import_to_count_as_guide_coverage() {
+        let service = service();
+        let mut index = replay_index();
+        index[1][0]["epg_channel_id"] = json!(0);
+        index[1][1]["epg_channel_id"] = json!(-1);
+        index[1][2]["epg_channel_id"] = json!(42);
+        let stored = || {
+            let db = service.lock().unwrap();
+            let mut stmt = db
+                .prepare("SELECT epg_channel_id FROM provider_live ORDER BY ordinal")
+                .unwrap();
+            let ids = stmt
+                .query_map([], |row| row.get::<_, Option<String>>(0))
+                .unwrap();
+            ids.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        service
+            .store_index_guarded(1, index.clone(), None, None)
+            .unwrap();
+        assert_eq!(stored(), [None, None, Some("42".to_owned())]);
+        index[1][2]["epg_channel_id"] = json!(0);
+        assert_eq!(
+            service.store_index_guarded(1, index.clone(), None, None),
+            Err("provider_refresh_incomplete".into())
+        );
+        index[0][0]["category_name"] = json!("News");
+        index[1][0]["epg_channel_id"] = json!(" 0 ");
+        index[1][2]["epg_channel_id"] = json!("0042");
+        service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(
+            stored(),
+            [Some("0".to_owned()), None, Some("0042".to_owned())]
+        );
+    }
+
+    #[test]
     fn small_subscriptions_and_intentional_channel_removals_still_sync() {
         let service = service();
         let store = |index| {
@@ -545,11 +586,9 @@ mod tests {
         let mut mixed = replay_index();
         mixed[1][0]["category_id"] = json!(2);
         assert_eq!(store(mixed), 3);
-        for guide_id in [json!("Sports.us"), json!(42)] {
-            let mut guided = replay_index();
-            guided[1][1]["epg_channel_id"] = guide_id;
-            assert_eq!(store(guided), 3);
-        }
+        let mut guided = replay_index();
+        guided[1][1]["epg_channel_id"] = json!("Sports.us");
+        assert_eq!(store(guided), 3);
         let mut bundle = replay_index();
         for id in 4..=7 {
             bundle[1].as_array_mut().unwrap().push(
