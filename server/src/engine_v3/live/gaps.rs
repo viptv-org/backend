@@ -6,6 +6,7 @@ use ring::hmac;
 mod catalog;
 mod edits;
 mod suggestions;
+pub(super) use suggestions::conflicting_group;
 use catalog::{Candidate, Context};
 pub(crate) use edits::{apply, undo};
 

@@ -288,15 +288,24 @@ fn catalog_versions(db: &Connection, source: Option<&str>) -> Result<Vec<(String
 }
 
 pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result<usize, String> {
+    rematch_with_repairs(service, source).map(|result| result.applied)
+}
+
+struct Rematch {
+    applied: usize,
+    repairs: HashSet<(String, String)>,
+}
+
+fn rematch_with_repairs(service: &ProviderService, source: Option<&str>) -> Result<Rematch, String> {
     for _ in 0..2 {
-        if let Some(count) = rematch_current(service, source)? {
-            return Ok(count);
+        if let Some(result) = rematch_current(service, source)? {
+            return Ok(result);
         }
     }
     Err("source_configuration_changed".into())
 }
 
-fn rematch_current(service: &ProviderService, source: Option<&str>) -> Result<Option<usize>, String> {
+fn rematch_current(service: &ProviderService, source: Option<&str>) -> Result<Option<Rematch>, String> {
     let (versions, (channels, live)) = {
         let db = service.lock()?;
         (catalog_versions(&db, source)?, rematch_inputs(&db, source)?)
@@ -364,17 +373,21 @@ fn rematch_current(service: &ProviderService, source: Option<&str>) -> Result<Op
             insert.execute(params![id, origin, feed, guide_id, shift, shared_epg]).map_err(db_error)?;
         }
     }
-    crate::engine_v3::live::epg_janitor::revalidate_public_repairs(&tx).map_err(db_error)?;
+    let repairs = crate::engine_v3::live::epg_janitor::revalidate_public_repairs(&tx).map_err(db_error)?;
     tx.execute(
-        "UPDATE public_guide_feed_v1 SET checked_at=CASE WHEN failure IS NULL THEN 0 ELSE checked_at END,
+        "WITH wanted(feed,guide_id) AS (
+            SELECT feed,guide_id FROM public_guide_match_v2
+            UNION ALL SELECT value->>0,value->>1 FROM json_each(?1)
+         )
+         UPDATE public_guide_feed_v1 SET checked_at=CASE WHEN failure IS NULL THEN 0 ELSE checked_at END,
             etag=NULL,last_modified=NULL WHERE feed IN (
-            SELECT DISTINCT m.feed FROM public_guide_match_v2 m JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
+            SELECT DISTINCT m.feed FROM wanted m JOIN public_guide_channel_v1 c ON c.feed=m.feed AND c.guide_id=m.guide_id
             WHERE c.scheduled=1 AND NOT EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))",
-        [],
+        [json!(repairs).to_string()],
     )
     .map_err(db_error)?;
     tx.commit().map_err(db_error)?;
-    Ok(Some(matches.len()))
+    Ok(Some(Rematch { applied: matches.len(), repairs }))
 }
 
 fn due(db: &Connection, feed: &str, now: i64) -> Result<bool, String> {
@@ -514,8 +527,8 @@ impl ProviderService {
                 }
                 tx.commit().map_err(db_error)?;
             }
-            rematch(&s, None)?;
-            let wanted: HashSet<String> = {
+            let repairs = rematch_with_repairs(&s, None)?.repairs;
+            let mut wanted: HashSet<String> = {
                 let db = s.lock()?;
                 let mut statement = db
                     .prepare_cached("SELECT DISTINCT guide_id FROM public_guide_match_v2 WHERE feed=?1")
@@ -527,6 +540,7 @@ impl ProviderService {
                     .map_err(db_error)?;
                 ids
             };
+            wanted.extend(repairs.into_iter().filter_map(|(f, id)| (f == feed).then_some(id)));
             {
                 let mut db = s.lock()?;
                 let tx = db.transaction().map_err(db_error)?;

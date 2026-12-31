@@ -134,7 +134,7 @@ fn has_feed_offset(group: &str) -> bool {
     })
 }
 
-pub(super) fn conflicting_group(group: &str) -> bool {
+pub(in crate::engine_v3::live) fn conflicting_group(group: &str) -> bool {
     let lower = group.to_ascii_lowercase();
     let words: Vec<_> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())

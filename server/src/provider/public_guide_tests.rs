@@ -487,6 +487,54 @@ async fn replacing_a_station_with_the_same_id_hides_old_guides_before_and_after_
 }
 
 #[tokio::test]
+async fn saved_us_rows_retain_unique_repair_candidates_without_assigning_them() {
+    let app = fixture();
+    let now = crate::util::now();
+    let xml = feed(now, &[
+        ("cinema.us2", "Turner Classic Movies HD"),
+        ("indie.us2", "IndiePlex HD"),
+        ("extra.us2", "Unrelated Station"),
+        ("wrong.ca2", "Turner Classic Movies"),
+        ("other.us2", "The Word Network"),
+    ]);
+    let store = || app.providers.store_feed("test/linear", parse(xml.as_bytes(), now).unwrap(), now, Validators::default());
+    store().await.unwrap();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO live_view_settings(account_id,mode,active_lineup_id) VALUES(1,'lineup','US_Combined');
+            INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+                VALUES('test-a',1,'1','USA TCM HD','USA | Movies','TurnerClassicMovies.us'),
+                      ('test-b',1,'2','USA IndiePlex HD','USA | Movies',NULL),
+                      ('test-c',1,'3','USA Other','USA | Family',NULL);
+            INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number,epg_id)
+                VALUES(1,1,'US_Combined','Movies','TCM',1,'TurnerClassicMovies.us'),
+                      (2,1,'US_Combined','Movies','IndiePlex',2,NULL),
+                      (3,1,'US_Combined','Family','The Word',3,NULL);
+            INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                VALUES(1,'iptv:1','test-a','USA TCM HD','manual',100,1),
+                      (2,'iptv:1','test-b','USA IndiePlex HD','manual',100,1),
+                      (3,'iptv:1','test-c','USA Other','manual',100,1);").unwrap();
+    }
+    assert_eq!(rematch(&app.providers, None), Ok(0));
+    assert!(due(&app.db.lock().unwrap(), "test/linear", now).unwrap());
+    store().await.unwrap();
+    assert_eq!(rematch(&app.providers, None), Ok(0));
+    {
+        let db = app.db.lock().unwrap();
+        assert!(!due(&db, "test/linear", now).unwrap());
+        let retained = db.prepare("SELECT DISTINCT guide_id FROM public_guide_programme_v1 ORDER BY guide_id").unwrap()
+            .query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(retained, ["cinema.us2", "indie.us2"]);
+        assert_eq!(db.query_row("SELECT count(*) FROM public_guide_match_v2", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+    let (_, preview) = request(&app, "member-token-1", "POST", "/api/iptv/live/epg-heal", json!({"apply":false})).await;
+    assert_eq!(preview["healed"], 2, "{preview}");
+}
+
+#[tokio::test]
 async fn public_feeds_guide_matched_channels_after_the_provider_schedule() {
     let mut app = fixture();
     app.providers.allow_test_loopback = true;
