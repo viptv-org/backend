@@ -55,6 +55,27 @@ fn paired_main_and_article_pacific_listings_use_the_original_pacific_times() {
 }
 
 #[test]
+fn a_schedule_gap_does_not_turn_a_distinct_station_into_an_alias() {
+    let ch = channel("US:* Example Channel West", "examplechannel.us");
+    let brand = ("brand.us", "The Example Channel");
+    for guides in [[MAIN, ARTICLE, brand], [brand, ARTICLE, MAIN]] {
+        let mut index = GuideIndex::default();
+        for (id, name) in guides {
+            index.add("linear", &guide(id, name));
+        }
+        index.mark_scheduled(MAIN.0);
+        index.mark_scheduled(ARTICLE.0);
+        assert_withheld(&ch, &index);
+        index.add("linear", &guide("native.us", "Example Channel West"));
+        index.mark_scheduled("native.us");
+        assert!(
+            matches!(resolve(&ch, &index, &Overrides::default()), Resolution::Applied(m)
+            if m.guide.id == "native.us" && m.shift_hours == 0)
+        );
+    }
+}
+
+#[test]
 fn leading_articles_need_a_unique_pair_in_the_same_linear_feed() {
     let ch = channel("US:* Example Channel West", "examplechannel.us");
     for pair in [[MAIN, ARTICLE], [ARTICLE, MAIN]] {
@@ -143,11 +164,22 @@ fn a_delayed_or_opposite_group_cannot_confirm_a_station_edition() {
             "USA | Movies (Delayed)",
             "US | Family East",
             "US | Movies (E)",
+            "USA | Family | CA",
+            "USA | Family | Canada",
+            "US | East | Family",
+            "USA | Family | FR",
+            "US | Family | MX",
+            "USA | Family | DE | HD",
         ] {
             ch.group = Some(group.to_owned());
             assert_withheld(&ch, &index);
         }
-        for group in ["US | Family Pacific", "US | East Coast Movies"] {
+        for group in [
+            "US | Family Pacific",
+            "US | East Coast Movies",
+            "US | West Palm Beach",
+            "USA | MY NETWORK",
+        ] {
             ch.group = Some(group.to_owned());
             assert!(
                 matches!(resolve(&ch, &index, &Overrides::default()), Resolution::Applied(m)
@@ -158,6 +190,30 @@ fn a_delayed_or_opposite_group_cannot_confirm_a_station_edition() {
         east.group = Some("US | Family West".to_owned());
         assert_withheld(&east, &index);
     }
+}
+
+#[test]
+fn multi_segment_us_labels_cannot_bypass_group_conflicts_by_id() {
+    let index = scheduled(&[("examplechannel.us", "Example Channel West")]);
+    let mut ch = channel("US | Family | Example Channel West", "examplechannel.us");
+    ch.group = Some("US | East | Family".to_owned());
+    assert_withheld(&ch, &index);
+    ch.group = Some("US | West | Family".to_owned());
+    assert!(
+        matches!(resolve(&ch, &index, &Overrides::default()), Resolution::Applied(m)
+        if m.matcher == Matcher::TvgId && m.shift_hours == 0)
+    );
+}
+
+#[test]
+fn a_state_like_prefix_cannot_veto_an_exact_foreign_id() {
+    let index = scheduled(&[("example.uk", "Example")]);
+    let mut ch = channel("IN|UK | Example", "example.uk");
+    ch.group = Some("UK | Family".to_owned());
+    assert!(
+        matches!(resolve(&ch, &index, &Overrides::default()), Resolution::Applied(m)
+            if m.matcher == Matcher::TvgId && m.guide.id == "example.uk")
+    );
 }
 
 #[test]
@@ -193,10 +249,18 @@ fn article_matching_never_removes_station_or_market_qualifiers() {
 fn country_codes_inside_a_local_group_do_not_override_the_call_sign() {
     let index = scheduled(&[("WXYZ-DT.us_locals1", "Example Affiliate (WXYZ)")]);
     let mut ch = channel("USA MyTV (WXYZ)", "wxyz.us");
-    ch.group = Some("USA | LOCAL - CW & MY".to_owned());
-    assert!(
-        matches!(resolve(&ch, &index, &Overrides::default()), Resolution::Applied(m) if m.matcher == Matcher::CallSign)
-    );
+    for group in [
+        "USA | LOCAL - CW & MY",
+        "USA | MY NETWORK",
+        "US | West Palm Beach",
+    ] {
+        ch.group = Some(group.to_owned());
+        assert!(
+            matches!(resolve(&ch, &index, &Overrides::default()), Resolution::Applied(m) if m.matcher == Matcher::CallSign)
+        );
+    }
+    ch.group = Some("US | Family | CA".to_owned());
+    assert_withheld(&ch, &index);
 }
 
 #[test]

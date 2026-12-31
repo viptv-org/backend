@@ -40,14 +40,16 @@ fn group_conflict(group: &str, edition: Feed) -> bool {
         .and_then(|c| c.get(1))
         .map_or(group, |m| m.as_str());
     let lower = category.to_ascii_lowercase();
-    let prefix = lower
-        .trim_start_matches(['|', ' '])
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or_default();
-    prefix_country(prefix).is_some_and(|c| c != "us")
-        || DELAY.is_match(category)
-        || opposite_editions(edition, name::feed_label(category).feed)
+    lower.split('|').map(str::trim).any(|segment| {
+        let prefix = segment.split_whitespace().next().unwrap_or_default();
+        let word = prefix != segment && matches!(prefix, "my" | "in" | "it" | "me" | "no" | "is");
+        (!word && prefix_country(prefix).is_some_and(|c| c != "us"))
+            || matches!(
+                segment,
+                "canada" | "mexico" | "united kingdom" | "france" | "germany"
+            )
+            || opposite_editions(edition, name::feed_label(segment).feed)
+    }) || DELAY.is_match(category)
         || lower.contains("24/7")
         || lower.contains("24x7")
         || lower.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
@@ -71,7 +73,7 @@ impl<'a> Evidence<'a> {
         let label = name::feed_label(&channel.name);
         let us = LABEL.is_match(channel.name.trim());
         let id = channel.tvg_id.as_deref().unwrap_or_default();
-        let conflict = us
+        let conflict = (us || crate::us_relay(&channel.name))
             && (guide_country(id).is_some_and(|country| country != "us")
                 || channel
                     .group
@@ -247,7 +249,7 @@ fn scheduled_station<'a>(channel: &Channel, index: &'a GuideIndex) -> Option<&'a
     }
     let main = unique(scheduled_names(index, &key.base, &station))?;
     let article = format!("the {station}");
-    if scheduled_names(index, &format!("the{}", key.base), &article)
+    if station_names(index, &format!("the{}", key.base), &article)
         .next()
         .is_some()
     {
@@ -266,9 +268,17 @@ fn scheduled_names<'a>(
     key: &str,
     station: &str,
 ) -> impl Iterator<Item = &'a GuideRef> {
+    station_names(index, key, station).filter(|g| index.is_scheduled(&g.id))
+}
+
+fn station_names<'a>(
+    index: &'a GuideIndex,
+    key: &str,
+    station: &str,
+) -> impl Iterator<Item = &'a GuideRef> {
     index
         .by_name(key)
-        .filter(|g| !g.fast && US_STATION_ID.is_match(&g.id) && index.is_scheduled(&g.id))
+        .filter(|g| !g.fast && US_STATION_ID.is_match(&g.id))
         .filter(move |g| {
             index
                 .us_station(g)
