@@ -41,7 +41,13 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
             quality_rank INTEGER NOT NULL,
             priority INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(channel_id, source_id, raw_channel_id)
-        );",
+        );
+        CREATE TRIGGER IF NOT EXISTS invalidate_changed_lineup_guide
+        AFTER UPDATE OF account_id,channel_name,epg_id ON live_lineup_channels
+        WHEN OLD.account_id<>NEW.account_id OR OLD.channel_name<>NEW.channel_name OR OLD.epg_id IS NOT NEW.epg_id
+        BEGIN
+            DELETE FROM public_guide_match_v2 WHERE live_id='lineup:'||OLD.id AND source='epg_janitor';
+        END;",
     )
 }
 

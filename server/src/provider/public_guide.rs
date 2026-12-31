@@ -57,6 +57,39 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(source,channel_id)
         );
         CREATE TABLE IF NOT EXISTS live_source_index_v1 (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS public_guide_station_v1 (
+            live_id TEXT PRIMARY KEY REFERENCES public_guide_match_v2(live_id) ON DELETE CASCADE,
+            source TEXT NOT NULL, name TEXT NOT NULL, epg_id TEXT, group_name TEXT
+        );
+        CREATE TRIGGER IF NOT EXISTS bind_public_guide_station AFTER INSERT ON public_guide_match_v2
+        BEGIN
+            INSERT OR REPLACE INTO public_guide_station_v1(live_id,source,name,epg_id,group_name)
+            SELECT id,'provider:'||provider_id,name,epg_channel_id,category FROM provider_live
+             WHERE id=NEW.live_id AND NEW.source IN ('provider:'||provider_id,'epg_janitor')
+            UNION ALL
+            SELECT channel_id,source,name,epg_id,group_name FROM live_source_channel_v1
+             WHERE channel_id=NEW.live_id AND source=NEW.source;
+        END;
+        CREATE TRIGGER IF NOT EXISTS invalidate_replaced_provider_guide AFTER INSERT ON provider_live
+        BEGIN
+            DELETE FROM public_guide_match_v2 WHERE live_id=NEW.id AND NOT EXISTS(
+                SELECT 1 FROM public_guide_station_v1 b WHERE b.live_id=NEW.id
+                AND b.source='provider:'||NEW.provider_id AND b.name=NEW.name
+                AND b.epg_id IS NEW.epg_channel_id AND b.group_name IS NEW.category);
+        END;
+        CREATE TRIGGER IF NOT EXISTS invalidate_changed_provider_guide
+        AFTER UPDATE OF provider_id,name,epg_channel_id,category ON provider_live
+        WHEN OLD.provider_id<>NEW.provider_id OR OLD.name<>NEW.name
+          OR OLD.epg_channel_id IS NOT NEW.epg_channel_id OR OLD.category IS NOT NEW.category
+        BEGIN
+            DELETE FROM public_guide_match_v2 WHERE live_id=OLD.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS invalidate_replaced_private_guide AFTER INSERT ON live_source_channel_v1
+        BEGIN
+            DELETE FROM public_guide_match_v2 WHERE live_id=NEW.channel_id AND source=NEW.source AND NOT EXISTS(
+                SELECT 1 FROM public_guide_station_v1 b WHERE b.live_id=NEW.channel_id
+                AND b.source=NEW.source AND b.name=NEW.name AND b.epg_id IS NEW.epg_id AND b.group_name IS NEW.group_name);
+        END;
         CREATE INDEX IF NOT EXISTS live_source_channel_epg ON live_source_channel_v1(source,lower(epg_id));
         CREATE INDEX IF NOT EXISTS provider_live_epg ON provider_live(provider_id,lower(epg_channel_id));
         CREATE TABLE IF NOT EXISTS live_source_schedule_v1 (
@@ -242,8 +275,32 @@ fn rematch_inputs(db: &Connection, source: Option<&str>) -> Result<(Vec<GuideRow
     Ok((channels, live))
 }
 
+fn catalog_versions(db: &Connection, source: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = db.prepare_cached(
+        "SELECT 'provider:'||p.id, CAST(COALESCE(g.generation,0) AS TEXT)
+         FROM providers p LEFT JOIN provider_live_generations g ON g.provider_id=p.id
+         WHERE p.enabled=1 AND p.enable_live=1 AND (?1 IS NULL OR 'provider:'||p.id=?1)
+         UNION ALL SELECT source,digest FROM live_source_index_v1 WHERE ?1 IS NULL OR source=?1
+         ORDER BY 1",
+    ).map_err(db_error)?;
+    let rows = stmt.query_map([source], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+}
+
 pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result<usize, String> {
-    let (channels, live) = rematch_inputs(&*service.lock()?, source)?;
+    for _ in 0..2 {
+        if let Some(count) = rematch_current(service, source)? {
+            return Ok(count);
+        }
+    }
+    Err("source_configuration_changed".into())
+}
+
+fn rematch_current(service: &ProviderService, source: Option<&str>) -> Result<Option<usize>, String> {
+    let (versions, (channels, live)) = {
+        let db = service.lock()?;
+        (catalog_versions(&db, source)?, rematch_inputs(&db, source)?)
+    };
     let mut index = live_match::GuideIndex::default();
     let order: HashMap<String, usize> = feeds().into_iter().enumerate().map(|(i, (feed, _))| (feed, i)).collect();
     let mut channels = channels;
@@ -294,6 +351,9 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
     }
     let mut db = service.lock()?;
     let tx = db.transaction().map_err(db_error)?;
+    if catalog_versions(&tx, source)? != versions {
+        return Ok(None);
+    }
     tx.execute("DELETE FROM public_guide_match_v2 WHERE (?1 IS NULL OR source=?1) AND source<>'epg_janitor'", [source])
         .map_err(db_error)?;
     {
@@ -314,7 +374,7 @@ pub(crate) fn rematch(service: &ProviderService, source: Option<&str>) -> Result
     )
     .map_err(db_error)?;
     tx.commit().map_err(db_error)?;
-    Ok(matches.len())
+    Ok(Some(matches.len()))
 }
 
 fn due(db: &Connection, feed: &str, now: i64) -> Result<bool, String> {

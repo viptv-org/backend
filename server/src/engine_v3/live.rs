@@ -752,15 +752,21 @@ fn guide_sources(
     let mut query = db.prepare_cached(
         "WITH requested(id) AS (SELECT value FROM json_each(?1)),
               allowed(source) AS (SELECT json_extract(value,'$[0]') FROM json_each(?2))
-         SELECT l.id,'iptv:'||l.provider_id,CAST(COALESCE(g.generation,0) AS TEXT)
+         SELECT l.id,'iptv:'||l.provider_id,
+                json_array(COALESCE(g.generation,0),l.epg_channel_id,m.feed,m.guide_id,m.shift_seconds,m.shared_epg_id,
+                    EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))
          FROM requested r CROSS JOIN provider_live l
          JOIN providers p ON p.id=l.provider_id AND p.enabled=1 AND p.enable_live=1
          LEFT JOIN provider_live_generations g ON g.provider_id=l.provider_id
+         LEFT JOIN public_guide_match_v2 m ON m.live_id=l.id
          WHERE l.id=r.id AND 'iptv:'||l.provider_id IN (SELECT source FROM allowed)
          UNION ALL
-         SELECT c.channel_id,c.source,COALESCE(i.digest,'')
+         SELECT c.channel_id,c.source,
+                json_array(i.digest,c.epg_id,m.feed,m.guide_id,m.shift_seconds,m.shared_epg_id,
+                    EXISTS(SELECT 1 FROM public_guide_programme_v1 p WHERE p.feed=m.feed AND p.guide_id=m.guide_id))
          FROM allowed a CROSS JOIN requested r CROSS JOIN live_source_channel_v1 c
          LEFT JOIN live_source_index_v1 i ON i.source=c.source
+         LEFT JOIN public_guide_match_v2 m ON m.live_id=c.channel_id AND m.source=c.source
          WHERE (a.source LIKE 'm3u:%' OR a.source LIKE 'xtream:%')
            AND c.source=a.source AND c.channel_id=r.id",
     ).map_err(db_error)?;

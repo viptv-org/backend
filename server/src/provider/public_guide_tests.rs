@@ -382,9 +382,15 @@ async fn a_raw_public_repair_survives_rematching_only_while_the_station_is_curre
     let scan = |apply| request(&app, "member-token-1", "POST", "/api/iptv/live/epg-heal", json!({"apply":apply}));
     let (_, applied) = scan(true).await;
     assert_eq!(applied["healed"], 1, "{applied}");
+    app.db.lock().unwrap().execute_batch(
+        "DELETE FROM provider_live WHERE id='opaque';
+         INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('opaque',1,'1','Cedar Movies');
+         INSERT INTO provider_live_generations VALUES(1,1);").unwrap();
+    assert_eq!(app.providers.guide("opaque".into()).await.unwrap()["programs"][0]["title"], "Cedar Show");
     rematch(&app.providers, None).unwrap();
     assert_eq!(app.providers.guide("opaque".into()).await.unwrap()["programs"][0]["title"], "Cedar Show");
     app.db.lock().unwrap().execute("UPDATE provider_live SET name='Another Station' WHERE id='opaque'", []).unwrap();
+    assert_eq!(app.providers.guide("opaque".into()).await.unwrap()["programs"], json!([]));
     rematch(&app.providers, None).unwrap();
     assert_eq!(app.providers.guide("opaque".into()).await.unwrap()["programs"], json!([]));
     let (_, preview) = scan(false).await;
@@ -416,6 +422,68 @@ async fn a_raw_batch_refreshes_when_the_provider_reuses_a_channel_id() {
         "UPDATE provider_live SET name='Second',epg_channel_id='second.us' WHERE id='opaque';
          UPDATE provider_live_generations SET generation=2 WHERE provider_id=1;").unwrap();
     assert_eq!(ask().await.1["guides"][0]["programs"][0]["title"], "Second Show");
+}
+
+#[tokio::test]
+async fn replacing_a_station_with_the_same_id_hides_old_guides_before_and_after_rematching() {
+    let app = fixture();
+    let now = crate::util::now();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                VALUES(1,'Fixture','https://provider.invalid','u','p',1,1,0,0);
+            INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO provider_live_generations VALUES(1,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+                VALUES('iptv:1:1',1,'1','USA Example Movies West','USA | Family','examplemovieswest.us');
+            INSERT INTO live_lineup_channels(id,account_id,lineup_id,category_name,channel_name,channel_number)
+                VALUES(1,1,'custom:1','Family','Channel One',1);
+            INSERT INTO live_lineup_channel_streams(channel_id,source_id,raw_channel_id,stream_name,match_method,match_score,quality_rank)
+                VALUES(1,'iptv:1','iptv:1:1','Channel One','manual',100,1);").unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+        db.execute("INSERT INTO provider_cache VALUES(1,'get_short_epg:1',?1,?2)", params![now+600,json!({"epg_listings":[]}).to_string()]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let xml = feed(now, &[("Example.Movies.(Pacific).us2", "Example Movies (Pacific)"), ("local.us", "Local Desk")]);
+    app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
+    let ask = || request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+        json!({"channel_ids":["iptv:1:1","lineup:1"],"from":now,"to":now+3600}));
+    let (_, original) = ask().await;
+    for i in 0..2 {
+        assert_eq!(original["guides"][i]["programs"][0]["title"], "Example Movies (Pacific) Now");
+    }
+    app.db.lock().unwrap().execute_batch(
+        "DELETE FROM provider_live WHERE id='iptv:1:1';
+         INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id,ordinal)
+            VALUES('iptv:1:1',1,'1','USA Example Movies West','USA | Family','examplemovieswest.us',2);
+         UPDATE provider_live_generations SET generation=2;").unwrap();
+    assert_eq!(ask().await.1["guides"][0]["programs"], original["guides"][0]["programs"]);
+    app.db.lock().unwrap().execute_batch(
+        "DELETE FROM provider_live WHERE id='iptv:1:1';
+         INSERT INTO provider_live(id,provider_id,stream_id,name,category,epg_channel_id)
+            VALUES('iptv:1:1',1,'1','US | Local Desk','US | News',NULL);
+         UPDATE provider_live_generations SET generation=3;").unwrap();
+    let (_, pending) = ask().await;
+    for i in 0..2 {
+        assert_eq!(pending["guides"][i]["programs"], json!([]), "{pending}");
+    }
+    rematch(&app.providers, Some("provider:1")).unwrap();
+    app.providers.store_feed("test/us", parse(xml.as_bytes(), now).unwrap(), now, Validators::default()).await.unwrap();
+    let (_, current) = ask().await;
+    for i in 0..2 {
+        assert_eq!(current["guides"][i]["programs"][0]["title"], "Local Desk Now", "{current}");
+    }
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("DELETE FROM public_guide_match_v2 WHERE live_id='iptv:1:1'", []).unwrap();
+        db.execute("UPDATE provider_live SET epg_channel_id='own.us'", []).unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
+            VALUES(1,'own.us',?1,?2,'Provider Desk')", [now-60,now+3600]).unwrap();
+    }
+    let (_, replaced) = ask().await;
+    for i in 0..2 {
+        assert_eq!(replaced["guides"][i]["programs"][0]["title"], "Provider Desk", "{replaced}");
+    }
 }
 
 #[tokio::test]
