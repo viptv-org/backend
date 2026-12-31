@@ -82,6 +82,22 @@ fn guide_id(entry: &Value) -> Option<String> {
     }
 }
 
+fn archive_declaration(entry: &Value) -> (&'static str, Option<u32>) {
+    match entry.get("tv_archive").and_then(scalar).as_deref() {
+        Some("0") => ("disabled", None),
+        Some("1") => {
+            let days = entry.get("tv_archive_duration").and_then(scalar)
+                .filter(|s| s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u32>().ok());
+            match days {
+                Some(days) if days > 0 => ("declared", Some(days)),
+                _ => ("unknown", None),
+            }
+        }
+        _ => ("unknown", None),
+    }
+}
+
 fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String, bool)>) -> bool {
     const MAX_REPLAY_STREAMS: usize = 6;
     const MIN_OTHER_CATEGORIES: usize = 100;
@@ -346,7 +362,11 @@ impl ProviderService {
         if active[0] {
             tx.execute("DELETE FROM provider_live WHERE provider_id=?1", [id])
                 .map_err(db_error)?;
-            let mut stmt = tx.prepare("INSERT INTO provider_live(id,provider_id,stream_id,name,logo,category,category_id,epg_channel_id,ordinal,provider_number,number,is_adult) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO NOTHING").map_err(db_error)?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO provider_live(id,provider_id,stream_id,name,logo,category,category_id,
+                    epg_channel_id,ordinal,provider_number,number,is_adult,archive_status,archive_days)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO NOTHING",
+            ).map_err(db_error)?;
             let provider_numbers: Vec<_> = live
                 .iter()
                 .map(|value| {
@@ -369,6 +389,7 @@ impl ProviderService {
                     category_adult,
                     super::adult_filter::is_adult_flag(value),
                 );
+                let (archive_status, archive_days) = archive_declaration(value);
                 stmt.execute(params![
                     format!("iptv:{id}:{stream}"),
                     id,
@@ -381,7 +402,9 @@ impl ProviderService {
                     ordinal,
                     provider_numbers[index],
                     numbers[index],
-                    is_adult
+                    is_adult,
+                    archive_status,
+                    archive_days
                 ])
                 .map_err(db_error)?;
                 ordinal += 1;
@@ -487,6 +510,39 @@ mod tests {
             Arc::new(Mutex::new(db)),
             reqwest::Client::builder().no_proxy().build().unwrap(),
         )
+    }
+
+    fn live_index(rows: Value) -> [Value; 6] {
+        [json!([]), rows, Value::Null, Value::Null, Value::Null, Value::Null]
+    }
+
+    fn declarations(service: &ProviderService, provider: i64) -> Vec<(String, String, Option<u32>)> {
+        let db = service.lock().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT stream_id,archive_status,archive_days FROM provider_live
+             WHERE provider_id=?1 ORDER BY ordinal",
+        ).unwrap();
+        stmt.query_map([provider], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn archive_declarations_belong_to_the_exact_live_stream() {
+        let service = service();
+        let index = live_index(json!([
+            {"stream_id":"0042","name":"East","epg_channel_id":"shared","tv_archive":" 1 ","tv_archive_duration":" 05 "},
+            {"stream_id":42,"name":"West","epg_channel_id":"shared","tv_archive":1,"tv_archive_duration":2},
+            {"stream_id":43,"name":"Live only","epg_channel_id":"shared","tv_archive":0,"tv_archive_duration":0}
+        ]));
+        let counts = service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(counts, json!({"provider_id":1,"live":3,"vod":0,"series":0}));
+        assert_eq!(declarations(&service, 1), [
+            ("0042".into(), "declared".into(), Some(5)),
+            ("42".into(), "declared".into(), Some(2)),
+            ("43".into(), "disabled".into(), None),
+        ]);
     }
 
     fn replay_index() -> [Value; 6] {

@@ -28,6 +28,12 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE provider_live ADD COLUMN is_adult INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    if !columns.iter().any(|name| name == "archive_status") {
+        tx.execute_batch(
+            "ALTER TABLE provider_live ADD COLUMN archive_status TEXT NOT NULL DEFAULT 'unknown';
+             ALTER TABLE provider_live ADD COLUMN archive_days INTEGER CHECK(archive_days > 0);",
+        )?;
+    }
     tx.execute_batch("CREATE INDEX IF NOT EXISTS provider_live_page_v2 ON provider_live(provider_id,ordinal,id);
         CREATE INDEX IF NOT EXISTS provider_live_category_page_v2 ON provider_live(provider_id,category_id,ordinal,id);
         CREATE TABLE IF NOT EXISTS provider_live_generations(provider_id INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,generation INTEGER NOT NULL);
