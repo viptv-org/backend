@@ -498,3 +498,49 @@ async fn live_logo_proxy_serves_only_registered_urls_with_cors_and_caching() {
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn live_channels_negotiation_rewrites_logos_even_with_gzip_accept_encoding() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    use tower::ServiceExt;
+    let state = crate::auth_integration_tests::fixture();
+    let app = axum::Router::new()
+        .route(
+            "/profiles/1/live/channels",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "channels": [{
+                        "id": "ch:1",
+                        "card": {
+                            "title": "ABC Localish",
+                            "landscape": "https://go4.pw/USA/abclocal.png",
+                            "poster": "https://go4.pw/USA/abclocal.png"
+                        }
+                    }]
+                }))
+            }),
+        )
+        .layer(middleware::from_fn_with_state(state, negotiate))
+        .layer(tower_http::compression::CompressionLayer::new());
+    let resp = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/profiles/1/live/channels")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .header("x-viptv-image-delivery", "proxy")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let encoded = resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    assert_eq!(encoded.as_deref(), Some("gzip"));
+    let raw = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let mut out = Vec::new();
+    GzDecoder::new(raw.as_ref()).read_to_end(&mut out).unwrap();
+    let body: Value = serde_json::from_slice(&out).unwrap();
+    let logo = body["channels"][0]["card"]["landscape"].as_str().unwrap_or_default();
+    assert!(logo.starts_with("/api/images/live/"), "expected proxied live logo, got: {logo}");
+}
