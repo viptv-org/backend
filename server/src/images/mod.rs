@@ -39,6 +39,11 @@ pub(crate) async fn clearlogo(
     respond(app.images.load(image).await?, &headers,
         "public, max-age=86400, s-maxage=604800, stale-while-revalidate=604800".into())
 }
+pub(crate) async fn live(
+    State(app): State<App>, Path(digest): Path<String>, headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    respond(app.images.load_live(&digest).await?, &headers, cache_control())
+}
 pub(crate) struct Proxied(descriptor::Image);
 pub(crate) fn descriptor_for(href: &str) -> Option<Proxied> {
     descriptor::Image::href(href).map(Proxied)
@@ -104,13 +109,19 @@ pub(crate) async fn options() -> Response {
     )
         .into_response()
 }
-pub(crate) async fn negotiate(request: Request, next: Next) -> Response {
+fn is_live_image_path(path: &str) -> bool {
+    path.contains("/live/")
+}
+pub(crate) async fn negotiate(State(app): State<App>, request: Request, next: Next) -> Response {
     let mode = request
         .headers()
         .get("x-viptv-image-delivery")
         .and_then(|v| v.to_str().ok())
         .filter(|v| matches!(*v, "direct" | "proxy"))
         .map(str::to_owned);
+    let path = request.uri().path().to_owned();
+    let proxy_live = mode.as_deref() == Some("proxy") && is_live_image_path(&path);
+    let proxy_search_channels = mode.as_deref() == Some("proxy") && path.ends_with("/search");
     let response = next.run(request).await;
     let Some(mode) = mode else {
         return response;
@@ -138,7 +149,12 @@ pub(crate) async fn negotiate(request: Request, next: Next) -> Response {
         Ok(value) => value,
         Err(_) => return Response::from_parts(parts, axum::body::Body::from(bytes)),
     };
-    rewrite(&mut value, &mode);
+    rewrite(
+        &mut value,
+        &mode,
+        proxy_live.then_some(&app.images),
+        proxy_search_channels.then_some(&app.images),
+    );
     let bytes = match serde_json::to_vec(&value) {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -155,28 +171,39 @@ pub(crate) async fn negotiate(request: Request, next: Next) -> Response {
         .insert(header::VARY, "x-viptv-image-delivery".parse().unwrap());
     Response::from_parts(parts, axum::body::Body::from(bytes))
 }
-fn rewrite(value: &mut Value, mode: &str) {
+fn rewrite(
+    value: &mut Value,
+    mode: &str,
+    live_images: Option<&Service>,
+    search_channels_images: Option<&Service>,
+) {
     match value {
         Value::Array(values) => {
             for value in values {
-                rewrite(value, mode);
+                rewrite(value, mode, live_images, search_channels_images);
             }
         }
         Value::Object(object) => {
             for (key, value) in object {
                 if matches!(
                     key.as_str(),
-                    "poster" | "landscape" | "logo" | "background" | "thumbnail" | "icon"
+                    "poster" | "landscape" | "logo" | "background" | "thumbnail" | "icon" | "artwork"
                 ) {
-                    if let Some(image) = value.as_str().and_then(descriptor::Image::href) {
-                        *value = Value::String(if mode == "direct" {
-                            image.direct()
-                        } else {
-                            image.proxy()
-                        });
+                    if let Some(raw) = value.as_str() {
+                        if let Some(image) = descriptor::Image::href(raw) {
+                            *value = Value::String(if mode == "direct" {
+                                image.direct()
+                            } else {
+                                image.proxy()
+                            });
+                        } else if let Some(proxied) = live_images.and_then(|s| s.register_live_url(raw)) {
+                            *value = Value::String(proxied);
+                        }
                     }
+                } else if key == "channels" && search_channels_images.is_some() {
+                    rewrite(value, mode, search_channels_images, None);
                 } else {
-                    rewrite(value, mode);
+                    rewrite(value, mode, live_images, search_channels_images);
                 }
             }
         }

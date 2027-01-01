@@ -20,6 +20,7 @@ fn packaged_tv_cors() -> CorsLayer {
             header::ACCEPT,
             HeaderName::from_static("x-csrf-token"),
             HeaderName::from_static("x-viptv-client"),
+            HeaderName::from_static("x-viptv-image-delivery"),
         ])
         .expose_headers([header::DATE, header::RETRY_AFTER])
         .max_age(Duration::from_secs(600))
@@ -473,7 +474,7 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .layer(api_compression())
         .layer(middleware::from_fn(gateway::playback::control_deadline))
         .layer(middleware::from_fn(gateway::diagnostics::observe))
-        .layer(middleware::from_fn(images::negotiate))
+        .layer(middleware::from_fn_with_state(app.clone(), images::negotiate))
         .layer(packaged_tv_cors());
     let app_links = app.android_app.as_deref().map(android_links::AndroidApp::statements);
     let mut r = Router::new()
@@ -493,6 +494,10 @@ pub fn router_with_viewers(app: App, tv_dashboard: Option<std::path::PathBuf>) -
         .route(
             "/api/images/simkl/:folder/*asset",
             get(images::get).options(images::options),
+        )
+        .route(
+            "/api/images/live/:digest",
+            get(images::live).options(images::options),
         )
         .nest("/api", api)
         .route(
