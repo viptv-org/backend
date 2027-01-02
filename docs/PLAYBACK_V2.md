@@ -79,7 +79,12 @@ previous heartbeat. Ordinary direct/gateway stats go to the "Playback lease stat
 `buffered_ahead_seconds` (number, 0–86400), `throughput_kbps` (integer,
 ≤ 10000000), `source_bitrate_kbps` (integer, ≤ 1000000), `video_decoder` and
 `audio_decoder` (≤ 64 chars of letters, digits, `.`, `_`, `-`, space) and
-`dropped_frames` (integer, ≤ 10000000). Unknown, mistyped or out-of-range stats
+`dropped_frames` (integer, ≤ 10000000). A live channel adds `live_joins`
+(integer, ≤ 1000), the connections that took over from an earlier one, and for
+the latest of them `live_start_seconds` (number, ±86400, where it starts against
+the last picture shown, negative is older), `live_join` (`kept`, `dropped`,
+`no_match`, `only_old` or `too_late`), `live_dropped_seconds` (number, 0–86400)
+and `live_clock_restarted` (boolean). Unknown, mistyped or out-of-range stats
 are dropped without failing the heartbeat. Native heartbeats before readiness
 retain bounded buffering counters without decoder or exception text. Ready native
 heartbeats report known platform and bundled FFmpeg decoders as fixed codec

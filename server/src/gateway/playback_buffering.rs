@@ -14,6 +14,11 @@ pub(super) struct BufferingStats {
     pub dropped_frames: Option<u64>,
     pub subtitle_renderer: Option<&'static str>,
     pub subtitle_failure: Option<String>,
+    pub live_joins: Option<u64>,
+    pub live_start_seconds: Option<f64>,
+    pub live_join: Option<&'static str>,
+    pub live_dropped_seconds: Option<f64>,
+    pub live_clock_restarted: Option<bool>,
 }
 
 impl BufferingStats {
@@ -28,6 +33,11 @@ impl BufferingStats {
         dropped_frames: None,
         subtitle_renderer: None,
         subtitle_failure: None,
+        live_joins: None,
+        live_start_seconds: None,
+        live_join: None,
+        live_dropped_seconds: None,
+        live_clock_restarted: None,
     };
 }
 
@@ -152,13 +162,13 @@ pub(super) fn parse(body: &[u8]) -> Option<HeartbeatBody> {
 impl From<&Map<String, Value>> for BufferingStats {
     fn from(stats: &Map<String, Value>) -> Self {
         let count = |key: &str, max: u64| stats.get(key)?.as_u64().filter(|n| *n <= max);
+        let seconds = |key: &str, range: std::ops::RangeInclusive<f64>| {
+            stats.get(key)?.as_f64().filter(|s| range.contains(s))
+        };
         Self {
             rebuffer_count: count("rebuffer_count", 10_000),
             rebuffer_ms: count("rebuffer_ms", 3_600_000),
-            buffered_ahead_seconds: stats
-                .get("buffered_ahead_seconds")
-                .and_then(Value::as_f64)
-                .filter(|s| s.is_finite() && (0.0..=86_400.0).contains(s)),
+            buffered_ahead_seconds: seconds("buffered_ahead_seconds", 0.0..=86_400.0),
             throughput_kbps: count("throughput_kbps", 10_000_000),
             source_bitrate_kbps: count("source_bitrate_kbps", 1_000_000),
             video_decoder: decoder(stats.get("video_decoder")),
@@ -166,6 +176,11 @@ impl From<&Map<String, Value>> for BufferingStats {
             dropped_frames: count("dropped_frames", 10_000_000),
             subtitle_renderer: subtitle_renderer(stats.get("subtitle_renderer")),
             subtitle_failure: exception_class(stats.get("subtitle_failure")),
+            live_joins: count("live_joins", 1_000),
+            live_start_seconds: seconds("live_start_seconds", -86_400.0..=86_400.0),
+            live_join: live_join(stats.get("live_join")),
+            live_dropped_seconds: seconds("live_dropped_seconds", 0.0..=86_400.0),
+            live_clock_restarted: stats.get("live_clock_restarted").and_then(Value::as_bool),
         }
     }
 }
@@ -200,6 +215,17 @@ fn subtitle_renderer(value: Option<&Value>) -> Option<&'static str> {
     }
 }
 
+fn live_join(value: Option<&Value>) -> Option<&'static str> {
+    match value?.as_str()? {
+        "kept" => Some("kept"),
+        "dropped" => Some("dropped"),
+        "no_match" => Some("no_match"),
+        "only_old" => Some("only_old"),
+        "too_late" => Some("too_late"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +251,11 @@ mod tests {
             "dropped_frames": 3,
             "subtitle_renderer": "media3_fallback",
             "subtitle_failure": "UnsatisfiedLinkError",
+            "live_joins": 2,
+            "live_start_seconds": -9.56,
+            "live_join": "dropped",
+            "live_dropped_seconds": 9.6,
+            "live_clock_restarted": true,
             "future_field": "kept out"
         }));
         assert_eq!(
@@ -240,8 +271,16 @@ mod tests {
                 dropped_frames: Some(3),
                 subtitle_renderer: Some("media3_fallback"),
                 subtitle_failure: Some("UnsatisfiedLinkError".into()),
+                live_joins: Some(2),
+                live_start_seconds: Some(-9.56),
+                live_join: Some("dropped"),
+                live_dropped_seconds: Some(9.6),
+                live_clock_restarted: Some(true),
             }
         );
+        for action in ["kept", "dropped", "no_match", "only_old", "too_late"] {
+            assert_eq!(stats(json!({"live_join": action})).live_join, Some(action));
+        }
         assert_eq!(stats(json!({"subtitle_renderer": "libass"})).subtitle_renderer, Some("libass"));
     }
 
@@ -257,7 +296,12 @@ mod tests {
             "audio_decoder": "Some.Movie.2024.1080p.mkv",
             "dropped_frames": null,
             "subtitle_renderer": "LIBASS",
-            "subtitle_failure": "https://host/Some.Movie.ass"
+            "subtitle_failure": "https://host/Some.Movie.ass",
+            "live_joins": 1001,
+            "live_start_seconds": -86_401,
+            "live_join": "https://host/live/1.ts",
+            "live_dropped_seconds": -1,
+            "live_clock_restarted": "true"
         }));
         assert_eq!(parsed, BufferingStats::default());
         for name in ["", "a/b", "user:pass@host", "x".repeat(65).as_str(), "trailer.MP4"] {
