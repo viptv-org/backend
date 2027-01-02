@@ -41,7 +41,13 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
             quality_rank INTEGER NOT NULL,
             priority INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(channel_id, source_id, raw_channel_id)
-        );",
+        );
+        CREATE TRIGGER IF NOT EXISTS invalidate_changed_lineup_guide
+        AFTER UPDATE OF account_id,channel_name,epg_id ON live_lineup_channels
+        WHEN OLD.account_id<>NEW.account_id OR OLD.channel_name<>NEW.channel_name OR OLD.epg_id IS NOT NEW.epg_id
+        BEGIN
+            DELETE FROM public_guide_match_v2 WHERE live_id='lineup:'||OLD.id AND source='epg_janitor';
+        END;",
     )
 }
 
@@ -73,6 +79,7 @@ pub(crate) struct CustomCategorySummary {
 pub(crate) struct LineupsResponse {
     pub presets: Vec<PresetSummary>,
     pub custom_categories: Vec<CustomCategorySummary>,
+    pub gap_review: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -308,7 +315,11 @@ pub(crate) fn list_custom_categories(
     Ok(rows)
 }
 
-pub(crate) fn list_lineups(db: &Connection, account_id: i64) -> Result<LineupsResponse, ApiError> {
+pub(crate) fn list_lineups(
+    db: &Connection,
+    account_id: i64,
+    gap_review: bool,
+) -> Result<LineupsResponse, ApiError> {
     let presets = lineup_presets::all_presets()
         .iter()
         .map(LoadedPreset::summary)
@@ -317,6 +328,7 @@ pub(crate) fn list_lineups(db: &Connection, account_id: i64) -> Result<LineupsRe
     Ok(LineupsResponse {
         presets,
         custom_categories,
+        gap_review,
     })
 }
 
@@ -2275,24 +2287,22 @@ pub(crate) async fn resolve_merged_guide(
             .db
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
-        let backing: Vec<(String, String)> = streams
-            .iter()
-            .map(|s| (s.source_id.clone(), s.raw_channel_id.clone()))
-            .collect();
+        let backing = epg_janitor::guide_backings(&db, account_id, &name, &streams)?;
         let resolved = epg_janitor::resolve_borrowed_guide(
             &db,
             account_id,
             &channel,
             &name,
+            &connections,
             epg_id.as_deref(),
             &backing,
             from,
             to,
         )?;
-        let primary_iptv = streams
+        let primary_iptv = backing
             .iter()
-            .find(|s| s.source_id.starts_with("iptv:"))
-            .map(|s| s.raw_channel_id.clone());
+            .find(|s| s.compatible && s.source.starts_with("provider:"))
+            .map(|s| s.live_id.to_owned());
         (resolved, primary_iptv)
     };
 
@@ -2379,21 +2389,31 @@ pub(crate) async fn resolve_merged_guides_batch(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let mut out = HashMap::with_capacity(channels.len());
+        let mut combined = HashMap::new();
+        if needs_cache {
+            let wanted: HashSet<_> = channels.iter().map(String::as_str).collect();
+            let rules = categories::load_rules(&db, account_id)?;
+            let (_, entries) = build_combined_directory(&db, &live_cache, account_id, &connections, &rules)?;
+            for entry in entries {
+                if wanted.contains(entry.id.as_str()) {
+                    combined.insert(entry.id, (entry.display_title, entry.epg_id, entry.streams));
+                }
+            }
+        }
         for channel in channels {
-            let Some((name, epg_id, streams)) =
+            let details = if channel.starts_with("combined:") {
+                combined.remove(&channel)
+            } else {
                 load_merged_channel_details(&db, &live_cache, account_id, &connections, &channel)?
-            else {
-                continue;
             };
-            let backing: Vec<(String, String)> = streams
-                .iter()
-                .map(|s| (s.source_id.clone(), s.raw_channel_id.clone()))
-                .collect();
+            let Some((name, epg_id, streams)) = details else { continue };
+            let backing = epg_janitor::guide_backings(&db, account_id, &name, &streams)?;
             let guide = match epg_janitor::resolve_borrowed_guide(
                 &db,
                 account_id,
                 &channel,
                 &name,
+                &connections,
                 epg_id.as_deref(),
                 &backing,
                 from,

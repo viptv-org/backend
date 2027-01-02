@@ -144,11 +144,11 @@
     }
   },
   "live": {
-    "revision": "d74842e5067671103cbd5fda014bcb50646945a9",
+    "revision": "1dd213d99b155cc39c18b8bd1f9f1b47bca4eeef",
     "license": [
       "MIT"
     ],
-    "archive_sha256": "869fe1c02f454ebb5721f38d8952cf0e5af6d5d579e6a23ac25cc99705ec1b61",
+    "archive_sha256": "be99fff5c48ca40afa1eee122a9f85fd8e4dc899d64a0ce9b461fdacf337deaa",
     "files": {
       "Cargo.toml": "08a556ae6d402d33eef276a12cea253bfab8caa35fa4c262d6b5cf83280affb9",
       "crates/live-events/Cargo.toml": "46ab7403cbc34fc38e8b6ea5b90914b6757da145a4bbac89575e2f5245240497",
@@ -159,13 +159,15 @@
       "crates/live-events/tests/display.rs": "f5d1c010f2cd197b22a599bc8d2f7cb3caa3b6d5f90f274719ce2df85ee9b13b",
       "crates/live-events/tests/slots.rs": "d85430eb1cf2886ef35eaa698a2bab1ffe034e1184b03208be37b3d04ff366c9",
       "crates/live-match/Cargo.toml": "82f4fe48bd05f1f175967aa019042e8e89780be57810de228ac76af94476d7f8",
-      "crates/live-match/src/callsign.rs": "c3bcf4894932a60fd32312dfe83d3533faad6a5f5f70cdccdb04befd9f3b7a4d",
-      "crates/live-match/src/country.rs": "82c1715a14e1fa96b79aade85e6929204f7f2a0e051243a578f663d1ce6b18e3",
-      "crates/live-match/src/index.rs": "d0f211e920e145e19f29ae56ad44eadb1e42d99b8cbd73ed39b863d1c326d4e3",
-      "crates/live-match/src/lib.rs": "55f480e88bc8a5c1df6d64fe2cc5cbe557ece7bf5b25fd018e76d239dc2e25a0",
-      "crates/live-match/src/name.rs": "e275165789311dd33c139e26d9ae630d708266fa21f98ed58e1e2b57a96ef82e",
+      "crates/live-match/src/callsign.rs": "392e3ee6d84d8d6dd4871c03c3e70f1283aee7de97f2e9b4bd3777e287e2a60b",
+      "crates/live-match/src/country.rs": "eb79a2abe180c0c2ec14458628fc7a9cd7f5737e42a41c8f9f15afd8bdbebdc1",
+      "crates/live-match/src/index.rs": "f93a5bd14289095095fe5d38f4a79ef9f704b46f1c8f83399527a0d723a5c92a",
+      "crates/live-match/src/lib.rs": "0cb29fd1ddb669e5ca7fa7c7b46102dc948d19b9387f790cf0812b324db25d7a",
+      "crates/live-match/src/name.rs": "d053ee1be6be3a01e09b4ab3bb323d9c3ac188aee637736d7e50c5c26abd4897",
       "crates/live-match/src/overrides.rs": "b19124fce4664cad93d430ccb4ba28e94b929a88fd918480b6ef428bf2ca63af",
+      "crates/live-match/src/us.rs": "da265bb16e84eb05b8a3cc94a44804a8dbe8c41d582fbb22bd5e916cd5e19943",
       "crates/live-match/tests/chain.rs": "26be3c9d62b2f80e56de412b77bf2e94c3de78aace85dc93f8027f19d1b6c92a",
+      "crates/live-match/tests/editions.rs": "dcc793301a5a30bb0fbfb1d3d50c4de4dbdd96431b84ab95e8271879d8492c6c",
       "crates/live-model/Cargo.toml": "765d93f7c00b0dac30292b0b44e45deb232ed558b1e84b7603b5754a9343565b",
       "crates/live-model/src/lib.rs": "0409a2b4becc06e5a40d5a9d93fb61077ff1fa70b9e89c9897b7a79c46c7a434",
       "crates/live-xmltv/Cargo.toml": "ee078ed6e81d3437feb18186797b0880981d02b532c2a6387f54aac71993bef7",

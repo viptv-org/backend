@@ -154,6 +154,7 @@ pub(crate) fn details(code: &str) -> (StatusCode, &'static str) {
         "addon_unavailable" => (StatusCode::BAD_GATEWAY,"The addon could not return sources. Try again or choose another addon."),
         "provider_response_interrupted" => (StatusCode::BAD_GATEWAY,"The IPTV provider's response was interrupted. Try again later."),
         "provider_refresh_failed" => (StatusCode::BAD_GATEWAY,"The provider catalog could not be refreshed. The previous catalog is still available. Try again later."),
+        "provider_refresh_incomplete" => (StatusCode::BAD_GATEWAY,"The live channel list looks incomplete. Try syncing again later."),
         "provider_refresh_timeout" => (StatusCode::GATEWAY_TIMEOUT,"The provider catalog refresh timed out. The previous catalog was kept."),
         "provider_refresh_cancelled" | "provider_refresh_interrupted" => (StatusCode::CONFLICT,"The catalog refresh was interrupted or cancelled. Request another refresh when ready."),
         "invalid_provider_configuration" => (StatusCode::BAD_REQUEST,"Check the connection name, credentials and enabled content types."),

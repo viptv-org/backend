@@ -172,7 +172,7 @@ fn descriptors_accept_only_public_provider_images_and_rewrite_asset_fields_only(
         assert!(descriptor::Image::parts(folder, asset).is_none());
     }
     let mut value = json!({"card":{"landscape":"https://wsrv.nl/?url=https://simkl.in/episodes/12/abcdef_w.webp","description":"https://simkl.in/episodes/12/abcdef_w.webp","logo":"https://images.metahub.space/logo/medium/tt123/img"},"credentials":{"url":"https://simkl.in/episodes/12/abcdef_w.webp"}});
-    rewrite(&mut value, "proxy");
+    rewrite(&mut value, "proxy", None, None);
     assert_eq!(
         value["card"]["landscape"],
         "/api/images/simkl/episodes/12/abcdef_w.webp"
@@ -225,7 +225,8 @@ fn descriptors_accept_every_size_and_extension_simkl_serves() {
 #[tokio::test]
 async fn negotiation_preserves_legacy_and_changes_only_opt_in_json_assets() {
     use tower::ServiceExt;
-    let app=axum::Router::new().route("/",axum::routing::get(||async{axum::Json(json!({"poster":"https://wsrv.nl/?url=https://simkl.in/posters/12/abcdef_m.webp&q=90"}))})).layer(middleware::from_fn(negotiate));
+    let state = crate::auth_integration_tests::fixture();
+    let app=axum::Router::new().route("/",axum::routing::get(||async{axum::Json(json!({"poster":"https://wsrv.nl/?url=https://simkl.in/posters/12/abcdef_m.webp&q=90"}))})).layer(middleware::from_fn_with_state(state, negotiate));
     for (mode, prefix) in [
         (None, "https://wsrv.nl/"),
         (Some("direct"), "https://simkl.in/"),
@@ -443,4 +444,103 @@ async fn sized_proxy_requests_fetch_the_matching_variant_with_long_lived_caching
     }
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn live_logo_proxy_serves_only_registered_urls_with_cors_and_caching() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let upstream = axum::Router::new().route(
+        "/USA/abclocal.png",
+        axum::routing::get(move || {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                ([(header::CONTENT_TYPE, "image/png")], b"\x89PNG\r\n\x1a\nlogo".to_vec())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = crate::test_support::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let app = crate::auth_integration_tests::fixture();
+    app.images.deliver_from(url::Url::parse(&format!("http://{address}/")).unwrap());
+    let raw_url = format!("http://{address}/USA/abclocal.png");
+    let proxied = app.images.register_live_url(&raw_url).expect("valid logo url");
+    assert!(proxied.starts_with("/api/images/live/"));
+    let router = crate::router(app);
+
+    // Unknown or arbitrary digests are rejected (never an open proxy).
+    for bad in ["/api/images/live/00000000000000000000000000000000", "/api/images/live/not-a-digest"] {
+        let resp = router.clone().oneshot(axum::http::Request::builder().uri(bad).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{bad}");
+    }
+
+    // Registered live logo is served with CORS, nosniff, ETag, and cached on second read.
+    let first = router.clone().oneshot(axum::http::Request::builder().uri(&proxied).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(first.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(first.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let etag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert_eq!(axum::body::to_bytes(first.into_body(), 1000).await.unwrap().as_ref(), b"\x89PNG\r\n\x1a\nlogo");
+
+    let second = router.clone().oneshot(
+        axum::http::Request::builder()
+            .uri(&proxied)
+            .header(header::IF_NONE_MATCH, etag)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn live_channels_negotiation_rewrites_logos_even_with_gzip_accept_encoding() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    use tower::ServiceExt;
+    let state = crate::auth_integration_tests::fixture();
+    let app = axum::Router::new()
+        .route(
+            "/profiles/1/live/channels",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "channels": [{
+                        "id": "ch:1",
+                        "card": {
+                            "title": "ABC Localish",
+                            "landscape": "https://go4.pw/USA/abclocal.png",
+                            "poster": "https://go4.pw/USA/abclocal.png"
+                        }
+                    }]
+                }))
+            }),
+        )
+        .layer(middleware::from_fn_with_state(state, negotiate))
+        .layer(tower_http::compression::CompressionLayer::new());
+    let resp = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/profiles/1/live/channels")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .header("x-viptv-image-delivery", "proxy")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let encoded = resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    assert_eq!(encoded.as_deref(), Some("gzip"));
+    let raw = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let mut out = Vec::new();
+    GzDecoder::new(raw.as_ref()).read_to_end(&mut out).unwrap();
+    let body: Value = serde_json::from_slice(&out).unwrap();
+    let logo = body["channels"][0]["card"]["landscape"].as_str().unwrap_or_default();
+    assert!(logo.starts_with("/api/images/live/"), "expected proxied live logo, got: {logo}");
 }

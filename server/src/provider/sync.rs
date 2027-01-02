@@ -58,6 +58,65 @@ fn candidate_from_entry(provider_id: i64, kind: &str, value: &Value) -> Option<C
     Some(candidate)
 }
 
+fn live_entries(live: &[Value]) -> impl Iterator<Item = (usize, &Value, String, String)> {
+    let mut seen = HashSet::new();
+    live.iter().enumerate().filter_map(move |(index, value)| {
+        let stream = stream_id(value, "stream_id")?;
+        let name = text(value, "name")?;
+        seen.insert(stream.clone())
+            .then_some((index, value, stream, name))
+    })
+}
+
+fn replay_category(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("replay") || word.eq_ignore_ascii_case("replays"))
+}
+
+fn guide_id(entry: &Value) -> Option<String> {
+    let id = entry.get("epg_channel_id")?;
+    if id.is_string() || id.as_u64().is_some_and(|number| number > 0) {
+        scalar(id)
+    } else {
+        None
+    }
+}
+
+fn incomplete_live_catalog(live: &[Value], categories: &HashMap<String, (String, bool)>) -> bool {
+    const MAX_REPLAY_STREAMS: usize = 6;
+    const MIN_OTHER_CATEGORIES: usize = 100;
+    if categories.len() <= MIN_OTHER_CATEGORIES {
+        return false;
+    }
+    let mut group = None;
+    for (ordinal, (_, entry, ..)) in live_entries(live).enumerate() {
+        if ordinal >= MAX_REPLAY_STREAMS
+            || guide_id(entry).is_some_and(|id| !is_placeholder_str(&id))
+        {
+            return false;
+        }
+        let Some(id) = entry.get("category_id").and_then(scalar) else {
+            return false;
+        };
+        if group.as_ref().is_some_and(|previous| previous != &id) {
+            return false;
+        }
+        group = Some(id);
+    }
+    let Some(id) = group else { return false };
+    // Unnamed categories use their ID as the display name.
+    if !categories
+        .get(&id)
+        .is_some_and(|(name, _)| name != &id && replay_category(name))
+    {
+        return false;
+    }
+    let other_groups = categories.iter().filter(|(id, (name, _))| {
+        *id != name && !is_placeholder_str(name) && !replay_category(name)
+    });
+    other_groups.take(MIN_OTHER_CATEGORIES).count() == MIN_OTHER_CATEGORIES
+}
+
 impl ProviderService {
     #[cfg(test)]
     pub async fn sync(&self, id: i64) -> Result<Value, String> {
@@ -222,6 +281,7 @@ impl ProviderService {
         })?;
         let series = array(if series.is_null() { &empty } else { &series })?;
         let live_category_map = category_map(live_categories);
+        let incomplete_live = incomplete_live_catalog(live, &live_category_map);
         let movie_category_map = category_map(vod_categories);
         let series_category_map = category_map(series_categories);
         let mut candidates = Vec::new();
@@ -278,6 +338,9 @@ impl ProviderService {
             fetched[1] && scopes[1],
             fetched[2] && scopes[2],
         ];
+        if active[0] && incomplete_live {
+            return Err("provider_refresh_incomplete".into());
+        }
         tx.execute("DELETE FROM provider_cache WHERE provider_id=?1 AND ((?2 AND cache_key LIKE 'get_short_epg:%') OR (?3 AND cache_key LIKE 'get_vod_info:%') OR (?4 AND cache_key LIKE 'get_series_info:%'))", params![id,active[0],active[1],active[2]]).map_err(db_error)?;
         let mut live_count = 0;
         if active[0] {
@@ -294,16 +357,7 @@ impl ProviderService {
                 .collect();
             let numbers = viptv_engine::live::channel_numbers(provider_numbers.iter().copied());
             let mut ordinal = 0i64;
-            let mut seen_live = HashSet::new();
-            for (index, value) in live.iter().enumerate() {
-                let (Some(stream), Some(name)) =
-                    (stream_id(value, "stream_id"), text(value, "name"))
-                else {
-                    continue;
-                };
-                if !seen_live.insert(stream.clone()) {
-                    continue;
-                }
+            for (index, value, stream, name) in live_entries(live) {
                 let category_id = value.get("category_id").and_then(scalar);
                 let (category, category_adult) = category_for(
                     &live_category_map,
@@ -323,7 +377,7 @@ impl ProviderService {
                     text(value, "stream_icon"),
                     category,
                     category_id,
-                    text(value, "epg_channel_id"),
+                    guide_id(value),
                     ordinal,
                     provider_numbers[index],
                     numbers[index],
@@ -416,8 +470,7 @@ impl ProviderService {
 mod tests {
     use super::*;
 
-    #[test]
-    fn malformed_entries_are_skipped_and_lowercase_releasedate_is_parsed() {
+    fn service() -> ProviderService {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "PRAGMA foreign_keys=ON;
@@ -430,10 +483,159 @@ mod tests {
             [],
         )
         .unwrap();
-        let service = ProviderService::new(
+        ProviderService::new(
             Arc::new(Mutex::new(db)),
             reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+    }
+
+    fn replay_index() -> [Value; 6] {
+        let mut categories = vec![json!({"category_id":"1","category_name":"Sports | REPLAYS"})];
+        categories.extend((2..=300).map(|id| {
+            json!({"category_id":id,"category_name":format!("Group {id}")})
+        }));
+        [
+            Value::Array(categories),
+            json!([
+                {"stream_id":1,"name":"First","category_id":1,"epg_channel_id":"  "},
+                {"stream_id":2,"name":"Second","category_id":"1","epg_channel_id":null},
+                {"stream_id":3,"name":"Third","category_id":1},
+                {"stream_id":"1","name":"Duplicate","category_id":2,"epg_channel_id":"ignored"},
+                {"stream_id":"3","name":"Duplicate","category_id":2},
+                {"stream_id":"invalid","name":"Malformed","category_id":3},
+                {"stream_id":4,"category_id":4}
+            ]),
+            json!([]),
+            json!([]),
+            json!([]),
+            json!([]),
+        ]
+    }
+
+    #[test]
+    fn incomplete_live_catalog_counts_only_usable_distinct_streams() {
+        let service = service();
+        assert_eq!(
+            service.store_index_guarded(1, replay_index(), None, None),
+            Err("provider_refresh_incomplete".into())
         );
+        let mut placeholders = replay_index();
+        placeholders[1][0]["epg_channel_id"] = json!(0);
+        placeholders[1][1]["epg_channel_id"] = json!(" Null ");
+        placeholders[1][2]["epg_channel_id"] = json!("n/a");
+        assert_eq!(
+            service.store_index_guarded(1, placeholders, None, None),
+            Err("provider_refresh_incomplete".into())
+        );
+    }
+
+    #[test]
+    fn numeric_guide_ids_must_survive_import_to_count_as_guide_coverage() {
+        let service = service();
+        let mut index = replay_index();
+        index[1][0]["epg_channel_id"] = json!(0);
+        index[1][1]["epg_channel_id"] = json!(-1);
+        index[1][2]["epg_channel_id"] = json!(42);
+        let stored = || {
+            let db = service.lock().unwrap();
+            let mut stmt = db
+                .prepare("SELECT epg_channel_id FROM provider_live ORDER BY ordinal")
+                .unwrap();
+            let ids = stmt
+                .query_map([], |row| row.get::<_, Option<String>>(0))
+                .unwrap();
+            ids.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        service
+            .store_index_guarded(1, index.clone(), None, None)
+            .unwrap();
+        assert_eq!(stored(), [None, None, Some("42".to_owned())]);
+        index[1][2]["epg_channel_id"] = json!(0);
+        assert_eq!(
+            service.store_index_guarded(1, index.clone(), None, None),
+            Err("provider_refresh_incomplete".into())
+        );
+        index[0][0]["category_name"] = json!("News");
+        index[1][0]["epg_channel_id"] = json!(" 0 ");
+        index[1][2]["epg_channel_id"] = json!("0042");
+        service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(
+            stored(),
+            [Some("0".to_owned()), None, Some("0042".to_owned())]
+        );
+    }
+
+    #[test]
+    fn small_subscriptions_and_intentional_channel_removals_still_sync() {
+        let service = service();
+        let store = |index| {
+            let counts = service.store_index_guarded(1, index, None, None).unwrap();
+            counts["live"].as_u64().unwrap()
+        };
+        let mut large = replay_index();
+        large[1] = Value::Array((1..=300).map(|id| {
+            json!({"stream_id":id,"name":format!("Channel {id}"),"category_id":id})
+        }).collect());
+        assert_eq!(store(large), 300);
+
+        for name in ["Sports", "ReplayTV"] {
+            let mut regular = replay_index();
+            regular[0][0]["category_name"] = json!(name);
+            assert_eq!(store(regular), 3);
+        }
+        let mut mixed = replay_index();
+        mixed[1][0]["category_id"] = json!(2);
+        assert_eq!(store(mixed), 3);
+        let mut guided = replay_index();
+        guided[1][1]["epg_channel_id"] = json!("Sports.us");
+        assert_eq!(store(guided), 3);
+        let mut bundle = replay_index();
+        for id in 4..=7 {
+            bundle[1].as_array_mut().unwrap().push(
+                json!({"stream_id":id,"name":format!("Match {id}"),"category_id":1}),
+            );
+        }
+        assert_eq!(store(bundle), 7);
+        let mut empty = replay_index();
+        empty[1] = json!([]);
+        assert_eq!(store(empty), 0);
+    }
+
+    #[test]
+    fn small_replay_subscriptions_ignore_duplicate_and_malformed_categories() {
+        let service = service();
+        let mut index = replay_index();
+        index[0].as_array_mut().unwrap().truncate(1);
+        let counts = service
+            .store_index_guarded(1, index.clone(), None, None)
+            .unwrap();
+        assert_eq!(counts["live"], 3);
+        let groups = index[0].as_array_mut().unwrap();
+        for id in 2..=300 {
+            groups.push(json!({"category_id":2,"category_name":"Duplicate"}));
+            groups.push(json!({"category_id":id,"category_name":" "}));
+            groups.push(json!({"category_id":id + 500,"category_name":"N/A"}));
+            groups.push(json!({"category_id":id + 1000,"category_name":"Event Replays"}));
+            groups.push(json!({"category_id":null,"category_name":"Missing ID"}));
+        }
+        let counts = service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(counts["live"], 3);
+    }
+
+    #[test]
+    fn disabled_live_scope_allows_movie_refresh() {
+        let service = service();
+        service.update(1, json!({"enable_live":false})).unwrap();
+        let mut index = replay_index();
+        index[3] = json!([{"stream_id":21,"name":"Film"}]);
+        let counts = service.store_index_guarded(1, index, None, None).unwrap();
+        assert_eq!(counts["live"], 0);
+        assert_eq!(counts["vod"], 1);
+    }
+
+    #[test]
+    fn malformed_entries_are_skipped_and_lowercase_releasedate_is_parsed() {
+        let service = service();
         let index = [
             json!([{"category_id":"1","category_name":"News"}]),
             json!([

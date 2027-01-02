@@ -610,6 +610,8 @@ impl App {
         simkl::init(&db).map_err(|_| "Simkl schema initialization failed")?;
         let simkl = Arc::new(simkl::Service::from_env()?);
         provider::v2::init(&db).map_err(|_| "Account IPTV schema initialization failed")?;
+        engine_v3::live::epg_janitor::restore_public_repairs(&db)
+            .map_err(|_| "Public guide repair validation failed")?;
         engine_v3::iptv_catalog::migrate_catalog_capabilities(&db)
             .map_err(|_| "IPTV catalog capability migration failed")?;
         provider::refresh_v2::prepare(&db).map_err(|_| "IPTV refresh initialization failed")?;

@@ -82,21 +82,31 @@ pub(super) fn parse(xmltv: &[u8], epg_ids: &HashSet<String>, now: i64) -> Result
     Ok(rows)
 }
 
-pub(super) fn has(db: &Connection, provider: i64, epg_id: &str) -> Result<bool, String> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2)",
-        params![provider, epg_id.to_lowercase()],
-        |r| r.get(0),
-    )
-    .map_err(db_error)
-}
-
-pub(super) fn stored(db: &Connection, provider: i64, epg_id: &str, from: i64, to: i64) -> Result<Vec<Value>, String> {
-    let mut statement = db
-        .prepare("SELECT start,stop,title,description,is_new FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 AND start<?4 ORDER BY start LIMIT 200")
-        .map_err(db_error)?;
+pub(crate) fn stored(
+    db: &Connection,
+    source: &str,
+    epg_id: &str,
+    from: i64,
+    to: i64,
+) -> Result<Option<Vec<Value>>, String> {
+    let provider = source.strip_prefix("provider:").and_then(|s| s.parse::<i64>().ok());
+    let (query, exists, key): (_, _, &dyn rusqlite::ToSql) = match &provider {
+        Some(id) => (
+            "SELECT start,stop,title,description,is_new FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2 AND stop>?3 AND start<?4 ORDER BY start LIMIT 200",
+            "SELECT EXISTS(SELECT 1 FROM provider_schedule_v1 WHERE provider_id=?1 AND epg_id=?2)",
+            id,
+        ),
+        None => (
+            "SELECT start,stop,title,description,is_new FROM live_source_schedule_v1 WHERE source=?1 AND epg_id=?2 AND stop>?3 AND start<?4 ORDER BY start LIMIT 200",
+            "SELECT EXISTS(SELECT 1 FROM live_source_schedule_v1 WHERE source=?1 AND epg_id=?2)",
+            &source,
+        ),
+    };
+    let epg = epg_id.to_lowercase();
+    let epg_id = if provider.is_some() { epg_id } else { &epg };
+    let mut statement = db.prepare_cached(query).map_err(db_error)?;
     let rows = statement
-        .query_map(params![provider, epg_id.to_lowercase(), from, to], |r| {
+        .query_map(params![key, epg, from, to], |r| {
             let start: i64 = r.get(0)?;
             Ok(json!({"id":format!("{epg_id}:{start}"),"title":r.get::<_,String>(2)?,
                 "description":r.get::<_,Option<String>>(3)?,"start":start,"end":r.get::<_,i64>(1)?,"new":r.get::<_,bool>(4)?}))
@@ -104,7 +114,12 @@ pub(super) fn stored(db: &Connection, provider: i64, epg_id: &str, from: i64, to
         .map_err(db_error)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db_error)?;
-    Ok(rows)
+    if rows.is_empty() && !db.prepare_cached(exists).map_err(db_error)?
+        .query_row(params![key, epg], |r| r.get::<_, bool>(0)).map_err(db_error)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(rows))
 }
 
 fn due(db: &Connection, provider: i64, now: i64) -> Result<bool, String> {
