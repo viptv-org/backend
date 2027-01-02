@@ -54,7 +54,16 @@ pub(crate) fn validate_revision(app: &App, profile: i64, expected: u64) -> Resul
         .db
         .lock()
         .map_err(|_| ApiError::from("Database unavailable"))?;
-    app.require_profile(&db, profile)?;
+    validate_revision_locked(app, &db, profile, expected)
+}
+
+pub(super) fn validate_revision_locked(
+    app: &App,
+    db: &Connection,
+    profile: i64,
+    expected: u64,
+) -> Result<(), ApiError> {
+    app.require_profile(db, profile)?;
     let current: u64 = db
         .query_row(
             "SELECT revision FROM engine_profile_configuration WHERE profile_id=?1",

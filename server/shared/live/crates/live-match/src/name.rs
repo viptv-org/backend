@@ -27,6 +27,59 @@ static BRACKETS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}").unwrap_or_else(|e| panic!("{e}"))
 });
 
+pub(crate) fn has_variant(name: &str) -> bool {
+    BRACKETS.find_iter(name).any(|m| {
+        let tag = name[m.start() + 1..m.end() - 1].trim().to_ascii_lowercase();
+        !NOISE.contains(&tag.as_str())
+            && !matches!(tag.as_str(), "east" | "west" | "pacific" | "w" | "e")
+    })
+}
+
+static QUALITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\b(?:[uf]?hd|sd|4k)|\[(?:[uf]?hd|sd|4k)\]|\((?:[uf]?hd|sd|4k)\))$")
+        .unwrap_or_else(|e| panic!("{e}"))
+});
+
+fn without_quality(label: &str) -> &str {
+    let label = label.trim();
+    QUALITY
+        .find(label)
+        .map_or(label, |m| label[..m.start()].trim_end())
+}
+
+static TERMINAL_FEED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\(\s*(east|west|pacific|[ew])\s*\)|\b(east|west|pacific))$")
+        .unwrap_or_else(|e| panic!("{e}"))
+});
+
+pub(crate) struct FeedLabel<'a> {
+    pub(crate) base: &'a str,
+    pub(crate) feed: Feed,
+    pub(crate) short: bool,
+}
+
+pub(crate) fn feed_label(name: &str) -> FeedLabel<'_> {
+    let name = without_quality(name);
+    let Some(captures) = TERMINAL_FEED.captures(name) else {
+        return FeedLabel {
+            base: name,
+            feed: Feed::Main,
+            short: false,
+        };
+    };
+    let (suffix, [marker]) = captures.extract();
+    let feed = if marker.eq_ignore_ascii_case("east") || marker.eq_ignore_ascii_case("e") {
+        Feed::East
+    } else {
+        Feed::West
+    };
+    FeedLabel {
+        base: without_quality(&name[..name.len() - suffix.len()]),
+        feed,
+        short: marker.len() == 1,
+    }
+}
+
 pub fn name_key(name: &str) -> NameKey {
     let last = name.rsplit('|').next().unwrap_or(name);
     let folded: String = last
@@ -63,7 +116,7 @@ fn feed(folded: &str) -> Feed {
     } else if words.contains(&"east") {
         Feed::East
     } else {
-        Feed::Main
+        feed_label(folded).feed
     }
 }
 

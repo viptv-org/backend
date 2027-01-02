@@ -102,7 +102,7 @@ impl Sensitivity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamCandidate {
     pub source_id: String,
     pub raw_channel_id: String,
@@ -196,7 +196,7 @@ const US_MX_SHARED: &[&str] = &[
     "universonbc",
 ];
 
-fn normalize_country_token(token: &str) -> Option<&'static str> {
+pub(super) fn normalize_country_token(token: &str) -> Option<&'static str> {
     let upper = token.to_ascii_uppercase();
     if let Some(&code) = KNOWN_COUNTRY_CODES.iter().find(|&&c| c == upper) {
         return Some(code);
@@ -497,7 +497,7 @@ fn match_delimited_prefix(input: &str) -> Option<(&str, &str)> {
     Some((inner, after))
 }
 
-fn strip_trailing_country(input: &str) -> Option<(&str, &'static str)> {
+pub(super) fn strip_trailing_country(input: &str) -> Option<(&str, &'static str)> {
     let s = input.trim_end();
     for (open, close) in [('(', ')'), ('[', ']')] {
         if let Some(stripped) = s.strip_suffix(close) {
@@ -524,7 +524,7 @@ fn strip_trailing_country(input: &str) -> Option<(&str, &'static str)> {
     None
 }
 
-fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> {
+pub(super) fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> {
     let s = input.trim_start();
     if s.is_empty() {
         return None;
@@ -635,6 +635,47 @@ fn detect_leading_country_and_rest(input: &str) -> Option<(&'static str, &str)> 
     }
 
     None
+}
+
+pub(crate) fn us_guide_key(name: &str, group: Option<&str>) -> Option<live_match::NameKey> {
+    let (country, station) = detect_leading_country_and_rest(name)?;
+    if country != "US" || group.and_then(detect_category_country).is_some_and(|market| market != "US") {
+        return None;
+    }
+    Some(live_match::name_key(station))
+}
+
+pub(super) fn guide_station(name: &str) -> Option<String> {
+    let label = detect_leading_country_and_rest(name).map_or(name, |(_, rest)| rest);
+    let label = strip_trailing_country(label).map_or(label, |(rest, _)| rest);
+    let folded = label.to_lowercase();
+    let mut words: Vec<_> = folded.split_whitespace().collect();
+    let mut edition = None;
+    while let Some(&word) = words.last() {
+        let token = word.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+            .or_else(|| word.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+            .unwrap_or(word);
+        if matches!(token, "hd" | "fhd" | "uhd" | "sd" | "4k" | "8k" | "720p" | "1080p" | "1080i") {
+            words.pop();
+            continue;
+        }
+        let feed = match word {
+            "west" | "(west)" | "(w)" | "pacific" | "(pacific)" => "west",
+            "east" | "(east)" | "(e)" => "east",
+            _ => break,
+        };
+        if edition.replace(feed).is_some() {
+            return None;
+        }
+        words.pop();
+    }
+    if words.is_empty() {
+        return None;
+    }
+    if let Some(feed) = edition {
+        words.push(feed);
+    }
+    Some(words.join(" "))
 }
 
 pub(crate) fn detect_stream_country(name: &str) -> Option<&'static str> {
@@ -1040,7 +1081,7 @@ fn split_camel_and_digits(input: &str) -> String {
     out
 }
 
-fn number_word_to_digit(word: &str) -> Option<&'static str> {
+pub(super) fn number_word_to_digit(word: &str) -> Option<&'static str> {
     match word {
         "one" => Some("1"),
         "two" => Some("2"),
@@ -1768,6 +1809,12 @@ impl MatcherIndex {
             token_map,
             callsign_map,
         }
+    }
+
+    pub(super) fn exact_candidates(&self, name: &str) -> &[usize] {
+        self.nospace_map
+            .get(&nospace_key(&normalize_name(name)))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn match_channel(

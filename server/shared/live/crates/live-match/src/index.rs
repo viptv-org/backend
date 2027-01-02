@@ -4,7 +4,7 @@ use live_xmltv::GuideChannel;
 use serde::Serialize;
 
 use crate::callsign::guide_call_signs;
-use crate::{guide_country, name_key};
+use crate::{guide_country, name_key, us};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GuideRef {
@@ -20,6 +20,7 @@ pub struct GuideIndex {
     ids: HashMap<String, usize>,
     loose_ids: HashMap<String, Vec<usize>>,
     names: HashMap<String, Vec<usize>>,
+    us_stations: HashMap<usize, us::Station>,
     call_signs: HashMap<String, Vec<(u8, usize)>>,
     scheduled: HashSet<usize>,
 }
@@ -48,6 +49,10 @@ impl GuideIndex {
         self.ids.insert(id_key, at);
         if let Some(loose) = loose_id(&channel.id) {
             self.loose_ids.entry(loose).or_default().push(at);
+        }
+        if self.guides[at].country.as_deref() == Some("us") {
+            self.us_stations
+                .insert(at, us::Station::from_guide(channel));
         }
         for name in &channel.names {
             let key = name_key(name).key;
@@ -93,6 +98,10 @@ impl GuideIndex {
 
     pub fn by_id(&self, id: &str) -> Option<&GuideRef> {
         self.ids.get(&id_key(id)).map(|&i| &self.guides[i])
+    }
+
+    pub(crate) fn us_station(&self, guide: &GuideRef) -> Option<&us::Station> {
+        self.us_stations.get(self.ids.get(&id_key(&guide.id))?)
     }
 
     pub fn by_loose_id(&self, id: &str) -> impl Iterator<Item = &GuideRef> {

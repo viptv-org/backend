@@ -2,6 +2,9 @@ use crate::{auth_integration_tests::fixture, test_support::request, util};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
+#[path = "gap_tests.rs"]
+mod gap_tests;
+
 fn seed(app: &crate::App) {
     let now = util::now();
     app.db
@@ -30,6 +33,31 @@ fn seed(app: &crate::App) {
             now
         ))
         .unwrap();
+}
+
+#[tokio::test]
+async fn gap_review_is_advertised_only_for_the_active_us_lineup() {
+    let app = fixture();
+    for (mode, preset, available) in [
+        ("lineup", "UK_Combined", false),
+        ("lineup", "US_Combined", true),
+        ("combined", "US_Combined", false),
+        ("raw", "US_Combined", false),
+    ] {
+        let (status, _) = request(
+            &app,
+            "member-token-1",
+            "PUT",
+            "/api/iptv/live/settings",
+            json!({"mode":mode,"active_lineup_id":preset}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, lineups) =
+            request(&app, "member-token-1", "GET", "/api/iptv/live/lineups", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(lineups["gap_review"].as_bool().unwrap_or(false), available);
+    }
 }
 
 #[tokio::test]

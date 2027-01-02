@@ -18,10 +18,14 @@ fn authorize_read(db: &Connection, lease: &ResourceLease) -> Result<i64, ApiErro
     lease.principal.account_id().ok_or_else(auth::unauthorized)
 }
 
-fn authorize_write(db: &Connection, lease: &ResourceLease) -> Result<i64, ApiError> {
-    let account_id = authorize_read(db, lease)?;
+pub(super) fn can_write(lease: &ResourceLease) -> bool {
     let auth::Principal::Account { role, .. } = &lease.principal;
-    if !matches!(role.as_str(), "owner" | "member") {
+    matches!(role.as_str(), "owner" | "member")
+}
+
+pub(super) fn authorize_write(db: &Connection, lease: &ResourceLease) -> Result<i64, ApiError> {
+    let account_id = authorize_read(db, lease)?;
+    if !can_write(lease) {
         return Err(auth::forbidden());
     }
     Ok(account_id)
@@ -81,6 +85,7 @@ pub(crate) async fn put_settings(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_write(&db, &lease)?;
+        let previous = categories::get_settings(&db, account_id)?;
         let updated = categories::update_settings(
             &db,
             account_id,
@@ -91,6 +96,11 @@ pub(crate) async fn put_settings(
                 auto_epg_heal: patch.auto_epg_heal,
             },
         )?;
+        if updated.mode == "lineup" && updated.active_lineup_id.as_deref() == Some("US_Combined")
+            && (previous.mode != updated.mode || previous.active_lineup_id != updated.active_lineup_id)
+        {
+            app.providers.refresh_repair_candidates();
+        }
         Ok(axum::Json(json!(updated)))
     })
     .await
@@ -189,7 +199,8 @@ pub(crate) async fn get_lineups(
             .lock()
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_read(&db, &lease)?;
-        let response = lineup::list_lineups(&db, account_id)?;
+        let gap_review = gaps::available(&db, &app, &lease, account_id)?;
+        let response = lineup::list_lineups(&db, account_id, gap_review)?;
         Ok(axum::Json(json!(response)))
     })
     .await
@@ -238,6 +249,9 @@ pub(crate) async fn apply_lineup(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_write(&db, &lease)?;
         let response = lineup::apply_lineup(&mut db, &live_cache, account_id, &req)?;
+        if req.lineup_id == "US_Combined" {
+            app.providers.refresh_repair_candidates();
+        }
         Ok(axum::Json(json!(response)))
     })
     .await
@@ -404,6 +418,9 @@ pub(crate) async fn post_epg_heal(
 ) -> ApiResult {
     let req: EpgHealRequest = parse_optional_json(&body, "Invalid EPG heal payload")?;
     blocking(move || {
+        let profile = lease.principal.profile_id().ok_or_else(auth::forbidden)?;
+        let app = app.with_lease(lease.clone());
+        let (config, connections) = super::scope(&app, &lease, profile)?;
         let mut db = app
             .db
             .lock()
@@ -413,7 +430,8 @@ pub(crate) async fn post_epg_heal(
         } else {
             authorize_read(&db, &lease)?
         };
-        let report = epg_janitor::scan_and_heal(&mut db, account_id, req.apply)?;
+        super::super::configuration::validate_revision_locked(&app, &db, profile, config.scope.revision)?;
+        let report = epg_janitor::scan_and_heal(&mut db, account_id, &connections, req.apply)?;
         Ok(axum::Json(json!(report)))
     })
     .await
@@ -437,6 +455,7 @@ pub(crate) async fn put_epg_pin(
             .map_err(|_| ApiError::from("Database unavailable"))?;
         let account_id = authorize_write(&db, &lease)?;
         let result = epg_janitor::set_pin(&db, account_id, &req.channel_id, req.epg_id.as_deref())?;
+        app.live_guide_fetches.invalidate(account_id, req.channel_id.trim());
         Ok(axum::Json(result))
     })
     .await

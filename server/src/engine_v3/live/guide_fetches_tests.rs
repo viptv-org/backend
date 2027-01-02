@@ -18,6 +18,61 @@ use std::{
 };
 
 #[tokio::test]
+async fn a_refresh_drops_a_short_guide_that_finishes_for_the_previous_generation() {
+    let mut app = fixture();
+    app.providers.allow_test_loopback = true;
+    let now = crate::util::now();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (called, gate) = (started.clone(), release.clone());
+    let _task = crate::test_support::spawn(async move {
+        axum::serve(listener, Router::new().route("/player_api.php", any(move |method: Method| {
+            let (called, gate) = (called.clone(), gate.clone());
+            async move {
+                if method != Method::GET {
+                    return StatusCode::OK.into_response();
+                }
+                called.notify_one();
+                gate.notified().await;
+                axum::Json(json!({"epg_listings": [{
+                    "id":"old","title":"T2xkIFNob3c=","start_timestamp":now-60,"stop_timestamp":now+600
+                }]})).into_response()
+            }
+        }))).await.unwrap();
+    });
+    {
+        let db = app.db.lock().unwrap();
+        db.execute("INSERT INTO providers(id,name,url,username,password,enabled,enable_live,enable_movies,enable_series)
+                    VALUES(1,'Fixture',?1,'u','p',1,1,0,0)", [&base]).unwrap();
+        db.execute_batch("INSERT INTO provider_ownership VALUES(1,1);
+            INSERT INTO provider_live_generations VALUES(1,1);
+            INSERT INTO provider_live(id,provider_id,stream_id,name) VALUES('opaque',1,'1','First');").unwrap();
+        db.execute("INSERT INTO provider_schedule_fetch_v1(provider_id,checked_at,fetched_at) VALUES(1,?1,?1)", [now]).unwrap();
+    }
+    crate::test_support::encrypt_fixture_sources(&app);
+    let ask = |app| async move {
+        request(&app, "member-token-1", "POST", "/api/profiles/1/live/guides",
+            json!({"channel_ids":["opaque"],"from":now,"to":now + 3600})).await
+    };
+    let pending = tokio::spawn(ask(app.clone()));
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+    {
+        let db = app.db.lock().unwrap();
+        db.execute_batch("UPDATE provider_live SET name='Second',epg_channel_id='new.us' WHERE id='opaque';
+            UPDATE provider_live_generations SET generation=2 WHERE provider_id=1;").unwrap();
+        db.execute("INSERT INTO provider_schedule_v1(provider_id,epg_id,start,stop,title)
+                    VALUES(1,'new.us',?1,?2,'New Show')", [now - 60, now + 3600]).unwrap();
+    }
+    release.notify_one();
+    let (_, old) = pending.await.unwrap();
+    assert!(!old.to_string().contains("Old Show"), "{old}");
+    let (_, current) = ask(app).await;
+    assert_eq!(current["guides"][0]["programs"][0]["title"], "New Show", "{current}");
+}
+
+#[tokio::test]
 async fn slow_provider_guides_answer_within_the_budget_and_fill_in_the_background() {
     let mut app = fixture();
     app.providers.allow_test_loopback = true;
