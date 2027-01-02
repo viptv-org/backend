@@ -1740,6 +1740,11 @@ async fn heartbeat_buffering_stats_reach_the_lease_log_and_stay_optional() {
         "video_decoder": "c2.android.hevc.decoder",
         "audio_decoder": "https://user:pass@host/Some.Movie.mkv",
         "dropped_frames": 3,
+        "live_joins": 1,
+        "live_start_seconds": -9.56,
+        "live_join": "kept",
+        "live_dropped_seconds": 0.0,
+        "live_clock_restarted": false,
         "future_field": 1
     }}))
     .await;
@@ -1753,6 +1758,11 @@ async fn heartbeat_buffering_stats_reach_the_lease_log_and_stay_optional() {
         "source_bitrate_kbps=8000",
         "video_decoder=\"c2.android.hevc.decoder\"",
         "dropped_frames=3",
+        "live_joins=1",
+        "live_start_seconds=-9.56",
+        "live_join=\"kept\"",
+        "live_dropped_seconds=0",
+        "live_clock_restarted=false",
     ] {
         assert!(line.contains(fact), "missing {fact} in {line}");
     }
